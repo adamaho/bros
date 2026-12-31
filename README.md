@@ -93,6 +93,12 @@ separation, and a centered scanner in a 4 m square room. The motion is
 ideal and the sensors are noiseless. This run uses no network, Gazebo,
 stock ROS installation or physical robot.
 
+For a closed-loop run, use `blood run --release burger_square.main`.
+The [controller](examples/burger_square/main.blood) reads odometry and
+sends stamped velocity commands to a second in-memory node. It drives
+four 0.5 m sides, turns 90° at each corner, then checks that the robot
+has stopped at its starting pose. Missing feedback triggers a stop.
+
 ### Observe the simulator from stock ROS 2
 
 The [UDP example](examples/burger_udp/main.blood) runs for ten seconds
