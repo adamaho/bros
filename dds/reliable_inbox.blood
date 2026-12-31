@@ -78,7 +78,13 @@ pub fn ReliableInbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [
 /// Retire protocol state and pending out-of-order data for unmatched writers.
 /// Samples already released into the subscription's KeepLast history remain available.
 pub fn ReliableInbox.reconcile(mut inbox: ReliableInbox, writers: [bros.rtps.SedpEndpoint]) {
-    retain_reliable_writers(mut inbox, reliable_routes(writers))
+    retain_reliable_writers(mut inbox, reliable_routes(writers), .None)
+}
+
+/// Retire unmatched writers for this prefix only. Pass an empty list when the peer expires.
+/// Queued samples remain available.
+pub fn ReliableInbox.reconcile_peer(mut inbox: ReliableInbox, remote: [u8; 12], writers: [bros.rtps.SedpEndpoint]) {
+    retain_reliable_writers(mut inbox, reliable_routes(writers), .Some(remote))
 }
 
 /// Reset a specific writer even if discovery rematches its GUID in the same packet.
@@ -107,13 +113,25 @@ priv fn request_inbox_full(inbox: ReliableInbox) -> bool {
 /// Each writer's control reply reflects all applicable submessages in the datagram.
 pub fn ReliableInbox.receive(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) -> Vec<ReaderReply> fails { std.Malformed } {
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .None)?
+}
+
+/// Ingest a datagram with the source peer's match list, preserving other peers' protocol state.
+/// Replies are directed to that source peer.
+pub fn ReliableInbox.receive_peer(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
+    writers: [bros.rtps.SedpEndpoint]) -> Vec<ReaderReply> fails { std.Malformed } {
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote))?
+}
+
+priv fn receive_reliable_samples(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
+    writers: [bros.rtps.SedpEndpoint], scope: Option<[u8; 12]>) -> Vec<ReaderReply> fails { std.Malformed } {
     if raw.len() > SESSION_MAX_DATAGRAM { fail std.Malformed { at: SESSION_MAX_DATAGRAM } }
     let message = bros.rtps.parse_message(raw)?
     if message.header.guid_prefix != remote { return [] }
     // Check framing before accepting any DATA or scheduling any replies.
     validate_reliable_framing(message)?
     let routes = reliable_routes(writers)
-    retain_reliable_writers(mut inbox, routes)
+    retain_reliable_writers(mut inbox, routes, scope)
     let addressed_to_us = true
     while message.next()? is .Some(sub) {
         if sub.id == SAMPLE_INFO_SRC { break }
@@ -421,7 +439,7 @@ priv fn prune_reliable_fragments(mut inbox: ReliableInbox, i: u64) {
 }
 
 priv fn reliable_routes(writers: [bros.rtps.SedpEndpoint]) -> Vec<ReliableRoute> {
-    // Discovery supplies at most PEER_MAX_ENDPOINTS; enforce the same global slot bound here.
+    // Discovery supplies at most PEER_MAX_ENDPOINTS per peer; bound each supplied match list.
     let routes: Vec<ReliableRoute> = []
     for writer in writers[..std.num.min(writers.len(), PEER_MAX_ENDPOINTS)] {
         if !(writer.reliability is .Reliable) { continue }
@@ -448,9 +466,13 @@ priv fn reliable_port(routes: [ReliableRoute], guid: [u8; 16]) -> Option<u16> {
     .Some(route.port)
 }
 
-priv fn retain_reliable_writers(mut inbox: ReliableInbox, routes: [ReliableRoute]) {
-    inbox.writers.retain { writer => reliable_route(routes, writer.guid).is_some() }
+priv fn retain_reliable_writers(mut inbox: ReliableInbox, routes: [ReliableRoute], scope: Option<[u8; 12]>) {
+    inbox.writers.retain { writer =>
+        if scope is .Some(prefix) && !std.bytes.eq(writer.guid[..12], prefix) { return true }
+        reliable_route(routes, writer.guid).is_some()
+    }
     inbox.fragments.retain { entry =>
+        if scope is .Some(prefix) && !std.bytes.eq(entry.sequence.guid[..12], prefix) { return true }
         let .Some(route) = reliable_route(routes, entry.sequence.guid) else { return false }
         route.topic_fragments
     }

@@ -343,21 +343,68 @@ test "DDS inbox discards partial samples for unmatched writers and obsolete sequ
     assert inbox.take().is_none()
 }
 
-test "DDS inbox caps aggregate fragment memory including receipt bitmaps" {
+test "DDS inbox preserves peer fragments and replay state across another peer's restart" {
+    let inbox = Inbox.new(2, "example/msg/Sample")
+    let remote_b: [u8; 12] = [3; 12]
+    let writer_b = sample_test_writer(1)
+    writer_b.endpoint_guid = packet_guid(remote_b, SAMPLE_WRITER_ID)
+    let writers_a = [sample_test_writer(1)]
+    let writers_b = [writer_b]
+    let a = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 8, SAMPLE_TEST_BYTES)?
+    let b_payload: [u8; 8] = [0, 1, 0, 0, 22, 0, 0, 0]
+    let b = data_packet(remote_b, SAMPLE_TEST_READER, 8, b_payload)?
+    inbox.receive_peer(a, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers_a)?
+    inbox.receive_peer(b, SAMPLE_TEST_LOCAL, remote_b, writers_b)?
+
+    let a_head = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut a_head, sample_test_piece(9, 1, SAMPLE_TEST_BYTES[..4]))
+    let b_head = sample_test_packet(remote_b, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut b_head, sample_test_piece(9, 1, b_payload[..4]))
+    inbox.receive_peer(a_head, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers_a)?
+    inbox.receive_peer(b_head, SAMPLE_TEST_LOCAL, remote_b, writers_b)?
+    assert inbox.pending.len() == 2
+    inbox.reconcile_peer(SAMPLE_TEST_REMOTE, [])
+    assert inbox.pending.len() == 1 && inbox.pending[0].sequence.guid == writers_b[0].endpoint_guid
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec())
+
+    let a_tail = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut a_tail, sample_test_piece(9, 2, SAMPLE_TEST_BYTES[4..]))
+    inbox.receive_peer(a_tail, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers_a)?
+    let restarted = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 1, SAMPLE_TEST_BYTES)?
+    inbox.receive_peer(restarted, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers_a)?
+    inbox.receive_peer(b, SAMPLE_TEST_LOCAL, remote_b, writers_b)?
+
+    let b_frag_payload: [u8; 8] = [0, 1, 0, 0, 23, 0, 0, 0]
+    let b_tail = sample_test_packet(remote_b, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut b_tail, sample_test_piece(9, 2, b_frag_payload[4..]))
+    inbox.receive_peer(b_tail, SAMPLE_TEST_LOCAL, remote_b, writers_b)?
+    inbox.receive_peer(b_tail, SAMPLE_TEST_LOCAL, remote_b, writers_b)?
+    // Completing B's fragment evicts B's older sample but keeps A in the shared queue.
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec())
+    assert inbox.take() == .Some(b_frag_payload.to_vec()) && inbox.take().is_none()
+}
+
+test "DDS inbox caps aggregate fragment memory across peers including receipt bitmaps" {
     let inbox = Inbox.new(1, "example/msg/Sample")
-    let writers = [sample_test_writer(1), sample_test_writer(2)]
-    let packet = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    let remote_b: [u8; 12] = [3; 12]
+    let guid_b = packet_guid(remote_b, SAMPLE_WRITER_ID)
+    let writer_b = sample_test_writer(1)
+    writer_b.endpoint_guid = guid_b
+    let first = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
     let large = sample_test_piece(1, 1, SAMPLE_TEST_BYTES[..4])
     large.sample_size = (FRAGMENT_BUFFER_BYTES / 2).to_u32()
-    sample_test_fragment(mut packet, large)
-    large.writer_id = [0, 0, 2, 3]
-    sample_test_fragment(mut packet, large)
+    sample_test_fragment(mut first, large)
+    inbox.receive_peer(first, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, [sample_test_writer(1)])?
+    assert inbox.pending.len() == 1
+
+    let second = sample_test_packet(remote_b, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut second, large)
     large.sample_size = FRAGMENT_BUFFER_BYTES.to_u32()
     large.writer_sn = 2
-    sample_test_fragment(mut packet, large)
-    inbox.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    sample_test_fragment(mut second, large)
+    inbox.receive_peer(second, SAMPLE_TEST_LOCAL, remote_b, [writer_b])?
     assert inbox.pending.len() == 1
-    assert inbox.pending[0].sequence.guid == writers[1].endpoint_guid
+    assert inbox.pending[0].sequence.guid == guid_b
     assert inbox.pending[0].sequence.sn == 1
     assert inbox.pending[0].bytes == FRAGMENT_BUFFER_BYTES / 2 + FRAGMENT_BUFFER_BYTES / 64
 }
