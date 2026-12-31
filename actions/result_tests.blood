@@ -1,0 +1,151 @@
+namespace bros.actions
+
+priv fn result_goal(id: u8, sec: i32) -> GoalInfo {
+    GoalInfo {
+        goal_id: [id; 16],
+        stamp: bros.builtin_interfaces.msg.Time { sec, nanosec: 0 },
+    }
+}
+
+test "action result remains available on repeated requests until the inclusive completion deadline" {
+    let server: GoalResultRegistry<Vec<i32>> = GoalResultRegistry.new(2, 10)?
+    let goal = result_goal(1, 1)
+    let active = result_goal(2, 2)
+    assert server.get_result(goal.goal_id) is .Unknown
+    server.accept(goal)?
+    server.accept(active)?
+    assert server.get_result(goal.goal_id) is .Pending
+    server.transition(goal.goal_id, .Execute)?
+    let completed_at_ns: i64 = 100_000_000_000
+    server.expire(completed_at_ns)
+    assert server.get_result(goal.goal_id) is .Pending
+    assert server.complete(goal.goal_id, .Succeed, [3, 5, 8], completed_at_ns)?.to_i8() == 4
+    server.expire(completed_at_ns - 1)
+    server.expire(completed_at_ns + 9)
+    for _ in 0..2 {
+        let .Terminal { status, result } = server.get_result(goal.goal_id) else {
+            fail std.NotFound {}
+        }
+        assert status.to_i8() == 4
+        assert result == [3, 5, 8]
+        result[0] = 0
+    }
+    let before = server.status_snapshot()
+    assert before.status_list.len() == 2
+    assert before.status_list[0].status == 4
+    assert before.status_list[0].goal_info.stamp.sec == 1
+    server.expire(completed_at_ns + 10)
+    assert server.get_result(goal.goal_id) is .Unknown
+    assert server.get(goal.goal_id).is_none()
+    assert server.get_result(active.goal_id) is .Pending
+    let after = server.status_snapshot()
+    assert after.status_list.len() == 1
+    assert after.status_list[0].goal_info.goal_id.uuid == active.goal_id
+}
+
+test "action result keeps cancellation, terminal status, and UUID reuse coherent" {
+    let server: GoalResultRegistry<str> = GoalResultRegistry.new(1, 5)?
+    let goal = result_goal(1, 1)
+    let exact = result_goal(1, 0)
+    server.accept(goal)?
+    let early: Option<GoalStatus> = try server.complete(goal.goal_id, .Canceled, "too early", 8)
+    let nonterminal: Option<GoalStatus> = try server.complete(goal.goal_id, .Execute, "not terminal", 8)
+    assert early.is_none()
+    assert nonterminal.is_none()
+    let rejected = GoalResultRegistry.cancel(mut server, exact) { _ => false }
+    assert rejected.return_code.to_i8() == 1
+    let request = bros.action_msgs.srv.CancelGoalRequest {
+        goal_info: bros.action_msgs.msg.GoalInfo.from_registry(exact),
+    }
+    let canceling = GoalResultRegistry.cancel_request(mut server, request) { _ => true }
+    assert canceling.return_code == 0
+    assert canceling.goals_canceling.len() == 1
+    assert server.status_snapshot().status_list[0].status == 3
+    assert server.get_result(goal.goal_id) is .Pending
+    let without_result: Option<GoalStatus> = try server.transition(goal.goal_id, .Canceled)
+    assert without_result.is_none()
+    assert server.complete(goal.goal_id, .Canceled, "first instance", 10)?.to_i8() == 5
+    let repeated: Option<GoalStatus> = try server.complete(goal.goal_id, .Abort, "replacement", 11)
+    assert repeated.is_none()
+    let .Terminal { status, result } = server.get_result(goal.goal_id) else { fail std.NotFound {} }
+    assert status.to_i8() == 5
+    assert result == "first instance"
+    assert server.select_cancel(exact).return_code.to_i8() == 3
+
+    let duplicate = try {
+        server.accept(goal)?
+        false
+    }
+        catch { DuplicateGoal.DuplicateGoalId => true, _ => ? }
+    assert duplicate
+    server.expire(15)
+    let missing = GoalResultRegistry.cancel_request(mut server, request) { _ => true }
+    assert missing.return_code == 2
+    assert server.get_result(goal.goal_id) is .Unknown
+    server.accept(result_goal(1, 2))?
+    assert server.status_snapshot().status_list[0].goal_info.stamp.sec == 2
+    assert server.get_result(goal.goal_id) is .Pending
+    server.transition(goal.goal_id, .Execute)?
+    assert server.complete(goal.goal_id, .Abort, "second instance", 16)?.to_i8() == 6
+    let .Terminal { status, result } = server.get_result(goal.goal_id) else { fail std.NotFound {} }
+    assert status.to_i8() == 6
+    assert result == "second instance"
+}
+
+test "action result capacity reserves completion space and rejects new goals before expiry" {
+    let server: GoalResultRegistry<u64> = GoalResultRegistry.new(2, 5)?
+    let first = result_goal(1, 1)
+    let second = result_goal(2, 2)
+    let third = result_goal(3, 3)
+    let unknown: Option<GoalStatus> = try server.complete(third.goal_id, .Succeed, 99, 10)
+    assert unknown.is_none()
+    server.accept(first)?
+    server.accept(second)?
+    let full = try {
+        server.accept(third)?
+        false
+    }
+        catch { GoalCapacityError.Full => true, _ => ? }
+    assert full
+    server.transition(second.goal_id, .Execute)?
+    server.complete(second.goal_id, .Succeed, 2, 10)?
+    server.transition(first.goal_id, .Execute)?
+    server.complete(first.goal_id, .Succeed, 1, 11)?
+    server.expire(14)
+    let before_expiry: Option<()> = try server.accept(third)
+    assert before_expiry.is_none()
+    assert server.status_snapshot().status_list.len() == 2
+    server.expire(15)
+    assert server.get_result(second.goal_id) is .Unknown
+    server.accept(third)?
+    let status = server.status_snapshot()
+    assert status.status_list.len() == 2
+    assert status.status_list[0].goal_info.goal_id.uuid == first.goal_id
+    assert status.status_list[1].goal_info.goal_id.uuid == third.goal_id
+    server.expire(16)
+    assert server.get_result(first.goal_id) is .Unknown
+    assert server.get_result(third.goal_id) is .Pending
+}
+
+test "action result zero timeout allows pending replies before expiry and negative timeouts fail" {
+    let invalid: Result<GoalResultRegistry<u64>, GoalResultOptionsError> =
+        try GoalResultRegistry.new(1, -1)
+    assert invalid.is_err()
+    let server: GoalResultRegistry<u64> = GoalResultRegistry.new(1, 0)?
+    let disabled: GoalResultRegistry<u64> = GoalResultRegistry.new(0, 0)?
+    let goal = result_goal(1, 0)
+    let rejected: Option<()> = try disabled.accept(goal)
+    assert rejected.is_none()
+    server.accept(goal)?
+    server.transition(goal.goal_id, .Execute)?
+    assert server.get_result(goal.goal_id) is .Pending
+    server.complete(goal.goal_id, .Succeed, 42, 10)?
+    let .Terminal { status, result } = server.get_result(goal.goal_id) else { fail std.NotFound {} }
+    assert status.to_i8() == 4
+    assert result == 42
+    server.expire(10)
+    assert server.get_result(goal.goal_id) is .Unknown
+    assert server.status_snapshot().status_list.is_empty()
+    server.accept(goal)?
+    assert server.get_result(goal.goal_id) is .Pending
+}

@@ -1,0 +1,137 @@
+namespace bros.actions
+
+@derive(Copy)
+pub enum GoalResultOptionsError {
+    NegativeTimeout,
+}
+
+@derive(Copy)
+pub enum GoalCapacityError {
+    Full,
+}
+
+/// A GetResult request for an active goal waits; unknown goals return STATUS_UNKNOWN.
+pub enum GoalResult<R> {
+    Unknown,
+    Pending,
+    Terminal { status: GoalStatus, result: R },
+}
+
+priv struct RetainedResult<R> {
+    completed_at_ns: i64,
+    result: R,
+}
+
+@derive(Copy, Eq)
+priv struct ResultGoalId {
+    bytes: [u8; 16],
+}
+
+impl std.Hash for ResultGoalId {
+    fn hash(id: ResultGoalId) -> u64 {
+        std.hash.fnv1a(id.bytes)
+    }
+}
+
+/// Local action server state for one result type. Capacity counts both active
+/// goals and goals with retained results, so every accepted goal can finish.
+pub struct GoalResultRegistry<R> {
+    priv registry: GoalRegistry,
+    priv results: Map<ResultGoalId, RetainedResult<R>>,
+    priv capacity: u64,
+    priv timeout_ns: i64,
+}
+
+/// Stock Lyrical's timer rejects negative result timeouts.
+pub fn GoalResultRegistry.new<R>(capacity: u64, timeout_ns: i64) -> GoalResultRegistry<R>
+    fails { GoalResultOptionsError } {
+    if timeout_ns < 0 { fail .NegativeTimeout }
+    GoalResultRegistry { registry: GoalRegistry.new(), results: Map.new(), capacity, timeout_ns }
+}
+
+pub fn GoalResultRegistry.accept<R>(mut server: GoalResultRegistry<R>, info: GoalInfo)
+    fails { DuplicateGoal, GoalCapacityError } {
+    if server.registry.goals.len() >= server.capacity {
+        if server.registry.get(info.goal_id).is_some() { fail DuplicateGoal.DuplicateGoalId }
+        fail GoalCapacityError.Full
+    }
+    server.registry.accept(info)?
+}
+
+pub fn GoalResultRegistry.get<R>(server: GoalResultRegistry<R>, goal_id: [u8; 16])
+    -> Option<RegisteredGoal> {
+    server.registry.get(goal_id)
+}
+
+pub fn GoalResultRegistry.status_snapshot<R>(server: GoalResultRegistry<R>)
+    -> bros.action_msgs.msg.GoalStatusArray {
+    server.registry.status_snapshot()
+}
+
+pub fn GoalResultRegistry.transition<R>(
+    mut server: GoalResultRegistry<R>, goal_id: [u8; 16], event: GoalEvent,
+) -> GoalStatus fails { NotFound, GoalTransitionError } {
+    match event {
+        .Execute | .CancelGoal => server.registry.transition(goal_id, event)?,
+        _ => fail GoalTransitionError.InvalidTransition,
+    }
+}
+
+/// Sets terminal status and stores its result together. `now_ns` is the
+/// completion time on the same clock used for expiry, not the acceptance stamp.
+pub fn GoalResultRegistry.complete<R>(
+    mut server: GoalResultRegistry<R>, goal_id: [u8; 16], event: GoalEvent, move result: R, now_ns: i64,
+) -> GoalStatus fails { NotFound, GoalTransitionError } {
+    let status = match event {
+        .Succeed | .Abort | .Canceled => server.registry.transition(goal_id, event)?,
+        _ => fail GoalTransitionError.InvalidTransition,
+    }
+    server.results.insert(
+        ResultGoalId { bytes: goal_id },
+        RetainedResult { completed_at_ns: now_ns, result },
+    )
+    status
+}
+
+/// Reads the typed result without consuming it or extending its lifetime.
+pub fn GoalResultRegistry.get_result<R: Clone>(server: GoalResultRegistry<R>, goal_id: [u8; 16])
+    -> GoalResult<R> {
+    let .Some(goal) = server.registry.get(goal_id) else { return .Unknown }
+    let key = ResultGoalId { bytes: goal_id }
+    let .Some(retained) = server.results.get_cloned(key) else { return .Pending }
+    .Terminal { status: goal.status, result: retained.result }
+}
+
+/// Removes completed goals and their results once their age reaches the
+/// timeout. Run this on the expiry timer to release capacity. With zero
+/// timeout, publish terminal status and serve pending requests before this pass.
+pub fn GoalResultRegistry.expire<R>(mut server: GoalResultRegistry<R>, now_ns: i64) {
+    let timeout_ns = server.timeout_ns
+    server.registry.goals.retain { goal =>
+        let goal_id = ResultGoalId { bytes: goal.info.goal_id }
+        let .Some(retained) = server.results.get_view(goal_id) else { return true }
+        let age_ns = now_ns.saturating_sub(retained.completed_at_ns)
+        if age_ns < timeout_ns { return true }
+        let _ = server.results.remove(goal_id)
+        false
+    }
+}
+
+pub fn GoalResultRegistry.select_cancel<R>(server: GoalResultRegistry<R>, request: GoalInfo)
+    -> CancelSelection {
+    server.registry.select_cancel(request)
+}
+
+pub fn GoalResultRegistry.cancel<R>(
+    mut server: GoalResultRegistry<R>, request: GoalInfo, accept: (GoalInfo) -> bool,
+) -> CancelGoalResponse {
+    server.registry.cancel(request, accept)
+}
+
+pub fn GoalResultRegistry.cancel_request<R>(
+    mut server: GoalResultRegistry<R>,
+    request: bros.action_msgs.srv.CancelGoalRequest,
+    accept: (GoalInfo) -> bool,
+) -> bros.action_msgs.srv.CancelGoalResponse {
+    server.registry.cancel_request(request, accept)
+}
