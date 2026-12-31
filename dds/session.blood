@@ -197,19 +197,14 @@ priv fn publish_session_sample(mut session: Session, meta: std.os.Fd, user: std.
     send_session_sample(mut session, user, payload, related)?
 }
 
-priv fn Session.publish_user(mut session: Session, user: std.os.Fd, payload: [u8])
+priv fn publish_session_user(mut session: Session, user: std.os.Fd, payload: [u8], peers: Option<[Peer]> = .None)
     needs { std.sys.Net } fails { bros.TransportError } {
     if !session.publisher { fail .UnknownPublisher }
     if session.service_direction.is_some() {
         fail .Backend { message: "DDS loopback service writes require a related sample identity" }
     }
     validate_session_sample(session, payload.len(), false)?
-    let _ = send_session_sample(mut session, user, payload, .None)?
-}
-
-priv fn publish_session_user(mut session: Session, user: std.os.Fd, payload: [u8])
-    needs { std.sys.Net } fails { bros.TransportError } {
-    session.publish_user(user, payload)?
+    let _ = send_session_sample(mut session, user, payload, .None, peers)?
 }
 
 priv fn validate_session_sample(session: Session, size: u64, related: bool) fails { bros.TransportError } {
@@ -224,12 +219,14 @@ priv fn validate_session_sample(session: Session, size: u64, related: bool) fail
     }
 }
 
-priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8], related: Option<bros.rtps.SampleIdentity>)
+priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
+    peers: Option<[Peer]> = .None)
     -> i64 needs { std.sys.Net } fails { bros.TransportError } {
     try {
         if related.is_some() && !session.matched() {
             fail bros.TransportError.Backend { message: "DDS loopback service publish requires a matched reader" }
         }
+        let remaining = WRITER_MAX_READERS
         let sn = if move std.mem.take(mut session.writer) is .Some(writer) {
             defer { session.writer = .Some(move writer) }
             let destination: Option<[u8; 16]> = .None
@@ -247,11 +244,13 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
             }
             let sn = writer_record(mut writer.history, payload, related, destination)?
             for reader in writer.readers {
+                if peers is .Some(active) && !multi_writer_has_peer(active, reader.guid) { continue }
                 let addr = std.sys.SocketAddr.localhost(reader.port)
                 let _ = send_reliable_sample(writer.history, user, addr, reader.guid, sn)?
                 if payload.len() > MAX_SAMPLE_BYTES && writer.history.heartbeat_frag(reader.guid, sn)? is .Some(packet) {
                     let _ = send_session_packet(user, addr, packet)?
                 }
+                remaining -= 1
             }
             sn
         } else {
@@ -259,15 +258,15 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
             session.user_sn += 1
             session.user_sn
         }
-        if related.is_some() || !session.peer.acked() { return sn }
-        for reader in session.peer.endpoints() {
-            if reader.reliability is .Reliable { continue }
-            for locator in reader.unicast {
-                if locator.address != SESSION_LOOPBACK || locator.port == 0 { continue }
-                send_user_sample(user, std.sys.SocketAddr.localhost(locator.port), session.local,
-                    reader.endpoint_guid, sn, payload, session.entity)?
-                break
+        if related.is_some() { return sn }
+        if peers is .Some(active) {
+            for peer in active {
+                send_session_best_effort(session, peer, user, sn, payload, mut remaining)?
+                if remaining == 0 { break }
             }
+        } else {
+            let budget = WRITER_MAX_READERS
+            send_session_best_effort(session, session.peer, user, sn, payload, mut budget)?
         }
         sn
     } catch {
@@ -388,35 +387,14 @@ priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12
         session.reliable_inbox.reconcile(session.peer.endpoints())
     }
 
-    let .Some(writer) = move std.mem.take(mut session.writer) else { return }
-    defer { session.writer = .Some(move writer) }
-    let routes = if session.peer.acked() { reliable_routes(session.peer.endpoints()) } else { [] }
-    for reader in writer.readers {
-        if remote != previous || retired.contains(reader.guid) || reliable_port(routes, reader.guid).is_none() {
-            writer.history.unmatch_reader(reader.guid)
-        }
+    if previous is .Some(prefix) && remote != previous {
+        reconcile_multi_writer_peer(mut session, prefix, [], [])
     }
-    writer.readers.retain { reader =>
-        remote == previous && !retired.contains(reader.guid) && reliable_port(routes, reader.guid).is_some()
-    }
-    for endpoint in session.peer.endpoints() {
-        let guid = endpoint.endpoint_guid
-        let .Some(port) = reliable_port(routes, guid) else { continue }
-        if (writer.readers.find_index { reader => reader.guid == guid }) is .Some(i) {
-            if writer.readers[i].port != port {
-                writer.readers[i].port = port
-                writer.readers[i].next_heartbeat = 0
-            }
-            continue
-        }
-        let matched = if session.config.qos.durability is .TransientLocal && endpoint.durability is .TransientLocal {
-            writer.history.match_durable_reader(guid)
-        } else {
-            writer.history.match_reader(guid)
-        }
-        if matched {
-            writer.readers.push(SessionReaderRoute { guid, port, next_heartbeat: 0, prefer_whole_repair: false })
-        }
+    if remote is .Some(prefix) {
+        let .Some(writer) = move std.mem.take(mut session.writer) else { return }
+        defer { session.writer = .Some(move writer) }
+        let endpoints = if session.peer.acked() { session.peer.endpoints() } else { [] }
+        reconcile_writer_readers(mut writer, session.config.qos.durability, prefix, endpoints, retired)
     }
 }
 

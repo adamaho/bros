@@ -1,0 +1,73 @@
+namespace bros.dds
+
+/// Reconcile one remote participant's acknowledged reader matches. Pass no
+/// endpoints on expiry or before discovery ACK. Other prefixes keep their
+/// routes, heartbeat deadlines, and reliability state.
+priv fn reconcile_multi_writer_peer(mut session: Session, prefix: [u8; 12],
+    endpoints: [bros.rtps.SedpEndpoint], retired: Vec<[u8; 16]>) {
+    let .Some(writer) = move std.mem.take(mut session.writer) else { return }
+    defer { session.writer = .Some(move writer) }
+    reconcile_writer_readers(mut writer, session.config.qos.durability, prefix, endpoints, retired)
+}
+
+priv fn reconcile_writer_readers(mut writer: SessionWriter, durability: bros.Durability, prefix: [u8; 12],
+    endpoints: [bros.rtps.SedpEndpoint], retired: Vec<[u8; 16]>) {
+    let routes = reliable_routes(endpoints)
+    writer.readers.retain { reader =>
+        if !std.bytes.eq(reader.guid[..12], prefix) { return true }
+        if !retired.contains(reader.guid) && reliable_port(routes, reader.guid).is_some() { return true }
+        writer.history.unmatch_reader(reader.guid)
+        false
+    }
+    for endpoint in endpoints {
+        let guid = endpoint.endpoint_guid
+        if !std.bytes.eq(guid[..12], prefix) { continue }
+        let .Some(port) = reliable_port(routes, guid) else { continue }
+        if (writer.readers.find_index { reader => reader.guid == guid }) is .Some(i) {
+            if writer.readers[i].port != port {
+                writer.readers[i].port = port
+                writer.readers[i].next_heartbeat = 0
+            }
+            continue
+        }
+        // The writer's reader limit is shared by every remote prefix.
+        if writer.readers.len() == WRITER_MAX_READERS { continue }
+        let matched = if durability is .TransientLocal && endpoint.durability is .TransientLocal {
+            writer.history.match_durable_reader(guid)
+        } else {
+            writer.history.match_reader(guid)
+        }
+        if matched { writer.readers.push(SessionReaderRoute { guid, port, next_heartbeat: 0, prefer_whole_repair: false }) }
+    }
+}
+
+/// Publish once for this endpoint to its active remote peers (one Peer per
+/// prefix). Reliable routes must already be reconciled. The 32-reader fanout
+/// budget is shared across peers, with tracked reliable readers served first.
+priv fn publish_multi_writer(mut session: Session, user: std.os.Fd, payload: [u8], peers: [Peer])
+    needs { std.sys.Net } fails { bros.TransportError } {
+    publish_session_user(mut session, user, payload, .Some(peers))?
+}
+
+priv fn multi_writer_has_peer(peers: [Peer], guid: [u8; 16]) -> bool {
+    for peer in peers {
+        if peer.acked() && peer.remote() is .Some(prefix) && std.bytes.eq(guid[..12], prefix) { return true }
+    }
+    false
+}
+
+priv fn send_session_best_effort(session: Session, peer: Peer, user: std.os.Fd, sn: i64, payload: [u8], mut remaining: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if !peer.acked() { return }
+    for reader in peer.endpoints() {
+        if remaining == 0 { break }
+        if reader.reliability is .Reliable { continue }
+        for locator in reader.unicast {
+            if locator.address != SESSION_LOOPBACK || locator.port == 0 { continue }
+            send_user_sample(user, std.sys.SocketAddr.localhost(locator.port), session.local,
+                reader.endpoint_guid, sn, payload, session.entity)?
+            remaining -= 1
+            break
+        }
+    }
+}

@@ -1,0 +1,179 @@
+namespace bros.dds
+
+priv fn multi_writer_test_peer(session: Session, prefix: [u8; 12], endpoints: [bros.rtps.SedpEndpoint])
+    -> Peer fails { std.Malformed, std.Overflow } {
+    let discovery_port = session.peer_meta.port()
+    let peer = Peer.new(session.local, discovery_port, session.config, true)?
+    let _ = peer.observe(match_spdp(prefix, 0x3c, SESSION_LOOPBACK, discovery_port)?)?
+    peer.announced()
+    let packet = directed_discovery_packet(prefix, session.local)
+    for i in 0..endpoints.len() {
+        packet.push_bytes(match_sedp(endpoints[i], false, [0; 4], i.to_i64() + 1)?)
+    }
+    packet.push_bytes(match_ack(PEER_PUBLICATIONS_READER, PEER_PUBLICATIONS_WRITER, 2, [])?)
+    let _ = peer.observe(packet)?
+    assert peer.acked() && peer.endpoints().len() == endpoints.len()
+    move peer
+}
+
+priv fn multi_writer_test_data(socket: std.os.Fd, writer: [u8; 16], reader: [u8; 16], sn: i64, payload: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let packet = session_test_datagram(socket)?
+    assert std.bytes.eq(bros.rtps.parse_message(packet)?.header.guid_prefix, writer[..12])
+    let data = bros.rtps.parse_data(writer_test_sub(packet, reader)?)?
+    assert data.writer_id == writer_entity(writer) && data.reader_id == writer_entity(reader)
+    assert data.writer_sn == sn && std.bytes.eq(data.payload[..payload.len()], payload)
+}
+
+priv fn multi_writer_test_fragments(socket: std.os.Fd, writer: [u8; 16], reader: [u8; 16], reliability: bros.Reliability)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    for fragment in 1..=2 {
+        let packet = session_test_datagram(socket)?
+        assert std.bytes.eq(bros.rtps.parse_message(packet)?.header.guid_prefix, writer[..12])
+        let data = bros.rtps.parse_data_frag(writer_test_sub(packet, reader)?)?
+        assert data.writer_id == writer_entity(writer) && data.reader_id == writer_entity(reader) && data.writer_sn == 2
+        assert data.fragment_starting_num == fragment.to_u32()
+    }
+    if reliability is .Reliable {
+        let packet = session_test_datagram(socket)?
+        assert std.bytes.eq(bros.rtps.parse_message(packet)?.header.guid_prefix, writer[..12])
+        let beat = bros.rtps.parse_heartbeat_frag(writer_test_sub(packet, reader)?)?
+        assert beat.writer_id == writer_entity(writer) && beat.reader_id == writer_entity(reader) && beat.writer_sn == 2
+        assert beat.last_fragment_num == 2
+    }
+}
+
+test "DDS multi writer sends one sequence to both prefixes and keeps serving the surviving prefix" {
+    provide { std.sys.Net.Live } {
+        let tx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let first_rx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move first_rx)
+        let second_rx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move second_rx)
+        let local: [u8; 12] = [1; 12]
+        let first_prefix: [u8; 12] = [2; 12]
+        let second_prefix: [u8; 12] = [3; 12]
+        let writer_id: [u8; 4] = [0, 0, 17, 3]
+        let reader_id: [u8; 4] = [0, 0, 19, 4]
+        let first = packet_guid(first_prefix, reader_id)
+        let second = packet_guid(second_prefix, reader_id)
+        let sample: [u8; 8] = [0, 1, 0, 0, 10, 0, 0, 0]
+        let scenarios: [(bros.Reliability, bros.Reliability); 3] = [
+            (.Reliable, .Reliable), (.BestEffort, .BestEffort), (.Reliable, .BestEffort),
+        ]
+        for (first_reliability, second_reliability) in scenarios {
+            let config = session_config()
+            config.qos.reliability = first_reliability
+            let session = new_shared_session(local, 100, 0, 1, config, writer_id)?
+            let writer = session.endpoint_guid()
+            let first_endpoint = session_test_endpoint(first, std.sys.Net.local_port(first_rx)?, first_reliability)
+            let second_endpoint = session_test_endpoint(second, std.sys.Net.local_port(second_rx)?, second_reliability)
+            let first_peer = multi_writer_test_peer(session, first_prefix, [first_endpoint])?
+            let second_peer = multi_writer_test_peer(session, second_prefix, [second_endpoint])?
+            reconcile_multi_writer_peer(mut session, first_prefix, first_peer.endpoints(), [])
+            reconcile_multi_writer_peer(mut session, second_prefix, second_peer.endpoints(), [])
+            let peers = [first_peer, second_peer]
+
+            publish_multi_writer(mut session, tx, sample, peers)?
+            multi_writer_test_data(first_rx, writer, first, 1, sample)?
+            multi_writer_test_data(second_rx, writer, second, 1, sample)?
+
+            let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
+            publish_multi_writer(mut session, tx, payload, peers)?
+            multi_writer_test_fragments(first_rx, writer, first, first_reliability)?
+            multi_writer_test_fragments(second_rx, writer, second, second_reliability)?
+
+            reconcile_multi_writer_peer(mut session, first_prefix, [], [])
+            publish_multi_writer(mut session, tx, sample, peers[1..])?
+            multi_writer_test_data(second_rx, writer, second, 3, sample)?
+            let scratch = std.bytes.Bytes.new()
+            assert bros.udp.receive(first_rx, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+            if session.writer is .Some(reliable) {
+                assert reliable.history.data(first, 3)?.is_none()
+                if second_reliability is .Reliable {
+                    assert reliable.readers.len() == 1 && reliable.readers[0].guid == second
+                    assert reliable.history.data(second, 1)?.is_some()
+                } else {
+                    assert reliable.readers.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "DDS multi writer replays retained history to a late durable prefix" {
+    provide { std.sys.Net.Live } {
+        let tx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let rx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let local: [u8; 12] = [1; 12]
+        let first_prefix: [u8; 12] = [2; 12]
+        let late_prefix: [u8; 12] = [3; 12]
+        let writer_id: [u8; 4] = [0, 0, 17, 3]
+        let first = packet_guid(first_prefix, SAMPLE_READER_ID)
+        let late = packet_guid(late_prefix, SAMPLE_READER_ID)
+        let port = std.sys.Net.local_port(rx)?
+        let config = session_config()
+        config.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+        let session = new_shared_session(local, 100, 0, 1, config, writer_id)?
+        let first_peer = multi_writer_test_peer(session, first_prefix, [session_test_endpoint(first, port, .Reliable)])?
+        reconcile_multi_writer_peer(mut session, first_prefix, first_peer.endpoints(), [])
+        let sample: [u8; 8] = [0, 1, 0, 0, 10, 0, 0, 0]
+        let peers = [first_peer]
+        publish_multi_writer(mut session, tx, [0, 1, 0, 0, 9], peers)?
+        let _ = session_test_datagram(rx)?
+        publish_multi_writer(mut session, tx, sample, peers)?
+        multi_writer_test_data(rx, session.endpoint_guid(), first, 2, sample)?
+
+        let late_endpoint = session_test_endpoint(late, port, .Reliable)
+        late_endpoint.durability = .TransientLocal
+        let late_peer = multi_writer_test_peer(session, late_prefix, [late_endpoint])?
+        reconcile_multi_writer_peer(mut session, late_prefix, late_peer.endpoints(), [])
+        progress_session_user(mut session, tx, 0)?
+        let _ = session_test_datagram(rx)?
+        let packet = session_test_datagram(rx)?
+        let beat = bros.rtps.parse_heartbeat(writer_test_sub(packet, late)?)?
+        assert beat.writer_id == writer_id && beat.first_sn == 2 && beat.last_sn == 2
+        let ack = writer_test_ack(SAMPLE_READER_ID, 2, [2], 1, true)?
+        ack.writer_id = writer_id
+        observe_session_user(mut session, tx, ack_packet(late_prefix, local, ack))?
+        progress_session_user(mut session, tx, 0)?
+        multi_writer_test_data(rx, session.endpoint_guid(), late, 2, sample)?
+        let scratch = std.bytes.Bytes.new()
+        assert bros.udp.receive(rx, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+    }
+}
+
+test "DDS multi writer bounds fanout to 32 readers across prefixes" {
+    provide { std.sys.Net.Live } {
+        let tx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let rx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let port = std.sys.Net.local_port(rx)?
+        let prefixes: [[u8; 12]; 2] = [[2; 12], [3; 12]]
+        let reliabilities: [bros.Reliability; 2] = [.Reliable, .BestEffort]
+        for reliability in reliabilities {
+            let config = session_config()
+            config.qos.reliability = reliability
+            let session = new_shared_session([1; 12], 100, 0, 1, config, [0, 0, 17, 3])?
+            let peers: Vec<Peer> = []
+            for prefix in prefixes {
+                let endpoints: Vec<bros.rtps.SedpEndpoint> = []
+                for i in 1..=17 {
+                    let guid = packet_guid(prefix, [0, 0, i.to_u8(), 4])
+                    endpoints.push(session_test_endpoint(guid, port, reliability))
+                }
+                let peer = multi_writer_test_peer(session, prefix, endpoints)?
+                reconcile_multi_writer_peer(mut session, prefix, peer.endpoints(), [])
+                peers.push(move peer)
+            }
+            publish_multi_writer(mut session, tx, [0, 1, 0, 0, 10], peers)?
+            for _ in 0..32 { let _ = session_test_datagram(rx)? }
+            let scratch = std.bytes.Bytes.new()
+            assert bros.udp.receive(rx, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+        }
+    }
+}
