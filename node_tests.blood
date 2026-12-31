@@ -63,6 +63,98 @@ test "typed endpoints count distinct incompatible QoS peers in both directions" 
     }
 }
 
+test "typed matched events accumulate connections and disconnects until taken" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("matches", "/")?
+        let qos = QoS.default()
+        let writer = node.create_publisher<bros.std_msgs.msg.String>("data", qos)?
+        assert writer.take_publication_matched()?.is_none()
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("data", qos)?
+        let temporary_reader = node.create_subscription<bros.std_msgs.msg.String>("data", qos)?
+        let temporary_writer = node.create_publisher<bros.std_msgs.msg.String>("data", qos)?
+        let two_matches = MatchedStatus {
+            total_count: 2, total_count_change: 2, current_count: 2, current_count_change: 2,
+        }
+        assert writer.take_publication_matched()? == .Some(two_matches)
+        assert reader.take_subscription_matched()? == .Some(two_matches)
+
+        temporary_reader.destroy()?
+        temporary_writer.destroy()?
+        let disconnect = MatchedStatus {
+            total_count: 2, total_count_change: 0, current_count: 1, current_count_change: -1,
+        }
+        assert writer.take_publication_matched()? == .Some(disconnect)
+        assert reader.take_subscription_matched()? == .Some(disconnect)
+        assert (try temporary_writer.take_publication_matched()) is .Err(.UnknownPublisher)
+        assert (try temporary_reader.take_subscription_matched()) is .Err(.UnknownSubscription)
+
+        let replacement_reader = node.create_subscription<bros.std_msgs.msg.String>("data", qos)?
+        let replacement_writer = node.create_publisher<bros.std_msgs.msg.String>("data", qos)?
+        replacement_reader.destroy()?
+        replacement_writer.destroy()?
+        writer.publish(bros.std_msgs.msg.String { data: "queued" })?
+        Transport.poll()?
+        let net_zero = MatchedStatus {
+            total_count: 3, total_count_change: 1, current_count: 1, current_count_change: 0,
+        }
+        assert writer.take_publication_matched()? == .Some(net_zero)
+        assert reader.take_subscription_matched()? == .Some(net_zero)
+        assert writer.take_publication_matched()?.is_none()
+        assert reader.take_subscription_matched()?.is_none()
+        assert reader.take()? is .Some(message) && message.data == "queued"
+    }
+}
+
+test "typed matched events only count peers compatible for delivery" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("matches", "/")?
+        let strict = QoS { durability: .TransientLocal, deadline_ns: .Some(20), ..QoS.default() }
+        let offered = QoS { lifespan_ns: .Some(10), deadline_ns: .Some(10), depth: 2, ..strict }
+        let wrong_topic = node.create_subscription<bros.std_msgs.msg.String>("other", strict)?
+        let wrong_type = node.create_subscription<TestText>("data", strict)?
+        let short_deadline = node.create_subscription<bros.std_msgs.msg.String>("data", QoS {
+            deadline_ns: .Some(5), ..strict
+        })?
+        let best_effort = node.create_publisher<bros.std_msgs.msg.String>("data", QoS {
+            reliability: .BestEffort, ..offered
+        })?
+        let volatile = node.create_publisher<bros.std_msgs.msg.String>("data", QoS {
+            durability: .Volatile, ..offered
+        })?
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("data", strict)?
+        assert reader.take_subscription_matched()?.is_none()
+
+        let writer = node.create_publisher<bros.std_msgs.msg.String>("data", offered)?
+        let one_match = MatchedStatus {
+            total_count: 1, total_count_change: 1, current_count: 1, current_count_change: 1,
+        }
+        assert writer.take_publication_matched()? == .Some(one_match)
+        assert reader.take_subscription_matched()? == .Some(one_match)
+        assert wrong_topic.take_subscription_matched()?.is_none()
+        assert wrong_type.take_subscription_matched()?.is_none()
+        assert short_deadline.take_subscription_matched()?.is_none()
+        assert best_effort.take_publication_matched()?.is_none()
+        assert volatile.take_publication_matched()?.is_none()
+        wrong_topic.destroy()?
+        wrong_type.destroy()?
+        short_deadline.destroy()?
+        best_effort.destroy()?
+        volatile.destroy()?
+        assert writer.take_publication_matched()?.is_none()
+        assert reader.take_subscription_matched()?.is_none()
+
+        writer.destroy()?
+        assert reader.take_subscription_matched()? == .Some(MatchedStatus {
+            total_count: 1, total_count_change: 0, current_count: 0, current_count_change: -1,
+        })
+        let replacement = node.create_publisher<bros.std_msgs.msg.String>("data", offered)?
+        assert replacement.take_publication_matched()? == .Some(one_match)
+        assert reader.take_subscription_matched()? == .Some(MatchedStatus {
+            total_count: 2, total_count_change: 1, current_count: 1, current_count_change: 1,
+        })
+    }
+}
+
 test "two nodes exchange String on /chatter" {
     provide { Transport.Memory } {
         let talker = Node.new("talker", "/")?
