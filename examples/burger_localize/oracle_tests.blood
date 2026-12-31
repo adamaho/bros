@@ -50,13 +50,37 @@ test "bounded oracle history matches only the exact stamp and evicts the oldest 
     let oracle = oracle_sample(bros.sim.Drive.new().odometry(TEST_STAMP))?
     let history = new_oracle_history()
     for index in 0..ODOM_DEPTH + 1 {
-        history.remember(OracleSample { stamp_ns: oracle.stamp_ns + index.to_i64() * 20_000_000, pose: oracle.pose })
+        remember_oracle(mut history, OracleSample { stamp_ns: oracle.stamp_ns + index.to_i64() * 20_000_000, pose: oracle.pose })
     }
     assert history.samples.len() == ODOM_DEPTH
-    assert history.at(2_200_000_000).is_none()
-    assert history.at(2_220_000_000).is_some()
-    assert history.at(2_220_000_001).is_none()
-    assert history.at(3_220_000_000).is_none()
+    assert find_oracle(history, 2_200_000_000).is_none()
+    assert find_oracle(history, 2_220_000_000).is_some()
+    assert find_oracle(history, 2_220_000_001).is_none()
+    assert find_oracle(history, 3_220_000_000).is_none()
+}
+
+test "odometry for a pending fit is matched even when the next scan arrives with it" {
+    let prior = bros.mapping.SensorPose { x: 0.26, y: -0.17, yaw: 0.16 }
+    let map = bros.sim.room_map(bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })
+    let obstacle = bros.sim.add_demo_obstacle(mut map)?
+    let grid: Option<bros.nav_msgs.msg.OccupancyGrid> = .Some(move map)
+    let first = bros.sim.room_scan_with_obstacles(0.0, 0.0, 0.0, TEST_STAMP, [obstacle])?
+    let scan: Option<bros.sensor_msgs.msg.LaserScan> = .Some(move first)
+    let fit: Option<bros.localization.StampedSensorPose> = .None
+    let history = new_oracle_history()
+    assert advance(grid, mut scan, mut fit, history, prior)?.is_none()
+    assert fit.is_some()
+
+    let next_stamp = bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 400_000_000 }
+    let next = bros.sim.room_scan_with_obstacles(0.0, 0.0, 0.0, next_stamp, [obstacle])?
+    scan = .Some(move next)
+    remember_oracle(mut history, oracle_sample(bros.sim.Drive.new().odometry(TEST_STAMP))?)
+    let .Some(report) = advance(grid, mut scan, mut fit, history, prior)? else {
+        assert false
+        return
+    }
+    assert report.stamp_ns == TEST_STAMP.to_ns()?
+    assert improved(report)
 }
 
 test "verification measures wrapped yaw and requires improvement in both errors" {
@@ -65,12 +89,12 @@ test "verification measures wrapped yaw and requires improvement in both errors"
     let prior = bros.mapping.SensorPose { x: 0.2, y: -0.1, yaw: 3.0 }
     let fit = bros.mapping.SensorPose { x: 0.003, y: -0.004, yaw: std.f64.PI - 0.005 }
     let report = measure(prior, fit, oracle)
-    assert report.improved()
+    assert improved(report)
     assert (report.after.xy - 0.005).abs() < 1e-9
     assert (report.after.yaw - 0.010).abs() < 1e-9
     fit.yaw = prior.yaw
-    assert !measure(prior, fit, oracle).improved()
+    assert !improved(measure(prior, fit, oracle))
     fit.yaw = truth.yaw
     fit.x = 0.04
-    assert !measure(prior, fit, oracle).improved()
+    assert !improved(measure(prior, fit, oracle))
 }

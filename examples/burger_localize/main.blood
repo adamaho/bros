@@ -35,6 +35,38 @@ priv fn estimate(
     }
 }
 
+priv fn match_fit(
+    fit: Option<bros.localization.StampedSensorPose>,
+    history: OracleHistory,
+    prior: bros.mapping.SensorPose,
+) -> Option<Report> fails { ObserverError } {
+    let .Some(solution) = fit else { return .None }
+    let stamp_ns = live_stamp(solution.header.stamp, "/scan")?
+    let .Some(oracle) = find_oracle(history, stamp_ns) else { return .None }
+    .Some(measure(prior, solution.pose, oracle))
+}
+
+priv fn advance(
+    grid: Option<bros.nav_msgs.msg.OccupancyGrid>,
+    mut scan: Option<bros.sensor_msgs.msg.LaserScan>,
+    mut fit: Option<bros.localization.StampedSensorPose>,
+    history: OracleHistory,
+    prior: bros.mapping.SensorPose,
+) -> Option<Report> fails { ObserverError } {
+    // A newer scan and the older fit's odometry can arrive in the same poll.
+    let matched = match_fit(fit, history, prior)?
+    if matched.is_some() { return matched }
+    if grid is .Some(map) && move scan.take() is .Some(laser) {
+        let initial = estimate(laser, prior)?
+        let solution = bros.localization.refine(map, laser, initial) catch {
+            error => fail .Refinement(error),
+        }
+        fit = .Some(move solution)
+        return match_fit(fit, history, prior)?
+    }
+    .None
+}
+
 priv fn observe(prior: bros.mapping.SensorPose) -> Report needs { bros.Transport, std.sys.Clock }
     fails { bros.NameError, bros.TransportError, std.Malformed, ObserverError } {
     let node = bros.Node.new("burger_localize", "/")?
@@ -65,24 +97,12 @@ priv fn observe(prior: bros.mapping.SensorPose) -> Report needs { bros.Transport
             scan = .Some(move message)
         }
 
-        // Refine from the supplied prior, live scan and retained map alone.
-        if grid is .Some(map) && move scan.take() is .Some(laser) {
-            let initial = estimate(laser, prior)?
-            let solution = bros.localization.refine(map, laser, initial) catch {
-                error => fail .Refinement(error),
-            }
-            fit = .Some(move solution)
-        }
-
         if odom_sub.take()? is .Some(message) {
-            history.remember(oracle_sample(message)?)
+            remember_oracle(mut history, oracle_sample(message)?)
         }
-        if fit is .Some(solution) {
-            let ns = live_stamp(solution.header.stamp, "/scan")?
-            if history.at(ns) is .Some(oracle) {
-                if timer.elapsed_ns() >= TIMEOUT_NS { break }
-                return measure(prior, solution.pose, oracle)
-            }
+        if advance(grid, mut scan, mut fit, history, prior)? is .Some(result) {
+            if timer.elapsed_ns() >= TIMEOUT_NS { break }
+            return result
         }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, TIMEOUT_NS.saturating_sub(timer.elapsed_ns()))))
     }
@@ -110,7 +130,7 @@ pub fn main() -> u8 {
             provide { bros.dds.SharedLoopback(0, 2, 1) } {
                 let result = observe(prior)?
                 std.sys.Stdio.write_out("Burger localize: odom -> base_scan at ${result.stamp_ns} ns; XY error ${result.before.xy} -> ${result.after.xy} m; absolute yaw error ${result.before.yaw} -> ${result.after.yaw} rad\n")?
-                if result.improved() { 0 } else {
+                if improved(result) { 0 } else {
                     std.sys.Stdio.eprintln("burger_localize: expected both errors to decrease and finish within 0.03 m and 0.025 rad")
                     1
                 }

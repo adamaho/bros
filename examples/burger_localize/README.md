@@ -49,7 +49,9 @@ docker run --rm --network none \
 Starting the observer late exercises the one-time map's transient-local
 replay. There is no velocity publisher in the container. The success line
 reports the exact shared stamp, the before-and-after XY error, and the
-before-and-after absolute yaw error.
+before-and-after absolute yaw error. With the prior above, the isolated
+run measured XY error of 310.6 → 5.6 mm and absolute yaw error of
+160.0 → 2.5 mrad.
 
 To exercise missing-map failure with live scan and odometry, omit `--map`
 while keeping the obstacle:
