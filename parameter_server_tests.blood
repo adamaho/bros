@@ -92,33 +92,91 @@ test "parameter server dispatches all four services to one namespaced node and d
     }
 }
 
-test "parameter server retries an encoded reply and releases its slot after exhaustion" {
+test "parameter server drops repeated large values before caching a reply" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
         let slot: u64 = 82
         let peer = slot + 8
         let node = Node.new("live_parameters", "/robot")?
-        let text = std.text.from_utf8(Vec.filled(65_508, 97u8))?
+        let text = std.text.from_utf8(Vec.filled(40_000, 97u8))?
         let _ = node.declare_parameter("text", .String(move text), parameters.Descriptor {})?
         let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, peer, peer + 1, 1)?
         defer server.close()
         let client = parameter_test_client(peer, slot, "get_parameters", "GetParameters")?
         defer client.close()
         match_parameter_test_client(mut server, mut client)?
-        let request = rcl_interfaces.srv.GetParametersRequest { names: ["text"] }.encode()?
-        let id = client.send_request(request)?
+        let repeated = rcl_interfaces.srv.GetParametersRequest { names: Vec.filled(128, "text") }
+        let .Some(size) = measure_parameter_reply(server.node, repeated) else { fail std.Overflow {} }
+        assert size > dds.SERVICE_MAX_PAYLOAD_BYTES
+        let id = client.send_request(repeated.encode()?)?
         assert server.poll()? == 0
-        assert server.get.reply.is_some()
-        // If the handler were run again the response would now fit in one datagram.
-        server.node.set_parameters_atomically([parameters.Parameter { name: "text", value: .String("small") }])?
-        assert server.poll()? == 0
-        assert (try server.poll()) is .Err(services.Error.Unavailable)
         assert server.get.reply.is_none()
         assert client.take_response(id)?.is_none()
         assert client.remove_pending_request(id)
+        let missing = rcl_interfaces.srv.GetParametersRequest { names: ["text", "text", "absent"] }.encode()?
+        let empty = call_parameter_test_client(mut server, mut client, missing)?
+        assert rcl_interfaces.srv.GetParametersResponse.decode(empty)?.values.is_empty()
+        let request = rcl_interfaces.srv.GetParametersRequest { names: ["text"] }.encode()?
         let payload = call_parameter_test_client(mut server, mut client, request)?
         let response = rcl_interfaces.srv.GetParametersResponse.decode(payload)?
         assert response.values.len() == 1
-        assert response.values[0].string_value == "small"
+        assert response.values[0].string_value.len() == 40_000
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn measure_parameter_reply(node: Node, request: rcl_interfaces.srv.GetParametersRequest) -> Option<u64> {
+    get_parameter_reply_size(node, request)
+}
+
+test "parameter server discards a cached in-limit reply after retries to a disconnected peer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let slot: u64 = 52
+        let peer = slot + 8
+        let node = Node.new("live_parameters", "/robot")?
+        let _ = node.declare_parameter("tuning.rate", .Integer(1), parameters.Descriptor {})?
+        let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, peer, peer + 1, 1)?
+        defer server.close()
+        let request_id = {
+            let client = parameter_test_client(peer, slot + 2, "set_parameters", "SetParameters")?
+            defer client.close()
+            match_parameter_test_client(mut server, mut client)?
+            let request = rcl_interfaces.srv.SetParametersRequest { parameters: [parameter_test_value(2)] }.encode()?
+            let _ = client.send_request(request)?
+            let .Some(call) = server.set.server.take_request()? else { fail services.Error.UnknownRequest }
+            let decoded = rcl_interfaces.srv.SetParametersRequest.decode(call.payload)?
+            let response = server.node.handle_set_parameters(decoded).encode()?
+            server.set.reply = .Some(PendingParameterReply { id: call.id, payload: move response })
+            call.id
+        }
+        assert server.node.get_parameter("tuning.rate")? is .Integer(2)
+        server.node.set_parameters_atomically([parameters.Parameter { name: "tuning.rate", value: .Integer(3) }])?
+        std.sys.Clock.Test.advance(std.time.millis(6_000))
+        assert server.poll()? == 0
+        assert server.poll()? == 0
+        assert (try server.poll()) is .Err(services.Error.Unavailable)
+        assert server.node.get_parameter("tuning.rate")? is .Integer(3)
+        assert !server.set.server.discard_request(request_id)
+    }
+}
+
+test "parameter reply size follows CDR alignment for all variable-length fields" {
+    let node = Node.new("live_parameters", "/")?
+    let descriptor = parameters.Descriptor {}
+    let _ = node.declare_parameter("flag", .Bool(true), descriptor)?
+    let _ = node.declare_parameter("text", .String("abcde"), descriptor)?
+    let _ = node.declare_parameter("bytes", .ByteArray([1, 2, 3]), descriptor)?
+    let _ = node.declare_parameter("flags", .BoolArray([true]), descriptor)?
+    let _ = node.declare_parameter("ints", .IntegerArray([1, 2]), descriptor)?
+    let _ = node.declare_parameter("floats", .DoubleArray([1.0]), descriptor)?
+    let _ = node.declare_parameter("strings", .StringArray(["", "xy"]), descriptor)?
+    let _ = node.declare_parameter("empty", .IntegerArray([]), descriptor)?
+    for names in [
+        ["flag", "text", "bytes", "flags", "ints", "floats", "strings", "empty"],
+        ["strings", "empty", "flag", "flags", "floats", "ints", "bytes", "text"],
+    ] {
+        let request = rcl_interfaces.srv.GetParametersRequest { names: names.to_vec() }
+        let payload = node.handle_get_parameters(request).encode()?
+        assert get_parameter_reply_size(node, request) == .Some(payload.len())
     }
 }
 

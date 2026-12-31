@@ -109,10 +109,59 @@ priv fn decode_parameter_request(service: ParameterService, payload: [u8]) -> Pa
     }
 }
 
+priv fn align_parameter_reply(offset: u64, width: u64) -> u64 {
+    (offset + width - 1) / width * width
+}
+
+// Mirror ParameterValue.write_cdr for one active field, using body-relative
+// offsets. Cap string and byte lengths before alignment so arithmetic stays bounded.
+priv fn parameter_value_end(value: view parameters.Value, offset: u64) -> u64 {
+    let scalars_end = align_parameter_reply(offset + 2, 8) + 16
+    // An empty scalar string has a count and NUL, then the sequence count is aligned.
+    let arrays_start = scalars_end + 8
+    let default_end = arrays_start + 20 // Five empty sequence counts.
+    match value {
+        .String(text) => align_parameter_reply(scalars_end + 5 + std.num.min(text.len(), dds.SERVICE_MAX_PAYLOAD_BYTES), 4) + 20,
+        .ByteArray(items) => align_parameter_reply(arrays_start + 4 + std.num.min(items.len(), dds.SERVICE_MAX_PAYLOAD_BYTES), 4) + 16,
+        .BoolArray(items) => align_parameter_reply(arrays_start + 8 + std.num.min(items.len(), dds.SERVICE_MAX_PAYLOAD_BYTES), 4) + 12,
+        .IntegerArray(items) => {
+            let padding = if items.is_empty() { 0 } else { 4 }
+            (default_end + padding).saturating_add(items.len().saturating_mul(8))
+        },
+        .DoubleArray(items) => default_end.saturating_add(items.len().saturating_mul(8)),
+        .StringArray(items) => {
+            let end = default_end
+            for text in items {
+                end = (align_parameter_reply(end, 4) + 5).saturating_add(text.len())
+                if end > dds.SERVICE_MAX_PAYLOAD_BYTES { break }
+            }
+            end
+        },
+        _ => default_end,
+    }
+}
+
+priv fn get_parameter_reply_size(node: Node, request: rcl_interfaces.srv.GetParametersRequest) -> Option<u64> {
+    let offset: u64 = 4 // Sequence count; the encapsulation is outside the CDR body.
+    let body_limit = dds.SERVICE_MAX_PAYLOAD_BYTES - 4
+    for name in request.names {
+        // A missing name yields the normal empty response, even after large values.
+        let .Some(value) = node.parameter_store.get_parameter_view(name) else { return .None }
+        if offset <= body_limit { offset = parameter_value_end(value, offset) }
+    }
+    .Some(offset.saturating_add(4))
+}
+
 priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node)
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
     match request {
-        .Get(decoded) => node.handle_get_parameters(decoded).encode()?,
+        .Get(decoded) => {
+            let .Some(size) = get_parameter_reply_size(node, decoded) else {
+                return rcl_interfaces.srv.GetParametersResponse { values: [] }.encode()?
+            }
+            if size > dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+            node.handle_get_parameters(decoded).encode()?
+        },
         .Set(decoded) => node.handle_set_parameters(decoded).encode()?,
         .List(decoded) => node.handle_list_parameters(decoded).encode()?,
         .Atomic(decoded) => node.handle_set_parameters_atomically(decoded).encode()?,
@@ -153,6 +202,10 @@ priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node,
             return 0
         },
     }
+    if payload.len() > dds.SERVICE_MAX_PAYLOAD_BYTES {
+        let _ = endpoint.server.discard_request(call.id)
+        return 0
+    }
     // Keep only the encoded response to retry a send without running the handler again.
     endpoint.reply = .Some(PendingParameterReply { id: call.id, payload: move payload })
     endpoint.flush_reply()?
@@ -160,7 +213,7 @@ priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node,
 
 /// Advance all four services without waiting. Each service handles at most one
 /// new request or retries one previous response. Returns the number of replies
-/// sent. Malformed requests and unencodable replies are dropped. An unavailable
+/// sent. Malformed requests and oversized or unencodable replies are dropped. An unavailable
 /// reply is retried on the next two polls, then discarded and reported as an error.
 pub fn ParameterServer.poll(mut server: ParameterServer) -> u64
     needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
