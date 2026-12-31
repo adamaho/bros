@@ -1,0 +1,185 @@
+namespace bros.rtps
+
+test "HEARTBEAT_FRAG matches the RTPS wire fields in both byte orders" {
+    // DDSI-RTPS 2.5 §9.4.5.8; Cyclone DDS ddsi_transmit.c serializes
+    // lastFragmentNum as the last zero-based fragment index plus one.
+    let little: Vec<u8> = [
+        0x13, 1, 24, 0,
+        0, 0, 0, 0, 0, 0, 1, 0x02,
+        1, 0, 0, 0, 0x78, 0x56, 0x34, 0x12,
+        0x04, 0x03, 0x02, 0x01, 0xfe, 0xff, 0xff, 0xff,
+    ]
+    let big: Vec<u8> = [
+        0x13, 0, 0, 24,
+        0, 0, 0, 0, 0, 0, 1, 0x02,
+        0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78,
+        0x01, 0x02, 0x03, 0x04, 0xff, 0xff, 0xff, 0xfe,
+    ]
+    let beat = parse_heartbeat_frag(Submessage { id: little[0], flags: little[1], body: little[4..] })?
+    assert std.bytes.load_u32_be(beat.reader_id, 0) == 0
+    assert std.bytes.load_u32_be(beat.writer_id, 0) == 0x00000102
+    assert beat.writer_sn == 0x0000000112345678
+    assert beat.last_fragment_num == 0x01020304
+    assert beat.count == -2
+    assert encode_heartbeat_frag(beat, true)? == little
+
+    let decoded = parse_heartbeat_frag(Submessage { id: big[0], flags: big[1], body: big[4..] })?
+    assert decoded.writer_sn == beat.writer_sn
+    assert decoded.last_fragment_num == beat.last_fragment_num
+    assert decoded.count == beat.count
+    assert encode_heartbeat_frag(decoded, false)? == big
+}
+
+test "NACK_FRAG bitmap is MSB-first in both byte orders through bit 255" {
+    // DDSI-RTPS 2.5 §§9.4.2.6, 9.4.2.8 and 9.4.5.14.
+    // Cyclone DDS add_NackFrag writes a one-based base and puts count after the words.
+    let little: Vec<u8> = [
+        0x12, 1, 60, 0,
+        0, 0, 1, 0x07, 0, 0, 1, 0x02,
+        1, 0, 0, 0, 0x78, 0x56, 0x34, 0x12,
+        0x04, 0x03, 0x02, 0x01, 0, 1, 0, 0,
+        1, 0, 0, 0xa0, 0, 0, 0, 0x80,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff,
+    ]
+    let big: Vec<u8> = [
+        0x12, 0, 0, 60,
+        0, 0, 1, 0x07, 0, 0, 1, 0x02,
+        0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78,
+        0x01, 0x02, 0x03, 0x04, 0, 0, 1, 0,
+        0xa0, 0, 0, 1, 0x80, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe,
+    ]
+    let base: u32 = 0x01020304
+    let missing: Vec<u32> = [base + 255, base + 32, base, base + 31, base + 2, base + 32]
+    let nack = NackFrag {
+        reader_id: [0, 0, 1, 0x07],
+        writer_id: [0, 0, 1, 0x02],
+        writer_sn: 0x0000000112345678,
+        fragment_number_state: FragmentNumberSet.new(base, missing)?,
+        count: -2,
+    }
+    assert encode_nack_frag(nack, true)? == little
+    assert encode_nack_frag(nack, false)? == big
+    for wire in [little, big] {
+        let decoded = parse_nack_frag(Submessage { id: wire[0], flags: wire[1], body: wire[4..] })?
+        assert std.bytes.load_u32_be(decoded.reader_id, 0) == 0x00000107
+        assert std.bytes.load_u32_be(decoded.writer_id, 0) == 0x00000102
+        assert decoded.writer_sn == nack.writer_sn && decoded.count == -2
+        let state = decoded.fragment_number_state
+        assert state.base() == base && state.num_bits() == 256
+        assert !state.requests(base - 1) && !state.requests(base + 256)
+        for delta in 0..256 {
+            let fragment = base + delta.to_u32()
+            assert state.requests(fragment) == missing.contains(fragment)
+        }
+    }
+}
+
+test "NACK_FRAG empty bitmap and trailing insignificant bits have no requests" {
+    let packet: Vec<u8> = [
+        0x52, 0x54, 0x50, 0x53, 2, 5, 1, 16,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        0x12, 0x81, 28, 0,
+        0, 0, 1, 0x07, 0, 0, 1, 0x02,
+        0, 0, 0, 0, 1, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2, 1,
+        1, 1, 0, 0,
+    ]
+    let message = parse_message(packet)?
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 20 } }
+    let nack = parse_nack_frag(sub)?
+    assert nack.count == 0x01020304
+    assert nack.fragment_number_state.num_bits() == 0
+    assert !nack.fragment_number_state.requests(1)
+    let encoded = encode_nack_frag(nack, true)?
+    assert encoded[1] == 1
+    assert encoded[2..].to_vec() == packet.slice(22, 52)
+    let .Some(pad) = message.next()? else { fail std.Malformed { at: 52 } }
+    assert pad.id == 1 && message.next()?.is_none()
+
+    let body: Vec<u8> = [
+        0, 0, 1, 0x07, 0, 0, 1, 0x02,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0xff, 0xff, 0xff, 0xff, 0, 0, 0, 1,
+        0x7f, 0xff, 0xff, 0xff, 1, 2, 3, 4,
+    ]
+    let partial = parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body })?
+    assert partial.fragment_number_state.num_bits() == 1
+    assert !partial.fragment_number_state.requests(std.u32.MAX)
+    body[24] = 0xff
+    let last = parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body })?
+    assert last.fragment_number_state.requests(std.u32.MAX)
+    body[23] = 2
+    assert (try parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body })).is_err()
+}
+
+test "HEARTBEAT_FRAG rejects wrong IDs, truncated bodies and invalid numbers" {
+    let beat = HeartbeatFrag {
+        reader_id: [0, 0, 0, 0],
+        writer_id: [0, 0, 1, 0x02],
+        writer_sn: 1,
+        last_fragment_num: 1,
+        count: 0,
+    }
+    let raw = encode_heartbeat_frag(beat, true)?
+    let body = raw.slice(4, raw.len())
+    for len in 0..body.len() {
+        assert (try parse_heartbeat_frag(Submessage { id: HEARTBEAT_FRAG, flags: 1, body: body[..len] })).is_err()
+    }
+    assert (try parse_heartbeat_frag(Submessage { id: HEARTBEAT, flags: 1, body })).is_err()
+    body[16] = 0
+    assert (try parse_heartbeat_frag(Submessage { id: HEARTBEAT_FRAG, flags: 1, body })).is_err()
+    body[16] = 1
+    body[12] = 0
+    assert (try parse_heartbeat_frag(Submessage { id: HEARTBEAT_FRAG, flags: 1, body })).is_err()
+    body[11] = 0x80
+    assert (try parse_heartbeat_frag(Submessage { id: HEARTBEAT_FRAG, flags: 1, body })).is_err()
+    beat.writer_sn = -1
+    assert (try encode_heartbeat_frag(beat, true)).is_err()
+    beat.writer_sn = 1
+    beat.last_fragment_num = 0
+    assert (try encode_heartbeat_frag(beat, true)).is_err()
+}
+
+test "NACK_FRAG rejects wrong IDs, inconsistent lengths and invalid numbers" {
+    let missing: [u32; 1] = [33]
+    let nack = NackFrag {
+        reader_id: [0, 0, 1, 0x07],
+        writer_id: [0, 0, 1, 0x02],
+        writer_sn: 1,
+        fragment_number_state: FragmentNumberSet.new(1, missing)?,
+        count: 0,
+    }
+    let raw = encode_nack_frag(nack, false)?
+    assert raw.len() == 40
+    assert std.bytes.load_u32_be(raw, 24) == 33
+    assert std.bytes.load_u32_be(raw, 28) == 0
+    assert std.bytes.load_u32_be(raw, 32) == 0x80000000
+    let body = raw.slice(4, raw.len())
+    for len in 0..body.len() {
+        assert (try parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body: body[..len] })).is_err()
+    }
+    assert (try parse_nack_frag(Submessage { id: ACKNACK, flags: 0, body })).is_err()
+    body[23] = 32
+    assert (try parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body })).is_err()
+    body[22] = 1
+    body[23] = 1
+    assert (try parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body })).is_err()
+    body[22] = 0
+    body[23] = 33
+    body[19] = 0
+    assert (try parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body })).is_err()
+    body[19] = 1
+    body[15] = 0
+    assert (try parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body })).is_err()
+    body[8] = 0x80
+    assert (try parse_nack_frag(Submessage { id: NACK_FRAG, flags: 0, body })).is_err()
+    nack.writer_sn = 0
+    assert (try encode_nack_frag(nack, false)).is_err()
+    let empty: [u32; 0] = []
+    assert (try FragmentNumberSet.new(0, empty)).is_err()
+    assert (try FragmentNumberSet.new(34, missing)).is_err()
+    assert (try FragmentNumberSet.new(1, [257])).is_err()
+}

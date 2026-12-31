@@ -1,0 +1,156 @@
+namespace bros.rtps
+
+// OMG DDSI-RTPS 2.5, §§8.3.8.7, 8.3.8.12, 9.4.5.8 and 9.4.5.14.
+pub const NACK_FRAG: u8 = 0x12
+pub const HEARTBEAT_FRAG: u8 = 0x13
+priv const HEARTBEAT_FRAG_BODY_SIZE: u64 = 24
+priv const NACK_FRAG_FIXED_BODY_SIZE: u64 = 28
+priv const MAX_FRAGMENT_BITMAP_BITS: u32 = 256
+
+@derive(Copy)
+pub struct HeartbeatFrag {
+    pub reader_id: [u8; 4],
+    pub writer_id: [u8; 4],
+    pub writer_sn: i64,
+    pub last_fragment_num: u32,
+    pub count: i32,
+}
+
+@derive(Copy)
+pub struct FragmentNumberSet {
+    priv base: u32,
+    priv num_bits: u32,
+    priv bitmap: [u32; 8],
+}
+
+@derive(Copy)
+pub struct NackFrag {
+    pub reader_id: [u8; 4],
+    pub writer_id: [u8; 4],
+    pub writer_sn: i64,
+    pub fragment_number_state: FragmentNumberSet,
+    pub count: i32,
+}
+
+/// Parses a HEARTBEAT_FRAG. Error offsets are relative to the body.
+pub fn parse_heartbeat_frag(sub: Submessage) -> HeartbeatFrag fails { std.Malformed } {
+    if sub.id != HEARTBEAT_FRAG { fail std.Malformed { at: 0 } }
+    let body = sub.body
+    if body.len() < HEARTBEAT_FRAG_BODY_SIZE { fail std.Malformed { at: body.len() } }
+    let little = (sub.flags & 1) != 0
+    let writer_sn = read_sequence_number(body, 8, little)
+    let last_fragment_num = read_u32(body, 16, little)
+    validate_heartbeat_frag(writer_sn, last_fragment_num)?
+    HeartbeatFrag {
+        reader_id: [body[0], body[1], body[2], body[3]],
+        writer_id: [body[4], body[5], body[6], body[7]],
+        writer_sn,
+        last_fragment_num,
+        count: read_u32(body, 20, little).to_i32(),
+    }
+}
+
+/// Encodes a framed HEARTBEAT_FRAG. Error offsets are relative to the body.
+pub fn encode_heartbeat_frag(beat: HeartbeatFrag, little_endian: bool) -> Vec<u8> fails { std.Malformed } {
+    validate_heartbeat_frag(beat.writer_sn, beat.last_fragment_num)?
+    let out = std.bytes.Bytes.with_capacity(4 + HEARTBEAT_FRAG_BODY_SIZE)
+    push_control_header(mut out, HEARTBEAT_FRAG, 0, HEARTBEAT_FRAG_BODY_SIZE, little_endian)
+    out.push_bytes(beat.reader_id)
+    out.push_bytes(beat.writer_id)
+    push_sequence_number(mut out, beat.writer_sn, little_endian)
+    push_word(mut out, beat.last_fragment_num, little_endian)
+    push_word(mut out, beat.count.to_u32(), little_endian)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn validate_heartbeat_frag(writer_sn: i64, last_fragment_num: u32) fails { std.Malformed } {
+    if writer_sn <= 0 { fail std.Malformed { at: 8 } }
+    if last_fragment_num == 0 { fail std.Malformed { at: 16 } }
+}
+
+/// Requests the listed fragments, in any order and with duplicates allowed.
+/// A positive base is required and each request must be within 255 of it.
+/// An empty slice encodes a zero-bit set.
+pub fn FragmentNumberSet.new(base: u32, missing: [u32]) -> FragmentNumberSet fails { std.Malformed } {
+    if base == 0 { fail std.Malformed { at: 16 } }
+    let num_bits: u32 = 0
+    let bitmap: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for fragment in missing {
+        if fragment < base { fail std.Malformed { at: 20 } }
+        let delta = fragment - base
+        if delta >= MAX_FRAGMENT_BITMAP_BITS { fail std.Malformed { at: 20 } }
+        let word = (delta / 32).to_u64()
+        // As for SequenceNumberSet, numbering within a word is MSB-first in both byte orders.
+        let bit: u32 = 1 << (31 - delta % 32)
+        bitmap[word] = bitmap[word] | bit
+        num_bits = std.num.max(num_bits, delta + 1)
+    }
+    FragmentNumberSet { base, num_bits, bitmap }
+}
+
+/// First fragment covered by the bitmap; earlier fragments are undetermined.
+pub fn FragmentNumberSet.base(state: FragmentNumberSet) -> u32 { state.base }
+
+/// Number of significant bitmap bits, including any clear bits.
+pub fn FragmentNumberSet.num_bits(state: FragmentNumberSet) -> u32 { state.num_bits }
+
+/// True only for fragments explicitly requested by the bitmap.
+pub fn FragmentNumberSet.requests(state: FragmentNumberSet, fragment: u32) -> bool {
+    if fragment < state.base { return false }
+    let delta = fragment - state.base
+    if delta >= state.num_bits { return false }
+    let bit: u32 = 1 << (31 - delta % 32)
+    (state.bitmap[(delta / 32).to_u64()] & bit) != 0
+}
+
+/// Parses a NACK_FRAG whose body contains exactly the declared bitmap and count.
+/// Error offsets are relative to the body.
+pub fn parse_nack_frag(sub: Submessage) -> NackFrag fails { std.Malformed } {
+    if sub.id != NACK_FRAG { fail std.Malformed { at: 0 } }
+    let body = sub.body
+    if body.len() < NACK_FRAG_FIXED_BODY_SIZE { fail std.Malformed { at: body.len() } }
+    let little = (sub.flags & 1) != 0
+    let writer_sn = read_sequence_number(body, 8, little)
+    if writer_sn <= 0 { fail std.Malformed { at: 8 } }
+    let base = read_u32(body, 16, little)
+    if base == 0 { fail std.Malformed { at: 16 } }
+    let num_bits = read_u32(body, 20, little)
+    // Check the last significant fragment without overflowing, including the empty window.
+    if num_bits > MAX_FRAGMENT_BITMAP_BITS || base.to_u64() + num_bits.to_u64() > std.u32.MAX.to_u64() + 1 {
+        fail std.Malformed { at: 20 }
+    }
+    let words = (num_bits.to_u64() + 31) / 32
+    let length = NACK_FRAG_FIXED_BODY_SIZE + 4 * words
+    if body.len() != length { fail std.Malformed { at: std.num.min(body.len(), length) } }
+    let bitmap: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for word in 0..words {
+        bitmap[word] = read_u32(body, 24 + 4 * word, little)
+    }
+    NackFrag {
+        reader_id: [body[0], body[1], body[2], body[3]],
+        writer_id: [body[4], body[5], body[6], body[7]],
+        writer_sn,
+        fragment_number_state: FragmentNumberSet { base, num_bits, bitmap },
+        count: read_u32(body, length - 4, little).to_i32(),
+    }
+}
+
+/// Encodes a framed NACK_FRAG. Error offsets are relative to the body.
+pub fn encode_nack_frag(nack: NackFrag, little_endian: bool) -> Vec<u8> fails { std.Malformed } {
+    if nack.writer_sn <= 0 { fail std.Malformed { at: 8 } }
+    let state = nack.fragment_number_state
+    let words = (state.num_bits.to_u64() + 31) / 32
+    let length = NACK_FRAG_FIXED_BODY_SIZE + 4 * words
+    let out = std.bytes.Bytes.with_capacity(4 + length)
+    push_control_header(mut out, NACK_FRAG, 0, length, little_endian)
+    out.push_bytes(nack.reader_id)
+    out.push_bytes(nack.writer_id)
+    push_sequence_number(mut out, nack.writer_sn, little_endian)
+    push_word(mut out, state.base, little_endian)
+    push_word(mut out, state.num_bits, little_endian)
+    for word in 0..words {
+        push_word(mut out, state.bitmap[word], little_endian)
+    }
+    push_word(mut out, nack.count.to_u32(), little_endian)
+    std.bytes.Bytes.into_vec(move out)
+}
