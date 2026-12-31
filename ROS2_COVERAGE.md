@@ -74,8 +74,8 @@ With the explicit participant GUID in SEDP, stock `ros2 topic info
 in namespace `/`. This check covered node ownership and reliability.
 The stock CLI reported an invalid type hash and depth 1 in that run.
 After adding `PID_HISTORY`, stock Lyrical reported depth 10 for the
-reliable example and depth 5 for best effort. The per-endpoint participant
-layout still causes duplicate `/burger` entries.
+reliable example and depth 5 for best effort. The original per-endpoint
+participant layout produced duplicate `/burger` entries.
 
 ### Type identity and simulator telemetry
 
@@ -84,9 +84,9 @@ identifiers for the typed String publisher and subscriber and the eleven
 Burger topics (ten outputs and `/cmd_vel`). The [SEDP writer](endpoint_writer.blood)
 looks up [sixteen pinned Lyrical definitions](type_hash.blood) by DDS name.
 [SEDP tests](endpoint_writer_tests.blood) cover the stock `Log`, `ParameterEvent`,
-`GoalStatusArray` and `LookupTransform_FeedbackMessage` hashes. The `ParameterEvent`
-entry provides discovery metadata only.
-It cannot detect a custom schema reusing one of those names. Unknown
+`GoalStatusArray` and `LookupTransform_FeedbackMessage` hashes. The
+[typed event publisher](parameter_event.blood) accepts caller-supplied events.
+The hash lookup cannot detect a custom schema reusing one of those names. Unknown
 types and service endpoints omit this metadata.
 
 In a stationary [stock Zstandard recording](README.md#check-a-stock-recording-of-the-simulated-room),
