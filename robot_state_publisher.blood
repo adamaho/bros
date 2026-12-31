@@ -1,0 +1,118 @@
+namespace bros.robot_state_publisher
+
+pub struct Options {
+    pub publish_frequency: f64 = 20.0,
+    pub frame_prefix: str = "",
+    pub ignore_timestamp: bool = false,
+}
+
+@derive(Copy)
+pub enum Error {
+    InvalidPublishFrequency,
+}
+
+/// A caller-driven publisher for one URDF tree on an injected ROS transport.
+pub linear struct RobotStatePublisher {
+    priv tree: bros.urdf.Tree,
+    priv frame_prefix: str,
+    priv ignore_timestamp: bool,
+    priv publish_interval_ns: Option<i64>,
+    priv last_callback_ns: Option<i64>,
+    priv last_publish_ns: Map<str, i64>,
+    priv joint_states: bros.Subscription<bros.sensor_msgs.msg.JointState>,
+    priv dynamic_tf: bros.tf.TransformBroadcaster,
+    priv static_tf: bros.tf.StaticTransformBroadcaster,
+}
+
+/// Subscribe to relative `joint_states` with SensorDataQoS and publish one
+/// transient-local `/tf_static` snapshot with the supplied startup stamp.
+pub fn RobotStatePublisher.new(
+    node: bros.Node, move tree: bros.urdf.Tree, move options: Options,
+    static_stamp: bros.builtin_interfaces.msg.Time,
+) -> RobotStatePublisher needs { bros.Transport }
+    fails { Error, bros.NameError, bros.TransportError, bros.urdf.KinematicsError, bros.tf.TransformError,
+        std.Overflow, std.Malformed } {
+    let frequency = options.publish_frequency
+    if !(frequency > 0.0 && frequency <= 1000.0) { fail .InvalidPublishFrequency }
+    // Stock robot_state_publisher truncates the interval to whole milliseconds.
+    let interval_ms = 1000.0 / frequency
+    let max_interval_ms = std.i64.MAX / 1_000_000
+    let publish_interval_ns: Option<i64> = if interval_ms.floor() > max_interval_ms.to_f64() {
+        .None
+    } else {
+        .Some(interval_ms.to_i64() * 1_000_000)
+    }
+
+    let fixed = tree.fixed_transforms(static_stamp)?
+    prefix_frames(mut fixed, options.frame_prefix)
+    let dynamic_tf = bros.tf.TransformBroadcaster.new(node)?
+    errdefer { let _ = try dynamic_tf.destroy() }
+    let static_tf = bros.tf.StaticTransformBroadcaster.new(node)?
+    errdefer { let _ = try static_tf.destroy() }
+    let joint_states = node.create_subscription<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.sensor_data())?
+    errdefer { let _ = try joint_states.destroy() }
+    static_tf.send_transforms(fixed)?
+    RobotStatePublisher {
+        tree: move tree,
+        frame_prefix: move options.frame_prefix,
+        ignore_timestamp: options.ignore_timestamp,
+        publish_interval_ns,
+        last_callback_ns: .None,
+        last_publish_ns: Map.new(),
+        joint_states,
+        dynamic_tf,
+        static_tf: move static_tf,
+    }
+}
+
+/// Consume at most one sample, returning whether a `/tf` message was sent.
+/// `now_ns` is the caller's current ROS time, used for rate limiting and
+/// detecting backward jumps; outgoing transforms keep the sample stamp.
+pub fn RobotStatePublisher.poll(mut publisher: RobotStatePublisher, now_ns: i64) -> bool
+    needs { bros.Transport }
+    fails { bros.TransportError, bros.urdf.KinematicsError, bros.tf.TransformError, std.Overflow, std.Malformed } {
+    let .Some(state) = publisher.joint_states.take()? else { return false }
+    if state.name.len() != state.position.len() { return false }
+
+    if publisher.last_callback_ns is .Some(previous) && now_ns < previous {
+        publisher.last_publish_ns.clear()
+    }
+    publisher.last_callback_ns = .Some(now_ns)
+
+    let stamp = state.header.stamp
+    let stamp_ns = stamp.sec.to_i64() * 1_000_000_000 + stamp.nanosec.to_i64()
+    if !publisher.ignore_timestamp {
+        let .Some(interval_ns) = publisher.publish_interval_ns else { return false }
+        let oldest_ns = now_ns
+        for name in state.name {
+            let last_ns = publisher.last_publish_ns.lookup(name) ?? 0
+            oldest_ns = std.num.min(oldest_ns, last_ns)
+        }
+        if stamp_ns.saturating_sub(oldest_ns) < interval_ns { return false }
+    }
+
+    let moving = publisher.tree.moving_transforms(state)?
+    prefix_frames(mut moving, publisher.frame_prefix)
+    publisher.dynamic_tf.send_transforms(moving)?
+    for name in state.name {
+        publisher.last_publish_ns.insert(name.clone(), stamp_ns)
+    }
+    true
+}
+
+/// Unsubscribe and remove both broadcasters, including the retained snapshot.
+pub fn RobotStatePublisher.destroy(move publisher: RobotStatePublisher)
+    needs { bros.Transport } fails { bros.TransportError } {
+    let RobotStatePublisher { joint_states, dynamic_tf, static_tf, .. } = move publisher
+    defer static_tf.destroy()?
+    defer dynamic_tf.destroy()?
+    joint_states.destroy()?
+}
+
+priv fn prefix_frames(mut transforms: Vec<bros.geometry_msgs.msg.TransformStamped>, prefix: str) {
+    if prefix.is_empty() { return }
+    for transform in mut transforms {
+        transform.header.frame_id = "$prefix${transform.header.frame_id}"
+        transform.child_frame_id = "$prefix${transform.child_frame_id}"
+    }
+}

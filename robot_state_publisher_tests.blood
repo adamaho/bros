@@ -1,0 +1,129 @@
+namespace bros.robot_state_publisher
+
+test "robot state publisher retains Burger fixed frames for a late joiner and publishes wheel poses" {
+    provide { bros.Transport.Memory } {
+        let tree = bros.urdf.parse(bros.sim.robot_description().data)?
+        let node = bros.Node.new("robot_state_publisher", "/burger")?
+        let source = bros.Node.new("encoders", "/burger")?
+        let watcher = bros.Node.new("watcher", "/observer")?
+        let joints = source.create_publisher<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.sensor_data())?
+        defer joints.destroy()?
+        let startup = bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 345 }
+        let rsp = RobotStatePublisher.new(node, move tree, Options { frame_prefix: "burger/" }, startup)?
+        defer rsp.destroy()?
+
+        let static_qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(10) }
+        let fixed = watcher.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf_static", static_qos)?
+        defer fixed.destroy()?
+        let moving = watcher.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", bros.QoS.keep_last(10))?
+        defer moving.destroy()?
+        let .Some(snapshot) = fixed.take()? else { assert false; return }
+        let expected = bros.sim.fixed_transforms()
+        assert snapshot.transforms.len() == expected.len()
+        for i in 0..expected.len() {
+            let edge = snapshot.transforms[i]
+            assert edge.header.frame_id == "burger/${expected[i].header.frame_id}"
+            assert edge.child_frame_id == "burger/${expected[i].child_frame_id}"
+            assert edge.header.stamp.sec == 2 && edge.header.stamp.nanosec == 345
+            assert edge.transform.translation.z == expected[i].transform.translation.z
+        }
+        assert moving.take()?.is_none()
+
+        let drive = bros.sim.Drive.new()
+        drive.step(0.03, 1.0, 300_000_000)?
+        let stamp = bros.builtin_interfaces.msg.Time { sec: 3, nanosec: 678 }
+        let sample = drive.joint_state(stamp)
+        joints.publish(sample)?
+        assert rsp.poll(4_000_000_000)?
+        let .Some(update) = moving.take()? else { assert false; return }
+        assert update.transforms.len() == 2
+        assert update.transforms[0].child_frame_id == "burger/wheel_left_link"
+        assert update.transforms[1].child_frame_id == "burger/wheel_right_link"
+        for i in 0..2 {
+            let edge = update.transforms[i]
+            assert edge.header.frame_id == "burger/base_link"
+            assert edge.header.stamp.sec == 3 && edge.header.stamp.nanosec == 678
+            assert (edge.transform.rotation.y - (sample.position[i] * 0.5).sin()).abs() < 1e-12
+        }
+        assert !rsp.poll(4_000_000_000)?
+        assert moving.take()?.is_none() && fixed.take()?.is_none()
+    }
+}
+
+test "robot state publisher gates whole samples by the oldest joint and recovers from a backward clock jump" {
+    provide { bros.Transport.Memory } {
+        let tree = bros.urdf.parse(bros.sim.robot_description().data)?
+        let node = bros.Node.new("robot_state_publisher", "/")?
+        let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+        let rsp = RobotStatePublisher.new(node, move tree, Options { publish_frequency: 30.0 }, zero)?
+        defer rsp.destroy()?
+        let joints = node.create_publisher<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.default())?
+        defer joints.destroy()?
+        let moving = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", bros.QoS.keep_last(10))?
+        defer moving.destroy()?
+        let left = "wheel_left_joint"
+        let right = "wheel_right_joint"
+        let cases: Vec<(Vec<str>, i32, u32, i64, bool)> = [
+            ([left.clone()], 10, 0, 20_000_000_000, true),
+            ([left.clone()], 10, 32_999_999, 20_010_000_000, false),
+            ([left, right.clone()], 10, 32_999_999, 20_020_000_000, true),
+            ([right.clone()], 10, 0, 20_030_000_000, false),
+            ([right.clone()], 10, 65_999_998, 20_040_000_000, false),
+            // 30 Hz truncates to 33 ms; the threshold is inclusive.
+            ([right.clone()], 10, 65_999_999, 20_050_000_000, true),
+            ([right.clone()], 1, 0, 1_000_000_000, true),
+            ([right], 1, 1, 1_000_000_001, false),
+        ]
+        for (name, sec, nanosec, now_ns, published) in cases {
+            joints.publish(bros.sensor_msgs.msg.JointState {
+                header: bros.std_msgs.msg.Header {
+                    stamp: bros.builtin_interfaces.msg.Time { sec, nanosec },
+                    frame_id: "ignored",
+                },
+                name: name.clone(),
+                position: Vec.filled(name.len(), 0.5),
+                velocity: [],
+                effort: [],
+            })?
+            assert rsp.poll(now_ns)? == published
+            let update = moving.take()?
+            assert update.is_some() == published
+            if update is .Some(message) {
+                assert message.transforms.len() == name.len()
+                for edge in message.transforms {
+                    assert edge.header.stamp.sec == sec && edge.header.stamp.nanosec == nanosec
+                }
+            }
+        }
+    }
+}
+
+test "robot state publisher ignore_timestamp bypasses gating without rewriting the stamp" {
+    provide { bros.Transport.Memory } {
+        let tree = bros.urdf.parse(bros.sim.robot_description().data)?
+        let node = bros.Node.new("robot_state_publisher", "/")?
+        let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+        let rsp = RobotStatePublisher.new(node, move tree, Options { ignore_timestamp: true }, zero)?
+        defer rsp.destroy()?
+        let joints = node.create_publisher<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.default())?
+        defer joints.destroy()?
+        let moving = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", bros.QoS.keep_last(10))?
+        defer moving.destroy()?
+        let drive = bros.sim.Drive.new()
+        let valid = drive.joint_state(zero)
+        joints.publish(bros.sensor_msgs.msg.JointState { position: [], ..valid.clone() })?
+        assert !rsp.poll(1_000_000_000)?
+        assert moving.take()?.is_none()
+        let secs: [i32; 3] = [1, 0, 0]
+        for sec in secs {
+            let stamp = bros.builtin_interfaces.msg.Time { sec, nanosec: 0 }
+            joints.publish(drive.joint_state(stamp))?
+            assert rsp.poll(1_000_000_000)?
+            let .Some(update) = moving.take()? else { assert false; return }
+            assert update.transforms.len() == 2
+            for edge in update.transforms {
+                assert edge.header.stamp.sec == sec && edge.header.stamp.nanosec == 0
+            }
+        }
+    }
+}
