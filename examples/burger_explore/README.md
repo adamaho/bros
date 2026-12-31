@@ -521,3 +521,14 @@ Again, no waypoints were skipped and all 48 paired reports agreed. At
 −10 mm, stationary seed 101 and left/right encoder errors of −1%/+3%,
 both controllers stopped after 117 ticks with `NoFrontier`. All 240 runs
 ended at zero twist without a reported collision veto or drive error.
+
+### Horizontal obstacle shifts
+
+With Y restored to `[0.24, 0.28]` m, we shifted X by −50, −25, +25 and
++50 mm under the same settings. Shortcuts improved completion from 46/48
+to 47/48. Only two cases skipped waypoints, both at −25 mm with encoder
+errors of −1%/+3%. Both had previously timed out. Seed 2027 skipped 56
+waypoints and finished in 674 ticks. Seed 101 skipped 57 and stopped at
+737 ticks when a scan invalidated the third route (`UnsafeMotion`).
+The other 46 pairs had identical reports. All 240 runs ended at zero
+twist without a reported collision veto or drive error.
