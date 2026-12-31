@@ -420,9 +420,10 @@ it can differ from the publisher's sending bandwidth.
 
 ```sh
 .blood/bros topic delay /scan --window 20
+.blood/bros topic delay /scan --use-sim-time
 ```
 
-`topic delay` discovers a single message type and measures receive wall time
+`topic delay` discovers a single message type and measures receive time
 minus the message's `header.stamp`. It uses the same discovery, domain, and
 peer-slot settings as [`topic hz`](#measure-a-topics-receiving-rate) and the same
 publisher-based defaults and QoS overrides as
@@ -443,11 +444,16 @@ deviation (all in seconds), and `window` (the number of delays retained).
 integer, default 10,000). If a window contains delays but its latest arrival
 timestamp has already been reported, the command prints `no new messages`.
 
-The command uses system wall time and does not support `-s`/`--use-sim-time`
-or `/clock`. To interpret the results as latency, the publisher's header
-must use the same wall-time epoch and a synchronized clock. Simulated time,
-old bag stamps, or clock skew can yield large or negative delays. The DDS
-source timestamp is not used.
+The default clock is system wall time. With `-s` or `--use-sim-time`, arrivals
+use the latest `/clock` reading from the discovered or configured peers.
+There are no measurements until a positive reading arrives. A rewind clears
+the window, and the next sample establishes a new baseline. Report checks
+continue at one-second intervals while simulation is paused. Stock Lyrical
+schedules reports on ROS time in simulated mode and only clears the window
+for a positive rewind when an arrival falls before the original baseline.
+The publisher's header must use the same time base to interpret the results
+as latency. A header stamp ahead of the receive clock produces a negative
+delay. The DDS source timestamp is not used.
 
 ## Discover services
 

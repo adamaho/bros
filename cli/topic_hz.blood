@@ -46,7 +46,7 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
                 at += 1
             },
             "--wall-time" if measure is .Hz && !wall_time => wall_time = true,
-            "-s" | "--use-sim-time" if measure is .Hz && !use_sim_time => use_sim_time = true,
+            "-s" | "--use-sim-time" if !(measure is .Bw) && !use_sim_time => use_sim_time = true,
             "--qos-liveliness" | "--qos-liveliness-lease-duration-seconds" => {
                 parse_topic_qos_option(mut qos, args, at, flag)?
                 at += 1
@@ -162,29 +162,32 @@ priv fn format_duration_report(label: str, average: f64, stats: DurationStatisti
     output
 }
 
-priv fn open_hz_time_source(simulated: bool, mut clock: bros.time.Clock) -> Option<bros.time.TimeSource>
+priv fn open_measurement_time_source(measure: TopicMeasure, simulated: bool, mut clock: bros.time.Clock) -> Option<bros.time.TimeSource>
     needs { bros.Transport } fails { bros.NameError, bros.TransportError, bros.time.ClockError } {
     if !simulated { return .None }
-    let node = bros.Node.new(measurement_node(.Hz), "/")?
+    let node = bros.Node.new(measurement_node(measure), "/")?
     clock.enable_ros_time_override(true)?
     .Some(bros.time.TimeSource.new(node)?)
+}
+
+// Poll before the monitored take; clock updates received during that take
+// belong to the next iteration.
+priv fn measurement_clock_rewound(source: Option<bros.time.TimeSource>, mut clock: bros.time.Clock) -> bool
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError, bros.time.ClockError, std.Overflow } {
+    let .Some(subscription) = source else { return false }
+    let previous = clock.now_ns()?
+    let timers: [bros.time.Timer; 0] = []
+    let sample = subscription.poll(mut clock, mut timers) catch {
+        std.Malformed { .. } | bros.rosgraph_msgs.msg.TimestampError.InvalidNanosec => .None,
+        _ => ?,
+    }
+    sample is .Some(now) && now < previous
 }
 
 priv fn sample_topic_hz(id: bros.SubscriptionId, source: Option<bros.time.TimeSource>,
     mut clock: bros.time.Clock, mut measurements: HzMeasurements) -> bool
     needs { bros.Transport, std.sys.Clock } fails { bros.TransportError, bros.time.ClockError, std.Overflow } {
-    // Each DDS take can receive more packets. Keep clock updates received
-    // during the monitored take for the next iteration.
-    if source is .Some(subscription) {
-        let previous = clock.now_ns()?
-        let timers: [bros.time.Timer; 0] = []
-        let sample = subscription.poll(mut clock, mut timers) catch {
-            std.Malformed { .. } | bros.rosgraph_msgs.msg.TimestampError.InvalidNanosec => .None,
-            _ => ?,
-        }
-        // A rewind invalidates the window even when no monitored message arrives.
-        if sample is .Some(now) && now < previous { reset_hz_window(mut measurements) }
-    }
+    if measurement_clock_rewound(source, mut clock)? { reset_hz_window(mut measurements) }
     let received = bros.Transport.take(id)?.is_some()
     if received { record_hz_arrival(mut measurements, clock.now_ns()?) }
     received
@@ -194,7 +197,7 @@ priv fn monitor_topic_hz(id: bros.SubscriptionId, window: u64, simulated: bool)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, bros.time.ClockError, std.Overflow, std.sys.IoError } {
     let clock = bros.time.Clock.new(.Ros)
-    let source = open_hz_time_source(simulated, mut clock)?
+    let source = open_measurement_time_source(.Hz, simulated, mut clock)?
     defer {
         if source is .Some(subscription) { subscription.destroy()? }
     }
@@ -252,6 +255,6 @@ priv fn monitor_topic(command: TopicMeasurement, measure: TopicMeasure, config: 
             std.sys.Stdio.write_out("Subscribed to [${command.topic}]\n")?
             monitor_topic_bw(id, command.window)?
         },
-        .Delay => monitor_topic_delay(id, command.window)?,
+        .Delay => monitor_topic_delay(id, command.window, command.simulated)?,
     }
 }

@@ -1,8 +1,9 @@
 namespace bros_cli
 
-test "topic delay parses discovery, window and QoS options and rejects simulated time" {
+test "topic delay parses discovery, window, QoS and Lyrical simulated-time options" {
     let .TopicDelay(defaults) = parse_command(["topic", "delay", "scan"])? else { assert false; return }
     assert defaults.topic == "/scan" && defaults.window == 10_000
+    assert !defaults.simulated
     assert !has_topic_qos_overrides(defaults.qos)
     let .TopicDelay(selected) = parse_command(["topic", "delay", "-w", "1", "~/scan", "--spin-time", "0.5",
         "--qos-depth", "4", "--qos-reliability", "reliable", "--qos-durability", "transient_local",
@@ -15,7 +16,74 @@ test "topic delay parses discovery, window and QoS options and rejects simulated
     assert (try parse_command(["topic", "delay"])).is_err()
     assert (try parse_command(["topic", "delay", "/scan", "/other"])).is_err()
     assert (try parse_command(["topic", "delay", "/scan", "-w", "0"])).is_err()
-    assert (try parse_command(["topic", "delay", "/scan", "--use-sim-time"])).is_err()
+    for flag in ["-s", "--use-sim-time"] {
+        let .TopicDelay(simulated) = parse_command(["topic", "delay", "/scan", flag.clone()])? else { assert false; return }
+        assert simulated.simulated
+    }
+    assert (try parse_command(["topic", "delay", "/scan", "-s", "--use-sim-time"])).is_err()
+    assert (try parse_command(["topic", "delay", "/scan", "--wall-time"])).is_err()
+}
+
+test "topic delay waits for /clock and restarts its signed window after a rewind" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let node = bros.Node.new("simulator", "/")?
+        let ticks = node.create_publisher<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.sensor_data())?
+        defer ticks.destroy()?
+        let config = bros.EndpointConfig {
+            topic: "/stamped", type_name: "geometry_msgs/msg/TwistStamped", qos: bros.QoS.sensor_data(), raw_payload: true,
+        }
+        let publisher = bros.Transport.advertise(config)?
+        defer bros.Transport.unadvertise(publisher)?
+        let id = bros.Transport.subscribe(config)?
+        defer bros.Transport.unsubscribe(id)?
+        let sample = bros.geometry_msgs.msg.TwistStamped {
+            header: bros.std_msgs.msg.Header { stamp: bros.builtin_interfaces.msg.Time { sec: 4, nanosec: 0 }, frame_id: "" },
+            twist: bros.geometry_msgs.msg.Twist {
+                linear: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+                angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+            },
+        }.encode()?
+        let clock = bros.time.Clock.new(.Ros)
+        let source = open_measurement_time_source(.Delay, true, mut clock)?
+        let .Some(subscription) = source else { assert false; return }
+        defer subscription.destroy()?
+        let measurements = DelayMeasurements { window: 2, delays: std.VecDeque.new(), last_report_ns: std.sys.Clock.now() }
+        for _ in 0..2 {
+            bros.Transport.publish(publisher, sample)?
+            assert sample_topic_delay(id, source, mut clock, mut measurements)? == (true, false)
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            assert report_topic_delay(mut measurements).is_none()
+        }
+        assert measurements.baseline_ns.is_none()
+
+        for ns in [2_000_000_000i64, 4_250_000_000] {
+            ticks.publish(bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time.from_ns(ns)? })?
+            bros.Transport.publish(publisher, sample)?
+            assert sample_topic_delay(id, source, mut clock, mut measurements)? == (true, false)
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert report_topic_delay(mut measurements) ==
+            .Some("average delay: 0.250\n\tmin: 0.250s max: 0.250s std dev: 0.00000s window: 1\n")
+
+        // The rewind stays above the original baseline and happens with no topic arrival.
+        ticks.publish(bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time.from_ns(3_000_000_000)? })?
+        assert sample_topic_delay(id, source, mut clock, mut measurements)? == (false, false)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert report_topic_delay(mut measurements).is_none()
+        for ns in [3_000_000_000i64, 3_500_000_000, 4_250_000_000] {
+            ticks.publish(bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time.from_ns(ns)? })?
+            bros.Transport.publish(publisher, sample)?
+            assert sample_topic_delay(id, source, mut clock, mut measurements)? == (true, false)
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert report_topic_delay(mut measurements) ==
+            .Some("average delay: -0.125\n\tmin: -0.500s max: 0.250s std dev: 0.37500s window: 2\n")
+
+        ticks.publish(bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time.from_ns(0)? })?
+        assert sample_topic_delay(id, source, mut clock, mut measurements)? == (false, true)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert report_topic_delay(mut measurements).is_none()
+    }
 }
 
 test "topic delay recognises a leading header and distinguishes headerless from unknown layouts" {

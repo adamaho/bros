@@ -82,19 +82,38 @@ priv fn report_topic_delay(mut measurements: DelayMeasurements) -> Option<str> n
     .Some(format_duration_report("delay", stats.mean_ns * 1.0e-9, stats, measurements.delays.len()))
 }
 
-priv fn monitor_topic_delay(id: bros.SubscriptionId, window: u64)
-    needs { bros.Transport, std.sys.Clock, std.sys.Stdio } fails { bros.TransportError, std.sys.IoError } {
+priv fn sample_topic_delay(id: bros.SubscriptionId, source: Option<bros.time.TimeSource>,
+    mut clock: bros.time.Clock, mut measurements: DelayMeasurements) -> (bool, bool)
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError, bros.time.ClockError, std.Overflow } {
+    let reset_to_zero = false
+    if measurement_clock_rewound(source, mut clock)? {
+        reset_to_zero = clock.now_ns()? == 0 && !measurements.delays.is_empty()
+        measurements.delays.clear()
+        measurements.baseline_ns = .None
+        measurements.last_arrival_ns = 0
+        measurements.last_printed_arrival_ns = 0
+    }
+    let .Some(payload) = bros.Transport.take(id)? else { return (false, reset_to_zero) }
+    let arrival_ns = clock.now_ns()?
+    if source.is_some() && arrival_ns <= 0 { return (true, reset_to_zero) }
+    let stamp_ns = delay_header_stamp(payload)?
+    let reset = record_topic_delay(mut measurements, arrival_ns, stamp_ns)
+    (true, reset || reset_to_zero)
+}
+
+priv fn monitor_topic_delay(id: bros.SubscriptionId, window: u64, simulated: bool)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, bros.time.ClockError, std.Overflow, std.sys.IoError } {
+    let clock = bros.time.Clock.new(.Ros)
+    let source = open_measurement_time_source(.Delay, simulated, mut clock)?
+    defer {
+        if source is .Some(subscription) { subscription.destroy()? }
+    }
     let measurements = DelayMeasurements { window, delays: std.VecDeque.new(), last_report_ns: std.sys.Clock.now() }
     loop {
-        let received = bros.Transport.take(id)?
-        if received is .Some(payload) {
-            let arrival_ns = std.sys.Clock.wall().ns
-            let stamp_ns = delay_header_stamp(payload)?
-            if record_topic_delay(mut measurements, arrival_ns, stamp_ns) {
-                std.sys.Stdio.write_out("time has reset, resetting counters\n")?
-            }
-        }
+        let (received, reset) = sample_topic_delay(id, source, mut clock, mut measurements)?
+        if reset { std.sys.Stdio.write_out("time has reset, resetting counters\n")? }
         if report_topic_delay(mut measurements) is .Some(output) { std.sys.Stdio.write_out(output)? }
-        if received.is_none() { std.sys.Clock.sleep(std.time.nanos(MEASUREMENT_POLL_NS)) }
+        if !received { std.sys.Clock.sleep(std.time.nanos(MEASUREMENT_POLL_NS)) }
     }
 }
