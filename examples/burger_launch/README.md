@@ -25,6 +25,13 @@ blood build burger_launch.main -o .blood/burger_launch/burger_launch
 blood build burger_udp.main -o .blood/burger_launch/burger_udp
 blood build burger_drive.main -o .blood/burger_launch/burger_drive
 blood build burger_scene.main -o .blood/burger_launch/burger_scene
+blood build burger_follow.main -o .blood/burger_launch/burger_follow
+
+# Plan a detour around the obstacle and drive to (0.50 m, 0).
+# Omit --simulate to validate the map and plan without sending commands.
+docker run --rm --network none \
+  -v "$PWD/.blood/burger_launch:/demo:ro" \
+  ubuntu:26.04 /demo/burger_launch /demo/burger_udp /demo/burger_follow --detour --simulate
 
 # Check the stationary scene without a controller.
 docker run --rm --network none \

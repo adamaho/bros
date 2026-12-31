@@ -173,6 +173,12 @@ verifies that the simulated drive stops at the goal.
 
 ### Drive the simulator over DDS without ROS
 
+For a live detour, the [route follower](examples/burger_follow/README.md)
+reads the retained obstacle map and follows a planned path using odometry.
+Run the [supervised example](examples/burger_launch/README.md) with
+`--detour` to check the plan or `--detour --simulate` to drive it inside
+an isolated container. The goal is 0.50 m ahead of the starting pose.
+
 The [odometry drive example](examples/burger_drive/README.md) runs the
 controller and simulator as separate Blood processes in an isolated Ubuntu
 container. The controller defaults to a dry run. With `--simulate`, it
