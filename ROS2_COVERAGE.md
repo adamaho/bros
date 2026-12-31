@@ -140,6 +140,13 @@ stock publisher was configured for 20 stamped commands at 10 Hz while another pr
 The simulator independently reported x = 0.242 m and zero final velocity.
 The exact distance depends on arrival times and the 500 ms command timeout.
 
+At `41242b8`, the [Blood controller](examples/burger_drive/README.md) and
+simulator ran together in an isolated Ubuntu container without ROS. Both
+reported 0.300060 m of travel, with zero final velocity. In a separate
+run with stock `ros2 topic echo` as a third participant, the observer's
+last two `/odom` samples reported the same x coordinate as both processes
+(0.300060 m). The target was 0.30 m.
+
 The [paired TF2 examples](examples/buffer_server/README.md) ran in an
 isolated Ubuntu container without ROS. The client verified an identity
 transform, `LOOKUP_ERROR` for an unknown frame and terminal cancellation
