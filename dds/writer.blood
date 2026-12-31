@@ -1,0 +1,234 @@
+namespace bros.dds
+
+pub const WRITER_MAX_DEPTH: u64 = 32
+pub const WRITER_MAX_READERS: u64 = 32
+priv const WRITER_MAX_DATAGRAM: u64 = 65_507
+
+@derive(Copy)
+priv struct WriterRequest {
+    state: bros.rtps.SequenceNumberSet
+    last_sn: i64
+    heartbeat: bool
+    revision: u64
+}
+
+@derive(Copy)
+priv struct WriterReader {
+    guid: [u8; 16]
+    first_sn: i64
+    ack_base: i64
+    count: Option<i32>
+    pending: Option<WriterRequest>
+}
+
+/// Volatile KeepLast history for one reliable user writer. Discovery owns the match
+/// lifecycle, and the caller owns transport, retransmission scheduling and pacing.
+pub struct Writer {
+    priv local: [u8; 12]
+    priv depth: u64
+    priv last_sn: i64
+    priv heartbeat_count: u32
+    priv repair_revision: u64
+    priv history: std.VecDeque<Vec<u8>>
+    priv readers: [Option<WriterReader>; 32]
+}
+
+/// A bounded snapshot of one reader's pending repair. Generate it again after
+/// recording a sample, since eviction can turn a requested DATA into a GAP.
+pub struct WriterRepair {
+    pub count: i32
+    pub heartbeat: bool
+    priv reader: [u8; 16]
+    priv revision: u64
+    priv sequence_numbers: [i64; 32]
+    priv len: u64
+    priv gap: Option<bros.rtps.Gap>
+}
+
+pub fn Writer.new(local: [u8; 12], depth: u64) -> Writer fails { std.Malformed, std.Overflow } {
+    if local == [0; 12] { fail std.Malformed { at: 0 } }
+    if depth == 0 || depth > WRITER_MAX_DEPTH { fail std.Overflow {} }
+    Writer {
+        local, depth, last_sn: 0, heartbeat_count: 0, repair_revision: 0,
+        history: std.VecDeque.new(), readers: [.None; 32],
+    }
+}
+
+/// Register a discovered reliable reader. Re-registering preserves its state.
+/// Readers are eligible only for changes written after they matched.
+pub fn Writer.match_reader(mut writer: Writer, guid: [u8; 16]) -> bool {
+    if std.bytes.eq(guid[..12], [0; 12]) || std.bytes.eq(guid[..12], writer.local)
+        || writer_entity(guid) == [0; 4] { return false }
+    if writer_reader_index(writer.readers, guid).is_some() { return true }
+    for i in 0..WRITER_MAX_READERS {
+        if writer.readers[i].is_some() { continue }
+        let first_sn = writer.last_sn + 1
+        writer.readers[i] = .Some(WriterReader { guid, first_sn, ack_base: 1, count: .None, pending: .None })
+        return true
+    }
+    false
+}
+
+pub fn Writer.unmatch_reader(mut writer: Writer, guid: [u8; 16]) {
+    if writer_reader_index(writer.readers, guid) is .Some(i) { writer.readers[i] = .None }
+}
+
+/// Record serialized DATA and allocate its sequence number. Reserve i64.MAX
+/// for the cumulative ACK base after the last representable change.
+pub fn Writer.record(mut writer: Writer, payload: [u8]) -> i64 fails { std.Malformed, std.Overflow } {
+    if payload.len() < 4 { fail std.Malformed { at: payload.len() } }
+    if payload.len() > MAX_SAMPLE_BYTES || writer.last_sn == std.i64.MAX - 1 { fail std.Overflow {} }
+    if writer.history.len() == writer.depth { let _ = writer.history.pop_front() }
+    writer.history.push_back(payload.to_vec())
+    writer.last_sn += 1
+    writer.last_sn
+}
+
+/// DATA for a matched reader and retained, eligible sequence number.
+pub fn Writer.data(writer: Writer, guid: [u8; 16], sn: i64) -> Option<Vec<u8>>
+    fails { std.Malformed, std.Overflow } {
+    let .Some(index) = writer_reader_index(writer.readers, guid) else { return .None }
+    let .Some(reader) = writer.readers[index] else { return .None }
+    let first = writer_first_sn(writer, reader)
+    if sn < first || sn > writer.last_sn { return .None }
+    let .Some(payload) = writer.history.get((sn - writer_history_first(writer)).to_u64()) else { return .None }
+    .Some(data_packet(writer.local, guid, sn, payload.view_of())?)
+}
+
+/// Build a directed HEARTBEAT. The caller decides when to send (including
+/// periodic retries); an up-to-date reader receives a final HEARTBEAT.
+pub fn Writer.heartbeat(mut writer: Writer, guid: [u8; 16]) -> Option<Vec<u8>> fails { std.Malformed } {
+    let .Some(index) = writer_reader_index(writer.readers, guid) else { return .None }
+    let .Some(reader) = writer.readers[index] else { return .None }
+    let first_sn = writer_first_sn(writer, reader)
+    let count = if writer.heartbeat_count == std.u32.MAX { 0 } else { writer.heartbeat_count + 1 }
+    let beat = bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: writer_entity(guid), writer_id: SAMPLE_WRITER_ID, first_sn, last_sn: writer.last_sn,
+        count: count.to_i32(), final_flag: first_sn > writer.last_sn || reader.ack_base > writer.last_sn,
+        liveliness: false,
+    }, true)?
+    writer.heartbeat_count = count
+    .Some(writer_control_packet(writer, guid, beat))
+}
+
+/// Apply ACKNACKs for matched reader GUIDs and this writer. A malformed
+/// datagram leaves reader state intact. Validate transport identity before calling.
+pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
+    if raw.len() > WRITER_MAX_DATAGRAM { fail std.Malformed { at: raw.len() } }
+    let message = bros.rtps.parse_message(raw)?
+    let source = message.header.guid_prefix
+    let from_source = true
+    let addressed_to_us = true
+    let readers = writer.readers
+    let revision = writer.repair_revision
+    while message.next()? is .Some(sub) {
+        if sub.id == SAMPLE_INFO_SRC {
+            if sub.body.len() < 20 { fail std.Malformed { at: sub.body.len() } }
+            from_source = std.bytes.eq(sub.body[8..20], source)
+        } else if sub.id == SAMPLE_INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            addressed_to_us = std.bytes.eq(sub.body, writer.local) || std.bytes.eq(sub.body, [0; 12])
+        } else if sub.id == bros.rtps.ACKNACK && from_source && addressed_to_us {
+            let ack = bros.rtps.parse_acknack(sub)?
+            if ack.writer_id != SAMPLE_WRITER_ID { continue }
+            let guid = packet_guid(source, ack.reader_id)
+            let .Some(index) = writer_reader_index(readers, guid) else { continue }
+            let .Some(reader) = readers[index] else { continue }
+            if reader.count is .Some(previous) && !writer_count_is_newer(ack.count, previous) { continue }
+            let base = ack.reader_sn_state.base()
+            if base > writer.last_sn + 1 { continue }
+            reader.ack_base = std.num.max(reader.ack_base, base)
+            reader.count = .Some(ack.count)
+            reader.pending = .None
+            if ack.reader_sn_state.num_bits() > 0 || !ack.final_flag {
+                revision = if revision == std.u64.MAX { 0 } else { revision + 1 }
+                reader.pending = .Some(WriterRequest {
+                    state: ack.reader_sn_state, last_sn: writer.last_sn, heartbeat: !ack.final_flag, revision,
+                })
+            }
+            readers[index] = .Some(reader)
+        }
+    }
+    writer.readers = readers
+    writer.repair_revision = revision
+}
+
+/// Get the latest repair for a reader. Only set bits refer to missing changes,
+/// and the request cannot refer to changes published after it was received.
+pub fn Writer.repair(writer: Writer, guid: [u8; 16]) -> Option<WriterRepair> fails { std.Malformed } {
+    let .Some(index) = writer_reader_index(writer.readers, guid) else { return .None }
+    let .Some(reader) = writer.readers[index] else { return .None }
+    let .Some(request) = reader.pending else { return .None }
+    let .Some(count) = reader.count else { return .None }
+    let available = writer_first_sn(writer, reader)
+    let sequence_numbers: [i64; 32] = [0; 32]
+    let missing: [i64; 256] = [0; 256]
+    let len: u64 = 0
+    let gaps: u64 = 0
+    let base = request.state.base()
+    for offset in 0..request.state.num_bits().to_u64() {
+        let sn = base + offset.to_i64()
+        if sn > request.last_sn { break }
+        if sn < reader.ack_base || !request.state.requests(sn) { continue }
+        if sn < available {
+            missing[gaps] = sn
+            gaps += 1
+        } else {
+            sequence_numbers[len] = sn
+            len += 1
+        }
+    }
+    if len == 0 && gaps == 0 && !request.heartbeat { return .None }
+    let gap: Option<bros.rtps.Gap> = .None
+    if gaps > 0 {
+        let list = bros.rtps.SequenceNumberSet.new(missing[0], missing[..gaps])?
+        gap = .Some(bros.rtps.Gap.new(writer_entity(guid), SAMPLE_WRITER_ID, missing[0], list)?)
+    }
+    .Some(WriterRepair {
+        count, heartbeat: request.heartbeat, reader: guid, revision: request.revision, sequence_numbers, len, gap,
+    })
+}
+
+pub fn WriterRepair.samples(repair: WriterRepair) -> [i64] { repair.sequence_numbers[..repair.len] }
+
+/// Build the directed GAP for unavailable changes, if any.
+pub fn Writer.gap_packet(writer: Writer, repair: WriterRepair) -> Option<Vec<u8>> {
+    let .Some(gap) = repair.gap else { return .None }
+    .Some(writer_control_packet(writer, repair.reader, bros.rtps.encode_gap(gap, true)))
+}
+
+/// Clear the repair only after its packets were sent; never clear a newer request.
+pub fn Writer.complete_repair(mut writer: Writer, repair: WriterRepair) {
+    let .Some(index) = writer_reader_index(writer.readers, repair.reader) else { return }
+    let .Some(reader) = writer.readers[index] else { return }
+    let .Some(request) = reader.pending else { return }
+    if request.revision != repair.revision { return }
+    reader.pending = .None
+    writer.readers[index] = .Some(reader)
+}
+
+priv fn writer_reader_index(readers: [Option<WriterReader>; 32], guid: [u8; 16]) -> Option<u64> {
+    for i in 0..WRITER_MAX_READERS {
+        if readers[i] is .Some(reader) && reader.guid == guid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn writer_entity(guid: [u8; 16]) -> [u8; 4] { [guid[12], guid[13], guid[14], guid[15]] }
+
+priv fn writer_history_first(writer: Writer) -> i64 { writer.last_sn - writer.history.len().to_i64() + 1 }
+
+priv fn writer_first_sn(writer: Writer, reader: WriterReader) -> i64 {
+    std.num.max(writer_history_first(writer), reader.first_sn)
+}
+
+@overflow(wrap)
+priv fn writer_count_is_newer(count: i32, previous: i32) -> bool { count - previous > 0 }
+
+priv fn writer_control_packet(writer: Writer, reader: [u8; 16], control: [u8]) -> Vec<u8> {
+    let remote: [u8; 12] = [0; 12]
+    for i in 0..12 { remote[i] = reader[i] }
+    let packet = directed_discovery_packet(writer.local, remote)
+    packet.push_bytes(control)
+    std.bytes.Bytes.into_vec(move packet)
+}

@@ -1,0 +1,174 @@
+namespace bros.dds
+
+priv const WRITER_TEST_LOCAL: [u8; 12] = [1; 12]
+priv const WRITER_TEST_REMOTE: [u8; 12] = [2; 12]
+priv const WRITER_TEST_READER: [u8; 4] = [0, 0, 9, 4]
+priv const WRITER_TEST_SAMPLE: [u8; 5] = [0, 1, 0, 0, 42]
+
+priv fn writer_test_ack(reader_id: [u8; 4], base: i64, missing: [i64], count: i32, final_flag: bool)
+    -> bros.rtps.AckNack fails { std.Malformed } {
+    bros.rtps.AckNack {
+        reader_id, writer_id: SAMPLE_WRITER_ID, reader_sn_state: bros.rtps.SequenceNumberSet.new(base, missing)?,
+        count, final_flag,
+    }
+}
+
+priv fn writer_test_sub(packet: [u8], guid: [u8; 16]) -> bros.rtps.Submessage fails { std.Malformed } {
+    let message = bros.rtps.parse_message(packet)?
+    assert message.header.guid_prefix == WRITER_TEST_LOCAL
+    let .Some(destination) = message.next()? else { fail std.Malformed { at: 20 } }
+    assert destination.id == SAMPLE_INFO_DST && std.bytes.eq(destination.body, guid[..12])
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    let id = sub.id
+    let flags = sub.flags
+    assert message.next()?.is_none()
+    bros.rtps.Submessage { id, flags, body: packet[40..] }
+}
+
+test "reliable writer repairs only requested retained and evicted changes" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 2)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    let .Some(empty) = writer.heartbeat(guid)? else { fail std.Malformed { at: 0 } }
+    let beat = bros.rtps.parse_heartbeat(writer_test_sub(empty, guid)?)?
+    assert beat.first_sn == 1 && beat.last_sn == 0 && beat.count == 1
+    for i in 1..=5 {
+        let payload = WRITER_TEST_SAMPLE
+        payload[4] = i.to_u8()
+        assert writer.record(payload)? == i.to_i64()
+    }
+
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1, 3, 4, 5, 6], 7, false)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    assert writer.record(WRITER_TEST_SAMPLE)? == 6
+    let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert repair.count == 7 && repair.heartbeat
+    assert repair.samples().len() == 1 && repair.samples()[0] == 5
+    let .Some(data_packet) = writer.data(guid, 5)? else { fail std.Malformed { at: 0 } }
+    let data = bros.rtps.parse_data(writer_test_sub(data_packet, guid)?)?
+    assert data.writer_id == SAMPLE_WRITER_ID && data.reader_id == WRITER_TEST_READER
+    assert data.writer_sn == 5 && std.bytes.eq(data.payload, [0, 1, 0, 0, 5])
+
+    let .Some(gap_packet) = writer.gap_packet(repair) else { fail std.Malformed { at: 0 } }
+    let gap = bros.rtps.parse_gap(writer_test_sub(gap_packet, guid)?)?
+    assert gap.writer_id == SAMPLE_WRITER_ID && gap.reader_id == WRITER_TEST_READER
+    let reader = bros.rtps.ReaderState.new()
+    reader.on_gap(gap)
+    assert reader.next_expected() == 2
+    assert !reader.deliver(3)
+    assert reader.deliver(2) && reader.next_expected() == 5
+    assert writer.data(guid, 3)?.is_none()
+
+    let .Some(heartbeat) = writer.heartbeat(guid)? else { fail std.Malformed { at: 0 } }
+    beat = bros.rtps.parse_heartbeat(writer_test_sub(heartbeat, guid)?)?
+    assert beat.first_sn == 5 && beat.last_sn == 6 && beat.count == 2 && !beat.final_flag
+    assert writer.repair(guid)?.is_some()
+    writer.complete_repair(repair)
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    assert writer.repair(guid)?.is_none()
+}
+
+test "reliable writer isolates reader serials and ignores stale duplicate and ambiguous counts" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 2)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    let peer_reader: [u8; 4] = [0, 0, 10, 4]
+    let peer_guid = packet_guid(WRITER_TEST_REMOTE, peer_reader)
+    assert writer.match_reader(guid) && writer.match_reader(peer_guid)
+    assert writer.record(WRITER_TEST_SAMPLE)? == 1
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1], std.i32.MAX, false)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    let .Some(old) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert writer.match_reader(guid)
+    ack.count = std.i32.MIN
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    writer.complete_repair(old)
+    ack.reader_sn_state = bros.rtps.SequenceNumberSet.new(2, [])?
+    for count in [std.i32.MIN, std.i32.MAX, 0] {
+        ack.count = count
+        writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    }
+    let .Some(current) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert current.count == std.i32.MIN && current.samples().len() == 1
+    assert writer.repair(peer_guid)?.is_none()
+
+    let peer_ack = writer_test_ack(peer_reader, 2, [], -1, false)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, peer_ack))?
+    let .Some(peer) = writer.repair(peer_guid)? else { fail std.Malformed { at: 0 } }
+    assert peer.count == -1 && peer.heartbeat && peer.samples().len() == 0
+    let .Some(packet) = writer.heartbeat(peer_guid)? else { fail std.Malformed { at: 0 } }
+    assert bros.rtps.parse_heartbeat(writer_test_sub(packet, peer_guid)?)?.final_flag
+    peer_ack.count = 0
+    peer_ack.reader_sn_state = bros.rtps.SequenceNumberSet.new(1, [1])?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, peer_ack))?
+    let .Some(new_peer) = writer.repair(peer_guid)? else { fail std.Malformed { at: 0 } }
+    assert new_peer.count == 0 && new_peer.samples().len() == 0
+}
+
+test "reliable writer validates source reader writer and destination and stages malformed batches" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 1)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    assert writer.record(WRITER_TEST_SAMPLE)? == 1
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1], 99, true)?
+    writer.receive(ack_packet([3; 12], WRITER_TEST_LOCAL, ack))?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, [3; 12], ack))?
+    ack.writer_id = [0, 0, 2, 3]
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    ack.writer_id = SAMPLE_WRITER_ID
+    ack.reader_id = [0, 0, 10, 4]
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    ack.reader_id = WRITER_TEST_READER
+    let forwarded = directed_discovery_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL)
+    forwarded.push_bytes([SAMPLE_INFO_SRC, 1, 20, 0])
+    forwarded.push_bytes([0; 8])
+    forwarded.push_bytes([3; 12])
+    forwarded.push_bytes(bros.rtps.encode_acknack(ack, true))
+    writer.receive(forwarded)?
+    let malformed = ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack)
+    malformed.push(0)
+    assert (try writer.receive(malformed)).is_err()
+    assert writer.repair(guid)?.is_none()
+    ack.count = 1
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert repair.count == 1 && repair.samples()[0] == 1
+}
+
+test "reliable writer bounds depth reader count payload and late-join replay" {
+    let zero: Option<Writer> = try Writer.new(WRITER_TEST_LOCAL, 0)
+    let excessive: Option<Writer> = try Writer.new(WRITER_TEST_LOCAL, WRITER_MAX_DEPTH + 1)
+    assert zero.is_none() && excessive.is_none()
+    let writer = Writer.new(WRITER_TEST_LOCAL, 1)?
+    let short: Option<i64> = try writer.record([0; 3])
+    let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
+    let oversized: Option<i64> = try writer.record(payload)
+    assert short.is_none() && oversized.is_none()
+    assert writer.record(payload[..MAX_SAMPLE_BYTES])? == 1
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    assert writer.data(guid, 1)?.is_none()
+    let .Some(packet) = writer.heartbeat(guid)? else { fail std.Malformed { at: 0 } }
+    let beat = bros.rtps.parse_heartbeat(writer_test_sub(packet, guid)?)?
+    assert beat.first_sn == 2 && beat.last_sn == 1
+    assert writer.record(payload[..MAX_SAMPLE_BYTES])? == 2
+    let .Some(data) = writer.data(guid, 2)? else { fail std.Malformed { at: 0 } }
+    assert data.len() == WRITER_MAX_DATAGRAM
+
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1, 2], 5, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    let .Some(old) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert old.samples().len() == 1 && old.samples()[0] == 2
+    assert writer.gap_packet(old).is_some()
+    for id in 1..WRITER_MAX_READERS {
+        assert writer.match_reader(packet_guid(WRITER_TEST_REMOTE, [1, 0, id.to_u8(), 4]))
+    }
+    let overflow = packet_guid(WRITER_TEST_REMOTE, [1, 0, WRITER_MAX_READERS.to_u8(), 4])
+    assert !writer.match_reader(overflow)
+    writer.unmatch_reader(guid)
+    assert writer.repair(guid)?.is_none()
+    assert writer.match_reader(guid)
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    writer.complete_repair(old)
+    let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert repair.samples().len() == 0 && writer.gap_packet(repair).is_some()
+}
