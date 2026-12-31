@@ -477,3 +477,24 @@ recoveries for four regressions there and eight recoveries for nine
 regressions on the additional seeds. Applying it only after a frontier had
 already failed the growth check saved some time but recovered no completions
 in either set. Neither variant was retained.
+
+### Motion noise sensitivity
+
+In a separate run, we varied only the motion seed passed to
+`report_calibration` inside `imu_calibration_held_out_benchmark`. For
+each seed below, the first `--route-shortcuts` command used the original
+stationary seeds (101, 2027, 8191), both placements and four encoder
+profiles. No controller tuning changed.
+
+| Motion seed | Original, both controllers | Moved, final deadbands | Moved, shortcuts |
+| ---: | ---: | ---: | ---: |
+| 271 | 12/12 | 3/12 | 6/12 |
+| 9871 | 12/12 | 6/12 | 10/12 |
+| 65539 | 12/12 | 3/12 | 8/12 |
+
+Shortcuts recovered 12 timeouts in 912–1,054 ticks and preserved all 48
+previous completions with identical tick counts. Of the 12 remaining
+failures, ten exhausted the tick budget and two stopped when scans
+invalidated the third route. The benchmark exited 1. All 360 runs,
+including controls, ended at zero twist without a collision veto or drive
+error. These trials vary sensor noise within the same two room layouts.
