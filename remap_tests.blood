@@ -60,9 +60,14 @@ test "node subscription remaps isolate node scope and expand private names on bo
     }
 }
 
-priv fn remap_error(node_namespace: str, rules: [str]) -> Option<RemapError> fails { NameError } {
+priv fn remap_error(node_namespace: str, rules: [str], patterns: bool = false) -> Option<RemapError>
+    fails { NameError } {
     try {
-        let _ = Node.with_topic_remaps("node", node_namespace, rules)?
+        if patterns {
+            let _ = Node.with_pattern_remaps("node", node_namespace, rules)?
+        } else {
+            let _ = Node.with_topic_remaps("node", node_namespace, rules)?
+        }
         .None
     } catch {
         RemapError.InvalidRule { index } => .Some(RemapError.InvalidRule { index })
@@ -74,26 +79,32 @@ priv fn remap_error(node_namespace: str, rules: [str]) -> Option<RemapError> fai
 test "node topic remaps reject invalid and unsupported rules at construction" {
     for rule in ["plain", ":=target", "source:=", "a:=b:=c", ":source:=target", "2node:source:=target",
         "other:a:=/double//slash", "rostopic://:=target", "source:=rostopic://target", "~x:=target",
-        "source:=/ends/", "/2source:=target", "__node:source:=target",
-        "a*:=target", "***:=target", "~*:=target", "a/**b:=target", "*//a:=target",
-        "source:=a/*", "source:=\\1", "*:=\\0", "*:=\\x", "*:=\\10", "*:=\\2",
-        "*:=prefix\\1", "*:=\\1suffix", "\\1:=target", "other:*:=\\9"] {
+        "source:=/ends/", "/2source:=target", "__node:source:=target"] {
         assert remap_error("/robot", ["valid:=target", rule.clone()])? is .Some(.InvalidRule { index: 1 })
     }
-    for rule in ["{node}:=target", "source:={ns}", "rosservice://source:=target",
+    for rule in ["*:=target", "other:**:=target", "source:=a/*", "source:=\\1", "{node}:=target",
+        "source:={ns}", "rosservice://source:=target",
         "node:__ns:=/elsewhere", "__node:=other", "__name:=other"] {
         assert remap_error("/robot", [rule.clone()])? is .Some(.UnsupportedRule { index: 0 })
     }
 }
 
-// Wildcard behavior follows the ROS 2 static remapping design; stock Lyrical
-// accepts exact rules but rejects wildcard and backreference lexemes.
-test "topic wildcard remaps capture whole tokens with relative and private names" {
-    let node = Node.with_topic_remaps("camera", "/robot", [
+test "opt-in topic remaps reject malformed patterns and out-of-range references" {
+    for rule in ["a*:=target", "***:=target", "~*:=target", "a/**b:=target", "*//a:=target",
+        "source:=a/*", "source:=\\1", "*:=\\0", "*:=\\x", "*:=\\10", "*:=\\2",
+        "*:=prefix\\1", "*:=\\1suffix", "\\1:=target", "other:*:=\\9"] {
+        assert remap_error("/robot", ["valid:=target", rule.clone()], true)? is .Some(.InvalidRule { index: 1 })
+    }
+    assert remap_error("/robot", ["*:=/{node}"], true)? is .Some(.UnsupportedRule { index: 0 })
+}
+
+test "opt-in topic remaps capture whole tokens with relative and private names" {
+    let node = Node.with_pattern_remaps("camera", "/robot", [
         "other:~/*:=/wrong",
         "camera:rostopic://~/input/*:=~/output/\\1",
         "~/input/raw:=/later",
         "~/output/raw:=/chained",
+        "source/override:=/exact",
         "camera:source/*:=sink/\\1",
         "*/status:=report/\\1",
     ])?
@@ -102,16 +113,18 @@ test "topic wildcard remaps capture whole tokens with relative and private names
     assert endpoint<bros.std_msgs.msg.String>(node, "/robot/camera/input/raw/nested", qos)?.topic ==
         "/robot/camera/input/raw/nested"
     assert endpoint<bros.std_msgs.msg.String>(node, "source/frame", qos)?.topic == "/robot/sink/frame"
+    assert endpoint<bros.std_msgs.msg.String>(node, "source/override", qos)?.topic == "/exact"
     assert endpoint<bros.std_msgs.msg.String>(node, "/zone/status", qos)?.topic == "/robot/report/zone"
     assert endpoint<bros.std_msgs.msg.String>(node, "/zone/sub/status", qos)?.topic == "/zone/sub/status"
 }
 
-test "topic globstars support empty captures and choose the longest earlier capture" {
-    let node = Node.with_topic_remaps("camera", "/robot", [
+test "opt-in topic globstars support empty captures and choose the longest earlier capture" {
+    let node = Node.with_pattern_remaps("camera", "/robot", [
         "**/frame:=\\1/image",
         "/foo/**:=/fizz/\\1",
         "/**/middle/**/tail:=/out/\\2/\\1/\\2",
         "/a/*/*/*/*/*/*/*/*/*/*:=/out/\\9/\\1",
+        "/b/*/*/*/*/*/*/*/*/**/**/**:=/out/\\9",
     ])?
     let qos = QoS.default()
     assert endpoint<bros.std_msgs.msg.String>(node, "/frame", qos)?.topic == "/robot/image"
@@ -123,16 +136,18 @@ test "topic globstars support empty captures and choose the longest earlier capt
         "/out/c/a/middle/b/c"
     assert endpoint<bros.std_msgs.msg.String>(node, "/a/one/two/three/four/five/six/seven/eight/nine/ten", qos)?.topic ==
         "/out/nine/one"
+    assert endpoint<bros.std_msgs.msg.String>(node, "/b/one/two/three/four/five/six/seven/eight/nine/ten", qos)?.topic ==
+        "/out/nine"
 }
 
-test "topic globstars handle long ambiguous misses and enforce replaced topic length" {
+test "opt-in topic globstars handle long ambiguous misses and enforce replaced topic length" {
     let pattern = ""
     let topic = ""
-    for _ in 0..70 {
+    for _ in 0..150 {
         pattern.push("/**")
-        topic.push("/a")
     }
-    let node = Node.with_topic_remaps("camera", "/", [
+    for _ in 0..100 { topic.push("/a") }
+    let node = Node.with_pattern_remaps("camera", "/", [
         "$pattern/missing:=/wrong",
         "/input/**:=/\\1/\\1",
         "/input/*:=/fallback",
@@ -157,9 +172,21 @@ test "node topic remap validation checks expanded ROS topic length boundaries" {
     assert remap_error(node_namespace, ["a:=bb"])? is .Some(.InvalidRule { index: 0 })
     let _ = Node.with_topic_remaps("node", node_namespace, ["other:aa:=bb"])?
 
-    let wildcard = Node.with_topic_remaps("node", node_namespace, ["**/input:=\\1/output"])?
+    let wildcard = Node.with_pattern_remaps("node", node_namespace, ["**/input:=\\1/output"])?
     let qos = QoS.default()
     assert endpoint<bros.std_msgs.msg.String>(wildcard, "/sensor/input", qos)?.topic == "/sensor/output"
     assert (try endpoint<bros.std_msgs.msg.String>(wildcard, "/input", qos)).err() is
         .Some(.InvalidTopicName { .. })
+
+    let minimal_match = Node.with_pattern_remaps("node", node_namespace, [
+        "$node_namespace/**/a:=/matched",
+    ])?
+    assert endpoint<bros.std_msgs.msg.String>(minimal_match, "a", qos)?.topic == "/matched"
+    let shorter = node_namespace[..243].clone()
+    let relative = Node.with_pattern_remaps("node", shorter, ["x/**/a:=/matched"])?
+    assert endpoint<bros.std_msgs.msg.String>(relative, "x/a", qos)?.topic == "/matched"
+    assert remap_error(node_namespace, ["$node_namespace/**/aa:=/matched"], true)? is
+        .Some(.InvalidRule { index: 0 })
+    assert remap_error(node_namespace, ["$node_namespace/a/**:=/matched"], true)? is
+        .Some(.InvalidRule { index: 0 })
 }

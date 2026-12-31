@@ -18,7 +18,7 @@ The [RViz project](RVIZ.md) is paused and optional.
 
 Run `blood test --engine native` with Blood 0.0.28. Blood nodes can exchange
 typed messages including `std_msgs/msg/String` and `geometry_msgs/msg/Twist`
-offline using `Transport.Memory`. Nodes support exact and wildcard topic remapping and
+offline using `Transport.Memory`. Nodes support exact topic remapping and
 local parameter declarations, reads and atomic updates. `--ros-args -p`
 and `--param` can override declaration defaults for the remapped node.
 Use `Context.init_with_files` with an injected `std.sys.Fs` to load
@@ -33,11 +33,17 @@ order of first appearance across `--params-file` and `-p`, with the last
 assignment within each group winning. Relative and absolute spellings form
 separate groups. An unscoped `-p` assignment shares the `/**` group.
 
-Topic remaps follow the [ROS 2 static remapping design](https://design.ros2.org/articles/static_remapping.html).
-Use whole-token `*` and `**` on the match side and `\1` through `\9` on the
-replacement side, for example `--ros-args -r '/robot/*:=/sensors/\1'`.
-The first eligible match wins. Stock Lyrical's `rcl` accepts exact remaps
-but rejects wildcard and backreference syntax.
+`Node.with_pattern_remaps` is an opt-in Blood extension based on the
+[ROS 2 static remapping design](https://design.ros2.org/articles/static_remapping.html).
+It accepts exact rules and whole-token `*` and `**` captures, with `\1` through
+`\9` on the replacement side. For example:
+
+```blood
+let node = bros.Node.with_pattern_remaps("camera", "/", ["/robot/*:=/sensors/\\1"])?
+```
+
+The first eligible rule wins. `Node.with_topic_remaps` and `--ros-args` reject
+wildcards and backreferences, as stock Lyrical does.
 
 The memory transport supports volatile queues, transient-local KeepLast replay and
 reliability, durability and deadline matching. Use `bros.Transport.TimedMemory()` with an injected

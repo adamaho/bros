@@ -18,7 +18,7 @@ so late subscribers can receive it. Press Ctrl+C to stop.
 
 This command uses direct UDPv4 loopback in `ROS_DOMAIN_ID` (default `0`),
 with local DDS participant slot `1` and peer slot `0`. Run one instance per
-domain. ROS argument blocks support topic remaps (including `/tf_static`),
+domain. ROS argument blocks support exact topic remaps (including `/tf_static`),
 node name and namespace remaps, for example:
 
 ```sh
