@@ -61,6 +61,13 @@ are schema-derived, not captures from a live peer. The action check does not
 cover reserved Fast DDS tail padding, service introspection events, cancellation,
 status routing or live action behavior.
 
+The [stock CDR test](rosidl/stock_cdr_tests.blood) checks generated
+`CameraInfo` and `PolygonStamped` fields against recorded Lyrical samples.
+Generated message bindings expose `decode_rtps_data` for Fast DDS samples
+with unmarked zero padding to a four-byte boundary. `CameraInfo` accepts
+the full 368-byte capture through this method and re-encodes to the 365-byte
+CDR payload. Ordinary `decode` still requires an exact CDR body.
+
 ```sh
 BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   blood test --engine native rosidl/installed_generator_tests.blood --timeout 240 --show-output
