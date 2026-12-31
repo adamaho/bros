@@ -77,6 +77,22 @@ After adding `PID_HISTORY`, stock Lyrical reported depth 10 for the
 reliable example and depth 5 for best effort. The per-endpoint participant
 layout still causes duplicate `/burger` entries.
 
+### Type identity and simulator telemetry
+
+Stock Lyrical `ros2 topic info --verbose` reported the expected RIHS01
+identifiers for the typed String publisher and subscriber and the eleven
+Burger topics (ten outputs and `/cmd_vel`). The [SEDP writer](endpoint_writer.blood)
+looks up [twelve pinned Lyrical definitions](type_hash.blood) by DDS name.
+It cannot detect a custom schema reusing one of those names. Unknown
+types and service endpoints omit this metadata.
+
+In a stationary [stock Zstandard recording](README.md#check-a-stock-recording-of-the-simulated-room),
+`bros bag info` and stock `ros2 bag info` agreed on 2,460 messages across
+ten topics and a duration of 9,440,149,086 ns. The [Blood integration test](sim/telemetry_tests.blood)
+decoded five streams: `/clock`, `/odom`, `/map`, `/scan` and `/points`.
+It checked advancing simulated timestamps, occupancy and XYZ projections
+for corresponding scan and cloud timestamps. Counts vary with discovery.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
