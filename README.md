@@ -399,13 +399,28 @@ wait "$probe"
 
 Look for `/blood_graph` in the stock CLI. The probe prints
 `ROS graph: published /blood_graph` after receiving an acknowledgment.
-This is a dedicated `ros_discovery_info` experiment. Ordinary
-`Node` instances do not yet publish their graph state automatically.
+Ordinary publishers and subscriptions created through `Node` on
+`bros.dds.Loopback` also publish `ros_discovery_info` automatically.
+Each endpoint announces its owner from its own DDS participant. A node
+with multiple endpoints can therefore appear more than once. Each
+participant still targets a single configured peer.
+
+In a fresh [typed loopback container](#typed-nodes-over-udp-loopback), run:
+
+```sh
+/typed --send --reliable >/dev/null &
+talker=$!
+ros2 node list --no-daemon --spin-time 3
+wait "$talker"
+```
+
+Look for `/typed_talker`. To check the subscription, repeat in a fresh
+container with `--receive` and look for `/typed_listener`.
 
 ## Next milestone: ROS graph visibility and lifecycle
 
-1. Extend the loopback layer to multiple remote participants and automatic
-   graph updates. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
+1. Extend the loopback layer to multiple remote participants and aggregate
+   endpoints under one node identity. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
    as a behavioral reference.
 2. In an isolated ROS domain with stock Lyrical and `rmw_fastrtps_cpp`,
    start a Blood listener, then run:
