@@ -63,6 +63,12 @@ fails, and setting a writable dynamic parameter to `NOT_SET` removes it.
 Descriptors report the current type, `read_only`, and `dynamic_typing`;
 the declaration API does not accept description text, constraints, or ranges.
 
+`Node.get_name()`, `Node.get_namespace()`, and `Node.get_fully_qualified_name()`
+report the node identity after remapping. `Node.resolve_topic_name(topic)`
+returns the expanded, validated ROS topic name used by publishers and
+subscriptions. Pass `true` as the second argument (`only_expand`) to skip
+topic remapping. Graph counts always expand names without remapping.
+
 `Node.with_pattern_remaps` is an opt-in Blood extension based on the
 [ROS 2 static remapping design](https://design.ros2.org/articles/static_remapping.html).
 It accepts exact rules and whole-token `*` and `**` captures, with `\1` through
