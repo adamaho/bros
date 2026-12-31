@@ -49,6 +49,20 @@ preserve input order and duplicate names. Those methods and
 corresponding parameter services return an empty response sequence if any
 requested name is absent.
 
+`Node.get_parameters_by_prefix("camera")` returns a map of declared
+descendants: `camera.lens.gain` appears under `lens.gain` with its full name
+in the returned parameter. An empty prefix uses full names as keys and
+includes all declarations. Lyrical `rclpy` uses the same method name;
+`rclcpp::Node` calls its typed wrapper `get_parameters(prefix, map)`.
+Like the C++ query, Blood requires a nonempty suffix, so `camera.` is not a
+descendant of `camera`.
+
+`Node.get_parameter_or(name, fallback)` returns a value, like the C++ value
+overload. It uses the supplied fallback only when the name isn't declared and
+never creates a declaration. Lyrical `rclpy` instead takes and returns a
+`Parameter`, with an optional `NOT_SET` fallback. Deleted dynamic parameters
+are absent from prefix results and use the fallback.
+
 `Node.set_parameter` returns a `SetParametersResult`. Read-only updates,
 static type mismatches, and `NOT_SET` on statically typed parameters return an
 unsuccessful result. `Node.set_parameters` applies entries in order, including

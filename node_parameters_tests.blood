@@ -127,6 +127,57 @@ test "node parameter queries preserve request order and duplicates" {
     assert descriptors[0].r#type == types[0] && descriptors[2].r#type == types[2]
 }
 
+test "node prefix query maps descendants to relative keys and preserves full parameter names" {
+    let node = Node.new("camera", "/")?
+    let empty = node.get_parameters_by_prefix("")
+    assert empty.len() == 0
+    let descriptor = parameters.Descriptor {}
+    let _ = node.declare_parameter("camera", .Bool(true), descriptor)?
+    let _ = node.declare_parameter("camera.", .Bool(false), descriptor)?
+    let _ = node.declare_parameter("camera.rate", .Integer(20), descriptor)?
+    let _ = node.declare_parameter("camera.lens.gain", .Double(1.5), descriptor)?
+    let _ = node.declare_parameter("camera2.rate", .Integer(40), descriptor)?
+
+    let matches = node.get_parameters_by_prefix("camera")
+    assert matches.len() == 2
+    let rate = matches.get("rate")?
+    let gain = matches.get("lens.gain")?
+    assert rate.name == "camera.rate" && rate.value is .Integer(20)
+    assert gain.name == "camera.lens.gain"
+    assert match gain.value { .Double(value) => value == 1.5, _ => false }
+    let nested = node.get_parameters_by_prefix("camera.lens")
+    assert nested.len() == 1 && nested.get("gain")?.name == "camera.lens.gain"
+    assert node.get_parameters_by_prefix("camera.rate").len() == 0
+    assert node.get_parameters_by_prefix("missing").len() == 0
+
+    let all = node.get_parameters_by_prefix("")
+    assert all.len() == 5
+    for key in all.keys_view() { assert all.get(key)?.name == key }
+    assert all.contains("camera.") && all.contains("camera2.rate")
+}
+
+test "node fallback queries ignore undeclared overrides and see dynamic deletion" {
+    let context = Context.init(["--ros-args", "-p", "camera.rate:=42"])?
+    defer context.close()
+    let node = context.create_node("camera", "/")?
+    let fallback = parameters.Value.String("fallback")
+    assert node.get_parameter_or("camera.rate", fallback) is .String("fallback")
+    assert node.get_parameter_or("camera.absent", .NotSet) is .NotSet
+    assert !node.has_parameter("camera.rate") && !node.has_parameter("camera.absent")
+    assert node.get_parameters_by_prefix("camera").len() == 0
+
+    let descriptor = parameters.Descriptor { dynamic_typing: true }
+    let _ = node.declare_parameter("camera.rate", .Integer(20), descriptor)?
+    assert node.get_parameter_or("camera.rate", fallback) is .Integer(42)
+    assert node.get_parameters_by_prefix("camera").contains("rate")
+
+    let removed = node.set_parameter(parameters.Parameter { name: "camera.rate", value: .NotSet })?
+    assert removed.successful && !node.has_parameter("camera.rate")
+    assert node.get_parameters_by_prefix("camera").len() == 0
+    assert node.get_parameter_or("camera.rate", fallback) is .String("fallback")
+    assert !node.has_parameter("camera.rate")
+}
+
 test "node queries distinguish undeclared names from empty requests and NOT_SET" {
     let node = Node.new("camera", "/")?
     let _ = node.declare_parameter("enabled", .Bool(true), parameters.Descriptor {})?
