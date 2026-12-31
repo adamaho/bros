@@ -229,11 +229,20 @@ test "MCAP rejects known opcodes outside their sections and skips future and pri
     assert read(bytes)?.messages.is_empty()
 }
 
-test "MCAP checks repeated schemas and channels including their opaque fields" {
+test "MCAP compares repeated schema definitions and unordered channel metadata" {
     let metadata = std.bytes.Bytes.new()
     append_string(mut metadata, "key")
     append_string(mut metadata, "value")
+    append_string(mut metadata, "another key")
+    append_string(mut metadata, "another value")
+    let reordered_metadata = std.bytes.Bytes.new()
+    append_string(mut reordered_metadata, "another key")
+    append_string(mut reordered_metadata, "another value")
+    append_string(mut reordered_metadata, "key")
+    append_string(mut reordered_metadata, "value")
     let conflicting_metadata = std.bytes.Bytes.new()
+    append_string(mut conflicting_metadata, "another key")
+    append_string(mut conflicting_metadata, "another value")
     append_string(mut conflicting_metadata, "key")
     append_string(mut conflicting_metadata, "other")
 
@@ -242,11 +251,11 @@ test "MCAP checks repeated schemas and channels including their opaque fields" {
     append_channel_with_metadata(mut bytes, 2, metadata)
     let chunk = std.bytes.Bytes.new()
     append_schema(mut chunk, "string data\n")
-    append_channel_with_metadata(mut chunk, 2, metadata)
+    append_channel_with_metadata(mut chunk, 2, reordered_metadata)
     append_chunk(mut bytes, "", chunk.len(), chunk)
     append_record(mut bytes, 0x0f, [0; 4])
     append_schema(mut bytes, "string data\n")
-    append_channel_with_metadata(mut bytes, 2, metadata)
+    append_channel_with_metadata(mut bytes, 2, reordered_metadata)
     append_footer(mut bytes)
     let bag = read(bytes)?
     assert bag.schemas.len() == 1
@@ -271,5 +280,47 @@ test "MCAP checks repeated schemas and channels including their opaque fields" {
     append_record(mut bytes, 0x0f, [0; 4])
     append_channel_with_metadata(mut bytes, 0, conflicting_metadata)
     append_footer(mut bytes)
+    assert (try read(bytes)).is_err()
+}
+
+test "MCAP rejects duplicate metadata keys even when their values match" {
+    let metadata = std.bytes.Bytes.new()
+    append_string(mut metadata, "key")
+    append_string(mut metadata, "value")
+    let duplicate_keys = std.bytes.Bytes.new()
+    duplicate_keys.push_bytes(metadata)
+    append_string(mut duplicate_keys, "another key")
+    append_string(mut duplicate_keys, "another value")
+    duplicate_keys.push_bytes(metadata)
+
+    let bytes = file_header()
+    append_channel_with_metadata(mut bytes, 0, duplicate_keys)
+    finish_file(mut bytes)
+    assert (try read(bytes)).is_err()
+
+    let bytes = file_header()
+    append_channel_with_metadata(mut bytes, 0, metadata)
+    append_record(mut bytes, 0x0f, [0; 4])
+    append_channel_with_metadata(mut bytes, 0, duplicate_keys)
+    append_footer(mut bytes)
+    assert (try read(bytes)).is_err()
+}
+
+test "MCAP bounds metadata entries against the map length" {
+    let metadata = std.bytes.Bytes.new()
+    append_string(mut metadata, "key")
+    metadata.push_u32_le(1)
+
+    let channel = std.bytes.Bytes.new()
+    channel.push_u16_le(7)
+    channel.push_u16_le(0)
+    append_string(mut channel, "/example")
+    append_string(mut channel, "cdr")
+    channel.push_u32_le(metadata.len().to_u32())
+    channel.push_bytes(metadata)
+    channel.push_byte(97) // A trailing extension byte cannot complete the value.
+    let bytes = file_header()
+    append_record(mut bytes, 0x04, channel)
+    finish_file(mut bytes)
     assert (try read(bytes)).is_err()
 }

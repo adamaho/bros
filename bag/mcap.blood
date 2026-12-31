@@ -44,9 +44,9 @@ pub enum Error {
 }
 
 /// Read a complete MCAP file with no chunk compression. The bag owns its
-/// message bytes. Schema definitions and channel metadata are used only to
-/// check repeated IDs. Indexes and CRCs are skipped. Malformed offsets are
-/// relative to the start of the file.
+/// message bytes. Schema definitions and channel metadata are checked while
+/// reading and are not returned. Indexes and CRCs are skipped. Malformed
+/// offsets are relative to the start of the file.
 pub fn read(bytes: [u8]) -> Bag fails { Error } {
     if bytes.len() < 16 || bytes[..8] != MAGIC {
         fail .Malformed { at: 0 }
@@ -66,7 +66,7 @@ pub fn read(bytes: [u8]) -> Bag fails { Error } {
         },
         bytes,
         schema_records: Map.new(),
-        channel_records: Map.new(),
+        channel_metadata: Map.new(),
     }
     loop {
         let record = cursor.record()?
@@ -126,7 +126,7 @@ priv struct ReadState {
     bag: Bag,
     bytes: [u8],
     schema_records: Map<u16, RecordSpan>,
-    channel_records: Map<u16, RecordSpan>,
+    channel_metadata: Map<u16, Vec<MetadataEntry>>,
 }
 
 @derive(Copy)
@@ -135,9 +135,9 @@ priv struct RecordSpan {
     end: u64,
 }
 
-/// Compare the serialized fields we know, including the last opaque field,
-/// without retaining copies or comparing fields added by later MCAP versions.
-priv fn new_definition(mut definitions: Map<u16, RecordSpan>, bytes: [u8], id: u16, body: Cursor, in_summary: bool)
+/// Compare schema fields, including the definition bytes, without copying
+/// them or comparing fields added by later MCAP versions.
+priv fn new_schema(mut definitions: Map<u16, RecordSpan>, bytes: [u8], id: u16, body: Cursor, in_summary: bool)
     -> bool fails { Error } {
     let start = body.offset
     let end = body.pos()
@@ -158,7 +158,7 @@ priv fn read_data_record(mut state: ReadState, record: Record, in_summary: bool)
             let schema = Schema { name: body.string()?, encoding: body.string()? }
             body.skip_field()?
             if id == 0 { return }
-            if new_definition(mut state.schema_records, state.bytes, id, body, in_summary)? {
+            if new_schema(mut state.schema_records, state.bytes, id, body, in_summary)? {
                 state.bag.schemas.insert(id, move schema)
             }
         },
@@ -169,10 +169,19 @@ priv fn read_data_record(mut state: ReadState, record: Record, in_summary: bool)
                 fail .Malformed { at: body.offset + 2 }
             }
             let channel = Channel { schema_id, topic: body.string()?, message_encoding: body.string()? }
-            body.skip_field()?
-            if new_definition(mut state.channel_records, state.bytes, id, body, in_summary)? {
-                state.bag.channels.insert(id, move channel)
+            let metadata = body.metadata()?
+            if state.bag.channels.get_view(id) is .Some(previous) {
+                let .Some(previous_metadata) = state.channel_metadata.get_view(id) else {
+                    fail .Malformed { at: body.offset }
+                }
+                if previous != channel || previous_metadata != metadata {
+                    fail .Malformed { at: body.offset }
+                }
+                return
             }
+            if in_summary { fail .Malformed { at: body.offset } }
+            state.bag.channels.insert(id, move channel)
+            state.channel_metadata.insert(id, move metadata)
         },
         0x05 => {
             let channel_id = body.u16_le()?
@@ -187,6 +196,28 @@ priv fn read_data_record(mut state: ReadState, record: Record, in_summary: bool)
         },
         _ => (),
     }
+}
+
+@derive(Eq)
+priv struct MetadataEntry {
+    key: str,
+    value: str,
+}
+
+priv fn Cursor.metadata(mut cursor: Cursor) -> Vec<MetadataEntry> fails { Error } {
+    let size = cursor.u32_le()?.to_u64()
+    let start = cursor.pos()
+    let body = Cursor.new(cursor.take(size)?, start)
+    let entries: Vec<MetadataEntry> = []
+    while !body.bytes.is_empty() {
+        entries.push(MetadataEntry { key: body.string()?, value: body.string()? })
+    }
+    // Sorting makes map equality independent of entry order.
+    entries.sort_by { lhs, rhs => std.text.cmp(lhs.key, rhs.key) }
+    for index in 1..entries.len() {
+        if entries[index - 1].key == entries[index].key { fail .Malformed { at: start } }
+    }
+    entries
 }
 
 @derive(Copy)
