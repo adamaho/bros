@@ -1,0 +1,84 @@
+namespace burger_explore
+
+priv const CALIBRATION_TICKS: u64 = 128
+
+@derive(Copy)
+priv struct GyroCalibration {
+    bias: f64,
+    noise_band: f64,
+}
+
+priv fn stationary_rate(joints: bros.sensor_msgs.msg.JointState, imu: bros.sensor_msgs.msg.Imu,
+    stationary_wheels: (f64, f64)) -> f64 fails { ExploreError } {
+    let rate = synchronized_rate(joints, imu)?
+    let (left, right) = stationary_wheels
+    if joints.position.len() != 2 || joints.position[0] != left || joints.position[1] != right {
+        fail .MovingDuringCalibration
+    }
+    rate
+}
+
+priv fn calibrate_gyro(mut drive: bros.sim.Drive, model: BenchmarkImu) -> GyroCalibration
+    fails { ExploreError, bros.sim.DriveError } {
+    let initial = drive.joint_state(stamp_at(0))
+    let stationary_wheels = (initial.position[0], initial.position[1])
+    // Independent warmup stream. The motion stream retains the sensitivity
+    // benchmark's seed and the same offset past its single startup reading.
+    let rng = std.rand.seeded(GYRO_SEED + 1)
+    let samples = Vec.with_capacity<f64>(CALIBRATION_TICKS)
+    for tick in 1..=CALIBRATION_TICKS {
+        drive.step(0.0, 0.0, STEP_NS)?
+        let stamp = stamp_at(tick)
+        let imu = drive.imu(stamp)
+        perturb_gyro(mut imu, model, mut rng)
+        samples.push(stationary_rate(drive.joint_state(stamp), imu, stationary_wheels)?)
+    }
+    estimate_gyro_calibration(samples)?
+}
+
+priv fn estimate_gyro_calibration(samples: [f64]) -> GyroCalibration fails { ExploreError } {
+    if samples.is_empty() { fail .Odometry }
+    let mean = samples[0]
+    let low = samples[0]
+    let high = samples[0]
+    for index in 1..samples.len() {
+        let rate = samples[index]
+        mean += (rate - mean) / (index + 1).to_f64()
+        low = std.f64.min(low, rate)
+        high = std.f64.max(high, rate)
+    }
+    // The full observed span gives headroom around the estimated mean.
+    // It is an empirical band, not a guarantee about future samples.
+    let noise_band = high - low
+    if !mean.is_finite() || !noise_band.is_finite() { fail .Odometry }
+    GyroCalibration { bias: mean, noise_band }
+}
+
+priv fn calibrated_rate(calibration: GyroCalibration, reading: f64, previous: (f64, f64),
+    current: (f64, f64)) -> f64 {
+    let rate = reading - calibration.bias
+    let (previous_left, previous_right) = previous
+    let (left, right) = current
+    let config = bros.sim.WheelOdometryConfig.burger()
+    let left_speed = (left - previous_left) * config.wheel_radius / DT
+    let right_speed = (right - previous_right) * config.wheel_radius / DT
+    let pivot_speed = (right_speed - left_speed) * 0.5
+    let straight_speed = (right_speed + left_speed) * 0.5
+
+    // For a stop-turn-go pivot, each wheel must agree with the opposite
+    // signed prediction within the same fractional band as wheel odometry.
+    // Use wheel yaw only when it also agrees with the debiased gyro within
+    // the empirically measured noise band. Other turns keep gyro yaw.
+    let wheel_rate = 2.0 * pivot_speed / config.wheel_separation
+    if pivot_speed != 0.0 && straight_speed.abs() <= pivot_speed.abs() * PIVOT_TOLERANCE &&
+        (wheel_rate - rate).abs() <= calibration.noise_band {
+        return wheel_rate
+    }
+    // For straight travel (or rest), ignore rates indistinguishable from
+    // stationary noise. The wheel distances still supply forward motion.
+    if pivot_speed.abs() <= straight_speed.abs() * PIVOT_TOLERANCE &&
+        rate.abs() <= calibration.noise_band {
+        return 0.0
+    }
+    rate
+}

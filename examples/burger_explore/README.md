@@ -8,6 +8,7 @@ blood run burger_explore.main -- --wheel-pose
 blood run burger_explore.main -- --drift-benchmark
 blood run burger_explore.main -- --drift-benchmark --compare-imu
 blood run burger_explore.main -- --drift-benchmark --imu-sensitivity
+blood run burger_explore.main -- --drift-benchmark --imu-calibration
 blood test examples/burger_explore
 ```
 
@@ -165,3 +166,43 @@ correcting their heading: the turn controller requires heading error within
 the startup scan. The perfect noisy-run IoU describes agreement on that
 one scan; it does not imply successful exploration. All six trials stopped
 at zero twist, and the command exited 1.
+
+### Optional stationary IMU calibration benchmark
+
+`--drift-benchmark --imu-calibration` compares raw and calibrated runs for each
+of the same three gyro profiles and both encoder scale pairs. The calibrated
+runs take 128 synchronized gyro and encoder readings over 2.56 s with zero
+commands and unchanged wheel positions. The mean Z gyro rate estimates bias;
+the full observed rate span supplies an empirical noise band. The first scan
+is taken after calibration without integrating the stationary gyro readings
+into the starting heading. Warmup samples use an independent random stream;
+raw and calibrated runs receive the same noise draw at each motion tick
+(seed 541, after the original startup draw).
+
+While exploring, the estimator subtracts the measured bias. When the wheel
+increments indicate nearly equal straight travel, it zeros yaw rates inside
+the noise band. When they indicate a pivot, it can use the wheel yaw if it
+differs from the debiased gyro rate by at most that band. Other motion keeps
+the debiased gyro rate. This uses the example's stop-turn-go assumption and
+the existing 2% per-wheel pivot check; it does not change the controller or
+either clearance guard. A measured band does not guarantee a bound on future
+noise, and sufficiently shallow turns may be indistinguishable from noise.
+The estimator receives neither simulator pose nor the injected bias or noise
+parameters.
+
+The comparison reports actual integrated scans, cell coverage, final pose
+error, same-scan map IoU, and zero twist after the stop for every trial.
+It exits nonzero if any trial cannot be reported or stops with nonzero twist,
+or if any calibrated trial fails to complete.
+
+With either encoder scale pair, all calibrated profiles reached one frontier
+in 316 motion ticks with 11 scans. Free coverage grew from 6,119 to 6,258
+cells; occupied coverage grew from 297 to 303. Final position and yaw errors
+were below 1.1 × 10⁻¹⁵ m and 4.9 × 10⁻¹⁵ rad, respectively, and both map
+IoUs were 1.0. The opposing scale errors cancel in the wheel mean during
+straight travel and in the wheel difference during pivots in this fixture.
+
+The raw ideal profiles also completed. The four raw perturbed profiles hit
+`TickLimit` at 1,200 ticks with no frontiers and only the startup scan, so
+neither coverage count grew. Bias-only yaw error was 0.24020 rad; biased,
+noisy yaw error was 0.23664 rad. All 12 trials stopped at zero twist.

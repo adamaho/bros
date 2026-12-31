@@ -113,14 +113,25 @@ priv fn imu_sensitivity_benchmark() -> u8 needs { std.sys.Stdio } {
     if passed { 0 } else { 1 }
 }
 
-priv fn report_drift(calibration: WheelCalibration, imu: BenchmarkImu) -> bool needs { std.sys.Stdio } {
+priv fn drift_label(calibration: WheelCalibration, imu: BenchmarkImu) -> str {
     let estimator = match imu {
         .Off => "",
         .Ideal => " with IMU yaw rate",
         .Biased => " with IMU yaw rate (bias $GYRO_BIAS rad/s)",
         .Noisy => " with IMU yaw rate (bias $GYRO_BIAS rad/s, uniform noise ±$GYRO_NOISE rad/s, seed $GYRO_SEED)",
     }
-    let label = "left ×${calibration.left}, right ×${calibration.right}$estimator"
+    "left ×${calibration.left}, right ×${calibration.right}$estimator"
+}
+
+priv fn write_drift_score(score: DriftScore) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let free_iou = intersection_over_union(score.free)
+    let occupied_iou = intersection_over_union(score.occupied)
+    std.sys.Stdio.write_out("  Final pose error: ${score.position_error} m, ${score.yaw_error} rad\n")?
+    std.sys.Stdio.write_out("  Map IoU: free $free_iou (${score.free.overlap}/${score.free.union}), occupied $occupied_iou (${score.occupied.overlap}/${score.occupied.union})\n")?
+}
+
+priv fn report_drift(calibration: WheelCalibration, imu: BenchmarkImu) -> bool needs { std.sys.Stdio } {
+    let label = drift_label(calibration, imu)
     try {
         let report = run(MAX_TICKS, .Benchmark(calibration, imu))?
         let stopped = report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
@@ -128,15 +139,48 @@ priv fn report_drift(calibration: WheelCalibration, imu: BenchmarkImu) -> bool n
         let outcome = if report.outcome is .Err(error) { "$error" } else { "completed" }
         std.sys.Stdio.write_out("Burger drift ($label): $outcome; ${report.frontiers_reached} frontiers, ${report.scans} scans, ${report.ticks} motion ticks; zero twist: $stopped\n")?
         if report.drift is .Some(score) {
-            let free_iou = intersection_over_union(score.free)
-            let occupied_iou = intersection_over_union(score.occupied)
-            std.sys.Stdio.write_out("  Final pose error: ${score.position_error} m, ${score.yaw_error} rad\n")?
-            std.sys.Stdio.write_out("  Map IoU: free $free_iou (${score.free.overlap}/${score.free.union}), occupied $occupied_iou (${score.occupied.overlap}/${score.occupied.union})\n")?
+            write_drift_score(score)?
         }
         completed && stopped
     } catch {
         _ => {
             std.sys.Stdio.eprintln("Burger drift ($label): setup, stop, scoring, or output error")
+            false
+        },
+    }
+}
+
+priv fn imu_calibration_benchmark() -> u8 needs { std.sys.Stdio } {
+    let passed = true
+    let models: [BenchmarkImu; 3] = [.Ideal, .Biased, .Noisy]
+    for index in 1..CALIBRATIONS.len() {
+        for model in models {
+            let raw_passed = report_calibration(CALIBRATIONS[index], model, false)
+            let calibrated_passed = report_calibration(CALIBRATIONS[index], model, true)
+            passed = passed && raw_passed && calibrated_passed
+        }
+    }
+    if passed { 0 } else { 1 }
+}
+
+priv fn report_calibration(calibration: WheelCalibration, imu: BenchmarkImu, calibrate: bool) -> bool
+    needs { std.sys.Stdio } {
+    let label = drift_label(calibration, imu)
+    let mode = if calibrate { "calibrated" } else { "raw" }
+    try {
+        let report = run(MAX_TICKS, .Benchmark(calibration, imu), calibrate)?
+        let stopped = report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+        let outcome = if report.outcome is .Err(error) { "$error" } else { "completed" }
+        std.sys.Stdio.write_out("Burger IMU calibration ($label, $mode): $outcome; ${report.frontiers_reached} frontiers, ${report.scans} scans, ${report.ticks} motion ticks; zero twist: $stopped\n")?
+        if report.gyro_calibration is .Some(gyro) {
+            std.sys.Stdio.write_out("  Stationary IMU: $CALIBRATION_TICKS samples, bias ${gyro.bias} rad/s, noise band ±${gyro.noise_band} rad/s\n")?
+        }
+        std.sys.Stdio.write_out("  Coverage: free ${report.before.free} -> ${report.after.free} cells, occupied ${report.before.occupied} -> ${report.after.occupied} cells\n")?
+        if report.drift is .Some(score) { write_drift_score(score)? }
+        stopped && (!calibrate || report.outcome.is_ok())
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Burger IMU calibration ($label, $mode): setup, stop, scoring, or output error")
             false
         },
     }

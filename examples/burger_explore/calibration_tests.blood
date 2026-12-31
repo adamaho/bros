@@ -1,0 +1,85 @@
+namespace burger_explore
+
+test "gyro startup calibration uses measured rates and rejects moving wheels and invalid samples" {
+    let samples: [f64; 3] = [0.0625, 0.1875, 0.125]
+    let calibration = estimate_gyro_calibration(samples[..])?
+    assert calibration.bias == 0.125 && calibration.noise_band == 0.125
+
+    let drive = bros.sim.Drive.new()
+    let stamp = stamp_at(1)
+    let joints = drive.joint_state(stamp)
+    let imu = drive.imu(stamp)
+    imu.angular_velocity.z = 0.125
+    assert stationary_rate(joints, imu, (0.0, 0.0))? == 0.125
+    assert (try stationary_rate(joints, drive.imu(stamp_at(0)), (0.0, 0.0))) is .Err(.UnsynchronizedImu)
+    imu.angular_velocity.z = std.f64.NAN
+    assert (try stationary_rate(joints, imu, (0.0, 0.0))) is .Err(.Odometry)
+    imu.angular_velocity.z = 0.125
+    joints.position[1] = 0.001
+    assert (try stationary_rate(joints, imu, (0.0, 0.0))) is .Err(.MovingDuringCalibration)
+}
+
+test "gyro calibration bounds correction and preserves tight-arc yaw" {
+    let calibration = GyroCalibration { bias: 0.125, noise_band: 0.0625 }
+    let config = bros.sim.WheelOdometryConfig.burger()
+    let rotation = config.wheel_separation * DT / (2.0 * config.wheel_radius)
+    let straight: (f64, f64) = (0.2, 0.2)
+    let pivot = (-rotation, rotation)
+    let arc = (0.02 - rotation, 0.02 + rotation)
+    let rest: (f64, f64) = (0.0, 0.0)
+    assert calibrated_rate(calibration, 0.15, rest, straight) == 0.0
+    assert calibrated_rate(calibration, 0.25, rest, straight) == 0.125
+    assert (calibrated_rate(calibration, 1.15, rest, pivot) - 1.0).abs() < 1e-12
+    assert calibrated_rate(calibration, 1.25, rest, pivot) == 1.125
+    assert calibrated_rate(calibration, 1.125, rest, arc) == 1.0
+    assert calibrated_rate(calibration, 1.09, rest, arc) == 1.09 - 0.125
+}
+
+test "calibrated and raw exploration use the same post-startup gyro noise stream" {
+    let source = PoseSource.Benchmark(CALIBRATIONS[1], .Noisy)
+    let raw_drive = bros.sim.Drive.new()
+    let calibrated_drive = bros.sim.Drive.new()
+    let raw = new_explorer(mut raw_drive, source)?
+    let calibrated = new_explorer(mut calibrated_drive, source, true)?
+    assert calibrated.ticks == 0 && calibrated.scans == 0
+    assert calibrated.odom.header.stamp.sec == stamp_at(CALIBRATION_TICKS).sec
+    assert calibrated.odom.header.stamp.nanosec == stamp_at(CALIBRATION_TICKS).nanosec
+    for _tick in 0..MAX_TICKS {
+        let raw_imu = raw_drive.imu(stamp_at(0))
+        let calibrated_imu = raw_drive.imu(stamp_at(0))
+        perturb_gyro(mut raw_imu, .Noisy, mut raw.gyro_rng)
+        perturb_gyro(mut calibrated_imu, .Noisy, mut calibrated.gyro_rng)
+        assert raw_imu.angular_velocity.z == calibrated_imu.angular_velocity.z
+    }
+}
+
+test "gyro startup calibration completes both asymmetric drifts across sensitivity profiles" {
+    let models: [BenchmarkImu; 3] = [.Ideal, .Biased, .Noisy]
+    for index in 1..CALIBRATIONS.len() {
+        for model in models {
+            let source = PoseSource.Benchmark(CALIBRATIONS[index], model)
+            let raw = run(MAX_TICKS, source)?
+            let calibrated = run(MAX_TICKS, source, true)?
+            assert calibrated.outcome.is_ok()
+            assert calibrated.frontiers_reached > 0 && calibrated.scans > 1 && calibrated.ticks < MAX_TICKS
+            assert calibrated.after.free > calibrated.before.free
+            assert calibrated.after.occupied > calibrated.before.occupied
+            assert calibrated.stopped.linear.x == 0.0 && calibrated.stopped.angular.z == 0.0
+            let .Some(score) = calibrated.drift else {
+                assert false
+                return
+            }
+            assert score.position_error < 1e-6 && score.yaw_error < 1e-6
+            assert intersection_over_union(score.free) > 0.99
+            assert intersection_over_union(score.occupied) > 0.99
+            if !(model is .Ideal) {
+                assert raw.outcome is .Err(.TickLimit)
+                assert raw.scans == 1 && raw.frontiers_reached == 0
+                assert raw.stopped.linear.x == 0.0 && raw.stopped.angular.z == 0.0
+            }
+        }
+    }
+    let limited = run(1, .Benchmark(CALIBRATIONS[1], .Noisy), true)?
+    assert limited.outcome is .Err(.TickLimit) && limited.ticks == 1
+    assert limited.stopped.linear.x == 0.0 && limited.stopped.angular.z == 0.0
+}
