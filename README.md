@@ -275,8 +275,10 @@ Use `--send` for String publication and `--receive-twist` for Twist reception.
 `--send-image` and `--receive-image` exercise fragmentation on `/image`
 with a 400 × 250 `mono8` Image. Add `--reliable` for reliable delivery.
 The receiver expects the example's exact pattern: frame `typed_loopback`,
-zero stamp seconds, a positive sample number in stamp nanoseconds, and
-byte `(offset + sample_number) % 251` at each zero-based offset.
+`step=400`, `is_bigendian=0`, zero stamp seconds, a sample number from
+1 to 999,999,999 in stamp nanoseconds, and byte `(offset + sample_number)
+% 251` at each zero-based offset.
+
 To repeat either direction with reliable QoS, change the stock CLI option
 to `--qos-reliability reliable` and append `--reliable` to the `/typed`
 command. A best-effort publisher cannot satisfy a reliable subscription.

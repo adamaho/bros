@@ -72,8 +72,10 @@ drops a fragment and checks whole-sample repair.
 With the explicit participant GUID in SEDP, stock `ros2 topic info
 --verbose` reported `typed_talker` and `typed_listener` for `/chatter`
 in namespace `/`. This check covered node ownership and reliability.
-The stock CLI still reported an invalid type hash and depth 1. The
-per-endpoint participant layout also causes duplicate `/burger` entries.
+The stock CLI reported an invalid type hash and depth 1 in that run.
+After adding `PID_HISTORY`, stock Lyrical reported depth 10 for the
+reliable example and depth 5 for best effort. The per-endpoint participant
+layout still causes duplicate `/burger` entries.
 
 ## Replacement gates
 
