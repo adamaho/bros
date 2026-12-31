@@ -1,0 +1,122 @@
+namespace bros.composition_interfaces.srv
+
+// Replies captured from the Lyrical component_container with rmw_fastrtps_cpp
+// in ros:lyrical-ros-base (fcc6bb91c412), Docker --network none.
+test "composition replies match a stock Lyrical load, list, and unload" {
+    let load_wire = std.enc.hex_decode_vec(
+        "000100000100000001000000000000001c0000002f636f6d706f736974696f6e5f6c6976652f7374617469635f746600000000000100000000000000")?
+    let loaded = LoadNodeResponse.decode(load_wire)?
+    assert loaded.success && loaded.error_message.is_empty()
+    assert loaded.full_node_name == "/composition_live/static_tf"
+    assert loaded.unique_id == 1
+    assert loaded.encode()? == load_wire
+
+    let list_wire = std.enc.hex_decode_vec(
+        "00010000010000001c0000002f636f6d706f736974696f6e5f6c6976652f7374617469635f746600010000000100000000000000")?
+    let listed = ListNodesResponse.decode(list_wire)?
+    assert listed.full_node_names == [loaded.full_node_name]
+    assert listed.unique_ids == [loaded.unique_id]
+    assert listed.encode()? == list_wire
+
+    let unload_wire = b"\0\x01\0\0\x01\0\0\0\x01\0\0\0\0\0\0\0"
+    let unloaded = UnloadNodeResponse.decode(unload_wire)?
+    assert unloaded.success && unloaded.error_message.is_empty()
+    assert unloaded.encode()?.view_of() == unload_wire[..13]
+
+    let empty_wire = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    let empty = ListNodesResponse.decode(empty_wire)?
+    assert empty.full_node_names.is_empty() && empty.unique_ids.is_empty()
+    assert empty.encode()?.view_of() == empty_wire
+}
+
+test "composition service requests retain the IDL dummy byte and the full uint64 ID" {
+    let list = b"\0\x01\0\0\x07\0\0\0"
+    let request = ListNodesRequest.decode(list)?
+    assert request.structure_needs_at_least_one_member == 7
+    assert request.encode().view_of() == list[..5]
+    assert (try ListNodesRequest.decode(list[..4])).is_err()
+    assert (try ListNodesRequest.decode(list[..6])).is_err()
+
+    let unload = b"\0\x01\0\0\xef\xcd\xab\x89\x67\x45\x23\xf1"
+    let id = UnloadNodeRequest.decode(unload)?
+    assert id.unique_id == 0xf123456789abcdef
+    assert id.encode().view_of() == unload
+    assert (try UnloadNodeRequest.decode(unload[..11])).is_err()
+}
+
+test "composition LoadNode carries distinct remaps, parameters, and container arguments" {
+    let request = LoadNodeRequest {
+        package_name: "tf2_ros",
+        plugin_name: "tf2_ros::StaticTransformBroadcasterNode",
+        node_name: "publisher",
+        node_namespace: "/robot",
+        log_level: 30,
+        remap_rules: ["/tf_static:=/robot/tf_static", "in:=out"],
+        parameters: [
+            bros.rcl_interfaces.msg.Parameter {
+                name: "integer_offsets",
+                value: bros.rcl_interfaces.msg.ParameterValue.from_value(.IntegerArray([-3, 9])),
+            },
+            bros.rcl_interfaces.msg.Parameter {
+                name: "frame_id",
+                value: bros.rcl_interfaces.msg.ParameterValue.from_value(.String("map")),
+            },
+        ],
+        extra_arguments: [
+            bros.rcl_interfaces.msg.Parameter {
+                name: "use_intra_process_comms",
+                value: bros.rcl_interfaces.msg.ParameterValue.from_value(.Bool(true)),
+            },
+        ],
+    }
+    let payload = request.encode()?
+    let decoded = LoadNodeRequest.decode(payload)?
+    assert decoded.package_name == request.package_name
+    assert decoded.plugin_name == request.plugin_name
+    assert decoded.node_name == request.node_name
+    assert decoded.node_namespace == request.node_namespace
+    assert decoded.log_level == request.log_level
+    assert decoded.remap_rules == request.remap_rules
+    assert decoded.parameters.len() == 2
+    assert decoded.parameters[0].name == "integer_offsets"
+    assert decoded.parameters[0].value.integer_array_value == [-3, 9]
+    assert decoded.parameters[1].name == "frame_id"
+    assert decoded.parameters[1].value.string_value == "map"
+    assert decoded.extra_arguments.len() == 1
+    assert decoded.extra_arguments[0].name == "use_intra_process_comms"
+    assert decoded.extra_arguments[0].value.bool_value
+    assert decoded.encode()? == payload
+    assert (try LoadNodeRequest.decode(payload.view_of()[..payload.len() - 1])).is_err()
+}
+
+test "composition service decoders reject impossible sequence counts and invalid booleans" {
+    let huge_names = b"\0\x01\0\0\xff\xff\xff\xff"
+    let huge_ids = b"\0\x01\0\0\0\0\0\0\xff\xff\xff\xff"
+    assert (try ListNodesResponse.decode(huge_names)).is_err()
+    assert (try ListNodesResponse.decode(huge_ids)).is_err()
+
+    let invalid = b"\0\x01\0\0\x02\0\0\0\x01\0\0\0\0"
+    assert (try UnloadNodeResponse.decode(invalid)).is_err()
+    let bad_load = b"\0\x01\0\0\x02\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+    assert (try LoadNodeResponse.decode(bad_load)).is_err()
+}
+
+test "composition LoadNode accepts Fast DDS parameter reserve followed by RTPS alignment" {
+    let payload = LoadNodeRequest {
+        extra_arguments: [
+            bros.rcl_interfaces.msg.Parameter {
+                name: "a",
+                value: bros.rcl_interfaces.msg.ParameterValue.from_value(.StringArray(["x"])),
+            },
+        ],
+    }.encode()?
+    assert payload.len() == 110
+    // The two empty wide sequences leave 8 reserve bytes. RTPS then needs 2 zero bytes.
+    for _ in 0..8 { payload.push(0xaa) }
+    assert LoadNodeRequest.decode(payload)?.extra_arguments[0].value.string_array_value == ["x"]
+    payload.push(0)
+    payload.push(0)
+    assert LoadNodeRequest.decode(payload)?.extra_arguments[0].value.string_array_value == ["x"]
+    payload.push(0)
+    assert (try LoadNodeRequest.decode(payload)).is_err()
+}
