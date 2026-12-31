@@ -33,6 +33,8 @@ priv struct WriterReader {
 }
 
 priv struct WriterSample {
+    sn: i64
+    recorded_ns: Option<u64>
     payload: Vec<u8>
     related: Option<bros.rtps.SampleIdentity>
     destination: Option<[u8; 16]>
@@ -54,7 +56,7 @@ pub struct Writer {
 }
 
 /// A bounded snapshot of one reader's pending repair. Generate it again after
-/// recording a sample, since eviction can turn a requested change into a GAP.
+/// recording or expiring samples, since removal can turn a requested change into a GAP.
 pub struct WriterRepair {
     pub count: i32
     pub heartbeat: bool
@@ -131,9 +133,35 @@ pub fn Writer.record_related(mut writer: Writer, payload: [u8], related: bros.rt
     writer_record(mut writer, payload, .Some(related), .None)?
 }
 
+/// Record a sample using the caller's monotonic clock. Expired samples release
+/// their history space before the new change is retained. A zero lifespan
+/// allocates a sequence number without retaining the sample.
+pub fn Writer.record_at(mut writer: Writer, payload: [u8], now_ns: u64, lifespan_ns: u64)
+    -> i64 fails { std.Malformed, std.Overflow } {
+    writer_record_at(mut writer, payload, .None, .None, now_ns, lifespan_ns)?
+}
+
 priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
     destination: Option<[u8; 16]>)
     -> i64 fails { std.Malformed, std.Overflow } {
+    writer_validate_record(writer, payload, related)?
+    writer_retain(mut writer, payload, related, destination, .None)
+}
+
+priv fn writer_record_at(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
+    destination: Option<[u8; 16]>, now_ns: u64, lifespan_ns: u64)
+    -> i64 fails { std.Malformed, std.Overflow } {
+    writer_validate_record(writer, payload, related)?
+    writer.expire(now_ns, lifespan_ns)
+    if lifespan_ns == 0 {
+        writer.last_sn += 1
+        return writer.last_sn
+    }
+    writer_retain(mut writer, payload, related, destination, .Some(now_ns))
+}
+
+priv fn writer_validate_record(writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>)
+    fails { std.Malformed, std.Overflow } {
     if payload.len() < 4 { fail std.Malformed { at: payload.len() } }
     // The graph writer still sends unfragmented DATA.
     let max_payload = if writer.entity == GRAPH_WRITER_ID { MAX_SAMPLE_BYTES } else { WRITER_MAX_SAMPLE_BYTES }
@@ -143,13 +171,17 @@ priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rt
         max_payload = MAX_SAMPLE_BYTES - qos.len()
     }
     if payload.len() > max_payload || writer.last_sn == std.i64.MAX - 1 { fail std.Overflow {} }
+}
+
+priv fn writer_retain(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
+    destination: Option<[u8; 16]>, recorded_ns: Option<u64>) -> i64 {
     while writer.history.len() == writer.depth || writer.history_bytes + payload.len() > WRITER_MAX_HISTORY_BYTES {
         let .Some(evicted) = writer.history.pop_front() else { break }
         writer.history_bytes -= evicted.payload.len()
     }
-    writer.history.push_back(WriterSample { payload: payload.to_vec(), related, destination })
-    writer.history_bytes += payload.len()
     writer.last_sn += 1
+    writer.history.push_back(WriterSample { sn: writer.last_sn, recorded_ns, payload: payload.to_vec(), related, destination })
+    writer.history_bytes += payload.len()
     writer.last_sn
 }
 
@@ -223,7 +255,7 @@ pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
             reader.ack_base = std.num.max(reader.ack_base, base)
             reader.count = .Some(ack.count)
             if ack.reader_sn_state.num_bits() > 0 || !ack.final_flag {
-                revision = if revision == std.u64.MAX { 0 } else { revision + 1 }
+                revision = writer_next_revision(revision)
                 let progress = WriterRepairProgress { gap_history_first: 0, next_sn: 0, sent_fragments: 0 }
                 if reader.pending is .Some(previous)
                     && writer_same_requests(previous, ack.reader_sn_state, reader.ack_base, writer.last_sn) {
@@ -302,6 +334,10 @@ pub fn WriterRepair.samples(repair: WriterRepair) -> [i64] { repair.sequence_num
 pub fn Writer.gap_packet(writer: Writer, repair: WriterRepair) -> Option<Vec<u8>> {
     if repair.writer != packet_guid(writer.local, writer.entity) { return .None }
     let .Some(gap) = repair.gap else { return .None }
+    let .Some(index) = writer_reader_index(writer.readers, repair.reader) else { return .None }
+    let .Some(reader) = writer.readers[index] else { return .None }
+    let .Some(request) = reader.pending else { return .None }
+    if request.revision != repair.revision { return .None }
     .Some(writer_control_packet(writer, repair.reader, bros.rtps.encode_gap(gap, true)))
 }
 
@@ -330,17 +366,43 @@ priv fn writer_reader_index(readers: [Option<WriterReader>; 32], guid: [u8; 16])
 
 priv fn writer_entity(guid: [u8; 16]) -> [u8; 4] { [guid[12], guid[13], guid[14], guid[15]] }
 
-priv fn writer_history_first(writer: Writer) -> i64 { writer.last_sn - writer.history.len().to_i64() + 1 }
+priv fn writer_history_first(writer: Writer) -> i64 {
+    if writer.history.front() is .Some(sample) { return sample.sn }
+    writer.last_sn + 1
+}
 
 priv fn writer_first_sn(writer: Writer, reader: WriterReader) -> i64 {
     std.num.max(writer_history_first(writer), reader.first_sn)
 }
 
 priv fn writer_sample_for(writer: Writer, reader: WriterReader, sn: i64) -> Option<view WriterSample> {
-    if sn < writer_first_sn(writer, reader) || sn > writer.last_sn { return .None }
-    let .Some(sample) = writer.history.get((sn - writer_history_first(writer)).to_u64()) else { return .None }
+    if sn < reader.first_sn { return .None }
+    let .Some(sample) = writer_retained_sample(writer, sn) else { return .None }
     if sample.destination is .Some(guid) && guid != reader.guid { return .None }
     .Some(sample)
+}
+
+priv fn writer_retained_sample(writer: Writer, sn: i64) -> Option<view WriterSample> {
+    let first = writer_history_first(writer)
+    if first > sn || sn > writer.last_sn { return .None }
+    // Untimed history is contiguous. Mixed timed and untimed history can have holes.
+    if writer.last_sn - first + 1 == writer.history.len().to_i64() {
+        return writer.history.get((sn - first).to_u64())
+    }
+    let low: u64 = 0
+    let high = writer.history.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let .Some(sample) = writer.history.get(mid) else { return .None }
+        if sample.sn == sn { return .Some(sample) }
+        if sample.sn < sn { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+priv fn writer_next_revision(revision: u64) -> u64 {
+    if revision == std.u64.MAX { return 0 }
+    revision + 1
 }
 
 @overflow(wrap)

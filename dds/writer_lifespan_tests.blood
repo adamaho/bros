@@ -1,0 +1,142 @@
+namespace bros.dds
+
+test "reliable writer lifespan refreshes an in-flight GAP without replaying sent DATA" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 4)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.record(WRITER_TEST_SAMPLE)? == 1
+    assert writer.match_reader(guid)
+    assert writer.record(WRITER_TEST_SAMPLE)? == 2
+    assert writer.record_at(WRITER_TEST_SAMPLE, 10, 5)? == 3
+    assert writer.record_at(WRITER_TEST_SAMPLE, 11, 5)? == 4
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1, 2, 3, 4], 1, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    let .Some(old) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    let sent: u64 = 0
+    assert !send_reliable_repair_packets(mut writer, old) { packet =>
+        let sub = writer_test_sub(packet, guid)?
+        if sent == 0 {
+            assert sub.id == bros.rtps.GAP
+        } else {
+            assert bros.rtps.parse_data(sub)?.writer_sn == (sent + 1).to_i64()
+            if sent == 2 { return false }
+        }
+        sent += 1
+        true
+    }?
+    assert sent == 2
+
+    writer.expire(15, 5)
+    assert writer_history_first(writer) == 1
+    assert writer.data(guid, 3)?.is_none() && writer.gap_packet(old).is_none()
+    assert !send_reliable_repair_packets(mut writer, old) { _ =>
+        fail std.Malformed { at: 0 }
+    }?
+    writer.complete_repair(old)
+    let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert repair.samples().len() == 2
+    sent = 0
+    assert send_reliable_repair_packets(mut writer, repair) { packet =>
+        let sub = writer_test_sub(packet, guid)?
+        if sent == 0 {
+            let reader = bros.rtps.ReaderState.new()
+            reader.on_gap(bros.rtps.parse_gap(sub)?)
+            assert reader.next_expected() == 2
+            assert reader.deliver(2) && reader.next_expected() == 4
+        } else {
+            assert sent == 1 && bros.rtps.parse_data(sub)?.writer_sn == 4
+        }
+        sent += 1
+        true
+    }?
+    assert sent == 2
+    writer.complete_repair(repair)
+    assert writer.repair(guid)?.is_none()
+}
+
+test "reliable writer lifespan bounds durable late joining and advertises empty history" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 2)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    let late = packet_guid(WRITER_TEST_REMOTE, [0, 0, 10, 4])
+    assert writer.record_at(WRITER_TEST_SAMPLE, std.u64.MAX - 3, 2)? == 1
+    assert writer.record_at(WRITER_TEST_SAMPLE, std.u64.MAX - 2, 2)? == 2
+    writer.expire(std.u64.MAX - 1, 2)
+    assert writer.match_durable_reader(guid)
+    assert writer.data(guid, 1)?.is_none() && writer.data(guid, 2)?.is_some()
+    let .Some(nonempty) = writer.heartbeat(guid)? else { fail std.Malformed { at: 0 } }
+    let beat = bros.rtps.parse_heartbeat(writer_test_sub(nonempty, guid)?)?
+    assert beat.first_sn == 2 && beat.last_sn == 2 && !beat.final_flag
+
+    writer.expire(std.u64.MAX, 2)
+    assert writer.match_durable_reader(late)
+    let .Some(empty) = writer.heartbeat(late)? else { fail std.Malformed { at: 0 } }
+    beat = bros.rtps.parse_heartbeat(writer_test_sub(empty, late)?)?
+    assert beat.first_sn == 3 && beat.last_sn == 2 && beat.final_flag
+    assert writer.history_bytes == 0 && writer.data(guid, 2)?.is_none()
+    let ack = writer_test_ack(WRITER_TEST_READER, 2, [2], 1, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert repair.samples().is_empty() && writer.gap_packet(repair).is_some()
+
+    assert writer.record_at(WRITER_TEST_SAMPLE, std.u64.MAX, 0)? == 3
+    assert writer.data(late, 3)?.is_none() && writer.history_bytes == 0
+    assert writer.record_at(WRITER_TEST_SAMPLE, std.u64.MAX, 2)? == 4
+    assert writer.data(late, 4)?.is_some()
+}
+
+test "reliable writer lifespan releases history bytes before budget eviction" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, WRITER_MAX_DEPTH)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    let payload: Vec<u8> = Vec.filled(WRITER_MAX_SAMPLE_BYTES, 0)
+    let limit = WRITER_MAX_HISTORY_BYTES / WRITER_MAX_SAMPLE_BYTES
+    assert writer.record(payload)? == 1
+    assert writer.record_at(payload, 10, 5)? == 2
+    for sn in 3..=limit {
+        assert writer.record_at(payload, 11, 5)? == sn.to_i64()
+    }
+    assert writer.history_bytes == WRITER_MAX_HISTORY_BYTES
+    let invalid: Option<i64> = try writer.record_at([0; 3], 15, 5)
+    assert invalid.is_none()
+    assert writer_retained_sample(writer, 2).is_some()
+    assert writer.record_at(payload, 15, 5)? == (limit + 1).to_i64()
+    assert writer.history_bytes == WRITER_MAX_HISTORY_BYTES
+    assert writer_retained_sample(writer, 1).is_some()
+    assert writer_retained_sample(writer, 2).is_none()
+    assert writer.heartbeat_frag(guid, 3)?.is_some()
+    assert writer.heartbeat_frag(guid, 2)?.is_none()
+}
+
+test "reliable writer lifespan drops expired fragment requests and keeps live requests" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 3)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    assert writer.record(WRITER_TEST_SAMPLE)? == 1
+    let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
+    assert writer.record_at(payload, 10, 5)? == 2
+    assert writer.record_at(payload, 11, 5)? == 3
+    let nack = bros.rtps.NackFrag {
+        reader_id: WRITER_TEST_READER, writer_id: SAMPLE_WRITER_ID, writer_sn: 2, count: 1,
+        fragment_number_state: bros.rtps.FragmentNumberSet.new(1, [2])?,
+    }
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    nack.writer_sn = 3
+    nack.count += 1
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    assert writer.has_fragment_repair(guid)
+
+    writer.expire(15, 5)
+    assert writer_history_first(writer) == 1
+    assert writer.heartbeat_frag(guid, 2)?.is_none()
+    nack.writer_sn = 2
+    nack.count += 1
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    assert writer.has_fragment_repair(guid)
+    let sent: u64 = 0
+    assert send_reliable_fragment_repair_packets(mut writer, guid) { packet =>
+        let fragment = bros.rtps.parse_data_frag(writer_test_sub(packet, guid)?)?
+        assert fragment.writer_sn == 3 && fragment.fragment_starting_num == 2
+        sent += 1
+        true
+    }?
+    assert sent == 1 && !writer.has_fragment_repair(guid)
+}

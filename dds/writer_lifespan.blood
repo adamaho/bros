@@ -1,0 +1,48 @@
+namespace bros.dds
+
+/// Remove timestamped changes whose age has reached the lifespan. Advance
+/// expiry before matching a durable reader, processing controls, replaying or
+/// repairing history. Untimestamped changes do not age out.
+pub fn Writer.expire(mut writer: Writer, now_ns: u64, lifespan_ns: u64) {
+    let count = writer.history.len()
+    // Find the first expiry without moving any live samples on the usual path.
+    let start = count
+    for i in 0..count {
+        if writer.history.get(i) is .Some(sample) && writer_sample_expired(sample, now_ns, lifespan_ns) {
+            start = i
+            break
+        }
+    }
+    if start == count { return }
+
+    for i in 0..count {
+        let .Some(sample) = writer.history.pop_front() else { break }
+        if i >= start && writer_sample_expired(sample, now_ns, lifespan_ns) {
+            writer.history_bytes -= sample.payload.len()
+        } else {
+            writer.history.push_back(move sample)
+        }
+    }
+
+    let revision = writer_next_revision(writer.repair_revision)
+    writer.repair_revision = revision
+    for i in 0..WRITER_MAX_READERS {
+        let .Some(reader) = move std.mem.take(mut writer.readers[i]) else { continue }
+        defer { writer.readers[i] = .Some(move reader) }
+        let first = reader.ack_base
+        reader.fragment_requests.retain() { request =>
+            request.sn >= first && writer_retained_sample(writer, request.sn).is_some()
+        }
+        let .Some(request) = move std.mem.take(mut reader.pending) else { continue }
+        // Keep DATA/fragment progress, but resend the updated GAP even
+        // when expiry makes a hole without changing the first sequence.
+        request.progress.gap_history_first = 0
+        request.revision = revision
+        reader.pending = .Some(move request)
+    }
+}
+
+priv fn writer_sample_expired(sample: WriterSample, now_ns: u64, lifespan_ns: u64) -> bool {
+    let .Some(recorded_ns) = sample.recorded_ns else { return false }
+    now_ns >= recorded_ns && now_ns - recorded_ns >= lifespan_ns
+}
