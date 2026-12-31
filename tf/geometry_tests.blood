@@ -382,6 +382,7 @@ test "Stamped TF point and pose use zero on static paths and report disjoint dyn
 test "Stamped TF wrench shifts torque to the target origin and inverts the shift" {
     let buffer = Buffer.new()
     let h = (0.5f64).sqrt()
+    buffer.set_transform_dynamic("map", "sensor", 0, Transform.new([4.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?)?
     buffer.set_transform_dynamic("map", "sensor", 1_100_000_000, Transform.new([8.0, 20.0, 30.0], [0.0, 0.0, h, h])?)?
     buffer.set_transform_dynamic("map", "sensor", 1_300_000_000, Transform.new([12.0, 20.0, 30.0], [0.0, 0.0, h, h])?)?
     let input = bros.geometry_msgs.msg.WrenchStamped {
@@ -411,6 +412,15 @@ test "Stamped TF wrench shifts torque to the target origin and inverts the shift
     assert_geometry_header(latest.header, "map", 1_300_000_000)?
     let torque = latest.wrench.torque
     assert_transform_point([torque.x, torque.y, torque.z], [12.5, 34.0, -21.0])
+
+    let exact = buffer.transform_wrench_exact("map", input)?
+    assert_geometry_header(exact.header, "map", 0)?
+    let torque = exact.wrench.torque
+    assert_transform_point([torque.x, torque.y, torque.z], [4.0, -7.5, -3.0])
+    let same = buffer.transform_wrench_exact("sensor", input)?
+    assert_geometry_header(same.header, "sensor", 0)?
+    let torque = same.wrench.torque
+    assert_transform_point([torque.x, torque.y, torque.z], [4.0, 5.0, 6.0])
 }
 
 test "Stamped TF pose covariance rotates all four blocks independently of translation" {
@@ -484,6 +494,7 @@ test "Stamped TF pose covariance uses KDL matrix extraction for nonunit and zero
             covariance: [0.0; 36],
         },
     }
+    input.pose.covariance[0] = 1.0
     // The scaled identity becomes 4I. Composing with Rz(pi/2) gives
     // trace 4 and an antisymmetric XY difference of 8.
     let scaled = buffer.transform_pose_with_covariance("map", input)?
@@ -494,6 +505,18 @@ test "Stamped TF pose covariance uses KDL matrix extraction for nonunit and zero
     assert_transform_point([p.x, p.y, p.z], [8.0, 21.0, 33.0])
     assert_transform_point([q.x, q.y, q.z], [0.0, 0.0, 4.0 / root])
     assert (q.w - root / 2.0).abs() < 1e-12
+    assert (scaled.pose.covariance[7] - 1.0).abs() < 1e-12
+
+    let exact = buffer.transform_pose_with_covariance_exact("map", input)?
+    assert_geometry_header(exact.header, "map", 0)?
+    let p = exact.pose.pose.position
+    assert_transform_point([p.x, p.y, p.z], [1.0, 2.0, 3.0])
+    assert (exact.pose.pose.orientation.w - (13.0f64).sqrt() / 2.0).abs() < 1e-12
+    assert exact.pose.covariance[0] == 1.0 && exact.pose.covariance[7] == 0.0
+
+    let same = buffer.transform_pose_with_covariance_exact("sensor", input)?
+    assert_geometry_header(same.header, "sensor", 0)?
+    assert same.pose.pose.position.x == 1.0 && same.pose.covariance[0] == 1.0
 
     // The scaled Y half-turn has diagonal (-4, 4, -4), exercising
     // extraction through the largest diagonal rather than the trace.
@@ -541,6 +564,14 @@ test "Stamped TF polygon propagates frame and time errors even when empty" {
     assert unknown_frame
     let identity = buffer.transform_polygon("missing", input)?
     assert_geometry_header(identity.header, "missing", 0)?
+    let unknown_identity = try {
+        let _ = buffer.transform_polygon_exact("missing", input)?
+        false
+    } catch {
+        BufferError.UnknownFrame { frame_id: "missing" } => true,
+        _ => ?,
+    }
+    assert unknown_identity
     input.header.frame_id = "sensor"
     input.header.stamp.nanosec = 1
     let extrapolated = try {
@@ -560,6 +591,26 @@ test "Stamped TF polygon propagates frame and time errors even when empty" {
         _ => ?,
     }
     assert invalid_stamp
+}
+
+test "Stamped TF polygon distinguishes literal zero from latest" {
+    let buffer = Buffer.new()
+    let identity: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    buffer.set_transform_dynamic("map", "sensor", 0, Transform.new([1.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("map", "sensor", 10, Transform.new([2.0, 0.0, 0.0], identity)?)?
+    let input = bros.geometry_msgs.msg.PolygonStamped {
+        header: bros.std_msgs.msg.Header { frame_id: "sensor", stamp: bros.builtin_interfaces.msg.Time.from_ns(0)? },
+        polygon: bros.geometry_msgs.msg.Polygon { points: [bros.geometry_msgs.msg.Point32 { x: 3.0, y: 0.0, z: 0.0 }] },
+    }
+    let latest = buffer.transform_polygon("map", input)?
+    let exact = buffer.transform_polygon_exact("map", input)?
+    let same = buffer.transform_polygon_exact("sensor", input)?
+    assert_geometry_header(latest.header, "map", 10)?
+    assert_geometry_header(exact.header, "map", 0)?
+    assert_geometry_header(same.header, "sensor", 0)?
+    assert latest.polygon.points[0].x == 5.0
+    assert exact.polygon.points[0].x == 4.0
+    assert same.polygon.points[0].x == 3.0
 }
 
 priv fn assert_geometry_header(header: bros.std_msgs.msg.Header, frame: str, stamp_ns: i64)

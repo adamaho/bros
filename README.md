@@ -1251,20 +1251,22 @@ The [standard services example](examples/standard_services/README.md) serves
 `Empty`, `SetBool`, and `Trigger` under `/blood_standard_services`, with
 stock ROS 2 and paired Blood clients.
 
-### Stamped TF2 point and pose transforms
+### Stamped TF2 transforms
 
-`bros.tf.Buffer.transform_point` and `transform_pose` treat a zero input
-stamp as a request for the latest common time, like other stamped TF2
-geometry transforms. The output header names the target frame and carries
-the resolved stamp (zero for a static-only path queried at zero).
-When the source and target names match, the default methods use the
-identity transform even if the buffer has never seen that frame.
+`bros.tf.Buffer` provides `transform_point`, `transform_pose`,
+`transform_vector`, `transform_quaternion`, `transform_polygon`,
+`transform_wrench`, `transform_pose_with_covariance`, and
+`transform_point_cloud` (for `PointCloud2`). These methods treat a zero
+input stamp as a request for the latest common time. The output header
+names the target frame and carries the resolved stamp (zero for a
+static-only path queried at zero). A same-frame lookup uses the identity
+transform even if the buffer has never seen that frame.
 
-To keep the previous exact-time lookup and error signature, use
-`transform_point_exact` or `transform_pose_exact`. These methods preserve
-the input stamp and interpret zero as an exact timestamp. Callers using
-the default methods may need to handle `std.Overflow` if a resolved
-timestamp cannot be represented as a ROS `Time`.
+Each has an `_exact` counterpart, such as `transform_polygon_exact`
+or `transform_point_cloud_exact`. These methods preserve the input stamp,
+interpret zero as a literal timestamp, and require a known frame even for
+a same-frame lookup. The default methods can return `std.Overflow` if the
+resolved timestamp cannot be represented as a ROS `Time`.
 
 ### Live TF2 buffer server
 
