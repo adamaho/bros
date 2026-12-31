@@ -1,0 +1,91 @@
+namespace bros.rviz.depth
+
+/// At most 48 MiB of pixel storage (4 bytes each for depth, ID, and RGBA).
+pub const MAX_PIXELS: u64 = 4_194_304
+
+@derive(Copy)
+pub enum Error {
+    InvalidDimensions,
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub id: u32,
+    pub depth: f32,
+}
+
+/// Fixed-size target for projected, single-pixel points. Coordinates have
+/// their origin at the top left, with x rightward and y downward.
+pub struct Target {
+    priv width: u32,
+    priv height: u32,
+    priv depths: Vec<f32>,
+    priv ids: Vec<u32>,
+    priv pixels: Vec<u8>,
+}
+
+pub fn Target.new(width: u32, height: u32) -> Target fails { Error } {
+    let count = width.to_u64() * height.to_u64()
+    if count == 0 || count > MAX_PIXELS { fail .InvalidDimensions }
+    Target {
+        width, height,
+        depths: Vec.filled(count, 0.0),
+        ids: Vec.filled(count, 0),
+        pixels: Vec.filled(count * 4, 0),
+    }
+}
+
+pub fn Target.width(target: Target) -> u32 { target.width }
+
+pub fn Target.height(target: Target) -> u32 { target.height }
+
+/// Borrowed, tightly packed row-major RGBA8. Empty pixels are transparent black.
+pub fn Target.rgba(target: Target) -> [u8] { target.pixels.view_of() }
+
+/// Clears selection and color for the next frame without allocating.
+pub fn Target.reset(mut target: Target) {
+    for index in 0..target.depths.len() {
+        target.depths[index] = 0.0
+        let at = index * 4
+        target.pixels[at] = 0
+        target.pixels[at + 1] = 0
+        target.pixels[at + 2] = 0
+        target.pixels[at + 3] = 0
+    }
+}
+
+/// Writes a point if it wins this pixel. The caller projects the point and
+/// supplies finite positive camera depth (smaller is nearer). Clips points
+/// outside the target. At equal depth the smaller ID wins; repeating the same
+/// depth and ID keeps the first color.
+pub fn Target.write(
+    mut target: Target, x: i32, y: i32, depth: f32, id: u32, rgba: [u8; 4],
+) -> bool {
+    if !depth.is_finite() || depth <= 0.0 { return false }
+    let .Some(index) = target.index(x, y) else { return false }
+    let current = target.depths[index]
+    if current != 0.0 && (depth > current || (depth == current && id >= target.ids[index])) {
+        return false
+    }
+
+    target.depths[index] = depth
+    target.ids[index] = id
+    let at = index * 4
+    for channel in 0..4 { target.pixels[at + channel] = rgba[channel] }
+    true
+}
+
+/// Selects the visible point at a pixel; empty and out-of-bounds pixels miss.
+pub fn Target.pick(target: Target, x: i32, y: i32) -> Option<Hit> {
+    let .Some(index) = target.index(x, y) else { return .None }
+    let depth = target.depths[index]
+    if depth == 0.0 { return .None }
+    .Some(Hit { depth, id: target.ids[index] })
+}
+
+priv fn Target.index(target: Target, x: i32, y: i32) -> Option<u64> {
+    if x < 0 || y < 0 || x.to_u32() >= target.width || y.to_u32() >= target.height {
+        return .None
+    }
+    .Some(y.to_u64() * target.width.to_u64() + x.to_u64())
+}
