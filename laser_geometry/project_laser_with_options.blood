@@ -22,7 +22,10 @@ pub fn project_laser_with_options(scan: bros.sensor_msgs.msg.LaserScan, range_cu
     let timestamp = (channels & CHANNEL_TIMESTAMP) != 0
     let viewpoint = (channels & CHANNEL_VIEWPOINT) != 0
     let float32 = bros.sensor_msgs.msg.POINT_FIELD_FLOAT32
-    let fields: Vec<bros.sensor_msgs.msg.PointField> = []
+    let field_count: u64 = 3 + (if intensity { 1 } else { 0 }) + (if index { 1 } else { 0 }) +
+        (if distance { 1 } else { 0 }) + (if timestamp { 1 } else { 0 }) +
+        (if viewpoint { 3 } else { 0 })
+    let fields = Vec.with_capacity<bros.sensor_msgs.msg.PointField>(field_count)
     append_projection_field(mut fields, "x", float32)
     append_projection_field(mut fields, "y", float32)
     append_projection_field(mut fields, "z", float32)
@@ -40,13 +43,19 @@ pub fn project_laser_with_options(scan: bros.sensor_msgs.msg.LaserScan, range_cu
     let cutoff = if range_cutoff < 0.0 { scan.range_max.to_f64() } else { range_cutoff }
     let angle_min = scan.angle_min.to_f64()
     let increment = scan.angle_increment.to_f64()
-    let data = std.bytes.Bytes.new()
-    for i in 0..scan.ranges.len() {
+    // Finite f32 inputs keep every angle finite in f64, even at the largest u64 index.
+    let beam_count = if angle_min.is_finite() && increment.is_finite() { scan.ranges.len() } else { 0 }
+    // Reserve only for usable beams in a bounded prefix; grow on demand beyond it.
+    let reserved_points: u64 = 0
+    for i in 0..std.num.min(beam_count, 2048) {
+        if usable_range(scan.ranges[i], scan.range_min, cutoff) { reserved_points += 1 }
+    }
+    let data = std.bytes.Bytes.with_capacity(reserved_points * point_step.to_u64())
+    for i in 0..beam_count {
         let range = scan.ranges[i]
+        if !usable_range(range, scan.range_min, cutoff) { continue }
         let meters = range.to_f64()
-        if !(range.is_finite() && meters < cutoff && range >= scan.range_min) { continue }
         let angle = angle_min + i.to_f64() * increment
-        if !angle.is_finite() { continue }
         if data.len() + point_step.to_u64() > std.u32.MAX.to_u64() { fail std.Overflow {} }
         let (sin, cos) = std.f64.sin_cos(angle)
         data.push_u32_le((meters * cos).to_f32().to_bits())
@@ -72,6 +81,10 @@ pub fn project_laser_with_options(scan: bros.sensor_msgs.msg.LaserScan, range_cu
         header, height: 1, width: row_step / point_step, fields, is_bigendian: false,
         point_step, row_step, data: std.bytes.Bytes.into_vec(move data), is_dense: false,
     }
+}
+
+priv fn usable_range(range: f32, minimum: f32, cutoff: f64) -> bool {
+    range.is_finite() && range.to_f64() < cutoff && range >= minimum
 }
 
 priv fn append_projection_field(mut fields: Vec<bros.sensor_msgs.msg.PointField>, name: str, datatype: u8) {

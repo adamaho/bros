@@ -1,0 +1,72 @@
+# Laser projection allocations
+
+The projector reserves exactly the active field count. For the payload it
+counts usable beams in the first 2,048 entries, then reserves space only for
+those points. This bounds the initial request at 80 KiB (2,048 × 40 bytes)
+even for a large scan, and a sparse prefix pays only for its hits. Points
+past that prefix use normal buffer growth.
+
+## Measurement
+
+The comparison uses the unchanged
+[XYZ and all-channel benchmarks](../BENCHMARKS.md#blood-laser-projection)
+introduced in `73d041b`. They measure projection and the lifetime of the
+returned cloud, excluding fixture creation, layout validation, serialization
+and transport.
+
+The baseline was a separate detached checkout at `73d041b`. Both checkouts
+used Blood 0.0.28 (`de7e0ab5`, `-O3` benchmarks) on a shared Intel Core i7-7700K
+with Linux 7.0.0-48-generic (x86-64), pinned to logical CPU 3. For each
+benchmark file, four consecutive pairs alternated execution order:
+before/after, after/before, before/after, after/before. Each invocation
+collected 15 samples per case with a 200 ms warmup target and a 600 ms
+total measurement target.
+
+The table reports the median and min–max of the four run medians. Heap bytes
+are cumulative allocation traffic per projection. These runs cover the two
+synthetic scan sizes; they do not measure the cost of growth beyond the
+reserved prefix.
+
+| Projection | Revision | Beams | Median (µs) | Run median range (µs) | Allocs/projection | Heap bytes/projection |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| XYZ | `73d041b` | 360 | 5.52 | 5.19–8.11 | 8 | 8,384 |
+| XYZ | Optimized | 360 | 5.68 | 5.05–7.77 | 2 | 4,240 |
+| XYZ | `73d041b` | 1,080 | 17.76 | 16.42–23.66 | 10 | 32,976 |
+| XYZ | Optimized | 1,080 | 20.82 | 16.10–23.87 | 2 | 10,944 |
+| All channels | `73d041b` | 360 | 10.53 | 7.05–11.49 | 12 | 34,144 |
+| All channels | Optimized | 360 | 10.74 | 7.02–10.90 | 2 | 11,328 |
+| All channels | `73d041b` | 1,080 | 32.52 | 19.74–36.82 | 13 | 66,920 |
+| All channels | Optimized | 1,080 | 31.59 | 20.14–31.81 | 2 | 32,928 |
+
+Allocation counts and bytes were identical across the four runs of each
+case. Preallocation reduced the count from 8–13 to 2 and cumulative heap
+bytes by 49–67%. Median time rose 17.2% for 1,080-beam XYZ; the other medians
+changed by less than 3%. Before and after run ranges overlapped in every
+case.
+
+## Reproduce
+
+Run from the optimized checkout with `before` pointing to an unused path:
+
+```sh
+(
+set -e
+current=$PWD
+before="$current/../bros-laser-allocation-before"
+export BLOOD_JOBS=1 TMPDIR="$current/.blood/tmp"
+mkdir -p "$TMPDIR"
+git worktree add --detach "$before" 73d041b
+
+run_bench() (
+  cd "$1"
+  taskset -c 3 blood --json bench "$2" --samples 15 --warmup-ms 200 --min-ms 600
+)
+for target in laser_geometry/project_laser_bench_tests.blood \
+              laser_geometry/project_laser_with_options_bench_tests.blood; do
+  for checkout in "$before" "$current" "$current" "$before" \
+                  "$before" "$current" "$current" "$before"; do
+    run_bench "$checkout" "$target"
+  done
+done
+)
+```
