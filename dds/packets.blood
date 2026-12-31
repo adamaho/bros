@@ -1,0 +1,90 @@
+namespace bros.dds
+
+priv const PACKET_LOOPBACK: [u8; 4] = [127, 0, 0, 1]
+priv const SPDP_ENDPOINTS: u32 = 0x03
+priv const SEDP_PUBLICATIONS_ANNOUNCER: u32 = 0x04
+priv const SEDP_PUBLICATIONS_DETECTOR: u32 = 0x08
+priv const SEDP_SUBSCRIPTIONS_ANNOUNCER: u32 = 0x10
+priv const SEDP_SUBSCRIPTIONS_DETECTOR: u32 = 0x20
+priv const PARTICIPANT_LEASE_MS: u64 = 5000
+
+/// Announce this participant's loopback discovery and user-data unicast ports.
+pub fn participant_packet(local: [u8; 12], domain: u32, slot: u64, publisher: bool, sn: i64)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let endpoints = if publisher {
+        SEDP_PUBLICATIONS_ANNOUNCER | SEDP_SUBSCRIPTIONS_DETECTOR
+    } else {
+        SEDP_PUBLICATIONS_DETECTOR | SEDP_SUBSCRIPTIONS_ANNOUNCER
+    }
+    let announcement = bros.rtps.SpdpAnnouncement.udp_v4(
+        packet_guid(local, [0, 0, 1, 0xc1]), SPDP_ENDPOINTS | endpoints,
+        domain, slot, PACKET_LOOPBACK, PARTICIPANT_LEASE_MS,
+    )?
+    bros.rtps.encode_spdp_packet(announcement, sn)?
+}
+
+/// Announce the single local endpoint with SEDP DATA and request a discovery ACK.
+pub fn endpoint_packet(local: [u8; 12], remote: [u8; 12], user_port: u16, config: bros.EndpointConfig,
+    publisher: bool, count: i32) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if local == [0; 12] || remote == [0; 12] { fail std.Malformed { at: 0 } }
+    if !(config.qos.reliability is .BestEffort) || !(config.qos.durability is .Volatile) {
+        fail std.Malformed { at: 0 }
+    }
+
+    let kind: bros.rtps.SedpKind = if publisher { .Publication } else { .Subscription }
+    let entity_kind: u8 = if publisher { 3 } else { 4 }
+    let builtin_key: u8 = if publisher { 3 } else { 4 }
+    let reader_id: [u8; 4] = [0, 0, builtin_key, 0xc7]
+    let writer_id: [u8; 4] = [0, 0, builtin_key, 0xc2]
+    let payload = bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
+        endpoint_guid: packet_guid(local, [0, 0, 1, entity_kind]),
+        topic_name: topic_to_dds(config.topic)?,
+        type_name: type_to_dds(config.type_name)?,
+        reliability: .BestEffort,
+        durability: .Volatile,
+        unicast: [bros.rtps.Udpv4Locator { address: PACKET_LOOPBACK, port: user_port }],
+    }, kind)?
+    let packet = directed_discovery_packet(local, remote)
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id,
+        writer_id,
+        writer_sn: 1,
+        inline_qos: .None,
+        payload,
+    }, true)?)
+    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id,
+        writer_id,
+        first_sn: 1,
+        last_sn: 1,
+        count,
+        final_flag: false,
+        liveliness: false,
+    }, true)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+/// Address a discovery reader's ACKNACK to the peer's participant GUID prefix.
+pub fn ack_packet(local: [u8; 12], remote: [u8; 12], ack: bros.rtps.AckNack) -> Vec<u8> {
+    let packet = directed_discovery_packet(local, remote)
+    packet.push_bytes(bros.rtps.encode_acknack(ack, true))
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn packet_guid(prefix: [u8; 12], entity: [u8; 4]) -> [u8; 16] {
+    [prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5],
+        prefix[6], prefix[7], prefix[8], prefix[9], prefix[10], prefix[11],
+        entity[0], entity[1], entity[2], entity[3]]
+}
+
+priv fn directed_discovery_packet(local: [u8; 12], remote: [u8; 12]) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header {
+        minor: 3,
+        vendor_id: [0; 2],
+        guid_prefix: local,
+    }))
+    packet.push_bytes([0x0e, 1, 12, 0]) // INFO_DST, little-endian, 12-byte GUID prefix.
+    packet.push_bytes(remote)
+    move packet
+}

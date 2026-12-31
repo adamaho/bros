@@ -1,0 +1,137 @@
+namespace bros.dds
+
+priv const FRAMING_LOCAL: [u8; 12] = b"BROS-local!!"
+priv const FRAMING_REMOTE: [u8; 12] = b"BROS-remote!"
+
+priv fn framing_config() -> bros.EndpointConfig {
+    bros.EndpointConfig {
+        topic: "/robot/scan",
+        type_name: "sensor_msgs/msg/LaserScan",
+        qos: bros.QoS.sensor_data(),
+    }
+}
+
+test "framing SPDP advertises only role-specific endpoints and loopback locators" {
+    for publisher in [true, false] {
+        let raw = participant_packet(FRAMING_LOCAL, 7, 3, publisher, 42)?
+        let message = bros.rtps.parse_message(raw)?
+        assert message.header.guid_prefix == FRAMING_LOCAL
+        assert message.header.minor == 3
+        let .Some(sub) = message.next()? else { fail std.Malformed { at: 20 } }
+        let data = bros.rtps.parse_data(sub)?
+        assert data.reader_id == [0; 4]
+        assert data.writer_id == [0, 1, 0, 0xc2]
+        assert data.writer_sn == 42
+        assert message.next()?.is_none()
+
+        let participants = bros.rtps.decode_spdp_packet(raw)?
+        assert participants.len() == 1
+        let participant = participants[0]
+        assert participant.participant_guid == b"BROS-local!!\x00\x00\x01\xc1"
+        let expected_endpoints: u32 = if publisher { 0x27 } else { 0x1b }
+        assert participant.builtin_endpoint_set == expected_endpoints
+        assert participant.metatraffic_unicast.len() == 1
+        assert participant.metatraffic_unicast[0].address == [127, 0, 0, 1]
+        assert participant.metatraffic_unicast[0].port == 9166
+        // Domain 7 and the single default user locator (port 9167) plus sentinel.
+        assert std.bytes.eq(raw[64..72], b"\x0f\x00\x04\x00\x07\x00\x00\x00")
+        assert std.bytes.eq(raw[140..], b"\x31\x00\x18\x00\x01\x00\x00\x00\xcf\x23\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x7f\x00\x00\x01\x01\x00\x00\x00")
+    }
+}
+
+test "framing SEDP directs publication and subscription DATA and HEARTBEAT" {
+    for publisher in [true, false] {
+        let raw = endpoint_packet(FRAMING_LOCAL, FRAMING_REMOTE, 9167, framing_config(), publisher, 19)?
+        let message = bros.rtps.parse_message(raw)?
+        assert message.header.guid_prefix == FRAMING_LOCAL
+        assert message.header.minor == 3
+        let .Some(dst) = message.next()? else { fail std.Malformed { at: 20 } }
+        assert dst.id == 0x0e && dst.flags == 1 && std.bytes.eq(dst.body, FRAMING_REMOTE)
+
+        let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+        let data = bros.rtps.parse_data(sub)?
+        let key: u8 = if publisher { 3 } else { 4 }
+        assert data.reader_id == [0, 0, key, 0xc7]
+        assert data.writer_id == [0, 0, key, 0xc2]
+        assert data.inline_qos.is_none()
+        let .Some(discovery) = bros.rtps.decode_sedp_data(sub, FRAMING_LOCAL)?
+            else { fail std.Malformed { at: 36 } }
+        assert (discovery.kind is .Publication) == publisher
+        assert discovery.writer_sn == 1
+        let endpoint = discovery.endpoint
+        let guid: [u8; 16] = if publisher { b"BROS-local!!\x00\x00\x01\x03" } else { b"BROS-local!!\x00\x00\x01\x04" }
+        assert endpoint.endpoint_guid == guid
+        assert endpoint.topic_name == "rt/robot/scan"
+        assert endpoint.type_name == "sensor_msgs::msg::dds_::LaserScan_"
+        assert endpoint.reliability is .BestEffort
+        assert endpoint.durability is .Volatile
+        assert endpoint.unicast.len() == 1
+        assert endpoint.unicast[0].address == [127, 0, 0, 1]
+        assert endpoint.unicast[0].port == 9167
+
+        let .Some(control) = message.next()? else { fail std.Malformed { at: raw.len() } }
+        let beat = bros.rtps.parse_heartbeat(control)?
+        assert beat.reader_id == [0, 0, key, 0xc7] && beat.writer_id == [0, 0, key, 0xc2]
+        assert beat.first_sn == 1 && beat.last_sn == 1
+        assert beat.count == 19 && !beat.final_flag && !beat.liveliness
+        assert message.next()?.is_none()
+    }
+}
+
+test "framing ACKNACK preserves the supplied sequence number set and direction" {
+    let ack = bros.rtps.AckNack {
+        reader_id: [0, 0, 4, 0xc7],
+        writer_id: [0, 0, 4, 0xc2],
+        reader_sn_state: bros.rtps.SequenceNumberSet.new(2, [2, 34])?,
+        count: 3,
+        final_flag: true,
+    }
+    let raw = ack_packet(FRAMING_LOCAL, FRAMING_REMOTE, ack)
+    let message = bros.rtps.parse_message(raw)?
+    assert message.header.guid_prefix == FRAMING_LOCAL
+    let .Some(dst) = message.next()? else { fail std.Malformed { at: 20 } }
+    assert dst.id == 0x0e && dst.flags == 1 && std.bytes.eq(dst.body, FRAMING_REMOTE)
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    let decoded = bros.rtps.parse_acknack(sub)?
+    assert decoded.reader_id == ack.reader_id && decoded.writer_id == ack.writer_id
+    assert decoded.reader_sn_state.base() == 2 && decoded.reader_sn_state.num_bits() == 33
+    assert decoded.reader_sn_state.requests(2) && decoded.reader_sn_state.requests(34)
+    assert !decoded.reader_sn_state.requests(3)
+    assert decoded.count == 3 && decoded.final_flag
+    assert message.next()?.is_none()
+}
+
+priv fn malformed_endpoint(config: bros.EndpointConfig, user_port: u16, publisher: bool) -> bool {
+    let _ = endpoint_packet(FRAMING_LOCAL, FRAMING_REMOTE, user_port, config, publisher, 1) catch {
+        std.Malformed { .. } => return true,
+        std.Overflow {} => return false,
+    }
+    false
+}
+
+priv fn overflowing_participant(domain: u32, slot: u64) -> bool {
+    let _ = participant_packet(FRAMING_LOCAL, domain, slot, true, 1) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow {} => return true,
+    }
+    false
+}
+
+test "framing rejects unsupported QoS, invalid names and unusable locators" {
+    let config = framing_config()
+    config.qos = bros.QoS.default()
+    assert malformed_endpoint(config, 9167, true)
+    config.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.sensor_data() }
+    assert malformed_endpoint(config, 9167, false)
+    config.qos = bros.QoS.sensor_data()
+    assert malformed_endpoint(config, 0, false)
+    config.topic = "robot/scan"
+    assert malformed_endpoint(config, 9167, false)
+    config.topic = "/robot/scan"
+    config.type_name = "sensor_msgs/LaserScan"
+    assert malformed_endpoint(config, 9167, true)
+    assert overflowing_participant(233, 0)
+    assert overflowing_participant(0, std.u64.MAX)
+    let zero_sn: Option<Vec<u8>> = try participant_packet(FRAMING_LOCAL, 0, 1, true, 0)
+    assert zero_sn.is_none()
+}
