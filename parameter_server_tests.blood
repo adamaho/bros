@@ -1,0 +1,144 @@
+namespace bros
+
+priv const PARAMETER_TEST_DOMAIN: u32 = 182
+priv fn parameter_test_client(peer: u64, slot: u64, path: str, type_name: str) -> services.SerializedClient from {}
+    needs { std.sys.Net, std.sys.Random } fails { TransportError } {
+    services.SerializedClient.open(PARAMETER_TEST_DOMAIN, peer, slot, slot + 1,
+        "/robot/live_parameters/$path", "rcl_interfaces/srv/$type_name", 1)?
+}
+
+priv fn match_parameter_test_client(mut server: ParameterServer, mut client: services.SerializedClient)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl } fails { services.Error } {
+    for _ in 0..40 {
+        let _ = server.poll()?
+        if client.poll()? { return }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+    }
+    fail .Unavailable
+}
+
+priv fn call_parameter_test_client(mut server: ParameterServer, mut client: services.SerializedClient, payload: [u8])
+    -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl } fails { services.Error } {
+    let id = client.send_request(payload)?
+    for _ in 0..40 {
+        let _ = server.poll()?
+        if move client.take_response(id)? is .Some(response) { return move response }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+    }
+    fail .Unavailable
+}
+
+priv fn parameter_test_value(value: i64) -> rcl_interfaces.msg.Parameter {
+    rcl_interfaces.msg.Parameter {
+        name: "tuning.rate",
+        value: rcl_interfaces.msg.ParameterValue.from_value(.Integer(value)),
+    }
+}
+
+test "parameter server dispatches all four services to one namespaced node and drops malformed CDR" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let slot: u64 = 72
+        let peer = slot + 8
+        let node = Node.new("live_parameters", "/robot")?
+        let _ = node.declare_parameter("tuning.rate", .Integer(1), parameters.Descriptor {})?
+        let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, peer, peer + 1, 1)?
+        defer server.close()
+        assert server.poll()? == 0
+
+        {
+            let client = parameter_test_client(peer, slot + 2, "set_parameters", "SetParameters")?
+            defer client.close()
+            match_parameter_test_client(mut server, mut client)?
+            let request = rcl_interfaces.srv.SetParametersRequest { parameters: [parameter_test_value(2)] }.encode()?
+            // Truncating the valid mutation must not consume the only pending slot.
+            let malformed = client.send_request(request[..request.len() - 1])?
+            assert server.poll()? == 0
+            assert server.node.get_parameter("tuning.rate")? is .Integer(1)
+            assert client.take_response(malformed)?.is_none()
+            assert client.remove_pending_request(malformed)
+            let payload = call_parameter_test_client(mut server, mut client, request)?
+            let response = rcl_interfaces.srv.SetParametersResponse.decode(payload)?
+            assert response.results.len() == 1
+            assert response.results[0].successful
+        }
+        {
+            let client = parameter_test_client(peer, slot + 6, "set_parameters_atomically", "SetParametersAtomically")?
+            defer client.close()
+            match_parameter_test_client(mut server, mut client)?
+            let request = rcl_interfaces.srv.SetParametersAtomicallyRequest { parameters: [parameter_test_value(3)] }.encode()?
+            let payload = call_parameter_test_client(mut server, mut client, request)?
+            assert rcl_interfaces.srv.SetParametersAtomicallyResponse.decode(payload)?.result.successful
+        }
+        {
+            let client = parameter_test_client(peer, slot, "get_parameters", "GetParameters")?
+            defer client.close()
+            match_parameter_test_client(mut server, mut client)?
+            let request = rcl_interfaces.srv.GetParametersRequest { names: ["tuning.rate"] }.encode()?
+            let payload = call_parameter_test_client(mut server, mut client, request)?
+            let response = rcl_interfaces.srv.GetParametersResponse.decode(payload)?
+            assert response.values.len() == 1
+            assert response.values[0].integer_value == 3
+        }
+        {
+            let client = parameter_test_client(peer, slot + 4, "list_parameters", "ListParameters")?
+            defer client.close()
+            match_parameter_test_client(mut server, mut client)?
+            let request = rcl_interfaces.srv.ListParametersRequest {}.encode()?
+            let payload = call_parameter_test_client(mut server, mut client, request)?
+            let response = rcl_interfaces.srv.ListParametersResponse.decode(payload)?
+            assert response.result.names.view_of() == ["tuning.rate"]
+            assert response.result.prefixes.view_of() == ["tuning"]
+        }
+    }
+}
+
+test "parameter server retries an encoded reply and releases its slot after exhaustion" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let slot: u64 = 82
+        let peer = slot + 8
+        let node = Node.new("live_parameters", "/robot")?
+        let text = std.text.from_utf8(Vec.filled(65_508, 97u8))?
+        let _ = node.declare_parameter("text", .String(move text), parameters.Descriptor {})?
+        let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, peer, peer + 1, 1)?
+        defer server.close()
+        let client = parameter_test_client(peer, slot, "get_parameters", "GetParameters")?
+        defer client.close()
+        match_parameter_test_client(mut server, mut client)?
+        let request = rcl_interfaces.srv.GetParametersRequest { names: ["text"] }.encode()?
+        let id = client.send_request(request)?
+        assert server.poll()? == 0
+        assert server.get.reply.is_some()
+        // If the handler were run again the response would now fit in one datagram.
+        server.node.set_parameters_atomically([parameters.Parameter { name: "text", value: .String("small") }])?
+        assert server.poll()? == 0
+        assert (try server.poll()) is .Err(services.Error.Unavailable)
+        assert server.get.reply.is_none()
+        assert client.take_response(id)?.is_none()
+        assert client.remove_pending_request(id)
+        let payload = call_parameter_test_client(mut server, mut client, request)?
+        let response = rcl_interfaces.srv.GetParametersResponse.decode(payload)?
+        assert response.values.len() == 1
+        assert response.values[0].string_value == "small"
+    }
+}
+
+priv fn open_and_close_parameter_server(move node: Node, slot: u64)
+    needs { std.sys.Net, std.sys.Random } fails { TransportError } {
+    let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, 0, 0, 1)?
+    server.close()
+}
+
+test "parameter server rolls back earlier pairs if its final reply port is occupied" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let slot: u64 = 92
+        let ports = addressing.unicast_ports(PARAMETER_TEST_DOMAIN.to_u64(), slot + 7)?
+        {
+            let occupied = udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+            defer std.sys.Net.close_quiet(move occupied)
+            let node = Node.new("live_parameters", "/")?
+            assert (try open_and_close_parameter_server(move node, slot)) is .Err(TransportError.Backend { .. })
+        }
+        open_and_close_parameter_server(Node.new("live_parameters", "/")?, slot)?
+        open_and_close_parameter_server(Node.new("live_parameters", "/")?, slot)?
+    }
+}

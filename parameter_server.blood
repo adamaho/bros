@@ -1,0 +1,172 @@
+namespace bros
+
+priv const PARAMETER_REPLY_ATTEMPTS: u64 = 3
+
+priv struct PendingParameterReply {
+    id: services.RequestId
+    payload: Vec<u8>
+    attempts: u64 = 0
+}
+
+priv linear struct ParameterEndpoint {
+    server: services.SerializedServer
+    reply: Option<PendingParameterReply> = .None
+}
+
+priv fn ParameterEndpoint.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    base: str, service: str, type_name: str, depth: u64,
+) -> ParameterEndpoint from {} needs { std.sys.Net, std.sys.Random } fails { TransportError } {
+    let server = services.SerializedServer.open(domain, slot, peer_request_slot, peer_reply_slot,
+        "$base/$service", "rcl_interfaces/srv/$type_name", depth)?
+    ParameterEndpoint { server: move server }
+}
+
+priv fn ParameterEndpoint.close(move endpoint: ParameterEndpoint) needs { std.sys.Net } {
+    let ParameterEndpoint { server, reply: _ } = move endpoint
+    server.close()
+}
+
+/// The four parameter services of one node on loopback UDP.
+pub linear struct ParameterServer {
+    priv node: Node
+    priv get: ParameterEndpoint
+    priv set: ParameterEndpoint
+    priv list: ParameterEndpoint
+    priv atomic: ParameterEndpoint
+}
+
+/// Serve the node under its fully qualified name. The four consecutive pairs
+/// at `slot` through `slot + 7` are Get, Set, List, and SetAtomically, in order.
+/// Pass the same peer slot twice for a peer using a single DDS participant.
+/// `depth` is the DDS history depth on each service.
+pub fn ParameterServer.open(move node: Node, domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    depth: u64,
+) -> ParameterServer from {} needs { std.sys.Net, std.sys.Random } fails { TransportError } {
+    if slot > std.u64.MAX - 7 {
+        fail .Backend { message: "parameter service local slots out of range" }
+    }
+    let prefix = if node.node_namespace == "/" { "" } else { node.node_namespace.clone() }
+    let base = "$prefix/${node.name}"
+    let get = ParameterEndpoint.open(domain, slot, peer_request_slot, peer_reply_slot,
+        base, "get_parameters", "GetParameters", depth)?
+    errdefer get.close()
+    let set = ParameterEndpoint.open(domain, slot + 2, peer_request_slot, peer_reply_slot,
+        base, "set_parameters", "SetParameters", depth)?
+    errdefer set.close()
+    let list = ParameterEndpoint.open(domain, slot + 4, peer_request_slot, peer_reply_slot,
+        base, "list_parameters", "ListParameters", depth)?
+    errdefer list.close()
+    let atomic = ParameterEndpoint.open(domain, slot + 6, peer_request_slot, peer_reply_slot,
+        base, "set_parameters_atomically", "SetParametersAtomically", depth)?
+    ParameterServer { node: move node, get: move get, set: move set, list: move list, atomic: move atomic }
+}
+
+pub fn ParameterServer.close(move server: ParameterServer) needs { std.sys.Net } {
+    let ParameterServer { node: _, get, set, list, atomic } = move server
+    atomic.close()
+    list.close()
+    set.close()
+    get.close()
+}
+
+@derive(Copy)
+priv enum ParameterService {
+    Get
+    Set
+    List
+    Atomic
+}
+
+priv enum ParameterRequest {
+    Get(rcl_interfaces.srv.GetParametersRequest)
+    Set(rcl_interfaces.srv.SetParametersRequest)
+    List(rcl_interfaces.srv.ListParametersRequest)
+    Atomic(rcl_interfaces.srv.SetParametersAtomicallyRequest)
+}
+
+priv fn decode_parameter_payload(service: ParameterService, payload: [u8]) -> ParameterRequest fails { std.Malformed } {
+    match service {
+        .Get => .Get(rcl_interfaces.srv.GetParametersRequest.decode(payload)?),
+        .Set => .Set(rcl_interfaces.srv.SetParametersRequest.decode(payload)?),
+        .List => .List(rcl_interfaces.srv.ListParametersRequest.decode(payload)?),
+        .Atomic => .Atomic(rcl_interfaces.srv.SetParametersAtomicallyRequest.decode(payload)?),
+    }
+}
+
+priv fn decode_parameter_request(service: ParameterService, payload: [u8]) -> ParameterRequest fails { std.Malformed } {
+    decode_parameter_payload(service, payload) catch {
+        std.Malformed { at } => {
+            // Fast DDS may align DATA to four bytes without setting the CDR padding count.
+            if payload.len() % 4 != 0 || at >= payload.len() || payload.len() - at > 3 {
+                fail std.Malformed { at }
+            }
+            let zeros: [u8; 3] = [0; 3]
+            if !std.bytes.eq(payload[at..], zeros[..(payload.len() - at)]) {
+                fail std.Malformed { at }
+            }
+            decode_parameter_payload(service, payload[..at])?
+        },
+    }
+}
+
+priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    match request {
+        .Get(decoded) => node.handle_get_parameters(decoded).encode()?,
+        .Set(decoded) => node.handle_set_parameters(decoded).encode()?,
+        .List(decoded) => node.handle_list_parameters(decoded).encode()?,
+        .Atomic(decoded) => node.handle_set_parameters_atomically(decoded).encode()?,
+    }
+}
+
+priv fn ParameterEndpoint.flush_reply(mut endpoint: ParameterEndpoint) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
+    let .Some(reply) = move std.mem.take(mut endpoint.reply) else { return 0 }
+    reply.attempts += 1
+    endpoint.server.send_response(reply.id, reply.payload) catch {
+        services.Error.Unavailable if reply.attempts < PARAMETER_REPLY_ATTEMPTS => {
+            endpoint.reply = .Some(move reply)
+            return 0
+        },
+        error => {
+            let _ = endpoint.server.discard_request(reply.id)
+            fail error
+        },
+    }
+    1
+}
+
+priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node, service: ParameterService)
+    -> u64 needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
+    if endpoint.reply.is_some() { return endpoint.flush_reply()? }
+    let request = endpoint.server.take_request() catch {
+        std.Malformed { .. } => return 0,
+        error => fail error,
+    }
+    let .Some(call) = move request else { return 0 }
+    let payload = try {
+        let decoded = decode_parameter_request(service, call.payload)?
+        decoded.respond(mut node)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let _ = endpoint.server.discard_request(call.id)
+            return 0
+        },
+    }
+    // Keep only the encoded response to retry a send without running the handler again.
+    endpoint.reply = .Some(PendingParameterReply { id: call.id, payload: move payload })
+    endpoint.flush_reply()?
+}
+
+/// Advance all four services without waiting. Each service handles at most one
+/// new request or retries one previous response. Returns the number of replies
+/// sent. Malformed requests and unencodable replies are dropped. An unavailable
+/// reply is retried on the next two polls, then discarded and reported as an error.
+pub fn ParameterServer.poll(mut server: ParameterServer) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
+    let get = try server.get.serve(mut server.node, .Get)
+    let set = try server.set.serve(mut server.node, .Set)
+    let list = try server.list.serve(mut server.node, .List)
+    let atomic = try server.atomic.serve(mut server.node, .Atomic)
+    get? + set? + list? + atomic?
+}
