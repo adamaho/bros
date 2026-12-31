@@ -1,0 +1,60 @@
+namespace participant_message_capture
+
+// Linux AF_PACKET/SOCK_DGRAM supplies the network-layer packet (no Ethernet header).
+priv const AF_PACKET: i32 = 17
+priv const SOCK_DGRAM: i32 = 2
+priv const ETH_P_IP: u16 = 0x0800
+
+extern service CaptureFd {
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
+pub fn main() fails { std.os.Errno, std.sys.IoError } {
+    provide { std.os.Libc, CaptureFd, std.sys.Host } {
+        let fd = std.os.Libc.socket(AF_PACKET, SOCK_DGRAM, ETH_P_IP.swap_bytes().to_i32())?
+        defer { let _ = CaptureFd.close(fd)? }
+        let buffer = Vec.filled(65_535, 0u8)
+        std.sys.Stdio.write_out("ready\n")?
+        loop {
+            let capacity = buffer.len()
+            let n = std.os.Libc.read(fd, mut buffer.items.slice_mut(0, capacity))?.to_u64()
+            let packet = ipv4_udp_payload(buffer[0..n])
+            if packet.len() < 20 || !std.bytes.eq(packet[0..4], b"RTPS") { continue }
+            inspect_rtps(packet) catch {
+                std.Malformed { at } => std.sys.Stdio.eprintln("ignoring malformed RTPS at byte $at"),
+                _ => ?,
+            }
+        }
+    }
+}
+
+priv fn ipv4_udp_payload(ip: [u8]) -> [u8] from { ip } {
+    if ip.len() < 28 || (ip[0] >> 4) != 4 || ip[9] != 17 { return ip[..0] }
+    if (std.bytes.load_u16_be(ip, 6) & 0x3fff) != 0 { return ip[..0] }
+    let header = ((ip[0] & 0x0f).to_u64()) * 4
+    let total = std.bytes.load_u16_be(ip, 2).to_u64()
+    if header < 20 || total > ip.len() || header + 8 > total { return ip[..0] }
+    let length = std.bytes.load_u16_be(ip, header + 4).to_u64()
+    if length < 8 || length != total - header { return ip[..0] }
+    ip[header + 8..total]
+}
+
+priv fn inspect_rtps(packet: [u8]) needs { std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let message = bros.rtps.parse_message(packet)?
+    while message.next()? is .Some(sub) {
+        if sub.id != bros.rtps.DATA || sub.body.len() < 20 || (sub.flags & 4) == 0 { continue }
+        let writer = std.bytes.load_u32_be(sub.body, 8)
+        if std.bytes.eq(sub.body[8..12], bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID) {
+            std.sys.Stdio.write_out("WLP ${std.enc.hex_str(packet)}\n")?
+            continue
+        }
+        if writer != 0x000100c2 && writer != 0x000003c2 && writer != 0x000004c2 { continue }
+        let data = bros.rtps.parse_data(sub)?
+        let label = match writer {
+            0x000100c2 => "SPDP",
+            0x000003c2 => "PUBLICATION",
+            _ => "SUBSCRIPTION",
+        }
+        std.sys.Stdio.write_out("$label ${std.enc.hex_str(data.payload)}\n")?
+    }
+}

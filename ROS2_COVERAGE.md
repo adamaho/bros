@@ -73,6 +73,15 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" \
   checked a one-second manual-by-topic lease with one and two readers.
   Each reader observed an assertion without data, expiry, and recovery
   on the original match. The writer reported one loss in each run.
+- **Wire fixture:** The [participant-message capture](tools/participant_message_capture/README.md)
+  records automatic and manual-by-participant writer-liveliness DATA from
+  unmodified Lyrical Fast DDS peers. Blood decodes both kinds and produces
+  byte-identical DATA submessages. SPDP exposes the discovered writer/reader
+  flags and reader reliability; the capture also checks the corresponding SEDP
+  liveliness policies. This is static wire support. Blood's live transports
+  do not advertise the participant-message endpoints or exchange their DATA
+  and reliable control traffic. Participant assertions, renewal scheduling and
+  lease events for these DDS modes remain unverified and unsupported over the wire.
 
 ### Sensor data, mapping and recording
 

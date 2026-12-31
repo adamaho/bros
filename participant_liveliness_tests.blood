@@ -1,0 +1,166 @@
+namespace bros.rtps
+
+priv const ASSERTION_PREFIX: [u8; 12] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+test "Participant liveliness matches stock Lyrical Fast DDS DATA in both modes" {
+    // Unmodified loopback RTPS datagrams from the stock capture tool.
+    let automatic = std.text.join([
+        "525450530203010f010f7f01170067f900000000090108000a72366b467337c6",
+        "1505300000001000000200c7000200c2000000000100000000010000010f7f01",
+        "170067f9000000000000000100000000000000008001380001000000f21c0000",
+        "0000000000000000000000007f0000010a72366b9f4939c62600000000000000",
+        "c8330000000000000000000000000000",
+    ], "")
+    let manual = std.text.join([
+        "525450530203010f010f7f0128009ea200000000090108001c72366bc6344055",
+        "1505300000001000000200c7000200c2000000000100000000010000010f7f01",
+        "28009ea2000000000000000200000000000000008001380001000000f41c0000",
+        "0000000000000000000000007f0000011c72366b5c2c42552200000000000000",
+        "90310000000000000000000000000000",
+    ], "")
+    let cases: Vec<(str, ParticipantLivelinessKind)> = [
+        (move automatic, .Automatic), (move manual, .ManualByParticipant),
+    ]
+    for (hex, kind) in cases {
+        let packet = std.enc.hex_decode_vec(hex)?
+        let message = parse_message(packet)?
+        let source = message.header.guid_prefix
+        assert parse_participant_liveliness(message.next()?.get()?, source)?.is_none() // INFO_TS
+        let decoded = parse_participant_liveliness(message.next()?.get()?, source)?.get()?
+        assert decoded.kind == kind
+        assert decoded.participant_prefix == source && decoded.writer_sn == 1
+        let encoded = encode_participant_liveliness(decoded)?
+        assert std.bytes.eq(encoded, packet[32..84])
+        assert parse_participant_liveliness(message.next()?.get()?, source)?.is_none()
+        assert message.next()?.is_none()
+    }
+}
+
+test "Participant liveliness parses CDR byte order independently and bounds the data sequence" {
+    // Big-endian RTPS DATA, little-endian CDR with four opaque sequence octets.
+    let header = b"\x00\x00\x00\x10\x00\x00\x00\x00\x00\x02\x00\xc2\x00\x00\x00\x01\x23\x45\x67\x89"
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(header)
+    body.push_bytes(b"\x00\x01\x00\x00")
+    body.push_bytes(ASSERTION_PREFIX)
+    body.push_bytes(b"\x00\x00\x00\x02\x04\x00\x00\x00\x01\x02\x03\x04")
+    let sub = Submessage { id: DATA, flags: 4, body: body.view_of() }
+    let decoded = parse_participant_liveliness(sub, ASSERTION_PREFIX)?.get()?
+    assert decoded.writer_sn == 0x123456789
+    assert decoded.kind is .ManualByParticipant
+    for end in 0..body.len() {
+        assert (try parse_participant_liveliness(
+            Submessage { body: body.view_of()[..end], ..sub }, ASSERTION_PREFIX
+        )).is_err()
+    }
+
+    // Big-endian CDR with an empty sequence and no Fast DDS extension.
+    body.clear()
+    body.push_bytes(header)
+    body.push_bytes(b"\x00\x00\x00\x00")
+    body.push_bytes(ASSERTION_PREFIX)
+    body.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x00")
+    let standard = Submessage { id: DATA, flags: 4, body: body.view_of() }
+    assert parse_participant_liveliness(standard, ASSERTION_PREFIX)?.get()?.kind is .Automatic
+    body.push_u32_be(1)
+    let extra = Submessage { id: DATA, flags: 4, body: body.view_of() }
+    assert (try parse_participant_liveliness(extra, ASSERTION_PREFIX)) is .Err(std.Malformed { at: 24 })
+}
+
+test "Participant liveliness distinguishes alive assertions from other DATA" {
+    let assertion = ParticipantLiveliness {
+        participant_prefix: ASSERTION_PREFIX, kind: .Automatic, writer_sn: 9,
+    }
+    let bytes = encode_participant_liveliness(assertion)?
+    let sub = Submessage { id: DATA, flags: 5, body: bytes.view_of()[4..] }
+    assert (try parse_participant_liveliness(sub, [2; 12])) is .Err(std.Malformed { at: 4 })
+    let bad_sequence: Option<Vec<u8>> =
+        try encode_participant_liveliness(ParticipantLiveliness { writer_sn: 0, ..assertion })
+    let bad_source: Option<Vec<u8>> =
+        try encode_participant_liveliness(ParticipantLiveliness { participant_prefix: [0; 12], ..assertion })
+    assert bad_sequence.is_none() && bad_source.is_none()
+    assert parse_participant_liveliness(Submessage { flags: 9, ..sub }, ASSERTION_PREFIX)?.is_none()
+
+    let data = parse_data(sub)?
+    let disposed = encode_data(Data {
+        inline_qos: .Some(b"\x71\x00\x04\x00\x00\x00\x00\x01\x01\x00\x00\x00"), ..data
+    }, true)?
+    assert parse_participant_liveliness(Submessage {
+        flags: 7, body: disposed.view_of()[4..], ..sub
+    }, ASSERTION_PREFIX)?.is_none()
+
+    let body = sub.body.to_vec()
+    body[7] = 0x04 // Other reader, even with a participant-message writer.
+    assert parse_participant_liveliness(Submessage { body: body, ..sub }, ASSERTION_PREFIX)?.is_none()
+    body[7] = 0xc7
+    body[11] = 0x03 // Other writer.
+    assert parse_participant_liveliness(Submessage { body: body, ..sub }, ASSERTION_PREFIX)?.is_none()
+    body[11] = 0xc2
+    body[39] = 0x03 // Reserved message kind.
+    assert parse_participant_liveliness(Submessage { body: body, ..sub }, ASSERTION_PREFIX)?.is_none()
+}
+
+test "Stock Lyrical advertises both participant-message endpoints and SEDP liveliness modes" {
+    // Stock automatic publisher's SPDP payload through PID_BUILTIN_ENDPOINT_SET,
+    // with unrelated later parameters removed and the original sentinel retained.
+    let spdp = std.text.join([
+        "00030000150004000203000016000400010f000000800400030603000f000400",
+        "0000000050001000010f7f01170067f900000000000001c10780040001000000",
+        "3200180001000000f41c00000000000000000000000000007f00000131001800",
+        "13000000f51c0000557f01000000000000000000000000003100180001000000",
+        "f51c00000000000000000000000000007f000001020008001400000000000000",
+        "580004003ffc0f0001000000",
+    ], "")
+    let participant = decode_spdp(std.enc.hex_decode_vec(spdp)?)?
+    assert participant.builtin_endpoint_set == 0x000ffc3f
+    assert participant.has_participant_message_writer()
+    assert participant.participant_message_reader_reliability() is .Some(.Reliable)
+
+    // PID_LIVELINESS parameters extracted intact from the two SEDP publications.
+    let cases: Vec<([u8], bros.Liveliness)> = [
+        (b"\x1b\x00\x0c\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00", .Automatic),
+        (b"\x1b\x00\x0c\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00", .ManualByParticipant),
+    ]
+    for (parameter, kind) in cases {
+        let payload = sedp_chatter_fixture(0x03)
+        payload.push_bytes(parameter)
+        payload.push_bytes(b"\x01\x00\x00\x00")
+        let endpoint = decode_sedp(payload, .Publication)?
+        assert endpoint.liveliness == kind
+        assert endpoint.liveliness_lease_duration_ns == .Some(1_000_000_000)
+        let encoded = encode_sedp(endpoint, .Publication)?
+        assert std.bytes.eq(encoded.view_of()[108..124], parameter)
+    }
+}
+
+test "SPDP participant-message discovery keeps endpoint presence and reliability independent" {
+    let guid: [u8; 16] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 1, 0xc1]
+    let announcement = SpdpAnnouncement.udp_v4(guid, 0x3f, 0, 0, [127, 0, 0, 1], 1000)?
+    let none = decode_spdp_packet(encode_spdp_packet(announcement, 1)?)?
+    assert !none[0].has_participant_message_writer()
+    assert none[0].participant_message_reader_reliability().is_none()
+    announcement.participant.builtin_endpoint_set = PARTICIPANT_MESSAGE_WRITER_BIT
+    announcement.participant.builtin_endpoint_qos = BEST_EFFORT_PARTICIPANT_MESSAGE_READER_BIT | 0x80
+    let writer = decode_spdp_packet(encode_spdp_packet(announcement, 2)?)?
+    assert writer[0].has_participant_message_writer()
+    assert writer[0].participant_message_reader_reliability().is_none()
+
+    announcement.participant.builtin_endpoint_set = PARTICIPANT_MESSAGE_READER_BIT
+    let packet = encode_spdp_packet(announcement, 3)?
+    let reader = decode_spdp_packet(packet)?
+    assert !reader[0].has_participant_message_writer()
+    assert reader[0].participant_message_reader_reliability() is .Some(.BestEffort)
+    assert reader[0].builtin_endpoint_qos == 0x81
+    let payload = packet.view_of()[44..]
+    let qos = b"\x77\x00\x04\x00\x81\x00\x00\x00"
+    let malformed = std.bytes.Bytes.new()
+    malformed.push_bytes(payload[..payload.len() - 4])
+    let duplicate_at = malformed.len()
+    malformed.push_bytes(qos)
+    malformed.push_bytes(b"\x01\x00\x00\x00")
+    assert (try decode_spdp(malformed)) is .Err(std.Malformed { at }) && at == duplicate_at
+    malformed.clear()
+    malformed.push_bytes(payload[..56]) // Stop immediately before PID_BUILTIN_ENDPOINT_QOS.
+    malformed.push_bytes(b"\x77\x00\x00\x00\x01\x00\x00\x00")
+    assert (try decode_spdp(malformed)) is .Err(std.Malformed { at: 56 })
+}
