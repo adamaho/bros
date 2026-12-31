@@ -13,7 +13,8 @@ test "action send_goal parses LookupTransform options and uses a bounded default
         return
     }
     assert goal.name == "/robot/lookup"
-    assert goal.input.goal.target_frame == "map"
+    let .Inline(input) = goal.source else { assert false; return }
+    assert input.goal.target_frame == "map"
     assert goal.timeout_s == 0
     assert goal.blood_peer
 
@@ -29,6 +30,73 @@ test "action send_goal parses LookupTransform options and uses a bounded default
         assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "{}", "--timeout", value.clone()])).is_err()
     }
     assert parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "{}", "--timeout", "18446744073"])?.timeout_s == 18_446_744_073
+}
+
+test "action send_goal selects stdin instead of positional YAML" {
+    let .ActionSendGoal(command) = parse_command(["action", "send_goal", "/robot/lookup",
+        LOOKUP_ACTION_TYPE, "--stdin", "--timeout", "2", "--blood-peer"])? else { assert false; return }
+    assert command.source is .Stdin
+    assert command.name == "/robot/lookup" && command.timeout_s == 2 && command.blood_peer
+    assert parse_action_goal_command(["--stdin", "lookup", LOOKUP_ACTION_TYPE])?.source is .Stdin
+    assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "--stdin", "{}"])).is_err()
+    assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "--stdin", "--stdin"])).is_err()
+    assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE])).is_err()
+}
+
+test "LookupTransform stdin uses the inline YAML parser and leaves stdin alone for inline goals" {
+    let yaml = "---\ntarget_frame: map\nsource_frame: café\nsource_time: now\ntimeout: {nanosec: 42}"
+    let inline = parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, yaml.clone()])?
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(yaml)
+        let direct = resolve_action_goal(inline.source)?
+        assert std.sys.Stdio.Capture.stdin_left() == yaml.len()
+        let piped = resolve_action_goal(.Stdin)?
+        assert lookup_goal_yaml(piped.goal) == lookup_goal_yaml(direct.goal)
+        assert piped.goal.source_frame == "café" && piped.source_now && !piped.target_now
+        assert std.sys.Stdio.Capture.stdin_left() == 0
+    }
+}
+
+test "LookupTransform stdin rejects invalid input without stdout and reads at most one byte over the limit" {
+    provide { std.sys.Stdio.Capture } {
+        for yaml in ["", " \n", "{target_frame: [", "{unknown: hello}", "{}\n---\n{}"] {
+            std.sys.Stdio.Capture.feed_text(yaml)
+            let message = try {
+                let _ = resolve_action_goal(.Stdin)?
+                ""
+            } catch {
+                UsageError { message, show_usage } => { assert !show_usage; message },
+                _ => ?,
+            }
+            assert message.starts_with("Failed to populate message fields: ")
+        }
+        std.sys.Stdio.Capture.feed([0xffu8])
+        let message = try {
+            let _ = resolve_action_goal(.Stdin)?
+            ""
+        } catch {
+            UsageError { message, show_usage } => { assert !show_usage; message },
+            _ => ?,
+        }
+        assert message == "Failed to populate message fields: stdin is not valid UTF-8"
+
+        let cap = PUBLICATION_YAML_OPTIONS.max_input_bytes
+        let exact = "{} #"
+        for _ in 4..cap { exact.push("x") }
+        std.sys.Stdio.Capture.feed_text(exact)
+        let _ = resolve_action_goal(.Stdin)?
+        std.sys.Stdio.Capture.feed_text("${exact}xy")
+        let message = try {
+            let _ = resolve_action_goal(.Stdin)?
+            ""
+        } catch {
+            UsageError { message, show_usage } => { assert !show_usage; message },
+            _ => ?,
+        }
+        assert message == "Failed to populate message fields: stdin exceeds $cap bytes"
+        assert std.sys.Stdio.Capture.stdin_left() == 1
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
 }
 
 test "LookupTransform YAML defaults and advanced goal fields match ROS messages" {

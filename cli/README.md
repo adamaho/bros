@@ -480,7 +480,8 @@ See [Inspect a node](#inspect-a-node) for a stock ROS 2 comparison of
   '{target_frame: map, source_frame: odom}' --timeout 10
 ```
 
-Pass one flow or block YAML mapping. The supported goal fields are
+Pass one flow or block YAML mapping as shown, or replace the YAML argument
+with `--stdin` to read a UTF-8 goal through EOF. The supported goal fields are
 `target_frame`, `source_frame`, `source_time`, `timeout`, `target_time`,
 `fixed_frame`, and `advanced`. Omitted frame strings are empty, `advanced`
 defaults to `false`, and omitted time and duration members default to zero.
@@ -490,14 +491,15 @@ dispatch). The goal's `timeout` takes the same mapping and controls how
 long TF2 waits for a transform. Seconds and nanoseconds are signed and
 unsigned 32-bit message fields, respectively. YAML is limited to 4096
 bytes and one document; duplicate or unknown fields, anchors, aliases,
-and explicit tags are rejected.
+and explicit tags are rejected. The CLI validates the goal before starting
+discovery or writing to stdout.
 
 `-t N` / `--timeout N` accepts nonnegative integer seconds. It applies one
 monotonic deadline to discovery, goal acceptance, and the result. The
 default is **10 seconds**, whereas stock `ros2` waits indefinitely by
 default and applies an explicit timeout separately to the phases.
-`--timeout 0` gives discovery no time to wait. `--feedback` / `-f`,
-`--stdin`, and interrupt-driven cancellation are unsupported. A client
+`--timeout 0` gives discovery no time to wait. `--feedback` / `-f`
+and interrupt-driven cancellation are unsupported. A client
 timeout or interruption does not cancel a goal already accepted by the
 server.
 
