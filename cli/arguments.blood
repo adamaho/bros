@@ -1,0 +1,135 @@
+namespace bros_cli
+
+priv const USAGE: str = """
+Usage:
+  bros topic echo TOPIC std_msgs/msg/String --once [--qos-reliability best_effort]
+  bros topic pub TOPIC std_msgs/msg/String '{data: hello}' --times N [--rate HZ] [--qos-reliability best_effort]
+"""
+
+priv struct UsageError { message: str }
+
+priv struct Publication {
+    message: bros.std_msgs.msg.String,
+    rate: u64,
+    times: u64,
+}
+
+priv enum Action { Echo, Publish(Publication) }
+
+priv struct Command {
+    topic: str,
+    action: Action,
+}
+
+priv fn parse_domain(value: Option<str>) -> u32 fails { UsageError } {
+    let .Some(text) = value else { return 0 }
+    let error = UsageError { message: "ROS_DOMAIN_ID must be a decimal integer from 0 to 232" }
+    let domain = decimal(text) catch { _ => fail error }
+    let _ = bros.addressing.unicast_ports(domain, 1) catch { std.Overflow { .. } => fail error }
+    domain.to_u32()
+}
+
+priv fn decimal(text: str) -> u64 fails { std.Malformed, std.Overflow } {
+    for at in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(at)) { fail std.Malformed { at } }
+    }
+    std.num.parse_u64(text)?
+}
+
+priv fn parse_command(args: [str]) -> Command fails { UsageError } {
+    if args.len() < 4 || args[0] != "topic" || (args[1] != "echo" && args[1] != "pub") {
+        fail UsageError { message: "expected a topic echo or topic pub command" }
+    }
+    let topic = args[2]
+    bros.validate_full_topic_name(topic) catch {
+        bros.NameError.InvalidTopicName { at } => fail UsageError { message: "invalid absolute topic name at byte $at" },
+        _ => fail UsageError { message: "invalid absolute topic name" },
+    }
+    if args[3] != "std_msgs/msg/String" {
+        fail UsageError { message: "unsupported message type; expected std_msgs/msg/String" }
+    }
+
+    let publishing = args[1] == "pub"
+    if publishing && args.len() < 5 {
+        fail UsageError { message: "topic pub requires a '{data: ...}' message" }
+    }
+    let at: u64 = if publishing { 5 } else { 4 }
+    let once = false
+    let best_effort = false
+    let rate: Option<u64> = .None
+    let times: Option<u64> = .None
+    while at < args.len() {
+        let flag = args[at]
+        at += 1
+        match flag {
+            "--once" if !publishing && !once => once = true,
+            "--qos-reliability" if !best_effort => {
+                if at == args.len() || args[at] != "best_effort" {
+                    fail UsageError { message: "--qos-reliability supports only best_effort" }
+                }
+                best_effort = true
+                at += 1
+            },
+            "--rate" if publishing && rate.is_none() => {
+                rate = .Some(option_number(args, at, flag)?)
+                at += 1
+            },
+            "--times" if publishing && times.is_none() => {
+                times = .Some(option_number(args, at, flag)?)
+                at += 1
+            },
+            _ => fail UsageError { message: "unexpected or repeated option: $flag" },
+        }
+    }
+    if !publishing {
+        if !once { fail UsageError { message: "topic echo requires --once" } }
+        return Command { topic: topic.clone(), action: .Echo }
+    }
+    let rate = rate ?? 1
+    if rate > 1000 { fail UsageError { message: "--rate must be at most 1000 Hz" } }
+    let .Some(times) = times else { fail UsageError { message: "topic pub requires --times" } }
+    if times - 1 > rate * 60 {
+        fail UsageError { message: "publish schedule must span at most 60 seconds" }
+    }
+    let message = parse_message(args[4])?
+    Command { topic: topic.clone(), action: .Publish(Publication { message, rate, times }) }
+}
+
+priv fn option_number(args: [str], at: u64, flag: str) -> u64 fails { UsageError } {
+    let error = UsageError { message: "$flag requires a positive decimal integer" }
+    if at == args.len() { fail error }
+    let value = decimal(args[at]) catch { _ => fail error }
+    if value == 0 { fail error }
+    value
+}
+
+priv fn parse_message(input: str) -> bros.std_msgs.msg.String fails { UsageError } {
+    let error = UsageError { message: "expected one string field in '{data: hello}' or '{data: \"hello\"}'" }
+    let text = input.trim()
+    if !text.starts_with("{") || !text.ends_with("}") || text.contains("\n") || text.contains("\r") {
+        fail error
+    }
+    let field = text[1..(text.len() - 1)]
+    let colon = field.find(":") catch { std.NotFound { .. } => fail error }
+    if field[..colon].trim() != "data" { fail error }
+    let raw = field[(colon + 1)..field.len()]
+    let scalar = raw.trim()
+    let data = if scalar.starts_with("\"") {
+        std.json.decode<str>(scalar) catch { std.json.Bad { .. } => fail error }
+    } else {
+        if scalar.is_empty() || !std.text.is_ascii_space(raw.byte(0)) ||
+            !std.text.is_ascii_alpha(scalar.byte(0)) {
+            fail error
+        }
+        for at in 1..scalar.len() {
+            let c = scalar.byte(at)
+            if !std.text.is_ascii_alnum(c) && c != ' ' && c != '_' && c != '.' && c != '-' { fail error }
+        }
+        match std.text.ascii_lower_str(scalar) {
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" => fail error,
+            _ => scalar,
+        }
+    }
+    if data.contains("\0") { fail UsageError { message: "String data cannot contain NUL" } }
+    bros.std_msgs.msg.String { data }
+}

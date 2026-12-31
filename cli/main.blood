@@ -1,0 +1,82 @@
+namespace bros_cli
+
+priv const ECHO_TIMEOUT_MS: u64 = 10_000
+priv const ECHO_POLL_MS: u64 = 10
+
+priv fn echo(node: bros.Node, topic: str)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
+    let subscription = node.create_subscription<bros.std_msgs.msg.String>(topic, bros.QoS.sensor_data())?
+    defer subscription.destroy()?
+
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < ECHO_TIMEOUT_MS {
+        if subscription.take()? is .Some(message) {
+            std.sys.Stdio.write_out("data: ${std.json.encode(message.data)}\n---\n")?
+            return
+        }
+        let remaining = ECHO_TIMEOUT_MS.saturating_sub(timer.elapsed_ms())
+        std.sys.Clock.sleep(std.time.millis(std.num.min(ECHO_POLL_MS, remaining).to_i64()))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "waiting for a sample on $topic" }
+}
+
+priv fn publish(node: bros.Node, topic: str, publication: Publication)
+    needs { bros.Transport, std.sys.Clock }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
+    let publisher = node.create_publisher<bros.std_msgs.msg.String>(topic, bros.QoS.sensor_data())?
+    defer publisher.destroy()?
+
+    let timer = std.time.Timer.start()
+    for index in 0..publication.times {
+        let scheduled = index * 1_000_000_000 / publication.rate
+        let remaining = scheduled.saturating_sub(timer.elapsed_ns())
+        if remaining > 0 { std.sys.Clock.sleep(std.time.nanos(remaining)) }
+        publisher.publish(publication.message)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.write_out("$USAGE\n") catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("bros: ${kind.message()}")
+                    return 1
+                },
+            }
+            return 0
+        }
+        try {
+            let command = parse_command(args)?
+            let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
+            provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+                provide { bros.dds.Loopback(domain, 1, 0) } {
+                    match command.action {
+                        .Echo => echo(bros.Node.new("bros_topic_echo", "/")?, command.topic)?,
+                        .Publish(publication) => publish(bros.Node.new("bros_topic_pub", "/")?, command.topic, publication)?,
+                    }
+                }
+            }
+            0
+        } catch {
+            UsageError { message } => {
+                std.sys.Stdio.eprintln("bros: $message\n$USAGE")
+                2
+            },
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("bros: $message")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bros: ${kind.message()} ($path)")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("bros: endpoint or message error")
+                1
+            },
+        }
+    }
+}
