@@ -3,15 +3,42 @@ namespace bros.rtps
 // Compare the actual SEDP user data lookup against an external stock share
 // directory. Read each definition independently so a dependency cannot stand
 // in for a missing root definition.
+priv fn installed_endpoint_matches(topic: str, wire: str, hash: str, service: Option<str> = .None)
+    -> bool fails { std.Malformed, std.Overflow } {
+    // PID_USER_DATA, parameter length, sequence length, octets, padding and PID_SENTINEL.
+    let expected = std.bytes.Bytes.new()
+    if service is .Some(root) {
+        expected.push_bytes(b"\x2c\x00\xac\x00\xa5\x00\x00\x00")
+        expected.push_str("typehash=$hash;sertypehash=$root;")
+    } else {
+        expected.push_bytes(b"\x2c\x00\x58\x00\x51\x00\x00\x00")
+        expected.push_str("typehash=$hash;")
+    }
+    expected.push_bytes(b"\0\0\0\x01\x00\x00\x00")
+    let roles: [(SedpKind, u8); 2] = [(.Publication, 3), (.Subscription, 4)]
+    for (kind, entity) in roles {
+        let endpoint = sedp_writer_chatter(entity)
+        endpoint.topic_name = topic.clone()
+        endpoint.type_name = wire.clone()
+        let packet = encode_sedp(endpoint, kind)?
+        let decoded = decode_sedp(packet, kind)?
+        if decoded.type_description_hash != .Some(hash.clone()) || decoded.type_name != wire || decoded.topic_name != topic {
+            return false
+        }
+        if packet.len() < expected.len() || packet.view_of()[packet.len() - expected.len()..] != expected.view_of() {
+            return false
+        }
+    }
+    true
+}
+
 priv fn installed_service_hashes_match(name: str, endpoints: bros.dds.ServiceNames, hashes: Map<str, str>) -> bool
-    fails { std.NotFound } {
+    fails { std.NotFound, std.Malformed, std.Overflow } {
     let service = hashes.get(name)?
     let request = hashes.get("${name}_Request")?
     let response = hashes.get("${name}_Response")?
-    lyrical_endpoint_user_data(endpoints.request.topic_name, endpoints.request.type_name) ==
-        .Some("typehash=$request;sertypehash=$service;") &&
-    lyrical_endpoint_user_data(endpoints.response.topic_name, endpoints.response.type_name) ==
-        .Some("typehash=$response;sertypehash=$service;")
+    installed_endpoint_matches(endpoints.request.topic_name, endpoints.request.type_name, request, .Some(service.clone()))? &&
+    installed_endpoint_matches(endpoints.response.topic_name, endpoints.response.type_name, response, .Some(service))?
 }
 
 test "stock Lyrical interface inventory matches DDS endpoint identifiers" {
@@ -45,7 +72,7 @@ test "stock Lyrical interface inventory matches DDS endpoint identifiers" {
                 let correct = if line.starts_with("msg/") {
                     counts[0] += 1
                     assert bros.dds.type_to_dds(name)? == "${wire}_"
-                    lyrical_endpoint_user_data("rt/probe", "${wire}_") == .Some("typehash=$root;")
+                    installed_endpoint_matches("rt/probe", "${wire}_", root)?
                 } else if line.starts_with("srv/") {
                     counts[1] += 1
                     let service = bros.dds.service_to_dds("/probe", name)?
@@ -60,8 +87,7 @@ test "stock Lyrical interface inventory matches DDS endpoint identifiers" {
                     let action = bros.dds.action_to_dds("/probe", name)?
                     assert action.feedback.type_name == "${wire}_FeedbackMessage_"
                     let feedback = hashes.get("${name}_FeedbackMessage")?
-                    lyrical_endpoint_user_data(action.feedback.topic_name, action.feedback.type_name) ==
-                        .Some("typehash=$feedback;") &&
+                    installed_endpoint_matches(action.feedback.topic_name, action.feedback.type_name, feedback)? &&
                     installed_service_hashes_match("${name}_SendGoal", action.send_goal, hashes)? &&
                     installed_service_hashes_match("${name}_GetResult", action.get_result, hashes)?
                 }
