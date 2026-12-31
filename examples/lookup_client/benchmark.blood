@@ -1,0 +1,166 @@
+namespace lookup_client
+
+priv const BENCH_SAMPLES: u64 = 200
+priv const WARMUP_SAMPLES: u64 = 10
+priv const STOCK_TF2: str = "/opt/ros/lyrical/lib/tf2_ros"
+
+priv struct BenchmarkBatch {
+    latency_ns: Vec<u64>
+    failure: Option<str>
+}
+
+priv fn verify_benchmark_result(outcome: bros.tf.LookupTransformOutcome) fails { ExampleError } {
+    let result = outcome.result
+    if !(outcome.status is .Succeeded) || result.error.error != bros.tf2_msgs.msg.NO_ERROR ||
+        !result.error.error_string.is_empty() {
+        fail .Failed { message: "status=${outcome.status.to_i8()} TF2 error=${result.error.error}: ${result.error.error_string}" }
+    }
+    let stamped = result.transform
+    let translation = stamped.transform.translation
+    let rotation = stamped.transform.rotation
+    if stamped.header.frame_id != "map" || stamped.child_frame_id != "odom" ||
+        stamped.header.stamp.sec != 0 || stamped.header.stamp.nanosec != 0 ||
+        [translation.x, translation.y, translation.z] != [1.0, 2.0, 3.0] ||
+        [rotation.x, rotation.y, rotation.z, rotation.w] != [0.0, 0.0, 0.0, 1.0] {
+        fail .Failed { message: "expected latest map <- odom with translation (1, 2, 3), identity rotation and zero stamp" }
+    }
+}
+
+priv fn benchmark_batch(mut client: bros.tf.LookupTransformClient, count: u64, goal_timeout_sec: i32, budget_ns: u64)
+    -> BenchmarkBatch needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let latency_ns = Vec.with_capacity<u64>(count)
+    for _ in 0..count {
+        let failure = try {
+            let request = goal_request("map", "odom", goal_timeout_sec)?
+            let timer = std.time.Timer.start()
+            let outcome = lookup_request(mut client, request, timer, budget_ns)?
+            let elapsed_ns = timer.elapsed_ns()
+            verify_benchmark_result(outcome)?
+            latency_ns.push(elapsed_ns)
+            continue
+        } catch {
+            ExampleError.Failed { message } => message,
+            bros.tf.LookupTransformClientError.Timeout => "action round-trip deadline expired",
+            bros.tf.LookupTransformClientError.Rejected => "goal was rejected",
+            bros.tf.LookupTransformClientError.InvalidResultStatus { status } => "invalid result status: $status",
+            bros.tf.LookupTransformClientError.ZeroGoalId => "generated a zero goal ID",
+            bros.tf.LookupTransformClientError.InvalidCancelResponse { return_code } => "unexpected cancel response: $return_code",
+            std.Malformed { at } => "malformed action response at byte $at",
+            std.os.Errno { code } => "could not generate goal UUID: errno $code",
+            std.Overflow { .. } => "action request encoding overflow",
+            bros.services.Error.Unavailable => "action service unavailable",
+            bros.services.Error.UnknownClient | bros.services.Error.UnknownServer |
+            bros.services.Error.DuplicateServer | bros.services.Error.PendingLimit |
+            bros.services.Error.SequenceExhausted | bros.services.Error.UnknownRequest |
+            bros.services.Error.RequestNotInFlight => "action service request state error",
+        }
+        return BenchmarkBatch { latency_ns: move latency_ns, failure: .Some(move failure) }
+    }
+    BenchmarkBatch { latency_ns: move latency_ns, failure: .None }
+}
+
+priv fn percentile_us(sorted_ns: [u64], percentile: u64) -> f64 {
+    // Nearest rank on a nonempty sorted sample.
+    let rank = (sorted_ns.len() * percentile + 99) / 100
+    sorted_ns[rank - 1].to_f64() / 1000.0
+}
+
+priv fn report_batch(label: str, count: u64, move batch: BenchmarkBatch) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let completed = batch.latency_ns.len()
+    let failures: u64 = if batch.failure.is_some() { 1 } else { 0 }
+    let skipped = count - (completed + failures)
+    std.sys.Stdio.write_out("$label: verified=$completed/$count failures=$failures skipped=$skipped\n")?
+    if batch.failure is .Some(message) {
+        std.sys.Stdio.eprintln("$label attempt ${completed + 1}: $message")
+    }
+    if label == "measured" && completed > 0 {
+        let ns = move batch.latency_ns
+        ns.sort()
+        std.sys.Stdio.write_out("verified RTT (us): min=${ns[0].to_f64() / 1000.0} p50=${percentile_us(ns, 50)} p95=${percentile_us(ns, 95)} p99=${percentile_us(ns, 99)} max=${ns[completed - 1].to_f64() / 1000.0}\n")?
+    }
+    failures == 0
+}
+
+priv fn run_benchmark_batches(mut client: bros.tf.LookupTransformClient) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    // The stock listener may still be waiting for /tf_static after service discovery.
+    let readiness = benchmark_batch(mut client, 1, 5, 7_000_000_000)
+    if !report_batch("readiness", 1, move readiness)? { return false }
+    let warmup = benchmark_batch(mut client, WARMUP_SAMPLES, 0, WAIT_NS)
+    if !report_batch("warmup", WARMUP_SAMPLES, move warmup)? { return false }
+    let measured = benchmark_batch(mut client, BENCH_SAMPLES, 0, WAIT_NS)
+    report_batch("measured", BENCH_SAMPLES, move measured)?
+}
+
+priv fn check_benchmark_child(label: str, mut child: std.sys.IoChild)
+    fails { ExampleError, std.sys.IoError } {
+    if child.try_wait()? is .Some(status) {
+        fail .Failed { message: "$label exited during benchmark: ${std.text.show(status)}" }
+    }
+}
+
+priv fn run_benchmark(blood_peer: bool) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process }
+    fails { ExampleError, bros.NameError, bros.TransportError, bros.services.Error, std.sys.IoError } {
+    let command = if blood_peer {
+        std.sys.command("/buffer-server")
+    } else {
+        std.sys.command("$STOCK_TF2/buffer_server")
+    }
+    if blood_peer { command.args = ["--blood-peer", "--benchmark"] }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }
+    let server = std.sys.spawn_io(command, options)?
+    defer server.abort()
+
+    let peer = if blood_peer { "Blood" } else { "stock Lyrical C++" }
+    std.sys.Stdio.write_out("LookupTransform $peer: one client, one goal at a time, domain 0\n")?
+    let client = open_client(blood_peer, 9)?
+    defer client.close()
+    let timer = std.time.Timer.start()
+    while !client.poll()? {
+        check_benchmark_child("buffer_server", mut server)?
+        if timer.elapsed_ns() >= INITIAL_WAIT_NS {
+            fail .Failed { message: "discovery failed: all three action services did not match within 15 s" }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.write_out("discovery: all services matched in ${timer.elapsed_ms()} ms\n")?
+
+    let passed = if blood_peer {
+        run_benchmark_batches(mut client)?
+    } else {
+        // Start after the stock server has acquired the participant at slot 0.
+        let publish = std.sys.command("$STOCK_TF2/static_transform_publisher")
+        publish.args = ["--frame-id", "map", "--child-frame-id", "odom", "--x", "1", "--y", "2", "--z", "3"]
+        let publisher = std.sys.spawn_io(publish, options)?
+        defer publisher.abort()
+        let result = run_benchmark_batches(mut client)?
+        check_benchmark_child("static_transform_publisher", mut publisher)?
+        result
+    }
+    check_benchmark_child("buffer_server", mut server)?
+    passed
+}
+
+priv fn benchmark_main(blood_peer: bool) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    try {
+        if run_benchmark(blood_peer)? { 0 } else { 1 }
+    } catch {
+        ExampleError.Failed { message } | bros.TransportError.Backend { message } => {
+            std.sys.Stdio.eprintln("LookupTransform benchmark: $message")
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("LookupTransform benchmark: ${kind.message()} ($path)")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("LookupTransform benchmark: could not open or discover the action services")
+            1
+        },
+    }
+}
