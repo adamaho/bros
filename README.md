@@ -461,7 +461,11 @@ GetParameterTypes, and DescribeParameters. Call `poll` to advance requests
 and `close` to release the sockets.
 The six service pairs use 12 consecutive local DDS slots.
 The [parameter event publisher](parameter_event.blood) uses reliable,
-volatile KeepLast(1000). The caller supplies each event explicitly.
+volatile KeepLast(1000). To publish changes from service calls, use
+`ParameterServer.poll_with_events` with that publisher and a node clock
+or ROS timestamp. Each successful `SetParameters` entry emits one event;
+a successful atomic batch emits one ordered event. Ordinary `poll` does
+not emit events. A failed publication leaves accepted changes in place.
 
 ### Live TF2 buffer server
 
