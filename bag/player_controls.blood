@@ -1,0 +1,151 @@
+namespace bros.bag.playback
+
+@derive(Copy)
+priv enum PlayerService {
+    Pause,
+    IsPaused,
+    TogglePaused,
+    Resume,
+    PlayNext,
+}
+
+priv linear struct ControlEndpoint {
+    wire: bros.services.SerializedServer
+    reply: bros.services.ReplyBuffer
+}
+
+priv fn ControlEndpoint.open(owner: bros.EndpointOwner, domain: u32, slot: u64, peer_slot: u64, depth: u64,
+    suffix: str, type_suffix: str,
+) -> ControlEndpoint from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let prefix = if owner.node_namespace == "/" { "" } else { owner.node_namespace.clone() }
+    let wire = bros.services.SerializedServer.open_owned(domain, slot, peer_slot, peer_slot,
+        "$prefix/${owner.name}/$suffix", "rosbag2_interfaces/srv/$type_suffix", depth, owner)?
+    ControlEndpoint { wire: move wire, reply: bros.services.ReplyBuffer.new() }
+}
+
+priv fn ControlEndpoint.close(move endpoint: ControlEndpoint) needs { std.sys.Net } {
+    let ControlEndpoint { wire, .. } = move endpoint
+    wire.close()
+}
+
+/// Loopback ROS 2 player controls for a caller-owned playback cursor.
+pub linear struct PlayerControls {
+    priv pause: ControlEndpoint
+    priv is_paused: ControlEndpoint
+    priv toggle_paused: ControlEndpoint
+    priv resume: ControlEndpoint
+    priv play_next: ControlEndpoint
+}
+
+/// Advertise services under the given node. The five services use consecutive
+/// DDS participant slots starting at `first_slot`, in Pause, IsPaused,
+/// TogglePaused, Resume, PlayNext order. The client uses `peer_slot` for both
+/// service legs. Keep the cursor's topic participant on a separate slot.
+pub fn PlayerControls.open(owner: bros.EndpointOwner, domain: u32, first_slot: u64, peer_slot: u64, depth: u64)
+    -> PlayerControls from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let last_slot = std.u64.checked_add(first_slot, 4) catch {
+        std.Overflow { .. } => fail .Backend { message: "player service slots out of range" },
+    }
+    if peer_slot >= first_slot && peer_slot <= last_slot {
+        fail .Backend { message: "player services require distinct local and peer slots" }
+    }
+    let pause = ControlEndpoint.open(owner, domain, first_slot, peer_slot, depth, "pause", "Pause")?
+    errdefer pause.close()
+    let is_paused = ControlEndpoint.open(owner, domain, first_slot + 1, peer_slot, depth, "is_paused", "IsPaused")?
+    errdefer is_paused.close()
+    let toggle_paused = ControlEndpoint.open(owner, domain, first_slot + 2, peer_slot, depth, "toggle_paused", "TogglePaused")?
+    errdefer toggle_paused.close()
+    let resume = ControlEndpoint.open(owner, domain, first_slot + 3, peer_slot, depth, "resume", "Resume")?
+    errdefer resume.close()
+    let play_next = ControlEndpoint.open(owner, domain, last_slot, peer_slot, depth, "play_next", "PlayNext")?
+    PlayerControls { pause: move pause, is_paused: move is_paused, toggle_paused: move toggle_paused,
+        resume: move resume, play_next: move play_next }
+}
+
+pub fn PlayerControls.close(move controls: PlayerControls) needs { std.sys.Net } {
+    let PlayerControls { pause, is_paused, toggle_paused, resume, play_next } = move controls
+    play_next.close()
+    resume.close()
+    toggle_paused.close()
+    is_paused.close()
+    pause.close()
+}
+
+priv fn PlayerService.respond(service: PlayerService, mut cursor: Cursor, payload: [u8])
+    -> Vec<u8> needs { bros.Transport, std.sys.Clock } fails { std.Malformed, std.Overflow, bros.TransportError } {
+    match service {
+        .Pause => {
+            let _ = bros.rosbag2_interfaces.srv.PauseRequest.decode(payload)?
+            cursor.pause()
+            bros.rosbag2_interfaces.srv.PauseResponse {}.encode()
+        },
+        .IsPaused => {
+            let _ = bros.rosbag2_interfaces.srv.IsPausedRequest.decode(payload)?
+            bros.rosbag2_interfaces.srv.IsPausedResponse { paused: cursor.is_paused() }.encode()
+        },
+        .TogglePaused => {
+            let _ = bros.rosbag2_interfaces.srv.TogglePausedRequest.decode(payload)?
+            if cursor.is_paused() { cursor.resume() } else { cursor.pause() }
+            bros.rosbag2_interfaces.srv.TogglePausedResponse {}.encode()
+        },
+        .Resume => {
+            let request = bros.rosbag2_interfaces.srv.ResumeRequest.decode(payload)?
+            if request.resume_mode != bros.rosbag2_interfaces.srv.ResumeRequest.RESUME_MODE_NODE_TIME {
+                return bros.rosbag2_interfaces.srv.ResumeResponse {
+                    return_code: bros.rosbag2_interfaces.srv.ResumeResponse.RETURN_CODE_INVALID_RESUME_MODE,
+                    error_string: "Player Resume only supports node_time mode.",
+                }.encode()?
+            }
+            if !request.tracking_topic_name.is_empty() {
+                return bros.rosbag2_interfaces.srv.ResumeResponse {
+                    return_code: bros.rosbag2_interfaces.srv.ResumeResponse.RETURN_CODE_INVALID_TRACKING_TOPIC,
+                    error_string: "Player Resume does not support a tracking topic.",
+                }.encode()?
+            }
+            let response = bros.rosbag2_interfaces.srv.ResumeResponse {
+                return_code: bros.rosbag2_interfaces.srv.ResumeResponse.RETURN_CODE_SUCCESS,
+                error_string: "",
+            }.encode()?
+            // As in the stock player, Resume acts immediately.
+            cursor.resume()
+            response
+        },
+        .PlayNext => {
+            let _ = bros.rosbag2_interfaces.srv.PlayNextRequest.decode(payload)?
+            bros.rosbag2_interfaces.srv.PlayNextResponse { success: cursor.play_next()? }.encode()
+        },
+    }
+}
+
+priv fn ControlEndpoint.serve(mut endpoint: ControlEndpoint, mut cursor: Cursor, service: PlayerService)
+    -> u64 needs { bros.Transport, std.sys.Net, std.sys.Clock } fails { bros.services.Error, bros.TransportError } {
+    if endpoint.reply.is_pending() { return endpoint.reply.flush(mut endpoint.wire)? }
+    let incoming = endpoint.wire.take_request() catch { std.Malformed { .. } => .None, _ => ? }
+    let .Some(call) = move incoming else { return 0 }
+    let payload = service.respond(mut cursor, call.payload) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let _ = endpoint.wire.discard_request(call.id)
+            return 0
+        },
+        error => {
+            let _ = endpoint.wire.discard_request(call.id)
+            fail error
+        },
+    }
+    endpoint.reply.send(mut endpoint.wire, call.id, move payload)?
+}
+
+/// Service each endpoint once, in slot order, and return the number of
+/// replies sent. Call with the same cursor throughout playback, alongside
+/// `Cursor.poll` and `Cursor.step`. Malformed requests are discarded. A
+/// failed sample publish is surfaced and its request retired; an unavailable
+/// reply retries only the encoded response on up to two later polls.
+pub fn PlayerControls.poll(mut controls: PlayerControls, mut cursor: Cursor) -> u64
+    needs { bros.Transport, std.sys.Net, std.sys.Clock } fails { bros.services.Error, bros.TransportError } {
+    let pause = controls.pause.serve(mut cursor, .Pause)?
+    let is_paused = controls.is_paused.serve(mut cursor, .IsPaused)?
+    let toggle_paused = controls.toggle_paused.serve(mut cursor, .TogglePaused)?
+    let resume = controls.resume.serve(mut cursor, .Resume)?
+    let play_next = controls.play_next.serve(mut cursor, .PlayNext)?
+    pause + is_paused + toggle_paused + resume + play_next
+}

@@ -1,0 +1,111 @@
+namespace bros.bag.playback
+
+priv fn has_control_data(bytes: [u8]) -> bool fails { std.Malformed } {
+    let packet = bros.rtps.parse_message(bytes)?
+    while packet.next()? is .Some(submessage) {
+        if submessage.id == bros.rtps.DATA { return true }
+    }
+    false
+}
+
+priv layer RejectControlReply(port: u16): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if addr.port() == port && (has_control_data(bytes) ?? false) {
+            fail std.sys.io(.Invalid, "injected player control reply failure")
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+priv layer RejectStepPublish: bros.Transport needs { bros.Transport } {
+    fn publish(_id: bros.PublisherId, _payload: [u8]) fails { bros.TransportError } {
+        fail .UnknownPublisher
+    }
+    ..
+}
+
+priv fn take_play_next_reply(mut client: bros.services.SerializedClient, id: bros.services.RequestId,
+    mut controls: PlayerControls, mut cursor: Cursor,
+) -> bros.rosbag2_interfaces.srv.PlayNextResponse
+    needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { bros.services.Error, bros.TransportError, std.Malformed, std.NotFound } {
+    for _ in 0..16 {
+        if client.take_response(id)? is .Some(reply) {
+            return bros.rosbag2_interfaces.srv.PlayNextResponse.decode(reply)?
+        }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+        let _ = controls.poll(mut cursor)?
+    }
+    fail std.NotFound {}
+}
+
+test "PlayNext retries its reply without stepping again and retires a failed publish request" {
+    let bag = clock_bag()
+    let data = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 },
+    })?
+    bag.messages.push(sample(1, 0, data))
+    bag.messages.push(sample(1, 1_000, data))
+    let plan = Plan.new(move bag, ["/clock"])?
+    provide { bros.Transport.Memory, std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let domain: u32 = 232
+        let owner = bros.EndpointOwner { name: "test_player", node_namespace: "/bag" }
+        let controls = PlayerControls.open(owner, domain, 1, 6, 1)?
+        defer controls.close()
+        let client = bros.services.SerializedClient.open_owned(domain, 6, 5, 5,
+            "/bag/test_player/play_next", "rosbag2_interfaces/srv/PlayNext", 1,
+            bros.EndpointOwner { name: "test_client", node_namespace: "/" })?
+        defer client.close()
+        let cursor = plan.open(bros.QoS.default())?
+        defer {
+            let _ = cursor.close()?
+        }
+        cursor.pause()
+        let sub = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.default())?
+        defer bros.Transport.unsubscribe(sub)?
+        let matched = false
+        for _ in 0..40 {
+            let ready = controls.play_next.wire.poll()?
+            if client.poll()? && ready {
+                matched = true
+                break
+            }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+        assert matched
+        let request = bros.rosbag2_interfaces.srv.PlayNextRequest {}.encode()
+        let first = client.send_request(request)?
+        let port = bros.addressing.unicast_ports(domain.to_u64(), 6)?.user
+        provide { RejectControlReply(port) } {
+            assert controls.poll(mut cursor)? == 0
+            assert controls.play_next.reply.is_pending()
+        }
+        assert bros.Transport.take(sub)? == .Some(data.clone())
+        assert controls.poll(mut cursor)? == 1
+        assert take_play_next_reply(mut client, first, mut controls, mut cursor)?.success
+        assert cursor.is_paused()
+        assert bros.Transport.take(sub)?.is_none()
+
+        let failed = client.send_request(request)?
+        provide { RejectStepPublish } {
+            let rejected = try {
+                let _ = controls.poll(mut cursor)?
+                false
+            } catch {
+                bros.TransportError.UnknownPublisher => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+        assert !controls.play_next.reply.is_pending()
+        assert cursor.step()? is .Finished
+        assert client.take_response(failed)?.is_none()
+        assert client.remove_pending_request(failed)
+
+        let stopped = client.send_request(request)?
+        assert controls.poll(mut cursor)? == 1
+        assert !take_play_next_reply(mut client, stopped, mut controls, mut cursor)?.success
+        assert bros.Transport.take(sub)?.is_none()
+    }
+}

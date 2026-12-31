@@ -1,0 +1,61 @@
+namespace bag_player_controls
+
+priv const RUN_MS: u64 = 30_000
+priv const PLAYER_SLOT: u64 = 6
+priv const OBSERVER_SLOT: u64 = 7
+
+priv fn serve(move plan: bros.bag.playback.Plan)
+    needs { bros.Transport, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { bros.TransportError, bros.services.Error, std.sys.IoError } {
+    let cursor = plan.open_recorded(bros.QoS.default())?
+    defer {
+        let _ = cursor.close()?
+    }
+    cursor.pause()
+    let owner = bros.EndpointOwner { name: "rosbag2_player", node_namespace: "/" }
+    let controls = bros.bag.playback.PlayerControls.open(owner, 0, 1, 0, 10)?
+    defer controls.close()
+    std.sys.Stdio.write_out("Serving /rosbag2_player paused for ${RUN_MS / 1000}s\n")?
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < RUN_MS {
+        cursor.poll()?
+        let _ = controls.poll(mut cursor)?
+        if cursor.step()? is .Published { continue }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.len() == 1 && args[0] == "--observe" {
+                provide { bros.dds.MultiLoopback(0, OBSERVER_SLOT, [PLAYER_SLOT]) } { observe_step()? }
+                return 0
+            }
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("Usage: bag-player-controls BAG.mcap /topic | --observe")
+                return 2
+            }
+            let bag = bros.bag.mcap.read(std.sys.Fs.read(args[0])?)?
+            let plan = bros.bag.playback.Plan.new(move bag, [args[1].clone()])?
+            provide { bros.dds.MultiLoopback(0, PLAYER_SLOT, [0, OBSERVER_SLOT]) } {
+                serve(move plan)?
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("bag-player-controls: $message")
+                1
+            },
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bag-player-controls: ${kind.message()}")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("bag-player-controls: playback or service exchange failed")
+                1
+            },
+        }
+    }
+}
