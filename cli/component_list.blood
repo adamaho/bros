@@ -1,0 +1,183 @@
+namespace bros_cli
+
+priv const COMPONENT_LIST_SUFFIX: str = "/_container/list_nodes"
+priv const COMPONENT_LIST_TYPE: str = "composition_interfaces/srv/ListNodes"
+
+priv struct ComponentList {
+    container: str,
+    graph: GraphListOptions,
+    timeout_ns: u64,
+    containers_only: bool,
+}
+
+priv fn parse_component_list(args: [str]) -> ComponentList fails { UsageError } {
+    let usage = UsageError { message: "expected component list CONTAINER [--timeout SECONDS]" }
+    let container: Option<str> = .None
+    let timeout_ns = SERVICE_TIMEOUT_NS
+    let containers_only = false
+    let graph_args: Vec<str> = []
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = args[at]
+        if is_timeout_option(arg) {
+            timeout_ns = parse_component_timeout(args, mut at)?
+            continue
+        }
+        at += 1
+        match arg {
+            "--containers-only" => containers_only = true,
+            "--no-daemon" => {},
+            "--discover-peers" => graph_args.push(arg.clone()),
+            "--spin-time" | "--local-slot" | "--peer-slot" => {
+                if at == args.len() { fail UsageError { message: "$arg requires a value" } }
+                graph_args.push(arg.clone())
+                graph_args.push(args[at].clone())
+                at += 1
+            },
+            _ if !arg.starts_with("-") && container.is_none() => container = .Some(arg.clone()),
+            _ => fail usage,
+        }
+    }
+    let .Some(container) = container else { fail usage }
+    let graph = parse_graph_list(graph_args, .Service)?
+    if graph.peer_slots.len() > 1 { fail UsageError { message: "component list accepts one --peer-slot" } }
+    ComponentList { container, graph, timeout_ns, containers_only }
+}
+
+priv fn parse_component_timeout(args: [str], mut at: u64) -> u64 fails { UsageError } {
+    let flag = args[at]
+    at += 1
+    let value = if flag == "--timeout" {
+        if at == args.len() || args[at].starts_with("--") {
+            fail UsageError { message: "argument --timeout: expected one argument" }
+        }
+        at += 1
+        args[at - 1]
+    } else { flag[10..flag.len()] }
+    let seconds = std.num.parse_f64(value.trim()) catch {
+        std.Malformed { .. } => fail UsageError { message: "argument --timeout: Expects a floating point number" },
+    }
+    // rclpy treats negative timeouts as unbounded and zero as a nonblocking check.
+    let nanos = seconds * 1_000_000_000.0
+    if !seconds.is_finite() || nanos >= 18_446_744_073_709_551_616.0 {
+        fail UsageError { message: "--timeout requires finite seconds in nanosecond range" }
+    }
+    if seconds < 0.0 { std.u64.MAX } else { nanos.to_u64() }
+}
+
+@derive(Copy)
+priv enum ComponentContainer {
+    Missing,
+    Found { request_reader: bool },
+}
+
+priv fn find_component_container(endpoints: [bros.rtps.SedpEndpoint], container: str) -> ComponentContainer {
+    // Require the three typed service response writers on the same participant.
+    // Seeing a request reader alone can be insufficient to recover a ROS service type.
+    let list = bros.dds.service_to_dds("$container$COMPONENT_LIST_SUFFIX", COMPONENT_LIST_TYPE) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Missing,
+    }
+    let load = bros.dds.service_to_dds("$container/_container/load_node", "composition_interfaces/srv/LoadNode") catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Missing,
+    }
+    let unload = bros.dds.service_to_dds("$container/_container/unload_node", "composition_interfaces/srv/UnloadNode") catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Missing,
+    }
+    let found = false
+    for endpoint in endpoints {
+        if !component_service_writer(endpoint, list.response) { continue }
+        let prefix = endpoint.endpoint_guid[..12]
+        let has_load = false
+        let has_unload = false
+        let request_reader = false
+        for other in endpoints {
+            if other.endpoint_guid[..12] != prefix { continue }
+            if component_service_writer(other, load.response) { has_load = true }
+            if component_service_writer(other, unload.response) { has_unload = true }
+            let kind = other.endpoint_guid[15]
+            if (kind == 0x04 || kind == 0x07) &&
+                other.topic_name == list.request.topic_name && other.type_name == list.request.type_name {
+                request_reader = true
+            }
+        }
+        if has_load && has_unload {
+            if request_reader { return .Found { request_reader: true } }
+            found = true
+        }
+    }
+    if found { .Found { request_reader: false } } else { .Missing }
+}
+
+priv fn component_service_writer(endpoint: bros.rtps.SedpEndpoint, name: bros.dds.ServiceEndpointNames) -> bool {
+    let kind = endpoint.endpoint_guid[15]
+    (kind == 0x02 || kind == 0x03) && endpoint.topic_name == name.topic_name && endpoint.type_name == name.type_name
+}
+
+priv fn format_listed_components(response: bros.composition_interfaces.srv.ListNodesResponse) -> str {
+    let output = ""
+    // Like Lyrical's zip, print only complete ID/name pairs.
+    for index in 0..std.num.min(response.unique_ids.len(), response.full_node_names.len()) {
+        output.push("${response.unique_ids[index]}  ${response.full_node_names[index]}\n")
+    }
+    output
+}
+
+priv fn list_components(command: ComponentList) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, bros.rtps.SpdpSocket }
+    fails { UsageError, bros.TransportError, std.sys.IoError, std.Overflow, ServiceCallError } {
+    let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), command.graph)?
+    let container = command.container
+    let service = "$container$COMPONENT_LIST_SUFFIX"
+    let not_found = "Unable to find container node '$container'"
+    let tokens = container.split("/")
+    let node = tokens.pop() ?? ""
+    if !container.starts_with("/") || node.is_empty() || node.starts_with("_") ||
+        (try bros.validate_full_topic_name(service)).is_err() {
+        std.sys.Stdio.eprintln(not_found)
+        return 1
+    }
+    let graph = prepare_graph_list(domain, command.graph.clone())?
+    let .Found { request_reader } = find_component_container(discover_graph_endpoints(domain, graph, true)?, container) else {
+        std.sys.Stdio.eprintln(not_found)
+        return 1
+    }
+    if command.containers_only { return 0 }
+
+    let owner = bros.EndpointOwner { name: "bros_component_list", node_namespace: "/" }
+    let budget = command.timeout_ns
+    let missing_reply = "No 'list_nodes' service response when listing components in $container"
+    let missing_service = "No 'list_nodes' service found when listing components in $container"
+    // The observer may already have seen both service endpoints even when the
+    // new RPC participant has too little time to complete its own handshake.
+    let unmatched = if request_reader { missing_reply.clone() } else { missing_service }
+    if budget == 0 {
+        std.sys.Stdio.eprintln(unmatched)
+        return 1
+    }
+    let timer = std.time.Timer.start()
+    let client = if graph.peer_slots.len() == 1 {
+        let peer = graph.peer_slots[0]
+        bros.services.SerializedClient.open_owned(domain, graph.local_slot, peer, peer, service, COMPONENT_LIST_TYPE, 1, owner)?
+    } else {
+        bros.services.SerializedClient.open_discovered(domain, graph.local_slot, service, COMPONENT_LIST_TYPE, owner)?
+    }
+    defer client.close()
+    let call_error = ServiceCallError { message: "service call failed ($service)" }
+    let ready = wait_service_discovery(timer, budget) { client.poll()? } catch { _ => fail call_error.clone() }
+    if !ready {
+        std.sys.Stdio.eprintln(unmatched)
+        return 1
+    }
+    let request = bros.composition_interfaces.srv.ListNodesRequest {}.encode()
+    let reply = dispatch_cli_service(mut client, timer, request, budget) catch { _ => fail call_error }
+    let .Some(payload) = reply else {
+        std.sys.Stdio.eprintln(missing_reply)
+        return 1
+    }
+    let response = bros.composition_interfaces.srv.ListNodesResponse.decode(payload) catch {
+        std.Malformed { .. } => fail ServiceCallError { message: "invalid service response ($service)" },
+    }
+    let output = format_listed_components(response)
+    if !output.is_empty() { std.sys.Stdio.write_out(output)? }
+    0
+}

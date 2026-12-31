@@ -1,0 +1,49 @@
+namespace bros_cli
+
+test "component list parses an explicit container and a separate RPC timeout" {
+    let .ComponentList(listing) = parse_command([
+        "component", "list", "--no-daemon", "--timeout=0.125", "/robots/manager", "--peer-slot", "3",
+    ])? else { assert false; return }
+    assert listing.container == "/robots/manager"
+    assert listing.timeout_ns == 125_000_000
+    assert listing.graph.peer_slots == [3]
+    assert listing.graph.spin_ns == DEFAULT_GRAPH_SPIN_NS
+    assert parse_component_list(["/manager", "--timeout", "0"])?.timeout_ns == 0
+    assert (try parse_component_list(["/manager", "--timeout"])).is_err()
+}
+
+test "component list recognizes only matching service writers on one participant" {
+    let load = component_test_writer("/robots/manager/_container/load_node", "composition_interfaces/srv/LoadNode", 1)?
+    let unload = component_test_writer("/robots/manager/_container/unload_node", "composition_interfaces/srv/UnloadNode", 1)?
+    let list = component_test_writer("/robots/manager/_container/list_nodes", COMPONENT_LIST_TYPE, 1)?
+    let unrelated = component_test_writer("/robots/manager/_container/list_nodes", COMPONENT_LIST_TYPE, 2)?
+    let request_names = bros.dds.service_to_dds("/robots/manager/_container/list_nodes", COMPONENT_LIST_TYPE)?
+    let reader = bros.rtps.SedpEndpoint {
+        endpoint_guid: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x04],
+        topic_name: request_names.request.topic_name.clone(), type_name: request_names.request.type_name.clone(),
+        reliability: .Reliable, durability: .Volatile, unicast: [],
+    }
+    assert find_component_container([load.clone(), unload.clone(), list.clone()], "/robots/manager")
+        is .Found { request_reader: false }
+    assert find_component_container([load.clone(), unload.clone(), list, reader], "/robots/manager")
+        is .Found { request_reader: true }
+    assert find_component_container([load, unload, unrelated], "/robots/manager") is .Missing
+}
+
+priv fn component_test_writer(service: str, type_name: str, participant: u8)
+    -> bros.rtps.SedpEndpoint fails { std.Malformed, std.Overflow } {
+    let names = bros.dds.service_to_dds(service, type_name)?
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: [participant, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03],
+        topic_name: names.response.topic_name.clone(), type_name: names.response.type_name.clone(),
+        reliability: .Reliable, durability: .Volatile, unicast: [],
+    }
+}
+
+test "component list prints Lyrical's explicit-container rows without a heading" {
+    let response = bros.composition_interfaces.srv.ListNodesResponse {
+        full_node_names: ["/robots/one", "/two", "/unpaired"], unique_ids: [42, 9],
+    }
+    assert format_listed_components(response) == "42  /robots/one\n9  /two\n"
+    assert format_listed_components(bros.composition_interfaces.srv.ListNodesResponse {}) == ""
+}

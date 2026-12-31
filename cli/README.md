@@ -1069,6 +1069,23 @@ On Linux and macOS, `pkg executables` checks execute access with the
 process's effective credentials. Stock ROS uses real credentials.
 The lists can differ when the two sets of credentials differ.
 
+## List running components
+
+```sh
+.blood/bros component list /ComponentManager --peer-slot 0
+.blood/bros component list /robot/container --discover-peers --timeout 5
+```
+
+Supply the container's fully qualified name. The CLI checks its management
+services, then calls `/_container/list_nodes` under that name and prints
+each component ID and node name. An empty container produces no output.
+`--containers-only` checks that the named container exists and skips the
+service call. Listing all containers without a name is not supported yet.
+
+`--spin-time` controls graph discovery. The separate `--timeout` budget
+for service discovery and the reply defaults to five seconds. Zero checks
+without waiting for a reply; a negative value allows an indefinite wait.
+
 ## List registered component types
 
 ```sh
