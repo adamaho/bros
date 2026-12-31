@@ -4,7 +4,7 @@ priv const MAGIC: [u8; 8] = b"\x89MCAP0\r\n"
 priv const SCHEMA_ENCODING: str = "ros2msg"
 priv const MESSAGE_ENCODING: str = "cdr"
 priv const QOS_KEY: str = "offered_qos_profiles"
-priv const QOS_VALUE: str = "[]"
+priv const TYPE_HASH_KEY: str = "topic_type_hash"
 priv const RECORD_HEADER_BYTES: u64 = 9
 priv const MESSAGE_HEADER_FIELDS_BYTES: u64 = 22
 priv const MESSAGE_HEADER_BYTES: u64 = RECORD_HEADER_BYTES + MESSAGE_HEADER_FIELDS_BYTES
@@ -28,6 +28,10 @@ pub struct Channel {
     pub id: u16,
     pub schema_id: u16,
     pub topic: str,
+    /// The ROS 2 MCAP profile requires a YAML sequence, even when no QoS is known.
+    pub offered_qos_profiles: str = "[]",
+    /// ROS type description hash; omit the MCAP entry when empty.
+    pub type_description_hash: str = "",
 }
 
 pub enum Error {
@@ -137,8 +141,9 @@ priv fn open(schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_b
         }
         counts.insert(channel.id, 0)
         check_string(channel.topic)?
-        definition_bytes += RECORD_HEADER_BYTES + 24 + channel.topic.len() + MESSAGE_ENCODING.len() +
-            QOS_KEY.len() + QOS_VALUE.len()
+        let metadata_bytes = channel_metadata_bytes(channel)
+        if metadata_bytes > std.u32.MAX.to_u64() { fail .FieldTooLong }
+        definition_bytes += RECORD_HEADER_BYTES + 16 + channel.topic.len() + MESSAGE_ENCODING.len() + metadata_bytes
         if definition_bytes > limits.max_definition_bytes { fail .DefinitionLimit }
     }
 
@@ -409,11 +414,22 @@ priv fn write_channel(mut out: std.bytes.Bytes, channel: Channel) {
     out.push_u16_le(channel.schema_id)
     write_string(mut out, channel.topic)
     write_string(mut out, MESSAGE_ENCODING)
-    // The ROS 2 profile requires a YAML sequence, even when no QoS is known.
-    out.push_u32_le((8 + QOS_KEY.len() + QOS_VALUE.len()).to_u32())
+    out.push_u32_le(channel_metadata_bytes(channel).to_u32())
     write_string(mut out, QOS_KEY)
-    write_string(mut out, QOS_VALUE)
+    write_string(mut out, channel.offered_qos_profiles)
+    if !channel.type_description_hash.is_empty() {
+        write_string(mut out, TYPE_HASH_KEY)
+        write_string(mut out, channel.type_description_hash)
+    }
     end_record(mut out, record)
+}
+
+priv fn channel_metadata_bytes(channel: Channel) -> u64 {
+    let bytes = 8 + QOS_KEY.len() + channel.offered_qos_profiles.len()
+    if !channel.type_description_hash.is_empty() {
+        bytes += 8 + TYPE_HASH_KEY.len() + channel.type_description_hash.len()
+    }
+    bytes
 }
 
 priv fn check_string(value: str) fails { Error } {

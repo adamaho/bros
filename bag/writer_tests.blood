@@ -81,6 +81,37 @@ test "MCAP writer records an empty ROS 2 offered QoS sequence when unavailable" 
     assert bytes.view_of()[metadata..channel_end] == b"\x1e\0\0\0\x14\0\0\0offered_qos_profiles\x02\0\0\0[]"
 }
 
+test "MCAP writer accounts for ROS 2 metadata in definitions and both file copies" {
+    let schemas = [string_schema()]
+    let channels = [Channel {
+        id: 24, schema_id: 11, topic: "/mcap_string",
+        offered_qos_profiles: "[{reliability: best_effort}]", type_description_hash: "RIHS01_fixture",
+    }]
+    let expected = write(schemas, channels, [])?
+    let schema = 17 + std.bytes.load_u64_le(expected, 9)
+    let channel = schema + 9 + std.bytes.load_u64_le(expected, schema + 1)
+    let channel_end = channel + 9 + std.bytes.load_u64_le(expected, channel + 1)
+    let definition_bytes = channel_end - schema
+    let meta = channel + 9 + 4 + 4 + channels[0].topic.len() + 4 + 3
+    assert expected.view_of()[meta..channel_end] ==
+        b"\x5d\0\0\0\x14\0\0\0offered_qos_profiles\x1c\0\0\0[{reliability: best_effort}]\x0f\0\0\0topic_type_hash\x0e\0\0\0RIHS01_fixture"
+    let summary = std.bytes.load_u64_le(expected, expected.len() - 28)
+    assert expected.view_of()[summary..summary + definition_bytes] == expected.view_of()[schema..channel_end]
+    let limits = Limits { max_file_bytes: expected.len(), max_definition_bytes: definition_bytes, ..Limits.default() }
+    provide { MemorySink } {
+        let short_definition = Limits { max_definition_bytes: definition_bytes - 1, ..limits }
+        let short_file = Limits { max_file_bytes: expected.len() - 1, ..limits }
+        assert (try Writer.open(schemas, channels, short_definition)) is .Err(Error.DefinitionLimit)
+        assert (try Writer.open_indexed(schemas, channels, short_definition, 128)) is .Err(Error.DefinitionLimit)
+        assert (try Writer.open(schemas, channels, short_file)) is .Err(Error.FileLimit)
+        assert (try Writer.open_indexed(schemas, channels, short_file, 128)) is .Err(Error.FileLimit)
+        assert MemoryOutput.take().is_empty()
+        let writer = Writer.open_indexed(schemas, channels, limits, 128)?
+        assert Writer.finish(move writer)? == expected.len()
+        assert MemoryOutput.take() == expected
+    }
+}
+
 test "MCAP writer supports empty bags and rejects invalid references and duplicate IDs" {
     let empty = bros.bag.mcap.read(write([], [], [])?)?
     assert empty.schemas.is_empty()

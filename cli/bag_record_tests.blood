@@ -46,7 +46,7 @@ test "bag record uses publisher types and fails clearly for conflicting or unsup
         && message.contains("no publisher discovered")
     assert (try record_endpoint("/talker", [string_writer.clone(), clock_writer.clone()])) is .Err(BagError { message })
         && message.contains("conflicting types")
-    let config = record_endpoint("/talker", [clock_writer])?
+    let (config, _, _) = record_endpoint("/talker", [clock_writer])?
     assert config.type_name == "rosgraph_msgs/msg/Clock"
     assert config.qos.reliability is .BestEffort
     assert record_schema(config.type_name, "/talker")?.name == config.type_name
@@ -188,14 +188,49 @@ uint32 count
     }
 }
 
+test "bag record keeps per-publisher offers and reports only an agreed advertised type hash" {
+    let reliable = record_test_endpoint("rt/talker", "std_msgs::msg::dds_::String_", 3, .Reliable)
+    let best_effort = record_test_endpoint("rt/talker", reliable.type_name, 3, .BestEffort)
+    let hash = "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18"
+    reliable.type_description_hash = .Some(hash.clone())
+    reliable.history = .KeepLast { depth: 21 }
+    reliable.deadline_ns = .Some(1_250_000_000)
+    best_effort.durability = .TransientLocal
+    best_effort.liveliness = .Unknown
+    let reader = record_test_endpoint("rt/talker", reliable.type_name, 4, .BestEffort)
+    reader.type_description_hash = .Some("reader hash is ignored")
+    let (config, profiles, stored_hash) = record_endpoint("/talker", [reliable.clone(), reader, best_effort.clone()])?
+    assert config.qos.reliability is .BestEffort
+    assert config.qos.depth == 5 && config.qos.durability is .Volatile
+    assert stored_hash == hash
+    assert profiles.contains("{history: keep_last, depth: 21, reliability: reliable, durability: volatile")
+    assert profiles.contains("deadline: {sec: 1, nsec: 250000000}")
+    assert profiles.contains("}, {history: unknown, depth: 0, reliability: best_effort, durability: transient_local")
+    assert profiles.contains("liveliness: unknown, liveliness_lease_duration: {sec: 9223372036, nsec: 854775807}")
+    let doc = yaml.Doc.parse(profiles)?
+    let .Some(root) = doc.root_id() else { assert false; return }
+    assert doc.kind(root) is .Seq && doc.child_count(root) == 2
+    best_effort.type_description_hash = .Some("RIHS01_0000000000000000000000000000000000000000000000000000000000000000")
+    let (_, _, conflicting_hash) = record_endpoint("/talker", [reliable, best_effort])?
+    assert conflicting_hash == ""
+}
+
 test "bag record metadata separates topic entries and identifies the MCAP file" {
     let configs = [
         bros.EndpointConfig { topic: "/clock", type_name: "rosgraph_msgs/msg/Clock", qos: bros.QoS.sensor_data() },
         bros.EndpointConfig { topic: "/chatter", type_name: "std_msgs/msg/String", qos: bros.QoS.default() },
     ]
-    let metadata = record_metadata(configs, RecordSummary { counts: [2, 3], start_ns: 123, end_ns: 130 })
+    let channels = [
+        bros.bag.writer.Channel {
+            id: 1, schema_id: 2, topic: "/clock", offered_qos_profiles: "[{history: unknown}]",
+            type_description_hash: "RIHS01_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        bros.bag.writer.Channel { id: 2, schema_id: 1, topic: "/chatter" },
+    ]
+    let metadata = record_metadata(configs, channels, RecordSummary { counts: [2, 3], start_ns: 123, end_ns: 130 })
     assert metadata.contains("duration:\n    nanoseconds: 7\n  starting_time:\n    nanoseconds_since_epoch: 123")
     assert metadata.contains("message_count: 5\n  topics_with_message_count:\n    - topic_metadata:")
+    assert metadata.contains("offered_qos_profiles: [{history: unknown}]\n        type_description_hash: \"RIHS01_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")
     assert metadata.contains("message_count: 2\n    - topic_metadata:\n        name: \"/chatter\"")
     assert metadata.contains("message_count: 3\n  compression_format: \"\"")
     assert metadata.contains("relative_file_paths:\n    - recording_0.mcap\n")

@@ -779,9 +779,25 @@ per file, including indexes.
 An I/O or size-limit failure exits nonzero and attempts to remove the
 incomplete output. MCAP log times are Unix nanoseconds when the recorder
 takes each sample; publish times use the DDS source timestamp when available
-and fall back to the log time. Offered QoS and type hashes are not included
-in metadata. There is no signal-triggered finalization, split rotation,
-snapshotting, or simulation-time timestamping.
+and fall back to the log time. There is no signal-triggered finalization,
+split rotation, snapshotting, or simulation-time timestamping.
+
+The version 9 manifest and MCAP channels store one offered QoS profile per
+publisher found at startup. Profiles describe the publisher, independent of
+the recorder's subscription QoS. History is `unknown` with depth `0` when
+the DDS writer does not advertise a usable history policy. DDS liveliness
+without a ROS equivalent is also `unknown`. DDS discovery supports reliable
+and best-effort reliability, and volatile and transient-local durability;
+other wire values for those two policies are unsupported. A valid advertised
+RIHS01 hash becomes `type_description_hash` in the manifest and
+`topic_type_hash` in the MCAP channel. If no publisher advertises a supported
+hash or the advertised hashes disagree, the manifest hash is empty and the
+MCAP key is omitted. Discovery hashes do not verify the bundled message schema.
+
+Stock Lyrical playback uses the recorded offers to choose its publisher QoS.
+With conflicting offers on one topic, stock rosbag2 can fall back to its
+default. Use a stock playback QoS override if the recorded offer is unknown
+or unsuitable for the intended subscribers.
 
 To capture live Burger telemetry in a Docker container with `--network none`,
 start `burger_udp --multi-peer --points` on slot 1 and run the recorder on

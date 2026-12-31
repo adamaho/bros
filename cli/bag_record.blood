@@ -93,12 +93,16 @@ priv fn record_schema(type_name: str, topic: str) -> bros.bag.writer.Schema fail
     }
 }
 
-priv fn record_endpoint(topic: str, endpoints: [bros.rtps.SedpEndpoint]) -> bros.EndpointConfig fails { BagError } {
+priv fn record_endpoint(topic: str, endpoints: [bros.rtps.SedpEndpoint])
+    -> (bros.EndpointConfig, str, str) fails { BagError } {
     let dds_topic = bros.dds.topic_to_dds(topic) catch {
         _ => fail BagError { message: "invalid recording topic: $topic" },
     }
     let dds_type: Option<str> = .None
     let qos = bros.QoS.keep_last(5)
+    let hash = ""
+    let hash_conflict = false
+    let profiles = "["
     for endpoint in endpoints {
         if endpoint.topic_name != dds_topic || !is_topic_publisher(endpoint) { continue }
         if dds_type is .Some(previous) && previous != endpoint.type_name {
@@ -106,6 +110,12 @@ priv fn record_endpoint(topic: str, endpoints: [bros.rtps.SedpEndpoint]) -> bros
         }
         if dds_type.is_none() { dds_type = .Some(endpoint.type_name.clone()) }
         if endpoint.reliability is .BestEffort { qos.reliability = .BestEffort }
+        if endpoint.type_description_hash is .Some(advertised) {
+            if hash.is_empty() { hash = advertised.clone() }
+            if hash != advertised { hash_conflict = true }
+        }
+        if profiles.len() > 1 { profiles.push(", ") }
+        append_offered_qos(mut profiles, endpoint)
     }
     let .Some(dds_type) = move dds_type else {
         fail BagError { message: "cannot record $topic: no publisher discovered" }
@@ -113,7 +123,43 @@ priv fn record_endpoint(topic: str, endpoints: [bros.rtps.SedpEndpoint]) -> bros
     let type_name = bros.dds.type_from_dds(dds_type) catch {
         _ => fail BagError { message: "cannot record $topic: unsupported DDS type ${std.json.encode(dds_type)}" },
     }
-    bros.EndpointConfig { topic: topic.clone(), type_name, qos }
+    profiles.push("]")
+    let config = bros.EndpointConfig { topic: topic.clone(), type_name, qos }
+    (move config, move profiles, if hash_conflict { "" } else { move hash })
+}
+
+// Flow YAML lets the same sequence serve as the manifest value and MCAP string.
+priv fn append_offered_qos(mut out: str, endpoint: bros.rtps.SedpEndpoint) {
+    let (history, depth): (str, u32) = match endpoint.history {
+        .KeepLast { depth } => ("keep_last", depth),
+        .KeepAll { depth } => ("keep_all", depth),
+        .Unknown => ("unknown", 0),
+    }
+    let reliability = match endpoint.reliability {
+        .Reliable => "reliable",
+        .BestEffort => "best_effort",
+    }
+    let durability = match endpoint.durability {
+        .Volatile => "volatile",
+        .TransientLocal => "transient_local",
+    }
+    let liveliness = match endpoint.liveliness {
+        .Automatic => "automatic",
+        .ManualByTopic => "manual_by_topic",
+        .Unknown => "unknown",
+    }
+    let deadline = record_duration(endpoint.deadline_ns)
+    let lifespan = record_duration(endpoint.lifespan_ns)
+    let lease = record_duration(endpoint.liveliness_lease_ns)
+    out.push("{history: $history, depth: $depth, reliability: $reliability, durability: $durability, ")
+    out.push("deadline: $deadline, lifespan: $lifespan, liveliness: $liveliness, ")
+    out.push("liveliness_lease_duration: $lease, avoid_ros_namespace_conventions: false}")
+}
+
+priv fn record_duration(duration_ns: Option<u64>) -> str {
+    // ROS RMW_DURATION_INFINITE is INT64_MAX nanoseconds.
+    let nanos = duration_ns ?? std.i64.MAX.to_u64()
+    "{sec: ${nanos / 1_000_000_000}, nsec: ${nanos % 1_000_000_000}}"
 }
 
 priv layer RecordFile(fd: std.os.Fd): bros.bag.writer.Sink needs { std.sys.Fs } {
@@ -215,7 +261,7 @@ priv fn record_mcap(path: str, configs: [bros.EndpointConfig], schemas: [bros.ba
     summary
 }
 
-priv fn record_metadata(configs: [bros.EndpointConfig], summary: RecordSummary) -> str {
+priv fn record_metadata(configs: [bros.EndpointConfig], channels: [bros.bag.writer.Channel], summary: RecordSummary) -> str {
     let count: u64 = 0
     for messages in summary.counts { count += messages.to_u64() }
     let start = if count == 0 { 0 } else { summary.start_ns }
@@ -233,14 +279,15 @@ rosbag2_bagfile_information:
 """
     for index in 0..configs.len() {
         let config = configs[index]
+        let channel = channels[index]
         out.push("\n")
         out.push("""
     - topic_metadata:
         name: ${std.json.encode(config.topic)}
         type: ${std.json.encode(config.type_name)}
         serialization_format: cdr
-        offered_qos_profiles: []
-        type_description_hash: ""
+        offered_qos_profiles: ${channel.offered_qos_profiles}
+        type_description_hash: ${std.json.encode(channel.type_description_hash)}
       message_count: ${summary.counts[index]}
 """)
     }
@@ -273,10 +320,11 @@ priv fn record_bag(recording: BagRecording)
     let schemas: Vec<bros.bag.writer.Schema> = []
     let channels: Vec<bros.bag.writer.Channel> = []
     for topic in recording.topics {
-        let config = record_endpoint(topic, endpoints)?
+        let (config, profiles, hash) = record_endpoint(topic, endpoints)?
         let schema = record_schema(config.type_name, topic)?
         channels.push(bros.bag.writer.Channel {
             id: (channels.len() + 1).to_u16(), schema_id: schema.id, topic: topic.clone(),
+            offered_qos_profiles: move profiles, type_description_hash: move hash,
         })
         if !(schemas.any { existing => existing.id == schema.id }) { schemas.push(move schema) }
         configs.push(move config)
@@ -308,7 +356,7 @@ priv fn write_recording_directory(path: str, configs: [bros.EndpointConfig], sch
     let metadata_path = std.path.join(path, "metadata.yaml")
     let fd = std.sys.Fs.open(metadata_path, .CreateNew)?
     errdefer std.sys.Fs.remove(metadata_path) ?? ()
-    let written = try std.sys.Fs.write_all(fd, record_metadata(configs, summary))
+    let written = try std.sys.Fs.write_all(fd, record_metadata(configs, channels, summary))
     let closed = try std.sys.Fs.close(move fd)
     written?
     closed?
