@@ -97,7 +97,9 @@ stock ROS installation or physical robot.
 The [UDP example](examples/burger_udp/main.blood) runs for ten seconds
 and starts at rest. Use an isolated container for each test. The simulator
 targets a single stock participant at slot 0, so run the observer and
-command publisher in separate tests.
+command publisher in separate tests. `bros.dds.SharedLoopback` gives
+the simulator one DDS participant and one socket pair for up to 16
+local topic endpoints.
 
 ```sh
 mkdir -p .blood
@@ -107,7 +109,10 @@ docker run --rm -it --network none -e ROS_DOMAIN_ID=0 \
   -v "$PWD/.blood/burger_udp:/burger:ro" ros:lyrical-ros-base bash
 ```
 
-Inside the container, receive one odometry sample:
+To check graph ownership, run `/burger &` and then
+`ros2 node info --no-daemon --spin-time 3 /burger` in the container.
+Expect one `/burger` node with eight publishers and a `/cmd_vel`
+subscription. In a fresh container, receive one odometry sample:
 
 ```sh
 /burger &
@@ -166,10 +171,11 @@ docker run --init --rm -t --network none -e ROS_DOMAIN_ID=0 \
 BROS_BURGER_MCAP="$capture/burger.mcap" blood test --engine native sim/telemetry_tests.blood
 ```
 
-The [telemetry test](sim/telemetry_tests.blood) checks map occupancy,
-odometry and clock progression, and matches scans to XYZ clouds by
-simulation timestamp. Discovery time and best-effort packet loss can
-change the sample counts.
+The [telemetry test](sim/telemetry_tests.blood) decodes all ten outputs.
+It checks the robot description, static transforms, map occupancy and
+clock progression. It matches odometry to dynamic transforms, IMU and
+joint states, and scans to XYZ clouds by simulation timestamp. Discovery
+time and best-effort packet loss can change the sample counts.
 
 ### Updating a custom transport
 
@@ -521,8 +527,8 @@ graph-only check because `ros2 node list` sends no `/chatter` samples.
 
 ## Next milestone: ROS graph visibility and lifecycle
 
-1. Extend the loopback layer to multiple remote participants and aggregate
-   endpoints under one node identity. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
+1. Extend the shared loopback layer to multiple remote participants.
+   Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
    as a behavioral reference.
 2. In an isolated ROS domain with stock Lyrical and `rmw_fastrtps_cpp`,
    start a Blood listener, then run:

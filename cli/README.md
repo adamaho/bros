@@ -70,8 +70,9 @@ verify CRCs or indexes.
 
 `bag play` uses the same bounded MCAP reader as `bag info`. It requires
 at least one fully qualified topic name after `--topics` and publishes
-only those topics. A missing topic or invalid recording exits before
-any publisher is created. Playback preserves the selected messages'
+only those topics. Before creating publishers it checks topic presence,
+schema names and CDR encapsulation. It forwards serialized message bodies
+without decoding them. Playback preserves the selected messages'
 log-time spacing and uses reliable, volatile KeepLast QoS (depth 10).
 It uses the same loopback and `ROS_DOMAIN_ID` settings as `topic pub`,
 polling for discovery for two seconds before playback and for repairs
