@@ -94,6 +94,14 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   In another run, stock `ros2 bag info` reported the same counts from the
   directory and MCAP file: 22 `/chatter` and 10 `/clock` messages from two
   stock publishers. Counts vary with startup and scheduling.
+- **Zstd replay:** In a separate ten-topic run, Blood recorded 815 Burger
+  messages in a 50,612-byte MCAP with `--chunk-compression zstd`. Stock
+  Lyrical re-recorded all 815 messages from each player. Blood playback
+  preserved every payload byte and the order within each topic. After
+  stock playback, 799 messages matched exactly. Each of the 16 `/points`
+  messages had the original 4,437 bytes followed by three zero bytes,
+  reaching a four-byte boundary. The strict replay test rejects that
+  padding difference.
 - **Stock wire:** Two concurrent Blood [SPDP listeners](README.md#live-discovery-probe)
   each reported slots 0 and 1 exactly once while two Lyrical publishers ran
   in domain 0. In a separate run with only a domain 1 publisher, the domain
