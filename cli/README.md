@@ -20,6 +20,8 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic echo /clock rosgraph_msgs/msg/Clock --once --field clock.nanosec --peer-slot 1
 .blood/bros topic echo /joint_states sensor_msgs/msg/JointState --once --field 'position.[0]' --peer-slot 1
 .blood/bros topic echo /joint_states sensor_msgs/msg/JointState --once --no-arr --peer-slot 1
+.blood/bros topic echo /imu --discover-peers --once --timeout 4 --field angular_velocity.z
+.blood/bros topic echo /imu sensor_msgs/msg/Imu --discover-peers --once --timeout 4 --field 'orientation_covariance.[0]'
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
@@ -27,7 +29,7 @@ Both commands accept
 `std_msgs/msg/String`, `geometry_msgs/msg/Twist`, and
 `geometry_msgs/msg/TwistStamped`. `echo` also accepts
 `nav_msgs/msg/Odometry`, `nav_msgs/msg/OccupancyGrid`, `sensor_msgs/msg/LaserScan`,
-`rosgraph_msgs/msg/Clock`, `sensor_msgs/msg/JointState`, and the
+`rosgraph_msgs/msg/Clock`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`, and the
 [standard scalar messages](#publish-standard-scalar-messages). `pub` also
 accepts these scalars and requires a
 fully qualified topic name and an explicit type. `echo` can infer any of its
@@ -93,6 +95,11 @@ Use `--no-arr` to print the element type and original length of each array.
 An explicit `--field` bypasses truncation and `--no-arr`: for LaserScan,
 select a scalar such as `range_min`, an element such as `ranges.[0]`, or a
 sequence such as `ranges` or `intensities` (printed in full as `array('f', [...])`).
+For Imu, select quaternion or vector components such as `orientation.w`
+and `linear_acceleration.x`. The three covariance arrays use zero-based
+indexes from 0 through 8. Use `--no-arr` to show their type and length
+in place of their values.
+
 For JointState, select `header.stamp.sec`, `header.stamp.nanosec`,
 `header.frame_id`, or an element of `name`, `position`, `velocity`, or `effort`
 using zero-based `.[index]` syntax. An out-of-range index exits 1.
