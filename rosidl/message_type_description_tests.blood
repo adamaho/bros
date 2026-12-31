@@ -26,7 +26,7 @@ priv fn assert_stock_description(message: Message, dependencies: [Message], fixt
     assert_message_json(message, dependencies, std.json.Cursor.new(json))?
 }
 
-test "installed Lyrical messages preserve fields, defaults, bounds and referenced descriptions" {
+test "installed Lyrical messages and services preserve fields, defaults, bounds and referenced descriptions" {
     provide { std.sys.Host } {
         let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
             std.r#test.skip("BROS_LYRICAL_SHARE is not set")
@@ -34,14 +34,15 @@ test "installed Lyrical messages preserve fields, defaults, bounds and reference
         }
         let index = "$share/ament_index/resource_index/rosidl_interfaces"
         let names: Set<str> = Set.new()
+        let service_count: u64 = 0
         for entry in std.sys.Fs.list(index)? {
             let marker = std.sys.Fs.read_text("$index/${entry.name}")?
             for line in marker.lines() {
-                if !line.starts_with("msg/") || !line.ends_with(".idl") { continue }
+                let service = line.starts_with("srv/")
+                if (!line.starts_with("msg/") && !service) || !line.ends_with(".idl") { continue }
                 let name = "${entry.name}/${line[0..line.len() - 4]}"
                 assert names.insert(name.clone())
-                let source = std.sys.Fs.read_text("$share/$name.msg")?
-                let message = parse_message(entry.name, line[4..line.len() - 4].clone(), source)?
+                let short_name = line[4..line.len() - 4].clone()
                 let json = std.sys.Fs.read("$share/$name.json")?
                 let stock = std.json.Cursor.new(json)
                 let references = stock.field("type_description_msg")?.field("referenced_type_descriptions")?
@@ -49,13 +50,24 @@ test "installed Lyrical messages preserve fields, defaults, bounds and reference
                 while references.next_elem()? is .Some(reference) {
                     let dependency = reference.field("type_name")?.as_str()?
                     let parts = dependency.split("/")
+                    // The service generator creates its own request, response and event.
+                    if service && parts.len() == 3 && parts[1] == "srv" { continue }
                     assert parts.len() == 3 && parts[1] == "msg"
                     dependencies.push(parse_message(parts[0], parts[2], std.sys.Fs.read_text("$share/$dependency.msg")?)?)
                 }
-                assert_message_json(message, dependencies, stock)?
+                if service {
+                    let source = std.sys.Fs.read_text("$share/$name.srv")?
+                    let schema = parse_service(entry.name, short_name, source)?
+                    let descriptions = service_type_descriptions(schema, dependencies)?
+                    assert_stock_type_description(descriptions.service, stock.field("type_description_msg")?)?
+                    service_count += 1
+                } else {
+                    let source = std.sys.Fs.read_text("$share/$name.msg")?
+                    assert_message_json(parse_message(entry.name, short_name, source)?, dependencies, stock)?
+                }
             }
         }
-        assert names.len() == 172
+        assert service_count == 46 && names.len() == 172 + 46
     }
 }
 

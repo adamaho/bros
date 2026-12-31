@@ -24,7 +24,8 @@ feedback, SendGoal and GetResult endpoints of LookupTransform. Its status and
 cancellation endpoints use GoalStatusArray and CancelGoal, also in the
 inventory. RIHS01 excludes defaults. The [message description test](rosidl/message_type_description_tests.blood)
 also compares field names, types, bounds, default values and ordered references
-for all 172 messages. Wire payloads, service execution and action behavior
+for all 172 messages and 46 services, including generated request, response
+and event fields. Wire payloads, service execution and action behavior
 need separate tests.
 
 ```sh
