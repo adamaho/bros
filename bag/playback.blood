@@ -185,7 +185,9 @@ pub struct Cursor {
     priv publishers: Vec<Option<bros.PublisherId>>,
     priv closed: bool,
     priv next: u64,
-    priv start_ns: Option<u64>,
+    priv paused: bool = false,
+    priv elapsed_ns: u64 = 0,
+    priv last_clock_ns: Option<u64> = .None,
 }
 
 /// Advertise once per selected topic using the caller's QoS. No polling, clock
@@ -204,7 +206,7 @@ pub fn Plan.open_recorded(move plan: Plan, fallback: bros.QoS) -> Cursor
 priv fn open_publishers(move plan: Plan, qos: bros.QoS, recorded: bool) -> Cursor
     needs { bros.Transport } fails { bros.TransportError } {
     let next = plan.first_sample
-    let cursor = Cursor { plan: move plan, publishers: [], closed: false, next, start_ns: .None }
+    let cursor = Cursor { plan: move plan, publishers: [], closed: false, next }
     errdefer {
         let _ = try cursor.release()
     }
@@ -219,8 +221,8 @@ priv fn open_publishers(move plan: Plan, qos: bros.QoS, recorded: bool) -> Curso
     cursor
 }
 
-/// Advance the transport without advancing playback. A transport failure
-/// stops playback and attempts to remove all playback publishers.
+/// Advance the transport even while paused, without advancing playback.
+/// A transport failure stops playback and attempts to remove all publishers.
 pub fn Cursor.poll(mut cursor: Cursor) needs { bros.Transport } fails { bros.TransportError } {
     if cursor.closed { return }
     errdefer {
@@ -229,36 +231,76 @@ pub fn Cursor.poll(mut cursor: Cursor) needs { bros.Transport } fails { bros.Tra
     bros.Transport.poll()?
 }
 
+/// Freeze the playback timeline at its current position. Repeated pauses are
+/// harmless. Pausing a newly opened cursor freezes it at the plan's start.
+pub fn Cursor.pause(mut cursor: Cursor) needs { std.sys.Clock } {
+    if cursor.closed || cursor.paused { return }
+    if cursor.last_clock_ns.is_some() { cursor.advance_clock() }
+    cursor.paused = true
+}
+
+/// Continue from the paused position, excluding the time spent paused.
+pub fn Cursor.resume(mut cursor: Cursor) needs { std.sys.Clock } {
+    if !cursor.paused { return }
+    cursor.last_clock_ns = .Some(std.sys.Clock.now())
+    cursor.paused = false
+}
+
+pub fn Cursor.is_paused(cursor: Cursor) -> bool {
+    cursor.paused
+}
+
+/// Publish exactly one sample and move the paused timeline to its scheduled
+/// position. Return false if running, stopped, or out of samples.
+pub fn Cursor.play_next(mut cursor: Cursor) -> bool needs { bros.Transport } fails { bros.TransportError } {
+    if !cursor.paused || cursor.next == cursor.plan.samples.len() { return false }
+    let due_ns = cursor.plan.samples[cursor.next].due_ns
+    cursor.publish_next()?
+    cursor.elapsed_ns = due_ns
+    true
+}
+
 /// Publish at most one due sample, without sleeping or polling. The first
-/// call starts the monotonic timeline at the plan's starting log timestamp.
+/// running call starts the timeline unless it was already started by `resume`.
+/// While paused, `Pending` reports the frozen delay to the next sample (zero
+/// if already due), but only `play_next` can publish it until resumed.
 /// `Finished` means no samples remain (or the cursor stopped after an error);
 /// publishers stay open on normal completion until `close`.
 pub fn Cursor.step(mut cursor: Cursor) -> Progress needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
     if cursor.closed || cursor.next == cursor.plan.samples.len() { return .Finished }
+    if !cursor.paused { cursor.advance_clock() }
+    let due_ns = cursor.plan.samples[cursor.next].due_ns
+    let wait_ns = due_ns.saturating_sub(cursor.elapsed_ns)
+    if cursor.paused || wait_ns > 0 { return .Pending { wait_ns } }
+    cursor.publish_next()?
+    .Published
+}
+
+priv fn Cursor.advance_clock(mut cursor: Cursor) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let start = cursor.start_ns ?? now
-    cursor.start_ns = .Some(start)
-    let sample = cursor.plan.samples[cursor.next]
-    let due = sample.due_ns
-    let elapsed = now.saturating_sub(start)
-    if elapsed < due { return .Pending { wait_ns: due - elapsed } }
+    let previous = cursor.last_clock_ns ?? now
+    cursor.elapsed_ns = cursor.elapsed_ns.saturating_add(now.saturating_sub(previous))
+    cursor.last_clock_ns = .Some(std.num.max(now, previous))
+}
+
+priv fn Cursor.publish_next(mut cursor: Cursor) needs { bros.Transport } fails { bros.TransportError } {
     errdefer {
         let _ = try cursor.release()
     }
+    let sample = cursor.plan.samples[cursor.next]
     let .Some(publisher) = cursor.publishers[sample.topic_index] else { fail bros.TransportError.UnknownPublisher }
     bros.Transport.publish(publisher, sample.data)?
     cursor.next += 1
-    .Published
 }
 
 /// Like `step`, but when pending, sleep once for at most the caller's budget,
 /// the remaining wait, or 1 ms, whichever is shortest, then try once more.
-/// Nonpositive budgets do not sleep. The caller can poll between calls, even
-/// when the injected clock is fixed or the recording has a very large gap.
+/// A paused cursor or a nonpositive budget does not sleep. The caller can
+/// poll between calls, even when the clock is fixed or the bag has a large gap.
 pub fn Cursor.wait_step(mut cursor: Cursor, budget: std.time.Duration) -> Progress
     needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
     let progress = cursor.step()?
-    if budget.ns > 0 && progress is .Pending { wait_ns } {
+    if !cursor.paused && budget.ns > 0 && progress is .Pending { wait_ns } {
         let sleep_ns = std.num.min(MAX_SLEEP_NS, std.num.min(wait_ns, budget.ns.to_u64()))
         std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
         return cursor.step()?
@@ -275,6 +317,7 @@ pub fn Cursor.close(move cursor: Cursor) -> Plan needs { bros.Transport } fails 
 
 priv fn Cursor.release(mut cursor: Cursor) needs { bros.Transport } fails { bros.TransportError } {
     cursor.closed = true
+    cursor.paused = false
     let first_error: Option<bros.TransportError> = .None
     for index in 0..cursor.publishers.len() {
         let .Some(publisher) = cursor.publishers[index] else { continue }
