@@ -752,6 +752,9 @@ Call `poll_observed()` with the observer layer to publish transition
 events, or `poll()` for silent operation. Both require `TransitionCallbacks`.
 Retries send the cached response without repeating callbacks or events.
 Close the server with `defer server.close()` after opening it.
+The [lifecycle server example](examples/lifecycle_server/README.md)
+shows how to configure and activate a node with the Blood CLI and
+observe transitions with stock Lyrical.
 
 ## Graph interoperability checks
 

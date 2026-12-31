@@ -40,9 +40,13 @@ docker run --rm --network none \
     /bros lifecycle get /blood_lifecycle --blood-peer
     /bros lifecycle set /blood_lifecycle 3 --blood-peer
     status=0
-    /bros lifecycle set /blood_lifecycle configure --blood-peer || status=$?
+    rejected=$(/bros lifecycle set /blood_lifecycle configure --blood-peer 2>&1) || status=$?
     test "$status" -eq 1
-    /bros lifecycle get /blood_lifecycle --blood-peer
+    echo "$rejected"
+    test "$rejected" = "Unknown transition requested, available ones are:
+- deactivate [4]
+- shutdown [7]"
+    /bros lifecycle get /blood_lifecycle --blood-peer | grep -Fx "active [3]"
     /bros lifecycle list /blood_lifecycle --all --blood-peer
   '
 ```
@@ -88,6 +92,9 @@ call change_state ChangeState '{transition: {label: configure}}'
 call get_state GetState '{}'
 call get_transition_graph GetAvailableTransitions '{}'
 sleep 1
+kill -0 "$observer"
+kill -0 "$server"
+test "$(grep -c '^---$' /tmp/events.yaml)" -eq 4
 SH
 ```
 
