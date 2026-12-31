@@ -104,6 +104,55 @@ test "executor checks for cancellation after sleeping on an empty subscription" 
     }
 }
 
+// Script a transport arrival from the clock's sleep, without a host thread.
+priv layer DeliverOnSleep(payload: Vec<u8>): std.sys.Clock, Transport
+    needs { std.sys.Clock.TestControl } {
+    let ready: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        let halfway = duration.ns / 2
+        std.sys.Clock.Test.advance(std.time.Duration { ns: halfway })
+        ready.store(true, .Relaxed)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: duration.ns - halfway })
+    }
+
+    fn advertise(_config: EndpointConfig) -> PublisherId fails { TransportError } { fail .UnknownPublisher }
+    fn unadvertise(_id: PublisherId) fails { TransportError } { fail .UnknownPublisher }
+    fn subscribe(_config: EndpointConfig) -> SubscriptionId fails { TransportError } { SubscriptionId { value: 1 } }
+    fn unsubscribe(_id: SubscriptionId) fails { TransportError } {}
+    fn publish(_id: PublisherId, _payload: [u8]) fails { TransportError } { fail .UnknownPublisher }
+    fn take(_id: SubscriptionId) -> Option<Vec<u8>> fails { TransportError } {
+        if ready.swap(false, .Relaxed) { return .Some(payload.clone()) }
+        .None
+    }
+}
+
+test "executor dispatches a sample delivered during its final sleep" {
+    let sample = bros.std_msgs.msg.String { data: "during sleep" }
+    let payload = sample.encode()?
+    provide { std.sys.Clock.Test } {
+        provide { DeliverOnSleep(payload) } {
+            let node = Node.new("node", "/")?
+            let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+            defer incoming.destroy()?
+            let cancellation = std.tasks.CancelSource.new()
+            defer cancellation.close()
+            let calls: u64 = 0
+            let result = spin_once(incoming, std.time.Duration { ns: 500_000 }, cancellation) { sample =>
+                assert sample.data == "during sleep"
+                calls += 1
+            }?
+            assert result is .Dispatched
+            assert calls == 1
+            assert std.sys.Clock.Test.reading() == 500_000
+            assert incoming.take()?.is_none()
+        }
+    }
+}
+
 test "executor alternates a queued subscription with an always-ready timer and publishes Twist" {
     provide { Transport.Memory, std.sys.Clock.Test } {
         let client = Node.new("client", "/")?
@@ -153,7 +202,7 @@ test "executor alternates a queued subscription with an always-ready timer and p
     }
 }
 
-test "executor wakes at a steady timer deadline and defers work at the spin deadline" {
+test "executor wakes at a steady timer deadline, including on the final poll" {
     provide { Transport.Memory, std.sys.Clock.Test } {
         let node = Node.new("node", "/")?
         let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
@@ -186,26 +235,27 @@ test "executor wakes at a steady timer deadline and defers work at the spin dead
         assert calls == 1
         assert std.sys.Clock.Test.reading() == 1_250_000
 
-        let expired = spin_once_with_timer(
+        let at_deadline = spin_once_with_timer(
             incoming, mut timer, clock, mut order, std.time.Duration { ns: 1_250_000 }, cancellation,
-            { _ => assert false }, { _ => calls += 1 },
-        )?
-        assert expired is .TimedOut
-        assert calls == 1
-        assert std.sys.Clock.Test.reading() == 2_500_000
-        assert timer.next_call_ns() is .Some(next) && next == 2_500_000
-
-        let pending = spin_once_with_timer(
-            incoming, mut timer, clock, mut order, std.time.millis(-1), cancellation,
             { _ => assert false },
             { call =>
+                assert call.expected_call_ns == 2_500_000
                 assert call.actual_call_ns == 2_500_000
                 calls += 1
             },
         )?
-        assert pending is .Dispatched
+        assert at_deadline is .Dispatched
         assert calls == 2
         assert std.sys.Clock.Test.reading() == 2_500_000
+
+        let expired = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(1), cancellation,
+            { _ => assert false }, { _ => calls += 1 },
+        )?
+        assert expired is .TimedOut
+        assert calls == 2
+        assert std.sys.Clock.Test.reading() == 3_500_000
+        assert timer.next_call_ns() is .Some(next) && next == 3_750_000
     }
 }
 
