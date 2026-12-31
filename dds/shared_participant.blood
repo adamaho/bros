@@ -1,0 +1,217 @@
+namespace bros.dds
+
+priv const SHARED_ENDPOINT_LIMIT: u64 = 16
+priv const SHARED_HISTORY_LIMIT: u64 = 32
+
+priv struct SharedEndpoint {
+    id: u64
+    entity: [u8; 4]
+    session: Session
+    announcement: SedpSample
+    advertised: bool
+}
+
+priv struct SharedParticipant {
+    domain: u32
+    slot: u64
+    peer_slot: u64
+    peer_meta: std.sys.SocketAddr
+    local: [u8; 12]
+    ownership: ParticipantGraph
+    endpoints: Vec<SharedEndpoint>
+    graph: GraphWriter
+    graph_announcement: SedpSample
+    sedp: SharedSedp
+    disposals: Vec<SedpSample>
+    remote: SharedRemote
+    last_spdp: Option<u64>
+    spdp_sn: i64
+    next_spdp: u64
+    next_sedp: u64
+    publication_count: u32
+    subscription_count: u32
+    ack_counts: [u32; 2]
+    replay: bool
+    bytes: std.bytes.Bytes
+}
+
+priv fn new_shared_participant(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, user_port: u16)
+    -> SharedParticipant fails { std.Malformed, std.Overflow } {
+    let ports = bros.addressing.unicast_ports(domain.to_u64(), peer_slot)?
+    let sedp = SharedSedp.new(local, user_port)?
+    let graph_announcement = sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
+    // The graph Peer tracks a subscription writer just like the others. The
+    // participant sends the one shared ACK rather than GraphWriter's reply.
+    let graph = GraphWriter.new(local, ports.discovery, true)?
+    let ownership = ParticipantGraph.new(local)
+    graph.record(ownership.snapshot())?
+    SharedParticipant {
+        domain, slot, peer_slot, peer_meta: std.sys.SocketAddr.localhost(ports.discovery), local,
+        ownership, endpoints: [], graph, graph_announcement, sedp, disposals: [],
+        remote: new_shared_remote(local, ports.discovery), last_spdp: .None, spdp_sn: 0,
+        next_spdp: 0, next_sedp: 0, publication_count: 0, subscription_count: 0, ack_counts: [0; 2], replay: true,
+        bytes: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn add_shared_participant_endpoint(mut state: SharedParticipant, config: bros.EndpointConfig,
+    publisher: bool, owner: Option<bros.EndpointOwner>) -> u64
+    fails { bros.TransportError, std.Malformed, std.Overflow } {
+    if state.endpoints.len() == SHARED_ENDPOINT_LIMIT {
+        fail bros.TransportError.Backend { message: "shared loopback has no free endpoint slots" }
+    }
+    // Reserve a history entry for every live endpoint so a removal can
+    // always retain its disposal until the discovery peer acknowledges it.
+    if state.endpoints.len() + state.disposals.len() == SHARED_HISTORY_LIMIT {
+        fail bros.TransportError.Backend { message: "shared loopback is waiting for SEDP disposal acknowledgments" }
+    }
+    validate_loopback_config(config)?
+    let ownership = state.ownership.clone()
+    let entity = ownership.add(owner, publisher)?
+    let session = new_shared_session(state.local, state.domain, state.slot, state.peer_slot, config, entity)?
+    seed_shared_remote(state.remote, mut session.peer)?
+    let sedp = state.sedp.clone()
+    let announcement = sedp.announce(entity, config)?
+    state.graph.record(ownership.snapshot())?
+    let id = std.sync.next_unique_id()
+    state.endpoints.push(SharedEndpoint { id, entity, session, announcement, advertised: false })
+    state.ownership = move ownership
+    state.sedp = move sedp
+    state.replay = true
+    state.next_sedp = 0
+    id
+}
+
+priv fn find_shared_endpoint(state: SharedParticipant, id: u64, publisher: bool) -> u64
+    fails { bros.TransportError } {
+    if (state.endpoints.find_index { endpoint => endpoint.id == id && endpoint.session.publisher == publisher }) is .Some(i) {
+        return i
+    }
+    if publisher { fail .UnknownPublisher }
+    fail .UnknownSubscription
+}
+
+priv fn remove_shared_participant_endpoint(mut state: SharedParticipant, id: u64, publisher: bool)
+    fails { bros.TransportError, std.Malformed, std.Overflow } {
+    let i = find_shared_endpoint(state, id, publisher)?
+    let entity = state.endpoints[i].entity
+    let advertised = state.endpoints[i].advertised
+    let ownership = state.ownership.clone()
+    ownership.remove(entity)
+    let sedp = state.sedp.clone()
+    let disposal = sedp.dispose(entity)?
+    state.graph.record(ownership.snapshot())?
+    let _ = state.endpoints.try_remove(i)
+    state.ownership = move ownership
+    state.sedp = move sedp
+    if advertised { state.disposals.push(disposal) }
+    state.replay = true
+    state.next_sedp = 0
+}
+
+priv fn reset_shared_peer(mut state: SharedParticipant) fails { std.Malformed, std.Overflow } {
+    state.remote = new_shared_remote(state.local, state.peer_meta.port())
+    state.last_spdp = .None
+    state.next_spdp = 0
+    state.next_sedp = 0
+    state.replay = true
+    state.graph.reset_peer()
+    for endpoint in mut state.endpoints {
+        let previous = endpoint.session.peer.remote()
+        endpoint.session.peer = Peer.new(state.local, state.peer_meta.port(), endpoint.session.config, endpoint.session.publisher)?
+        reconcile_session_matches(mut endpoint.session, previous, [])
+    }
+}
+
+priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: [u8], now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let prefix = bros.rtps.parse_message(raw)?.header.guid_prefix
+    if prefix == state.local || prefix == [0; 12] { return }
+    let previous = shared_remote_prefix(state.remote)
+    let refresh = false
+    if contains_spdp(raw)? {
+        let candidate = new_shared_remote(state.local, state.peer_meta.port())
+        let _ = candidate.publications.observe(raw)?
+        let _ = candidate.subscriptions.observe(raw)?
+        if shared_remote_prefix(candidate).is_some() {
+            refresh = shared_remote_spdp_sn(candidate) >= shared_remote_spdp_sn(state.remote)
+            if previous.is_some() && previous != .Some(prefix) {
+                reset_shared_peer(mut state)?
+                state.disposals.clear()
+            }
+        }
+    }
+    let last_sn = shared_remote_spdp_sn(state.remote)
+    let (pub_ack, sub_ack, repairs) = observe_shared_remote(mut state.remote, raw)?
+    let .Some(remote) = shared_remote_prefix(state.remote) else { return }
+    if refresh || shared_remote_spdp_sn(state.remote) > last_sn {
+        state.last_spdp = .Some(now)
+        if previous != .Some(remote) { state.next_spdp = 0 }
+    }
+    for endpoint in mut state.endpoints {
+        let previous_endpoint = endpoint.session.peer.remote()
+        let (_, retired) = endpoint.session.peer.observe_with_retirements(raw)?
+        reconcile_session_matches(mut endpoint.session, previous_endpoint, retired)
+    }
+    let _ = state.graph.observe_meta(raw, remote)?
+    let replies = [pub_ack, sub_ack]
+    for i in 0..replies.len() {
+        if replies[i] is .Some(ack) {
+            // A temporarily expired peer may still remember this participant
+            // and its builtin reader counters when it comes back.
+            state.ack_counts[i] = next_sedp_count(state.ack_counts[i])
+            let reply = ack
+            reply.count = state.ack_counts[i].to_i32()
+            let _ = send_session_packet(meta, state.peer_meta, ack_packet(state.local, remote, reply))?
+        }
+    }
+    for entry in repairs {
+        if entry is .Some(ack) {
+            acknowledge_shared_disposals(mut state, ack)
+            repair_shared_sedp(state, meta, remote, ack)?
+        }
+    }
+}
+
+priv fn poll_shared_sockets(mut state: SharedParticipant, sockets: LoopbackSockets)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let now = std.sys.Clock.now()
+    if state.last_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
+        reset_shared_peer(mut state)?
+    }
+    let bytes = std.mem.take(mut state.bytes)
+    defer { state.bytes = move bytes }
+    for _ in 0..SESSION_POLL_BUDGET {
+        bytes.clear()
+        let .Some(packet) = bros.udp.receive(sockets.meta, mut bytes, SESSION_MAX_DATAGRAM)? else { break }
+        if packet.addr.ip() != state.peer_meta.ip() { continue }
+        observe_shared_meta(mut state, sockets.meta, bytes, now) catch {
+            std.Malformed { .. } => continue,
+            err => fail err,
+        }
+    }
+    if now >= state.next_spdp {
+        if state.spdp_sn == std.i64.MAX { fail std.Overflow {} }
+        let sn = state.spdp_sn + 1
+        let packet = state.sedp.participant_packet(state.domain, state.slot, sn)?
+        if send_session_packet(sockets.meta, state.peer_meta, packet)? {
+            state.spdp_sn = sn
+            state.next_spdp = now.saturating_add(ANNOUNCE_NS)
+        }
+    }
+    announce_shared_sedp(mut state, sockets.meta, now)?
+    for _ in 0..SESSION_POLL_BUDGET {
+        bytes.clear()
+        let .Some(packet) = bros.udp.receive(sockets.user, mut bytes, SESSION_MAX_DATAGRAM)? else { break }
+        if packet.addr.ip() != state.peer_meta.ip() { continue }
+        state.graph.observe_user(bytes) ?? ()
+        for endpoint in mut state.endpoints {
+            observe_session_user(mut endpoint.session, sockets.user, bytes) catch {
+                std.Malformed { .. } => continue,
+                err => fail err,
+            }
+        }
+    }
+    state.graph.progress(sockets.user, now)?
+    for endpoint in mut state.endpoints { progress_session_user(mut endpoint.session, sockets.user, now)? }
+}

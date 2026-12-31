@@ -1,0 +1,170 @@
+namespace bros.dds
+
+priv const SHARED_REMOTE_LIVE_LIMIT: u64 = 64
+priv const SHARED_REMOTE_WINDOW: u64 = 256
+
+priv struct SharedRemoteChange {
+    guid: [u8; 16]
+    sn: i64
+    flags: u8
+    body: Vec<u8>
+}
+
+priv struct SharedRemote {
+    publications: Peer
+    subscriptions: Peer
+    publication_changes: Vec<SharedRemoteChange>
+    subscription_changes: Vec<SharedRemoteChange>
+}
+
+priv fn new_shared_remote(local: [u8; 12], peer_port: u16) -> SharedRemote {
+    // These two peers track the participant and reliable cursors, independent
+    // of whether any user endpoint currently listens to either builtin writer.
+    SharedRemote {
+        publications: peer_with_names(local, peer_port, GRAPH_QOS, false, "", ""),
+        subscriptions: peer_with_names(local, peer_port, GRAPH_QOS, true, "", ""),
+        publication_changes: [], subscription_changes: [],
+    }
+}
+
+priv fn shared_remote_prefix(remote: SharedRemote) -> Option<[u8; 12]> {
+    if remote.publications.remote() is .Some(prefix) { return .Some(prefix) }
+    remote.subscriptions.remote()
+}
+
+priv fn shared_remote_spdp_sn(remote: SharedRemote) -> i64 {
+    std.num.max(remote.publications.last_spdp_sn, remote.subscriptions.last_spdp_sn)
+}
+
+priv fn seed_shared_remote(remote: SharedRemote, mut peer: Peer) fails { std.Malformed } {
+    if peer.publisher {
+        seed_shared_peer(mut peer, remote.subscriptions, remote.subscription_changes)?
+    } else {
+        seed_shared_peer(mut peer, remote.publications, remote.publication_changes)?
+    }
+}
+
+priv fn seed_shared_peer(mut peer: Peer, cursor: Peer, changes: [SharedRemoteChange]) fails { std.Malformed } {
+    let .Some(prefix) = cursor.remote() else { return }
+    peer.remote_prefix = .Some(prefix)
+    peer.last_spdp_sn = cursor.last_spdp_sn
+    peer.default_unicast = cursor.default_unicast.clone()
+    peer.reader = cursor.reader
+    for change in changes {
+        let endpoint: Option<bros.rtps.SedpEndpoint> = .None
+        if !change.body.is_empty() {
+            let sub = bros.rtps.Submessage { id: bros.rtps.DATA, flags: change.flags, body: change.body.view_of() }
+            if move bros.rtps.decode_sedp_change(sub, prefix)? is .Some(decoded) {
+                if move decoded.endpoint is .Alive { endpoint: alive } {
+                    endpoint = matching_endpoint(peer, sub, move alive)?
+                }
+            }
+        }
+        let _ = apply_endpoint_change(mut peer.matches, change.guid, move endpoint, change.sn, peer.reader.next_expected())
+    }
+    if peer.publisher || peer.qos.reliability is .Reliable {
+        peer.routable_endpoints = resolve_endpoint_routes(peer.matches.endpoints, peer.default_unicast)
+    }
+}
+
+priv fn observe_shared_remote(mut remote: SharedRemote, raw: [u8])
+    -> (Option<bros.rtps.AckNack>, Option<bros.rtps.AckNack>, [Option<bros.rtps.AckNack>; 2]) fails { std.Malformed } {
+    let publications = remote.publications.reader
+    let subscriptions = remote.subscriptions.reader
+    let publication_peer = remote.publications.clone()
+    let subscription_peer = remote.subscriptions.clone()
+    let pub_ack = publication_peer.observe(raw)?
+    let sub_ack = subscription_peer.observe(raw)?
+    let prefix = if publication_peer.remote().is_some() { publication_peer.remote() } else { subscription_peer.remote() }
+    let repairs = collect_shared_meta(mut remote, raw, prefix, mut publications, mut subscriptions)?
+    remote.publications = move publication_peer
+    remote.subscriptions = move subscription_peer
+    (pub_ack, sub_ack, repairs)
+}
+
+priv fn collect_shared_meta(mut remote: SharedRemote, raw: [u8], selected: Option<[u8; 12]>,
+    mut publications: bros.rtps.ReaderState, mut subscriptions: bros.rtps.ReaderState)
+    -> [Option<bros.rtps.AckNack>; 2] fails { std.Malformed } {
+    let repairs: [Option<bros.rtps.AckNack>; 2] = [.None, .None]
+    let .Some(prefix) = selected else { return repairs }
+    let message = bros.rtps.parse_message(raw)?
+    if message.header.guid_prefix != prefix { return repairs }
+    let local = remote.publications.local
+    let destination: [u8; 12] = [0; 12]
+    let from_peer = true
+    let read_publications = remote.publications.remote().is_some()
+    let read_subscriptions = remote.subscriptions.remote().is_some()
+    while message.next()? is .Some(sub) {
+        if sub.id == PEER_INFO_SRC {
+            from_peer = std.bytes.eq(sub.body[8..20], prefix)
+            continue
+        }
+        if sub.id == PEER_INFO_DST {
+            for i in 0..12 { destination[i] = sub.body[i] }
+            continue
+        }
+        if !from_peer || (destination != local && destination != [0; 12]) { continue }
+        if sub.id == bros.rtps.ACKNACK && destination == local && (read_publications || read_subscriptions) {
+            let ack = bros.rtps.parse_acknack(sub)?
+            if ack.writer_id == PEER_PUBLICATIONS_WRITER && ack.reader_id == PEER_PUBLICATIONS_READER {
+                repairs[0] = .Some(ack)
+            } else if ack.writer_id == PEER_SUBSCRIPTIONS_WRITER && ack.reader_id == PEER_SUBSCRIPTIONS_READER {
+                repairs[1] = .Some(ack)
+            }
+            continue
+        }
+        if sub.id == bros.rtps.DATA && (sub.flags & 4) != 0 && sub.body.len() >= 12
+            && std.bytes.eq(sub.body[8..12], PEER_SPDP_WRITER)
+            && (std.bytes.eq(sub.body[4..8], PEER_SPDP_READER) || std.bytes.eq(sub.body[4..8], [0; 4])) {
+            let port = remote.publications.peer_port
+            read_publications = read_publications || participant_defaults(sub, prefix, port, 0x24)?.is_some()
+            read_subscriptions = read_subscriptions || participant_defaults(sub, prefix, port, 0x18)?.is_some()
+            continue
+        }
+        if read_publications {
+            collect_shared_change(mut remote.publication_changes, mut publications, sub, prefix,
+                PEER_PUBLICATIONS_READER, PEER_PUBLICATIONS_WRITER)?
+        }
+        if read_subscriptions {
+            collect_shared_change(mut remote.subscription_changes, mut subscriptions, sub, prefix,
+                PEER_SUBSCRIPTIONS_READER, PEER_SUBSCRIPTIONS_WRITER)?
+        }
+    }
+    repairs
+}
+
+priv fn collect_shared_change(mut changes: Vec<SharedRemoteChange>, mut cursor: bros.rtps.ReaderState,
+    sub: bros.rtps.Submessage, prefix: [u8; 12], reader: [u8; 4], writer: [u8; 4]) fails { std.Malformed } {
+    if sub.id == bros.rtps.GAP {
+        let gap = bros.rtps.parse_gap(sub)?
+        if gap.writer_id == writer && (gap.reader_id == reader || gap.reader_id == [0; 4]) { cursor.on_gap(gap) }
+    } else if sub.id == bros.rtps.HEARTBEAT {
+        let beat = bros.rtps.parse_heartbeat(sub)?
+        if beat.writer_id == writer && (beat.reader_id == reader || beat.reader_id == [0; 4]) {
+            cursor.observe_heartbeat(beat)?
+        }
+    } else if sub.id == bros.rtps.DATA && (sub.flags & 0x0e) != 0 && sub.body.len() >= 12
+        && std.bytes.eq(sub.body[8..12], writer)
+        && (std.bytes.eq(sub.body[4..8], reader) || std.bytes.eq(sub.body[4..8], [0; 4])) {
+        let .Some(change) = bros.rtps.decode_sedp_change(sub, prefix)? else { return }
+        let sn = change.writer_sn
+        if !cursor.deliver(sn) { return }
+        let (guid, body): ([u8; 16], Vec<u8>) = match change.endpoint {
+            .Alive { endpoint } => (endpoint.endpoint_guid, sub.body.to_vec()),
+            .Retired { guid } => (guid, []),
+        }
+        if (changes.find_index { prior => prior.guid == guid }) is .Some(i) {
+            if changes[i].sn > sn { return }
+            let _ = changes.try_remove(i)
+        }
+        let base = cursor.next_expected()
+        changes.retain { prior => !prior.body.is_empty() || prior.sn.to_u64() >= base }
+        // Retirement markers only need to survive within the reader window.
+        if !body.is_empty() || sn.to_u64() >= base {
+            if changes.len() == SHARED_REMOTE_LIVE_LIMIT + SHARED_REMOTE_WINDOW {
+                let _ = changes.try_remove(0)
+            }
+            changes.push(SharedRemoteChange { guid, sn, flags: sub.flags, body })
+        }
+    }
+}

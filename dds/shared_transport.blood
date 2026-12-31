@@ -1,0 +1,115 @@
+namespace bros.dds
+
+priv fn open_shared_participant(domain: u32, slot: u64, peer_slot: u64, ports: bros.addressing.UnicastPorts)
+    -> std.sync.Shared<std.sync.Mutex<SharedParticipant>> from {} needs { std.sys.Random } fails { bros.TransportError } {
+    let local = loopback_prefix(std.sync.next_unique_id())?
+    let active = new_shared_participant(local, domain, slot, peer_slot, ports.user) catch {
+        std.Malformed { at } => fail .Backend { message: "shared loopback participant is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "shared loopback participant is out of range" },
+    }
+    std.sync.Shared.new_mutex(move active)
+}
+
+priv fn add_shared_endpoint(mut state: SharedParticipant, config: bros.EndpointConfig, publisher: bool,
+    owner: Option<bros.EndpointOwner>) -> u64 fails { bros.TransportError } {
+    add_shared_participant_endpoint(mut state, config, publisher, owner) catch {
+        std.Malformed { at } => fail .Backend { message: "shared loopback endpoint is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "shared loopback endpoint is out of range" },
+        err => fail err,
+    }
+}
+
+priv fn remove_shared_endpoint(mut state: SharedParticipant, sockets: LoopbackSockets, id: u64, publisher: bool)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    remove_shared_participant_endpoint(mut state, id, publisher) catch {
+        std.Malformed { at } => fail .Backend { message: "shared loopback removal is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "shared loopback removal is out of range" },
+        err => fail err,
+    }
+    // Removal has already committed. A transient socket failure is retried
+    // by the next poll; do not tell the caller the handle still exists.
+    let now = std.sys.Clock.now()
+    announce_shared_sedp(mut state, sockets.meta, now) ?? ()
+    state.graph.progress(sockets.user, now) ?? ()
+}
+
+priv fn poll_shared_participant(mut state: SharedParticipant, sockets: LoopbackSockets)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    poll_shared_sockets(mut state, sockets) catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "shared loopback poll: ${kind.message()} ($path)" },
+        std.Malformed { at } => fail .Backend { message: "shared loopback poll: invalid packet at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "shared loopback poll: packet or sequence out of range" },
+    }
+}
+
+priv fn close_shared_participant(move state: std.sync.Shared<std.sync.Mutex<SharedParticipant>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Direct UDPv4 loopback with one participant, one ROS graph writer and up to
+/// sixteen KeepLast topic endpoints on the same metatraffic and user sockets.
+/// As with Loopback, all discovery targets the one configured peer slot.
+pub layer SharedLoopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
+    let sockets: LoopbackSockets = bind_loopback_primary(ports)?
+    defer close_loopback_sockets(move sockets)
+    let state: std.sync.Shared<std.sync.Mutex<SharedParticipant>> = open_shared_participant(domain, slot, peer_slot, ports)?
+    defer close_shared_participant(move state)
+
+    fn advertise(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.PublisherId fails { bros.TransportError } {
+        let value = std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+            try add_shared_endpoint(mut active, config, true, owner)
+        })?
+        bros.PublisherId { value }
+    }
+
+    fn unadvertise(id: bros.PublisherId) fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+            try remove_shared_endpoint(mut active, sockets, id.value, true)
+        })?
+    }
+
+    fn subscribe(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.SubscriptionId fails { bros.TransportError } {
+        let value = std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+            try add_shared_endpoint(mut active, config, false, owner)
+        })?
+        bros.SubscriptionId { value }
+    }
+
+    fn unsubscribe(id: bros.SubscriptionId) fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+            try remove_shared_endpoint(mut active, sockets, id.value, false)
+        })?
+    }
+
+    fn publish(id: bros.PublisherId, payload: [u8]) fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+            try {
+                let offset = find_shared_endpoint(active, id.value, true)?
+                poll_shared_participant(mut active, sockets)?
+                publish_session_user(mut active.endpoints[offset].session, sockets.user, payload)?
+            }
+        })?
+    }
+
+    fn poll() fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+            try poll_shared_participant(mut active, sockets)
+        })?
+    }
+
+    fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+            try {
+                let offset = find_shared_endpoint(active, id.value, false)?
+                poll_shared_participant(mut active, sockets)?
+                if active.endpoints[offset].session.config.qos.reliability is .Reliable {
+                    active.endpoints[offset].session.reliable_inbox.take()
+                } else {
+                    active.endpoints[offset].session.inbox.take()
+                }
+            }
+        })?
+    }
+}
