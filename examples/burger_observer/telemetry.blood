@@ -1,0 +1,98 @@
+namespace burger_observer
+
+priv const CLOCK: u64 = 0
+priv const ODOM: u64 = 1
+priv const SCAN: u64 = 2
+priv const TF: u64 = 3
+priv const IMU: u64 = 4
+priv const JOINTS: u64 = 5
+priv const TOPICS: [str; 6] = ["/clock", "/odom", "/scan", "/tf", "/imu", "/joint_states"]
+priv const STEP_NS: i64 = 20_000_000
+priv const SCAN_NS: i64 = 200_000_000
+priv const STOP_NS: i64 = 200_000_000
+
+priv enum TelemetryError {
+    Invalid { topic: str, detail: str },
+}
+
+priv struct Telemetry {
+    last: [i64; 6],
+    stamp_topics: Map<i64, u64>,
+    shared_stamp: i64,
+    clock_advanced: bool,
+    saw_motion: bool,
+    stopped_since: i64,
+}
+
+priv fn new_telemetry() -> Telemetry {
+    Telemetry {
+        last: [0; 6],
+        stamp_topics: Map.new(),
+        shared_stamp: 0,
+        clock_advanced: false,
+        saw_motion: false,
+        stopped_since: 0,
+    }
+}
+
+priv fn record_stamp(mut state: Telemetry, topic: u64, stamp: bros.builtin_interfaces.msg.Time) -> i64
+    fails { TelemetryError } {
+    let ns = stamp.to_ns() catch {
+        bros.builtin_interfaces.msg.NanosecondsError.InvalidNanosec => fail .Invalid {
+            topic: TOPICS[topic].clone(), detail: "invalid timestamp",
+        },
+    }
+    let period = if topic == SCAN { SCAN_NS } else { STEP_NS }
+    if ns <= state.last[topic] || ns % period != 0 {
+        fail .Invalid { topic: TOPICS[topic].clone(), detail: "unexpected stamp $ns after ${state.last[topic]} ns" }
+    }
+    if topic == CLOCK && state.last[CLOCK] > 0 { state.clock_advanced = true }
+    state.last[topic] = ns
+
+    // A scan can only match stamps at its cadence. Join by payload time, not receipt order.
+    if state.shared_stamp == 0 && ns % SCAN_NS == 0 {
+        let topics = (state.stamp_topics.get_cloned(ns) ?? 0) | (1 << topic)
+        state.stamp_topics.insert(ns, topics)
+        if topics == (1 << TOPICS.len()) - 1 { state.shared_stamp = ns }
+    }
+    ns
+}
+
+priv fn record_odom(mut state: Telemetry, odom: bros.nav_msgs.msg.Odometry) fails { TelemetryError } {
+    let twist = odom.twist.twist
+    let linear = twist.linear
+    let angular = twist.angular
+    if odom.header.frame_id != "odom" || odom.child_frame_id != "base_footprint" ||
+        !linear.x.is_finite() || !angular.z.is_finite() ||
+        linear.y != 0.0 || linear.z != 0.0 || angular.x != 0.0 || angular.y != 0.0 {
+        fail .Invalid { topic: "/odom", detail: "expected planar Burger odometry" }
+    }
+    let ns = record_stamp(mut state, ODOM, odom.header.stamp)?
+    if linear.x != 0.0 || angular.z != 0.0 {
+        state.saw_motion = true
+        state.stopped_since = 0
+    } else if state.saw_motion && state.stopped_since == 0 {
+        state.stopped_since = ns
+    }
+}
+
+priv fn complete(state: Telemetry) -> bool {
+    state.shared_stamp > 0 && state.clock_advanced &&
+        state.stopped_since > 0 && std.num.min(state.last[ODOM], state.last[CLOCK]) - state.stopped_since >= STOP_NS
+}
+
+priv fn valid_scan(scan: bros.sensor_msgs.msg.LaserScan) -> bool {
+    if scan.header.frame_id != "base_scan" || scan.ranges.len() != 360 || !scan.intensities.is_empty() ||
+        scan.angle_min != 0.0 || scan.angle_max != 6.28 ||
+        !((359.0 * scan.angle_increment - scan.angle_max).abs() < 0.000_001) ||
+        scan.range_min != 0.12 || scan.range_max != 3.5 || scan.scan_time != 0.2 || scan.time_increment != 0.0 {
+        return false
+    }
+    let saw_return = false
+    for range in scan.ranges {
+        if range == std.f32.INFINITY { continue }
+        if !(range >= scan.range_min && range <= scan.range_max) { return false }
+        saw_return = true
+    }
+    saw_return
+}

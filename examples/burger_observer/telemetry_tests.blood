@@ -1,0 +1,84 @@
+namespace burger_observer
+
+test "observer joins equal stamps despite different sample order and gaps" {
+    let state = new_telemetry()
+    let shared = bros.builtin_interfaces.msg.Time.from_ns(200_000_000)?
+    let newer = bros.builtin_interfaces.msg.Time.from_ns(400_000_000)?
+    let _ = record_stamp(mut state, CLOCK, shared)?
+    let _ = record_stamp(mut state, CLOCK, newer)?
+    let _ = record_stamp(mut state, SCAN, newer)?
+    for topic in [TF, IMU, JOINTS, ODOM] {
+        let _ = record_stamp(mut state, topic, shared)?
+    }
+    assert state.shared_stamp == 0
+    for topic in [TF, IMU, JOINTS, ODOM] {
+        let _ = record_stamp(mut state, topic, newer)?
+    }
+    assert state.shared_stamp == 400_000_000
+    assert state.clock_advanced
+    assert !complete(state)
+}
+
+test "observer rejects malformed, off-cadence, repeated and regressing stamps" {
+    let state = new_telemetry()
+    let tick = bros.builtin_interfaces.msg.Time.from_ns(20_000_000)?
+    let next = bros.builtin_interfaces.msg.Time.from_ns(60_000_000)?
+    let malformed = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 1_000_000_000 }
+    let _ = record_stamp(mut state, CLOCK, tick)?
+    assert (try record_stamp(mut state, CLOCK, tick)) is .Err(.Invalid { .. })
+    assert (try record_stamp(mut state, CLOCK, malformed)) is .Err(.Invalid { .. })
+    assert (try record_stamp(mut state, SCAN, tick)) is .Err(.Invalid { .. })
+    let _ = record_stamp(mut state, CLOCK, next)?
+    assert (try record_stamp(mut state, CLOCK, tick)) is .Err(.Invalid { .. })
+    assert state.last[CLOCK] == 60_000_000
+    assert state.last[SCAN] == 0
+}
+
+test "observer requires motion before a sustained stop, including angular-only motion" {
+    let state = new_telemetry()
+    let drive = bros.sim.Drive.new()
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(200_000_000)?
+    for topic in [CLOCK, SCAN, TF, IMU, JOINTS] {
+        let _ = record_stamp(mut state, topic, stamp)?
+    }
+    record_odom(mut state, drive.odometry(stamp))?
+    let _ = record_stamp(mut state, CLOCK, bros.builtin_interfaces.msg.Time.from_ns(220_000_000)?)?
+    record_odom(mut state, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(400_000_000)?))?
+    assert !complete(state)
+    assert !state.saw_motion
+
+    let moving = drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(420_000_000)?)
+    moving.twist.twist.angular.z = 0.6
+    record_odom(mut state, moving)?
+    record_odom(mut state, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(440_000_000)?))?
+    assert !complete(state)
+    moving.header.stamp = bros.builtin_interfaces.msg.Time.from_ns(460_000_000)?
+    record_odom(mut state, moving)?
+    record_odom(mut state, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(480_000_000)?))?
+    let stopped = bros.builtin_interfaces.msg.Time.from_ns(680_000_000)?
+    record_odom(mut state, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(660_000_000)?))?
+    assert !complete(state)
+    record_odom(mut state, drive.odometry(stopped))?
+    assert !complete(state)
+    let _ = record_stamp(mut state, CLOCK, stopped)?
+    assert complete(state)
+}
+
+test "observer checks scan frame, angular geometry and range values" {
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(200_000_000)?
+    let scan = bros.sim.room_scan(0.0, 0.0, 0.0, stamp)
+    assert valid_scan(scan)
+    let original_increment = scan.angle_increment
+    scan.angle_increment = 0.0
+    assert !valid_scan(scan)
+    scan.angle_increment = original_increment
+    scan.ranges[0] = std.f32.INFINITY
+    assert valid_scan(scan)
+    scan.ranges[0] = std.f32.NAN
+    assert !valid_scan(scan)
+    scan.ranges[0] = 0.01
+    assert !valid_scan(scan)
+    scan.ranges[0] = 2.0
+    scan.header.frame_id = "odom"
+    assert !valid_scan(scan)
+}

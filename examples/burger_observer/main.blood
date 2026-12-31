@@ -1,0 +1,84 @@
+namespace burger_observer
+
+priv const TIMEOUT_NS: u64 = 12_000_000_000
+priv const POLL_NS: u64 = 5_000_000
+
+priv fn observe() -> bool needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, TelemetryError } {
+    let node = bros.Node.new("burger_observer", "/")?
+    let reliable = bros.QoS.default()
+    let best_effort = bros.QoS.sensor_data()
+    let clock = node.create_subscription<bros.rosgraph_msgs.msg.Clock>("/clock", best_effort)?
+    defer clock.destroy()?
+    let odom = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", reliable)?
+    defer odom.destroy()?
+    let scan = node.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", best_effort)?
+    defer scan.destroy()?
+    let tf = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", reliable)?
+    defer tf.destroy()?
+    let imu = node.create_subscription<bros.sensor_msgs.msg.Imu>("/imu", best_effort)?
+    defer imu.destroy()?
+    let joints = node.create_subscription<bros.sensor_msgs.msg.JointState>("/joint_states", reliable)?
+    defer joints.destroy()?
+
+    let state = new_telemetry()
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < TIMEOUT_NS {
+        if clock.take()? is .Some(message) { let _ = record_stamp(mut state, CLOCK, message.clock)? }
+        if odom.take()? is .Some(message) { record_odom(mut state, message)? }
+        if scan.take()? is .Some(message) {
+            if !valid_scan(message) { fail .Invalid { topic: "/scan", detail: "unexpected Burger scan geometry" } }
+            let _ = record_stamp(mut state, SCAN, message.header.stamp)?
+        }
+        if tf.take()? is .Some(message) {
+            if message.transforms.len() != 1 {
+                fail .Invalid { topic: "/tf", detail: "expected one Burger transform" }
+            }
+            let transform = message.transforms[0]
+            if transform.header.frame_id != "odom" || transform.child_frame_id != "base_footprint" {
+                fail .Invalid { topic: "/tf", detail: "expected odom to base_footprint" }
+            }
+            let _ = record_stamp(mut state, TF, transform.header.stamp)?
+        }
+        if imu.take()? is .Some(message) { let _ = record_stamp(mut state, IMU, message.header.stamp)? }
+        if joints.take()? is .Some(message) { let _ = record_stamp(mut state, JOINTS, message.header.stamp)? }
+        if complete(state) {
+            std.sys.Stdio.write_out("Burger observer: six streams shared stamp ${state.shared_stamp} ns; valid 360-beam scan, advancing /clock and /odom, and zero odometry twist after motion\n")?
+            return true
+        }
+        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+    }
+    std.sys.Stdio.eprintln("burger_observer: timed out waiting for consistent telemetry and a stop after motion")
+    for topic in 0..TOPICS.len() {
+        std.sys.Stdio.eprintln("${TOPICS[topic]}: last stamp ${state.last[topic]} ns")
+    }
+    std.sys.Stdio.eprintln("Shared stamp: ${state.shared_stamp} ns; saw motion: ${state.saw_motion}; stopped since: ${state.stopped_since} ns")
+    false
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.eprintln("Usage: burger_observer (isolated Burger simulator only)")
+            return 2
+        }
+        try {
+            provide { bros.dds.SharedLoopback(0, 2, 1) } {
+                if observe()? { 0 } else { 1 }
+            }
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("burger_observer: $message")
+                1
+            },
+            TelemetryError.Invalid { topic, detail } => {
+                std.sys.Stdio.eprintln("burger_observer: $topic: $detail")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("burger_observer: subscription or message error")
+                1
+            },
+        }
+    }
+}
