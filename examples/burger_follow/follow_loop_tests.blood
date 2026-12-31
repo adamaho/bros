@@ -1,0 +1,112 @@
+namespace burger_follow
+
+@derive(Copy)
+priv struct FollowWire {
+    inputs: Inputs
+    clock: bros.Publisher<bros.rosgraph_msgs.msg.Clock>
+    odom: bros.Publisher<bros.nav_msgs.msg.Odometry>
+    command: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>
+    commands: bros.Subscription<bros.geometry_msgs.msg.TwistStamped>
+}
+
+priv fn follow_wire() -> FollowWire needs { bros.Transport } fails { bros.NameError, bros.TransportError } {
+    let node = bros.Node.new("follow_test", "/")?
+    let qos = bros.QoS.keep_last(12)
+    FollowWire {
+        inputs: Inputs {
+            map: node.create_subscription<bros.nav_msgs.msg.OccupancyGrid>("/map", qos)?,
+            clock: node.create_subscription<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?,
+            odom: node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", qos)?,
+        },
+        clock: node.create_publisher<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?,
+        odom: node.create_publisher<bros.nav_msgs.msg.Odometry>("/odom", qos)?,
+        command: node.create_publisher<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", qos)?,
+        commands: node.create_subscription<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", qos)?,
+    }
+}
+
+priv fn follow_samples(wire: FollowWire, samples: [(f64, f64)]) needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { FollowError, bros.TransportError, bros.sim.RoomObstacleError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let grid = bros.sim.room_map(zero)
+    let obstacle = bros.sim.RoomObstacle.add_cell(mut grid, 45, 41)?
+    // Queue paired simulator samples. Memory delivers one per poll, and the
+    // test clock advances on sleep without wall time or concurrent producers.
+    let stamp_ns: i64 = 0
+    for (x, linear) in samples {
+        stamp_ns += 20_000_000
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(stamp_ns)?
+        let drive = bros.sim.Drive.new()
+        drive.x = x
+        let odom = drive.odometry(stamp)
+        odom.twist.twist.linear.x = linear
+        wire.clock.publish(bros.rosgraph_msgs.msg.Clock { clock: stamp })?
+        wire.odom.publish(odom)?
+    }
+    let warm = FeedbackTime { stamp_ns: 0, received_ns: 0, advancing: true }
+    let feedback = Feedback { clock: warm, odom: warm }
+    follow(wire.command, wire.inputs, std.time.Timer.start(), mut feedback, obstacle, [goal_point()])?
+}
+
+priv fn zero_commands(wire: FollowWire) -> u64 needs { bros.Transport } fails { bros.TransportError, std.Malformed } {
+    let count: u64 = 0
+    while wire.commands.take()? is .Some(command) {
+        let v = command.twist.linear
+        let w = command.twist.angular
+        assert v.x == 0.0 && v.y == 0.0 && v.z == 0.0
+        assert w.x == 0.0 && w.y == 0.0 && w.z == 0.0
+        count += 1
+    }
+    count
+}
+
+test "Burger follow publishes zero after the watchdog trips during motion" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let wire = follow_wire()?
+        let lost_feedback = try {
+            follow_samples(wire, [(0.47, 0.0)])?
+            false
+        } catch {
+            FollowError.FeedbackLost => true,
+            err => fail err,
+        }
+        assert lost_feedback
+        let first = wire.commands.take()?.get()?
+        assert first.twist.linear.x > 0.0
+        assert zero_commands(wire)? == 5
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "Burger follow waits for a full stationary feedback window after sending zero" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let wire = follow_wire()?
+        follow_samples(wire, [
+            (0.47, 0.0), (0.495, 0.16),        // approach, then request stop
+            (0.495, 0.0), (0.496, 0.01),      // motion interrupts the first zero-twist window
+            (0.496, 0.0), (0.496, 0.0), (0.496, 0.0),
+            (0.496, 0.0), (0.496, 0.0), (0.496, 0.0),
+        ])?
+        let first = wire.commands.take()?.get()?
+        assert first.twist.linear.x > 0.0
+        assert zero_commands(wire)? == 8
+        assert wire.inputs.odom.take()?.is_none()
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("zero twist and stationary pose verified")
+    }
+}
+
+test "Burger follow rejects pose drift despite reported zero twist" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let wire = follow_wire()?
+        let rejected_drift = try {
+            follow_samples(wire, [(0.495, 0.0), (0.495, 0.0), (0.496, 0.0)])?
+            false
+        } catch {
+            FollowError.StopFailed => true,
+            err => fail err,
+        }
+        assert rejected_drift
+        assert zero_commands(wire)? == 7
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
