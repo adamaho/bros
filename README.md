@@ -476,6 +476,9 @@ volatile KeepLast(1000). To publish changes from service calls, use
 or ROS timestamp. Each successful `SetParameters` entry emits one event;
 a successful atomic batch emits one ordered event. Ordinary `poll` does
 not emit events. A failed publication leaves accepted changes in place.
+The [parameter events example](examples/parameter_events/README.md)
+runs a stock subscriber alongside stock service callers. It demonstrates
+partial success, an ordered atomic update and rejection of a read-only write.
 
 ### Live TF2 buffer server
 
