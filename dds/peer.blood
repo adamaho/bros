@@ -165,6 +165,9 @@ priv fn observe_peer(mut peer: Peer, raw: [u8])
 
 priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut counter: bros.IncompatibleQoSCounter)
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>, bool) fails { std.Malformed, TopicDiscoveryCapacity } {
+    // At most one new incompatible GUID per DATA submessage. A UDP-sized
+    // packet bounds staging even if announcements precede their disposals.
+    if peer.track_incompatible_qos && raw.len() > SESSION_MAX_DATAGRAM { fail std.Malformed { at: SESSION_MAX_DATAGRAM } }
     let message = bros.rtps.parse_message(raw)?
     let source = message.header.guid_prefix
     if source == peer.local || source == [0; 12] { return (.None, [], false) }
@@ -259,6 +262,9 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut counter: bros.Incomp
         }
     }
 
+    if matches is .Some(updated) && updated.incompatible.len() > SHARED_REMOTE_LIVE_LIMIT {
+        fail TopicDiscoveryCapacity { subscriptions: peer.publisher }
+    }
     let reply: Option<bros.rtps.AckNack> = .None
     if reply_allowed { reply = reader.heartbeat_reply(reader_id, writer_id, reply_required)? }
     let changed = matches.is_some()
@@ -362,7 +368,7 @@ priv fn apply_sedp_change(peer: Peer, mut matches: PeerMatches, mut counter: bro
     sub: bros.rtps.Submessage, move sample: bros.rtps.SedpChange, base: u64)
     -> ([u8; 16], EndpointChange) fails { std.Malformed } {
     let sn = sample.writer_sn
-    let (guid, endpoint, policy) = match move sample.endpoint {
+    let (guid, endpoint, policy): ([u8; 16], Option<bros.rtps.SedpEndpoint>, Option<bros.QoSPolicyKind>) = match move sample.endpoint {
         .Alive { endpoint } => {
             let guid = endpoint.endpoint_guid
             let (matched, policy) = matching_endpoint(peer, sub, move endpoint)?
@@ -438,9 +444,6 @@ priv fn update_incompatible_peer(mut endpoints: Vec<IncompatiblePeerEndpoint>, m
         let _ = endpoints.try_remove(i)
     }
     let .Some(kind) = policy else { return }
-    // Keep separate budgets for match routing and incompatible endpoints.
-    // At capacity, decline new entries rather than evicting and recounting.
-    if endpoints.len() == SHARED_REMOTE_LIVE_LIMIT { return }
     endpoints.push(IncompatiblePeerEndpoint { guid, policy: kind })
     counter.record(kind)
 }
