@@ -278,15 +278,25 @@ priv fn request_service(mut client: bros.services.SerializedClient, timer: std.t
     let timeout = ServiceCallError { message: "timed out waiting for service (${target.name})" }
     let invalid = ServiceCallError { message: "invalid service request (${target.name})" }
     let ambiguous = ServiceCallError { message: "multiple matching service endpoints (${target.name})" }
-    let ready = wait_service_discovery(timer, SERVICE_TIMEOUT_NS) { client.poll()? } catch {
-        bros.services.Error.AmbiguousServer => fail ambiguous,
-        _ => fail call_error,
-    }
+    let ready = wait_service_discovery(timer, SERVICE_TIMEOUT_NS) {
+        try {
+            if target.discover_peers { client.poll_discovered()? } else { client.poll()? }
+        } catch {
+            bros.dds.AmbiguousServiceServer {} => fail ambiguous.clone(),
+            _ => fail call_error.clone(),
+        }
+    }?
     if !ready { fail timeout }
     let request = prepare_service_request(command.request) catch { _ => fail invalid }
     let bytes = service_request_payload(request) catch { _ => fail invalid }
-    let pending = client.send_request_before(bytes, timer, SERVICE_TIMEOUT_NS) catch {
-        bros.services.Error.AmbiguousServer => fail ambiguous,
+    let pending = try {
+        if target.discover_peers {
+            client.send_discovered_request_before(bytes, timer, SERVICE_TIMEOUT_NS)?
+        } else {
+            client.send_request_before(bytes, timer, SERVICE_TIMEOUT_NS)?
+        }
+    } catch {
+        bros.dds.AmbiguousServiceServer {} => fail ambiguous,
         _ => fail call_error,
     }
     let .Some(id) = pending else { fail timeout }

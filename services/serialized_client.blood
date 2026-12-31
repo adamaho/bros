@@ -47,7 +47,8 @@ pub fn SerializedClient.open_owned(domain: u32, slot: u64, peer_request_slot: u6
 }
 
 /// Discover a single server participant over loopback multicast and its
-/// matching DDS service endpoints. Allow one request in flight.
+/// matching DDS service endpoints. Allow one request in flight. Use
+/// `poll_discovered` and `send_discovered_request_before` to report ambiguity.
 pub fn SerializedClient.open_discovered(domain: u32, slot: u64, name: str, type_name: str, owner: bros.EndpointOwner)
     -> SerializedClient from {}
     needs { std.sys.Net, std.sys.Random, std.os.Libc, bros.rtps.SpdpSocket }
@@ -84,6 +85,21 @@ pub fn SerializedClient.close(move client: SerializedClient) needs { std.sys.Net
 /// Pump discovery and reliable traffic on both legs. Returns true when both
 /// endpoints are matched. Any received responses are retained for their calls.
 pub fn SerializedClient.poll(mut client: SerializedClient) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    poll_serialized_client(mut client) catch {
+        bros.dds.AmbiguousServiceServer {} => fail .Unavailable,
+        _ => ?,
+    }
+}
+
+/// Poll an open_discovered client and report competing service endpoints.
+pub fn SerializedClient.poll_discovered(mut client: SerializedClient) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { Error, bros.dds.AmbiguousServiceServer } {
+    if client.listener.is_none() { fail .Unavailable }
+    poll_serialized_client(mut client)?
+}
+
+priv fn poll_serialized_client(mut client: SerializedClient) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { Error, bros.dds.AmbiguousServiceServer } {
     let .Some(active) = move std.mem.take(mut client.transport) else { fail .Unavailable }
     match move active {
         .Split(sessions) => {
@@ -100,7 +116,7 @@ pub fn SerializedClient.poll(mut client: SerializedClient) -> bool needs { std.s
                     if move previous is .Some(stale) { stale.close() }
                 }
                 return wire.poll_discovered(client.writer.meta, client.writer.user, mut listener) catch {
-                    bros.dds.AmbiguousServiceServer {} => fail .AmbiguousServer,
+                    bros.dds.AmbiguousServiceServer {} => fail bros.dds.AmbiguousServiceServer {},
                     _ => fail .Unavailable,
                 }
             }
@@ -113,7 +129,11 @@ pub fn SerializedClient.poll(mut client: SerializedClient) -> bool needs { std.s
 /// entry until its reply is taken or the call is cancelled.
 pub fn SerializedClient.send_request(mut client: SerializedClient, payload: [u8]) -> RequestId
     needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    send_serialized_request(mut client, payload, .None)? ?? fail .Unavailable
+    let request = send_serialized_request(mut client, payload, .None) catch {
+        bros.dds.AmbiguousServiceServer {} => fail .Unavailable,
+        _ => ?,
+    }
+    request ?? fail .Unavailable
 }
 
 /// Send a CDR request only if it can be recorded before `timeout_ns` has
@@ -121,15 +141,26 @@ pub fn SerializedClient.send_request(mut client: SerializedClient, payload: [u8]
 pub fn SerializedClient.send_request_before(mut client: SerializedClient, payload: [u8],
     timer: std.time.Timer, timeout_ns: u64) -> Option<RequestId>
     needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    send_serialized_request(mut client, payload, .Some((timer, timeout_ns))) catch {
+        bros.dds.AmbiguousServiceServer {} => fail .Unavailable,
+        _ => ?,
+    }
+}
+
+/// Send only to the unique server found by an open_discovered client.
+pub fn SerializedClient.send_discovered_request_before(mut client: SerializedClient, payload: [u8],
+    timer: std.time.Timer, timeout_ns: u64) -> Option<RequestId>
+    needs { std.sys.Net, std.sys.Clock } fails { Error, bros.dds.AmbiguousServiceServer } {
+    if client.listener.is_none() { fail .Unavailable }
     send_serialized_request(mut client, payload, .Some((timer, timeout_ns)))?
 }
 
 priv fn send_serialized_request(mut client: SerializedClient, payload: [u8],
     deadline: Option<(std.time.Timer, u64)>) -> Option<RequestId>
-    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    needs { std.sys.Net, std.sys.Clock } fails { Error, bros.dds.AmbiguousServiceServer } {
     if client.calls.requests.len() == client.calls.max_pending { fail .PendingLimit }
     if client.last_request_sequence == std.i64.MAX - 1 { fail .SequenceExhausted }
-    let matched = client.poll()?
+    let matched = poll_serialized_client(mut client)?
     if deadline is .Some((timer, timeout_ns)) && timer.elapsed_ns() >= timeout_ns { return .None }
     if !matched { fail .Unavailable }
     let .Some(active) = move std.mem.take(mut client.transport) else { fail .Unavailable }
@@ -151,7 +182,7 @@ priv fn send_serialized_request(mut client: SerializedClient, payload: [u8],
             let related = request_related_identity(wire.response_reader_guid())
             let published = if client.listener.is_some() {
                 wire.send_discovered_request(client.writer.user, payload, related, deadline) catch {
-                    bros.dds.AmbiguousServiceServer {} => fail .AmbiguousServer,
+                    bros.dds.AmbiguousServiceServer {} => fail bros.dds.AmbiguousServiceServer {},
                     _ => fail .Unavailable,
                 }
             } else {

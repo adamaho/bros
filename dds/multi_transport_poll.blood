@@ -3,14 +3,15 @@ namespace bros.dds
 priv fn poll_multi_discovery(mut state: MultiParticipant, sockets: LoopbackSockets,
     mut listener: bros.rtps.LoopbackSpdpListener)
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
-    poll_multi_discovery_fds(mut state, sockets.meta, sockets.user, mut listener, false)?
+    let _ = poll_multi_discovery_fds(mut state, sockets.meta, sockets.user, mut listener, false)?
 }
 
 priv fn poll_multi_discovery_fds(mut state: MultiParticipant, meta: std.os.Fd, user: std.os.Fd,
-    mut listener: bros.rtps.LoopbackSpdpListener, require_all_peers: bool)
+    mut listener: bros.rtps.LoopbackSpdpListener, require_all_peers: bool) -> bool
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     let now = std.sys.Clock.now()
     expire_multi_peers(mut state, now)
+    let admitted = false
     let _ = listener.poll(SESSION_POLL_BUDGET) { slot, prefix, raw =>
         if require_all_peers {
             if (state.slots.peers.find_index { peer => peer.slot == slot }) is .Some(index) {
@@ -22,10 +23,11 @@ priv fn poll_multi_discovery_fds(mut state: MultiParticipant, meta: std.os.Fd, u
                 fail bros.TransportError.Backend { message: "service peer discovery capacity exhausted" }
             }
         }
-        observe_discovered_peer(mut state, meta, slot, prefix, raw, now) catch {
+        let joined = observe_discovered_peer(mut state, meta, slot, prefix, raw, now) catch {
             std.Malformed { .. } => return,
             _ => ?,
         }
+        admitted = admitted || joined
     } catch {
         std.sys.IoError { kind, path } => fail .Backend { message: "SPDP discovery: ${kind.message()} ($path)" },
         std.Overflow { .. } => fail .Backend { message: "SPDP discovery: port or sequence out of range" },
@@ -33,22 +35,23 @@ priv fn poll_multi_discovery_fds(mut state: MultiParticipant, meta: std.os.Fd, u
     }
     // Refresh unicast routing after admission so new peers can progress immediately.
     poll_multi_participant_fds(mut state, meta, user)?
+    admitted
 }
 
 priv fn observe_discovered_peer(mut state: MultiParticipant, meta: std.os.Fd, slot: u64,
-    prefix: [u8; 12], raw: [u8], now: u64)
+    prefix: [u8; 12], raw: [u8], now: u64) -> bool
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     // The passive listener sees undirected claims. The DDS peer also processes
     // locally directed submessages, so validate those before forwarding the packet.
     let claim = bros.rtps.spdp_slot_claim(state.domain, state.slot, state.local, raw)?
-    if claim != .Some((slot, prefix)) { return }
+    if claim != .Some((slot, prefix)) { return false }
     if (state.slots.peers.find_index { peer => peer.slot == slot }) is .Some(index) {
         if state.peers[index].last_spdp.is_some() {
             observe_multi_meta(mut state, meta, index, prefix, raw, now)?
-            return
+            return false
         }
     }
-    let _ = admit_multi_peer(mut state, meta, slot, raw, now)?
+    admit_multi_peer(mut state, meta, slot, raw, now)?.is_some()
 }
 
 priv fn announce_multi_spdp(mut state: MultiParticipant, meta: std.os.Fd, now: u64)

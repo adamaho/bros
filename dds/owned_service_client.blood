@@ -60,17 +60,21 @@ pub fn OwnedServiceClient.poll_discovered(mut client: OwnedServiceClient, meta: 
     if !client.state.dynamic || !listener.matches(client.state.domain, client.state.slot) {
         fail .Backend { message: "service discovery requires a listener for the same domain and local slot" }
     }
-    poll_multi_discovery_fds(mut client.state, meta, user, mut listener, true)?
-    update_service_candidate(mut client, std.sys.Clock.now())?
+    let admitted = poll_multi_discovery_fds(mut client.state, meta, user, mut listener, true) catch {
+        error => {
+            client.candidate = .None
+            fail error
+        },
+    }
+    update_service_candidate(mut client, std.sys.Clock.now(), admitted)?
 }
 
-priv fn update_service_candidate(mut client: OwnedServiceClient, now: u64) -> bool fails { AmbiguousServiceServer } {
-    let route = unique_service_server(client.state)?
-    let .Some(candidate) = route else {
-        client.candidate = .None
-        return false
-    }
-    if client.candidate is .Some((previous, since)) && candidate == previous {
+priv fn update_service_candidate(mut client: OwnedServiceClient, now: u64, admitted: bool = false)
+    -> bool fails { AmbiguousServiceServer } {
+    let settled = std.mem.take(mut client.candidate)
+    let .Some(candidate) = unique_service_server(client.state)? else { return false }
+    if !admitted && settled is .Some((previous, since)) && candidate == previous {
+        client.candidate = settled
         // Allow a discovery cycle for concurrent participants to announce
         // their endpoints before committing to the only match seen so far.
         return now.saturating_sub(since) >= ANNOUNCE_NS
@@ -97,8 +101,11 @@ priv fn unique_service_server(state: MultiParticipant) -> Option<ServiceServerRo
     let .Some((request_peer, request_reader)) = request_match else { return .None }
     let .Some((reply_peer, reply_writer)) = reply_match else { return .None }
     if request_peer != reply_peer { return .None }
-    if (state.peers.any { peer => !peer.remote.publications.reader.caught_up() || !peer.remote.subscriptions.reader.caught_up() }) {
-        return .None
+    for peer in state.peers {
+        let publications = peer.remote.publications
+        let subscriptions = peer.remote.subscriptions
+        if (publications.remote().is_some() && !publications.reader.caught_up())
+            || (subscriptions.remote().is_some() && !subscriptions.reader.caught_up()) { return .None }
     }
     let .Some(writer) = request.session.writer else { return .None }
     if !reply.matches[reply_peer].acked() || !(writer.readers.any { reader => reader.guid == request_reader }) {
