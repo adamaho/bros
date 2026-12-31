@@ -1,0 +1,88 @@
+namespace bros.geometry_msgs.msg
+
+priv fn stamped_sample(frame_id: str) -> TwistStamped {
+    TwistStamped {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: -123, nanosec: 987654321 },
+            frame_id: frame_id.clone(),
+        },
+        twist: Twist {
+            linear: Vector3 { x: 1.5, y: -2.25, z: 3.125 },
+            angular: Vector3 { x: -4.5, y: 5.25, z: -6.125 },
+        },
+    }
+}
+
+// Stock ROS Lyrical CDR1, split at the string length and the first double.
+priv fn lyrical_stamped(frame_field: [u8]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes([0, 1, 0, 0, 0x85, 0xff, 0xff, 0xff, 0xb1, 0x68, 0xde, 0x3a])
+    bytes.push_bytes(frame_field)
+    bytes.push_bytes([
+        0, 0, 0, 0, 0, 0, 0xf8, 0x3f,
+        0, 0, 0, 0, 0, 0, 0x02, 0xc0,
+        0, 0, 0, 0, 0, 0, 0x09, 0x40,
+        0, 0, 0, 0, 0, 0, 0x12, 0xc0,
+        0, 0, 0, 0, 0, 0, 0x15, 0x40,
+        0, 0, 0, 0, 0, 0x80, 0x18, 0xc0,
+    ])
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn check_stamped(frame_id: str, frame_field: [u8]) fails { std.Overflow, std.Malformed } {
+    let fixture = lyrical_stamped(frame_field)
+    assert stamped_sample(frame_id).encode()?.view_of() == fixture.view_of()
+
+    let message: TwistStamped = bros.Message.decode(fixture)?
+    assert message.header.stamp.sec == -123 && message.header.stamp.nanosec == 987654321
+    assert message.header.frame_id == frame_id
+    let linear = message.twist.linear
+    let angular = message.twist.angular
+    assert linear.x == 1.5 && linear.y == -2.25 && linear.z == 3.125
+    assert angular.x == -4.5 && angular.y == 5.25 && angular.z == -6.125
+}
+
+test "TwistStamped matches stock ROS Lyrical CDR1 with empty and varied frame IDs" {
+    check_stamped("", [1, 0, 0, 0, 0, 0, 0, 0])?
+    check_stamped("map", [4, 0, 0, 0, 0x6d, 0x61, 0x70, 0])?
+    // Fast DDS leaves internal alignment bytes unspecified; compare with zero padding.
+    check_stamped("base_link", [10, 0, 0, 0, 0x62, 0x61, 0x73, 0x65, 0x5f, 0x6c, 0x69, 0x6e, 0x6b, 0, 0, 0])?
+    check_stamped("map_測", [8, 0, 0, 0, 0x6d, 0x61, 0x70, 0x5f, 0xe6, 0xb8, 0xac, 0, 0, 0, 0, 0])?
+
+    let padded = lyrical_stamped([8, 0, 0, 0, 0x6d, 0x61, 0x70, 0x5f, 0xe6, 0xb8, 0xac, 0, 0x6b, 0, 0x58, 0x84])
+    let message: TwistStamped = bros.Message.decode(padded)?
+    assert message.header.frame_id == "map_測" && message.twist.linear.x == 1.5
+}
+
+test "TwistStamped rejects truncated and trailing CDR1 bodies" {
+    let fixture = lyrical_stamped([8, 0, 0, 0, 0x6d, 0x61, 0x70, 0x5f, 0xe6, 0xb8, 0xac, 0, 0, 0, 0, 0])
+    for length in 0..fixture.len() {
+        let result: Result<TwistStamped, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert result.is_err()
+    }
+
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes(fixture)
+    extra.push_byte(0)
+    let trailing: Result<TwistStamped, std.Malformed> = try bros.Message.decode(extra)
+    assert trailing is .Err(std.Malformed { at: 76 })
+}
+
+test "TwistStamped propagates malformed Header string errors" {
+    let missing_nul = lyrical_stamped([4, 0, 0, 0, 0x6d, 0x61, 0x70, 1])
+    let unterminated: Result<TwistStamped, std.Malformed> = try bros.Message.decode(missing_nul)
+    assert unterminated is .Err(std.Malformed { at: 19 })
+
+    let invalid_utf8 = lyrical_stamped([4, 0, 0, 0, 0xff, 0x61, 0x70, 0])
+    let invalid: Result<TwistStamped, std.Malformed> = try bros.Message.decode(invalid_utf8)
+    assert invalid is .Err(std.Malformed { at: 16 })
+
+    let rejected = try {
+        let _ = stamped_sample("map\0base").encode()?
+        false
+    } catch {
+        std.Malformed { at } => at == 3,
+        std.Overflow { .. } => false,
+    }
+    assert rejected
+}
