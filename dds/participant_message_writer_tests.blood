@@ -209,6 +209,55 @@ test "Loopback failed manual assertions neither renew the lease nor allocate rep
     }
 }
 
+test "Loopback drops a pending write assertion at lease expiry and uses the newest write time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let sockets = bind_loopback_primary(loopback_ports(0, 0, 1)?)?
+        defer close_loopback_sockets(move sockets)
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(7412))?
+        defer std.sys.Net.close_quiet(move peer)
+        let config = session_config()
+        config.qos.liveliness = .ManualByParticipant
+        config.qos.liveliness_lease_duration_ns = .Some(100)
+        let writer = Session.new(WLP_LOCAL, 0, 0, 1, config, true)?
+        let spdp = topic_participant_packet(WLP_REMOTE, 0, 1, false, 1, bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?
+        bros.udp.send(peer, std.sys.SocketAddr.localhost(7410), spdp)?
+        writer.poll(sockets.meta, sockets.user)?
+        let _ = session_test_datagram(peer)? // SPDP.
+        let _ = session_test_datagram(peer)? // SEDP.
+        let sample: [u8; 5] = [0, 1, 0, 0, 42]
+
+        provide { FailSpdpSend(writer.peer_meta, .WouldBlock, false) } {
+            writer.publish(sockets.meta, sockets.user, sample)?
+            std.sim.ClockCtrl.advance(50)
+            writer.poll(sockets.meta, sockets.user)?
+        }
+        std.sim.ClockCtrl.advance(50)
+        writer.poll(sockets.meta, sockets.user)?
+        let bytes = std.bytes.Bytes.new()
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        assert take_session_liveliness_lost(mut writer)? == .Some(bros.LivelinessLostStatus {
+            total_count: 1, total_count_change: 1,
+        })
+
+        provide { FailSpdpSend(writer.peer_meta, .WouldBlock, false) } {
+            writer.publish(sockets.meta, sockets.user, sample)?
+            std.sim.ClockCtrl.advance(50)
+            writer.publish(sockets.meta, sockets.user, sample)?
+        }
+        // The older write has expired, but the latest write has 1 ns left.
+        std.sim.ClockCtrl.advance(99)
+        writer.poll(sockets.meta, sockets.user)?
+        test_assertion_packet(session_test_datagram(peer)?, 1, WLP_LOCAL, .ManualByParticipant)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 1, false)?
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        assert take_session_liveliness_lost(mut writer)?.is_none()
+        std.sim.ClockCtrl.advance(1)
+        assert take_session_liveliness_lost(mut writer)? == .Some(bros.LivelinessLostStatus {
+            total_count: 2, total_count_change: 1,
+        })
+    }
+}
+
 test "Configured automatic DDS writer asserts on metatraffic and repairs one retained participant message" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?

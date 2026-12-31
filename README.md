@@ -796,8 +796,8 @@ DATA, works locally without a reader, and fails without renewing the
 lease if the assertion DATA cannot be sent to a matched built-in reader.
 A successful write also renews a finite manual-by-participant lease and
 sends a participant message. If the metatraffic socket would block, poll
-retries the write's assertion. Loopback does not generate periodic manual
-assertions. Each Loopback endpoint has its own DDS participant and GUID
+retries the write's assertion until its local lease expires. Loopback does
+not generate periodic manual assertions. Each Loopback endpoint has its own DDS participant and GUID
 prefix. Stock Lyrical Fast DDS supports this policy via XML QoS profiles;
 the ROS 2 RMW QoS enum does not expose it directly.
 
