@@ -28,6 +28,8 @@ priv struct WriterReader {
     count: Option<i32>
     pending: Option<WriterRequest>
     next_repair_fragment: u64
+    nack_frag_count: Option<i32>
+    fragment_requests: Vec<WriterFragmentRequest>
 }
 
 priv struct WriterSample {
@@ -44,6 +46,7 @@ pub struct Writer {
     priv depth: u64
     priv last_sn: i64
     priv heartbeat_count: u32
+    priv heartbeat_frag_count: u32
     priv repair_revision: u64
     priv history: std.VecDeque<WriterSample>
     priv history_bytes: u64
@@ -73,7 +76,7 @@ priv fn writer_with_entity(local: [u8; 12], entity: [u8; 4], depth: u64)
     if local == [0; 12] || entity == [0; 4] { fail std.Malformed { at: 0 } }
     if depth == 0 || depth > WRITER_MAX_DEPTH { fail std.Overflow {} }
     Writer {
-        local, entity, depth, last_sn: 0, heartbeat_count: 0, repair_revision: 0,
+        local, entity, depth, last_sn: 0, heartbeat_count: 0, heartbeat_frag_count: 0, repair_revision: 0,
         history: std.VecDeque.new(), history_bytes: 0, readers: [
             .None, .None, .None, .None, .None, .None, .None, .None,
             .None, .None, .None, .None, .None, .None, .None, .None,
@@ -105,6 +108,7 @@ priv fn writer_match_reader(mut writer: Writer, guid: [u8; 16], first_sn: i64) -
         if writer.readers[i].is_some() { continue }
         writer.readers[i] = .Some(WriterReader {
             guid, first_sn, ack_base: 1, count: .None, pending: .None, next_repair_fragment: 0,
+            nack_frag_count: .None, fragment_requests: [],
         })
         return true
     }
@@ -187,7 +191,7 @@ pub fn Writer.heartbeat(mut writer: Writer, guid: [u8; 16]) -> Option<Vec<u8>> f
     .Some(writer_control_packet(writer, guid, beat))
 }
 
-/// Apply ACKNACKs for matched reader GUIDs and this writer. A malformed
+/// Apply ACKNACKs and NACK_FRAGs for matched reader GUIDs and this writer. A malformed
 /// datagram leaves reader state intact. Validate transport identity before calling.
 pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
     if raw.len() > WRITER_MAX_DATAGRAM { fail std.Malformed { at: raw.len() } }
@@ -204,7 +208,10 @@ pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
         } else if sub.id == SAMPLE_INFO_DST {
             if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
             addressed_to_us = std.bytes.eq(sub.body, writer.local) || std.bytes.eq(sub.body, [0; 12])
-        } else if sub.id == bros.rtps.ACKNACK && from_source && addressed_to_us {
+        } else if from_source && addressed_to_us && sub.id == bros.rtps.NACK_FRAG {
+            let nack = bros.rtps.parse_nack_frag(sub)?
+            writer_request_fragments(writer, mut readers, source, nack)
+        } else if from_source && addressed_to_us && sub.id == bros.rtps.ACKNACK {
             let ack = bros.rtps.parse_acknack(sub)?
             if ack.writer_id != writer.entity { continue }
             let guid = packet_guid(source, ack.reader_id)

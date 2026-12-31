@@ -16,7 +16,7 @@ priv fn send_reliable_sample_packets(writer: Writer, guid: [u8; 16], sn: i64, fi
         let packet = retained_data_packet(writer, guid, sn, sample)?
         return send(packet)?
     }
-    let count = (payload.len() + USER_FRAGMENT_BYTES - 1) / USER_FRAGMENT_BYTES
+    let count = writer_fragment_count(payload.len())
     let start = first_fragment % count
     while sent_fragments < count {
         let offset = ((start + sent_fragments) % count) * USER_FRAGMENT_BYTES
@@ -24,6 +24,35 @@ priv fn send_reliable_sample_packets(writer: Writer, guid: [u8; 16], sn: i64, fi
         if !send(packet)? { return false }
         sent_fragments += 1
     }
+    true
+}
+
+/// Drain the oldest queued fragment request for one reader. Successfully sent
+/// fragments remain recorded if the socket would block or the send fails.
+priv fn send_reliable_fragment_repair(mut writer: Writer, user: std.os.Fd, addr: std.sys.SocketAddr,
+    guid: [u8; 16]) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    send_reliable_fragment_repair_packets(mut writer, guid) { packet =>
+        send_session_packet(user, addr, packet)?
+    }?
+}
+
+priv fn send_reliable_fragment_repair_packets(mut writer: Writer, guid: [u8; 16],
+    send: ([u8]) -> bool fails E) -> bool fails { std.Malformed, std.Overflow, E } {
+    let .Some(reader_index) = writer_reader_index(writer.readers, guid) else { return true }
+    let .Some(reader) = move std.mem.take(mut writer.readers[reader_index]) else { return true }
+    defer { writer.readers[reader_index] = .Some(move reader) }
+    let .Some(index) = writer_fragment_request_index(writer_history_first(writer), reader) else { return true }
+    let request = reader.fragment_requests[index]
+    let .Some(sample) = writer_sample_for(writer, reader, request.sn) else { return true }
+    let payload = sample.payload.view_of()
+    for fragment in 0..writer_fragment_count(payload.len()) {
+        let bit: u64 = 1 << fragment
+        if (request.requested & bit) == 0 || (request.sent & bit) != 0 { continue }
+        let packet = data_frag_packet(writer.local, guid, request.sn, payload, fragment * USER_FRAGMENT_BYTES, writer.entity)?
+        if !send(packet)? { return false }
+        reader.fragment_requests[index].sent = reader.fragment_requests[index].sent | bit
+    }
+    let _ = reader.fragment_requests.try_remove(index)
     true
 }
 

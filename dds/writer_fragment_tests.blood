@@ -1,0 +1,168 @@
+namespace bros.dds
+
+priv fn writer_test_nack_frag(source: [u8; 12], destination: [u8; 12], nack: bros.rtps.NackFrag) -> Vec<u8>
+    fails { std.Malformed } {
+    let packet = directed_discovery_packet(source, destination)
+    packet.push_bytes(bros.rtps.encode_nack_frag(nack, true)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+test "reliable writer repairs one dropped fragment with exact directed bytes" {
+    provide { std.sys.Net.Live } {
+        let tx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let rx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(rx)?)
+        let entity: [u8; 4] = [0, 0, 13, 3]
+        let writer_guid = packet_guid(WRITER_TEST_LOCAL, entity)
+        let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+        let writer = writer_with_entity(WRITER_TEST_LOCAL, entity, 2)?
+        assert writer.match_reader(guid)
+        let payload: Vec<u8> = Vec.filled(2 * USER_FRAGMENT_BYTES + 5, 0)
+        payload[1] = 1
+        payload[USER_FRAGMENT_BYTES] = 42
+        payload[payload.len() - 1] = 99
+        let sn = writer.record(payload)?
+        assert send_reliable_sample(writer, tx, addr, guid, sn)?
+        let assembly = bros.rtps.Reassembly.new(payload.len().to_u32())
+        let first = session_test_datagram(rx)?
+        let dropped = session_test_datagram(rx)?
+        let last = session_test_datagram(rx)?
+        assert assembly.insert(writer_guid, bros.rtps.parse_data_frag(writer_test_sub(first, guid)?)?)?.is_none()
+        assert assembly.insert(writer_guid, bros.rtps.parse_data_frag(writer_test_sub(last, guid)?)?)?.is_none()
+
+        let .Some(packet) = writer.heartbeat_frag(guid, sn)? else { fail std.Malformed { at: 0 } }
+        let beat = bros.rtps.parse_heartbeat_frag(writer_test_sub(packet, guid)?)?
+        assert beat.reader_id == WRITER_TEST_READER && beat.writer_id == entity
+        assert beat.writer_sn == sn && beat.last_fragment_num == 3 && beat.count == 1
+        let .Some(packet) = writer.heartbeat(guid)? else { fail std.Malformed { at: 0 } }
+        assert bros.rtps.parse_heartbeat(writer_test_sub(packet, guid)?)?.count == 1
+
+        let nack = bros.rtps.NackFrag {
+            reader_id: WRITER_TEST_READER, writer_id: entity, writer_sn: sn, count: 9,
+            fragment_number_state: bros.rtps.FragmentNumberSet.new(1, [2])?,
+        }
+        writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+        assert writer.has_fragment_repair(guid) && writer.repair(guid)?.is_none()
+        assert send_reliable_fragment_repair(mut writer, tx, addr, guid)?
+        let repaired = session_test_datagram(rx)?
+        assert std.bytes.eq(repaired, dropped)
+        let .Some(sample) = assembly.insert(writer_guid, bros.rtps.parse_data_frag(writer_test_sub(repaired, guid)?)?)?
+            else { fail std.Malformed { at: 0 } }
+        assert std.bytes.eq(sample, payload)
+        let bytes = std.bytes.Bytes.new()
+        assert bros.udp.receive(rx, mut bytes, WRITER_MAX_DATAGRAM)?.is_none()
+        assert !writer.has_fragment_repair(guid)
+        writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+        assert !writer.has_fragment_repair(guid)
+    }
+}
+
+test "reliable writer resumes selective repair under backpressure with multiple queued sequences" {
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    let writer = Writer.new(WRITER_TEST_LOCAL, 2)?
+    assert writer.match_reader(guid)
+    let payload: Vec<u8> = Vec.filled(2 * USER_FRAGMENT_BYTES + 5, 0)
+    assert writer.record(payload)? == 1 && writer.record(payload)? == 2
+    let nack = bros.rtps.NackFrag {
+        reader_id: WRITER_TEST_READER, writer_id: SAMPLE_WRITER_ID, writer_sn: 1, count: std.i32.MAX,
+        fragment_number_state: bros.rtps.FragmentNumberSet.new(1, [1, 3])?,
+    }
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    let sent: u64 = 0
+    assert !send_reliable_fragment_repair_packets(mut writer, guid) { packet =>
+        let fragment = bros.rtps.parse_data_frag(writer_test_sub(packet, guid)?)?
+        assert fragment.writer_sn == 1
+        if sent == 1 {
+            assert fragment.fragment_starting_num == 3
+            return false
+        }
+        assert fragment.fragment_starting_num == 1
+        sent += 1
+        true
+    }?
+    assert sent == 1
+    nack.count = std.i32.MIN
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    nack.count += 1
+    nack.writer_sn = 2
+    nack.fragment_number_state = bros.rtps.FragmentNumberSet.new(2, [2])?
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    for sn in 1..=2 {
+        assert writer.has_fragment_repair(guid)
+        let sent: u64 = 0
+        assert send_reliable_fragment_repair_packets(mut writer, guid) { packet =>
+            let fragment = bros.rtps.parse_data_frag(writer_test_sub(packet, guid)?)?
+            assert fragment.writer_sn == sn.to_i64()
+            assert fragment.fragment_starting_num == (4 - sn).to_u32()
+            sent += 1
+            true
+        }?
+        assert sent == 1
+    }
+    assert !writer.has_fragment_repair(guid)
+}
+
+test "reliable writer filters fragment requests and rolls back malformed datagrams" {
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    let other_id: [u8; 4] = [0, 0, 14, 4]
+    let other = packet_guid(WRITER_TEST_REMOTE, other_id)
+    let writer = Writer.new(WRITER_TEST_LOCAL, 3)?
+    let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
+    assert writer.record(payload)? == 1
+    assert writer.match_reader(guid) && writer.match_reader(other)
+    assert writer.record(WRITER_TEST_SAMPLE)? == 2
+    assert writer_record(mut writer, payload, .None, .Some(guid))? == 3
+    let nack = bros.rtps.NackFrag {
+        reader_id: WRITER_TEST_READER, writer_id: SAMPLE_WRITER_ID, writer_sn: 3, count: 99,
+        fragment_number_state: bros.rtps.FragmentNumberSet.new(2, [2])?,
+    }
+    writer.receive(writer_test_nack_frag([4; 12], WRITER_TEST_LOCAL, nack)?)?
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, [4; 12], nack)?)?
+    let forwarded = directed_discovery_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL)
+    forwarded.push_bytes([SAMPLE_INFO_SRC, 1, 20, 0])
+    forwarded.push_bytes([0; 8])
+    forwarded.push_bytes([4; 12])
+    forwarded.push_bytes(bros.rtps.encode_nack_frag(nack, true)?)
+    writer.receive(forwarded)?
+    nack.reader_id = other_id
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    nack.reader_id = WRITER_TEST_READER
+    nack.writer_id = [0, 0, 12, 3]
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    nack.writer_id = SAMPLE_WRITER_ID
+    for sn in [1i64, 2, 4] {
+        nack.writer_sn = sn
+        writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    }
+    nack.writer_sn = 3
+    nack.fragment_number_state = bros.rtps.FragmentNumberSet.new(2, [2, 3])?
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    nack.fragment_number_state = bros.rtps.FragmentNumberSet.new(2, [2])?
+    let batch = directed_discovery_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL)
+    let invalid = bros.rtps.encode_nack_frag(nack, true)?
+    batch.push_bytes(invalid)
+    invalid[20] = 0 // Zero fragment-number base.
+    batch.push_bytes(invalid)
+    let malformed = std.bytes.Bytes.into_vec(move batch)
+    assert (try writer.receive(malformed)).is_err()
+    assert !writer.has_fragment_repair(guid) && !writer.has_fragment_repair(other)
+    assert writer.heartbeat_frag(other, 3)?.is_none()
+    assert writer.heartbeat_frag(guid, 1)?.is_none() && writer.heartbeat_frag(guid, 2)?.is_none()
+
+    nack.count = 1
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    assert writer.has_fragment_repair(guid)
+    let ack = writer_test_ack(WRITER_TEST_READER, 4, [], 1, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    assert !writer.has_fragment_repair(guid) && writer.heartbeat_frag(guid, 3)?.is_none()
+    nack.count = 2
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    assert !writer.has_fragment_repair(guid)
+    nack.writer_sn = writer.record(payload)?
+    writer.receive(writer_test_nack_frag(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, nack)?)?
+    assert writer.has_fragment_repair(guid)
+    for _ in 0..3 { let _ = writer.record(WRITER_TEST_SAMPLE)? }
+    assert !writer.has_fragment_repair(guid)
+}

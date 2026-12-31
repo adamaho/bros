@@ -1,0 +1,85 @@
+namespace bros.dds
+
+@derive(Copy)
+priv struct WriterFragmentRequest {
+    sn: i64
+    requested: u64
+    sent: u64
+}
+
+priv fn writer_fragment_count(payload_bytes: u64) -> u64 {
+    if payload_bytes <= MAX_SAMPLE_BYTES { return 0 }
+    (payload_bytes + USER_FRAGMENT_BYTES - 1) / USER_FRAGMENT_BYTES
+}
+
+/// Advertise the fragment range of a retained fragmented sample to an eligible
+/// reader. Its count is independent of the regular HEARTBEAT counter.
+pub fn Writer.heartbeat_frag(mut writer: Writer, guid: [u8; 16], sn: i64) -> Option<Vec<u8>>
+    fails { std.Malformed } {
+    let .Some(index) = writer_reader_index(writer.readers, guid) else { return .None }
+    let .Some(reader) = writer.readers[index] else { return .None }
+    if sn < reader.ack_base { return .None }
+    let .Some(sample) = writer_sample_for(writer, reader, sn) else { return .None }
+    let fragments = writer_fragment_count(sample.payload.len())
+    if fragments == 0 { return .None }
+    let count = if writer.heartbeat_frag_count == std.u32.MAX { 0 } else { writer.heartbeat_frag_count + 1 }
+    let control = bros.rtps.encode_heartbeat_frag(bros.rtps.HeartbeatFrag {
+        reader_id: writer_entity(guid), writer_id: writer.entity, writer_sn: sn,
+        last_fragment_num: fragments.to_u32(), count: count.to_i32(),
+    }, true)?
+    writer.heartbeat_frag_count = count
+    .Some(writer_control_packet(writer, guid, control))
+}
+
+priv fn writer_request_fragments(writer: Writer, mut readers: [Option<WriterReader>; 32],
+    source: [u8; 12], nack: bros.rtps.NackFrag) {
+    if nack.writer_id != writer.entity { return }
+    let guid = packet_guid(source, nack.reader_id)
+    let .Some(index) = writer_reader_index(readers, guid) else { return }
+    let .Some(reader) = readers[index] else { return }
+    if reader.nack_frag_count is .Some(count) && !writer_count_is_newer(nack.count, count) { return }
+    let first = std.num.max(reader.ack_base, writer_first_sn(writer, reader))
+    let sn = nack.writer_sn
+    if sn < first { return }
+    let .Some(sample) = writer_sample_for(writer, reader, sn) else { return }
+    let limit = writer_fragment_count(sample.payload.len())
+    // The retained sample limit permits at most 18 fragments.
+    if limit == 0 || limit > 64 { return }
+    let state = nack.fragment_number_state
+    let requested: u64 = 0
+    for offset in 0..state.num_bits().to_u64() {
+        let fragment = state.base().to_u64() + offset
+        if !state.requests(fragment.to_u32()) { continue }
+        if fragment > limit { return }
+        requested = requested | (1 << (fragment - 1))
+    }
+    if requested == 0 { return }
+    let .Some(reader) = move std.mem.take(mut readers[index]) else { return }
+    defer { readers[index] = .Some(move reader) }
+    reader.nack_frag_count = .Some(nack.count)
+    // At most one request per eligible retained sequence. Remove evicted and
+    // cumulatively acknowledged requests before adding another.
+    reader.fragment_requests.retain() { request => request.sn >= first }
+    for previous in mut reader.fragment_requests {
+        if previous.sn != sn { continue }
+        if previous.requested != requested { previous.sent = 0 }
+        previous.requested = requested
+        return
+    }
+    reader.fragment_requests.push(WriterFragmentRequest { sn, requested, sent: 0 })
+}
+
+priv fn writer_fragment_request_index(history_first: i64, reader: WriterReader) -> Option<u64> {
+    let first = std.num.max(history_first, reader.ack_base)
+    for index in 0..reader.fragment_requests.len() {
+        if reader.fragment_requests[index].sn >= first { return .Some(index) }
+    }
+    .None
+}
+
+/// True when at least one retained, unacknowledged sample has requested fragments.
+pub fn Writer.has_fragment_repair(writer: Writer, guid: [u8; 16]) -> bool {
+    let .Some(index) = writer_reader_index(writer.readers, guid) else { return false }
+    let .Some(reader) = writer.readers[index] else { return false }
+    writer_fragment_request_index(writer_history_first(writer), reader).is_some()
+}
