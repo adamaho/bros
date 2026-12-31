@@ -1,0 +1,203 @@
+namespace bros.rosidl
+
+pub enum MsgError {
+    InvalidPackageName { name: str },
+    InvalidMessageName { name: str },
+    InvalidField { line: u64, detail: str },
+}
+
+@derive(Copy)
+pub enum Primitive {
+    Bool, Byte, Char,
+    Int8, UInt8, Int16, UInt16, Int32, UInt32, Int64, UInt64,
+    Float32, Float64, String, WString,
+}
+
+pub struct MessageName {
+    pub package_name: str,
+    pub name: str,
+}
+
+pub enum ElementType {
+    Primitive { kind: Primitive },
+    Nested { name: MessageName },
+}
+
+@derive(Copy)
+pub enum Cardinality {
+    Scalar,
+    Array { length: u32 },
+    Sequence,
+}
+
+pub struct Field {
+    pub name: str,
+    pub element: ElementType,
+    pub cardinality: Cardinality,
+}
+
+pub struct Message {
+    priv name: MessageName,
+    priv fields: Vec<Field>,
+}
+
+pub fn Message.name(message: Message) -> MessageName {
+    message.name.clone()
+}
+
+pub fn Message.fields(message: Message) -> [Field] {
+    message.fields.view_of()
+}
+
+/// Parse a single ROS 2 `.msg` body. Syntax errors carry a 1-based source line.
+/// Supports primitives, nested `Type` or `package/Type`, fixed arrays and
+/// unbounded sequences. Constants, defaults, bounds, and IDL are unsupported.
+/// Nested names are resolved to package/name pairs; their definitions are
+/// supplied separately by the caller.
+pub fn parse_message(package_name: str, message_name: str, source: str) -> Message
+    fails { MsgError } {
+    if !is_lower_name(package_name) {
+        fail .InvalidPackageName { name: package_name.clone() }
+    }
+    if !is_message_name(message_name) {
+        fail .InvalidMessageName { name: message_name.clone() }
+    }
+    let name = MessageName { package_name: package_name.clone(), name: message_name.clone() }
+    let fields: Vec<Field> = []
+    let seen: Set<str> = Set.new()
+    let line_number: u64 = 0
+    for raw_line in source.lines() {
+        line_number += 1
+        let comment_at = raw_line.find("#") ?? raw_line.len()
+        let line = raw_line[0..comment_at].trim()
+        if line == "---" {
+            fail .InvalidField { line: line_number, detail: "service and action separators are unsupported" }
+        }
+        if !line.is_empty() {
+            let field = parse_field(name, line, line_number)?
+            if !seen.insert(field.name.clone()) {
+                fail .InvalidField { line: line_number, detail: "duplicate field '${field.name}'" }
+            }
+            fields.push(move field)
+        }
+    }
+    Message { name: move name, fields: move fields }
+}
+
+priv fn parse_field(owner: MessageName, text: str, line: u64) -> Field fails { MsgError } {
+    let type_end = token_end(text)
+    let type_text = text[0..type_end]
+    let tail = text[type_end..text.len()].trim()
+    if tail.is_empty() {
+        fail .InvalidField { line: line, detail: "expected a type and field name" }
+    }
+    let name_end = std.num.min(token_end(tail), tail.find("=") ?? tail.len())
+    let name = tail[0..name_end]
+    if tail[name_end..tail.len()].trim().starts_with("=") {
+        fail .InvalidField { line: line, detail: "constants are unsupported" }
+    }
+    if !is_lower_name(name) {
+        fail .InvalidField { line: line, detail: "invalid ROS field name '$name'" }
+    }
+    if name_end != tail.len() {
+        fail .InvalidField { line: line, detail: "field defaults and extra tokens are unsupported" }
+    }
+    let bracket = type_text.find("[") ?? type_text.len()
+    let suffix = type_text[bracket..type_text.len()]
+    let cardinality = parse_cardinality(suffix, line)?
+    let base = type_text[0..bracket].clone()
+    let element = parse_element(owner, base, line)?
+    Field { name: name.clone(), element: move element, cardinality: cardinality }
+}
+
+priv fn parse_cardinality(suffix: str, line: u64) -> Cardinality fails { MsgError } {
+    if suffix.is_empty() { return .Scalar }
+    if suffix == "[]" { return .Sequence }
+    if suffix.starts_with("[<=") {
+        fail .InvalidField { line: line, detail: "bounded sequences are unsupported" }
+    }
+    if !suffix.ends_with("]") || suffix.len() < 3 {
+        fail .InvalidField { line: line, detail: "invalid array suffix '$suffix'" }
+    }
+    let length_text = suffix[1..suffix.len() - 1]
+    for byte in 0..length_text.len() {
+        if !std.text.is_ascii_digit(length_text.byte(byte)) {
+            fail .InvalidField { line: line, detail: "invalid fixed array length '$length_text'" }
+        }
+    }
+    let length = std.num.parse_u64(length_text) ?? 0
+    if length == 0 || length > std.u32.MAX.to_u64() {
+        fail .InvalidField { line: line, detail: "fixed array length must be in 1..4294967295" }
+    }
+    .Array { length: length.to_u32() }
+}
+
+priv fn parse_element(owner: MessageName, text: str, line: u64) -> ElementType fails { MsgError } {
+    if primitive_type(text) is .Some(kind) {
+        return .Primitive { kind: kind }
+    }
+    if text.starts_with("string<=") || text.starts_with("wstring<=") {
+        fail .InvalidField { line: line, detail: "bounded strings are unsupported" }
+    }
+    let slash = text.find("/") ?? text.len()
+    let package_name = if slash == text.len() { owner.package_name.clone() } else { text[0..slash].clone() }
+    let name = if slash == text.len() { text.clone() } else { text[slash + 1..text.len()].clone() }
+    if !is_lower_name(package_name) || !is_message_name(name) {
+        fail .InvalidField { line: line, detail: "invalid or unsupported ROS field type '$text'" }
+    }
+    if package_name == owner.package_name && name == owner.name {
+        fail .InvalidField { line: line, detail: "self-referential fields are unsupported" }
+    }
+    .Nested { name: MessageName { package_name: move package_name, name: move name } }
+}
+
+priv fn primitive_type(text: str) -> Option<Primitive> {
+    match text {
+        "bool" => .Some(.Bool),
+        "byte" => .Some(.Byte),
+        "char" => .Some(.Char),
+        "int8" => .Some(.Int8),
+        "uint8" => .Some(.UInt8),
+        "int16" => .Some(.Int16),
+        "uint16" => .Some(.UInt16),
+        "int32" => .Some(.Int32),
+        "uint32" => .Some(.UInt32),
+        "int64" => .Some(.Int64),
+        "uint64" => .Some(.UInt64),
+        "float32" => .Some(.Float32),
+        "float64" => .Some(.Float64),
+        "string" => .Some(.String),
+        "wstring" => .Some(.WString),
+        _ => .None,
+    }
+}
+
+priv fn token_end(text: str) -> u64 {
+    for at in 0..text.len() {
+        if std.text.is_ascii_space(text.byte(at)) { return at }
+    }
+    text.len()
+}
+
+// Blood's identifier limit also applies to escaped ROS names.
+priv fn is_lower_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || !std.text.is_ascii_lower(name.byte(0))
+        || name.ends_with("_") || name.contains("__") {
+        return false
+    }
+    for at in 1..name.len() {
+        let byte = name.byte(at)
+        if byte != '_' && !std.text.is_ascii_lower(byte) && !std.text.is_ascii_digit(byte) { return false }
+    }
+    true
+}
+
+priv fn is_message_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || name == "Self" || !std.text.is_ascii_upper(name.byte(0)) {
+        return false
+    }
+    for at in 1..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(at)) { return false }
+    }
+    true
+}

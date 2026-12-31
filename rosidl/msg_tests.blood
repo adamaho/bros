@@ -1,0 +1,131 @@
+namespace bros.rosidl
+
+test "ROS Vector3 and Twist generate deterministic Blood structs" {
+    let vector = parse_message("geometry_msgs", "Vector3", "# A vector in free space.\r\n\r\nfloat64 x\r\nfloat64\ty # µm\r\nfloat64 z")?
+    let vector_source = "namespace bros.geometry_msgs.msg\n\npub struct Vector3 {\n    pub x: f64,\n    pub y: f64,\n    pub z: f64,\n}\n"
+    assert generate_struct(vector) == vector_source
+
+    let twist = parse_message("geometry_msgs", "Twist", "# Velocity in free space.\n\nVector3  linear\nVector3  angular\n")?
+    let twist_source = "namespace bros.geometry_msgs.msg\n\npub struct Twist {\n    pub linear: bros.geometry_msgs.msg.Vector3,\n    pub angular: bros.geometry_msgs.msg.Vector3,\n}\n"
+    assert generate_struct(twist) == twist_source
+    let fields = twist.fields()
+    assert fields.len() == 2
+    assert fields[0].name == "linear"
+    assert fields[0].cardinality is .Scalar
+    assert match fields[0].element {
+        .Nested { name } => name.package_name == "geometry_msgs" && name.name == "Vector3",
+        .Primitive { .. } => false,
+    }
+}
+
+test "ROS primitives and arrays generate Blood types without losing AST distinctions" {
+    let source = """
+bool enabled
+byte octet
+char character
+int8 signed_byte
+uint8[] data
+int16 signed_short
+uint16 unsigned_short
+int32 signed_long
+uint32 unsigned_long
+int64 signed_wide
+uint64 unsigned_wide
+float32 real
+float64[09] covariance
+string label
+wstring wide_label
+geometry_msgs/Vector3[] samples
+builtin_interfaces/Time stamp
+"""
+    let message = parse_message("test_msgs", "Probe", source)?
+    let expected = """
+namespace bros.test_msgs.msg
+
+pub struct Probe {
+    pub enabled: bool,
+    pub octet: u8,
+    pub character: u8,
+    pub signed_byte: i8,
+    pub data: std.Vec<u8>,
+    pub signed_short: i16,
+    pub unsigned_short: u16,
+    pub signed_long: i32,
+    pub unsigned_long: u32,
+    pub signed_wide: i64,
+    pub unsigned_wide: u64,
+    pub real: f32,
+    pub covariance: [f64; 9],
+    pub label: str,
+    pub wide_label: str,
+    pub samples: std.Vec<bros.geometry_msgs.msg.Vector3>,
+    pub stamp: bros.builtin_interfaces.msg.Time,
+}
+
+"""
+    assert generate_struct(message) == expected
+    let fields = message.fields()
+    assert fields[1].element is .Primitive { kind: .Byte }
+    assert fields[2].element is .Primitive { kind: .Char }
+    assert fields[4].element is .Primitive { kind: .UInt8 }
+}
+
+test "generation escapes Blood keywords and represents an empty message" {
+    let message = parse_message("match", "Empty", "  # no user fields\n")?
+    assert message.fields().len() == 0
+    assert generate_struct(message) == "namespace bros.r#match.msg\n\npub struct Empty {}\n"
+    let keyword = parse_message("match", "Word", "Empty mut\nbool if")?
+    assert generate_struct(keyword) == "namespace bros.r#match.msg\n\npub struct Word {\n    pub r#mut: bros.r#match.msg.Empty,\n    pub r#if: bool,\n}\n"
+}
+
+priv fn assert_invalid_field(source: str, expected_line: u64, reason: str) {
+    let rejected = try {
+        let _ = parse_message("test_msgs", "Probe", source)?
+        false
+    } catch {
+        MsgError.InvalidField { line, detail } => line == expected_line && detail.contains(reason),
+        MsgError.InvalidPackageName { .. } | MsgError.InvalidMessageName { .. } => false,
+    }
+    assert rejected
+}
+
+test "invalid and unsupported message declarations report their source line and reason" {
+    assert_invalid_field("\n# comment\nuint8 data\nuint8 data", 4, "duplicate field")
+    assert_invalid_field("float64", 1, "expected a type and field name")
+    assert_invalid_field("uint8 bad__name", 1, "invalid ROS field name")
+    assert_invalid_field("uint8 bad_", 1, "invalid ROS field name")
+    assert_invalid_field("uint8 Bad", 1, "invalid ROS field name")
+    assert_invalid_field("int32 VALUE=5", 1, "constants are unsupported")
+    assert_invalid_field("uint32 data 42", 1, "field defaults")
+    assert_invalid_field("string data \"a=b\"", 1, "field defaults")
+    assert_invalid_field("float64[<=5] data", 1, "bounded sequences")
+    assert_invalid_field("string<=5[] data", 1, "bounded strings")
+    assert_invalid_field("uint8[0] data", 1, "fixed array length")
+    assert_invalid_field("uint8[4294967296] data", 1, "fixed array length")
+    assert_invalid_field("uint8[999999999999999999999] data", 1, "fixed array length")
+    assert_invalid_field("uint8[3 data", 1, "invalid array suffix")
+    assert_invalid_field("uint8[3][2] data", 1, "invalid fixed array length")
+    assert_invalid_field("double number", 1, "unsupported ROS field type")
+    assert_invalid_field("geometry_msgs/msg/Vector3 nested", 1, "unsupported ROS field type")
+    assert_invalid_field("test_msgs/Probe child", 1, "self-referential")
+    assert_invalid_field("---", 1, "service and action separators")
+}
+
+test "message and package names cannot inject Blood source" {
+    let invalid_package = try {
+        let _ = parse_message("any.pkg", "Probe", "")?
+        false
+    } catch {
+        MsgError.InvalidPackageName { name } => name == "any.pkg",
+        MsgError.InvalidMessageName { .. } | MsgError.InvalidField { .. } => false,
+    }
+    assert invalid_package
+    let invalid_name = try {
+        let _ = parse_message("test_msgs", "Probe {}", "")?
+        false
+    } catch {
+        MsgError.InvalidMessageName { name } => name == "Probe {}",
+        MsgError.InvalidPackageName { .. } | MsgError.InvalidField { .. } => false,
+    }
+    assert invalid_name
+}
