@@ -52,7 +52,9 @@ pub struct Session {
 
 pub fn Session.new(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, config: bros.EndpointConfig, publisher: bool)
     -> Session fails { bros.TransportError } {
-    if config.qos.durability is .TransientLocal { fail .UnsupportedDurability }
+    if config.qos.durability is .TransientLocal && config.qos.reliability is .BestEffort {
+        fail .UnsupportedDurability
+    }
     if local == [0; 12] { fail .Backend { message: "DDS loopback requires a nonzero GUID prefix" } }
     if slot == peer_slot { fail .Backend { message: "DDS loopback requires distinct local and peer slots" } }
     let ports = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
@@ -229,14 +231,23 @@ priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12
     writer.readers.retain { reader =>
         remote == previous && !retired.contains(reader.guid) && reliable_port(routes, reader.guid).is_some()
     }
-    for route in routes {
-        if (writer.readers.find_index { reader => reader.guid == route.guid }) is .Some(i) {
-            if writer.readers[i].port != route.port {
-                writer.readers[i].port = route.port
+    for endpoint in session.peer.endpoints() {
+        let guid = endpoint.endpoint_guid
+        let .Some(port) = reliable_port(routes, guid) else { continue }
+        if (writer.readers.find_index { reader => reader.guid == guid }) is .Some(i) {
+            if writer.readers[i].port != port {
+                writer.readers[i].port = port
                 writer.readers[i].next_heartbeat = 0
             }
-        } else if writer.history.match_reader(route.guid) {
-            writer.readers.push(SessionReaderRoute { guid: route.guid, port: route.port, next_heartbeat: 0 })
+            continue
+        }
+        let matched = if session.config.qos.durability is .TransientLocal && endpoint.durability is .TransientLocal {
+            writer.history.match_durable_reader(guid)
+        } else {
+            writer.history.match_reader(guid)
+        }
+        if matched {
+            writer.readers.push(SessionReaderRoute { guid, port, next_heartbeat: 0 })
         }
     }
 }

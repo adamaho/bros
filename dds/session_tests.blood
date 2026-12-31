@@ -9,6 +9,7 @@ test "DDS session rejects unsupported configuration" {
     let local: [u8; 12] = [1; 12]
     config.qos.durability = .TransientLocal
     assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.UnsupportedDurability)
+    assert (try Session.new(local, 100, 0, 1, config, false)) is .Err(bros.TransportError.UnsupportedDurability)
     config.qos = bros.QoS.default()
     assert (try Session.new(local, 100, 0, 1, config, true)).is_ok()
     config.qos.depth = 100
@@ -267,6 +268,62 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
         bros.udp.send(sub_user, pub_addr, ack_packet(remote, local, request))?
         writer.poll(meta, pub_user)?
         assert session_test_datagram(sub_user)? == sent
+    }
+}
+
+test "DDS reliable transient local session replays only retained changes to a late durable reader" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_user)
+        let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_user)
+        let live_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move live_user)
+        let local: [u8; 12] = [1; 12]
+        let remote: [u8; 12] = [2; 12]
+        let config = session_config()
+        config.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(2) }
+        let writer = Session.new(local, 100, 0, 1, config, true)?
+        for sn in 1..=3 {
+            writer.publish(meta, pub_user, [0, 1, 0, 0, sn.to_u8()])?
+        }
+
+        let reader = Session.new(remote, 100, 1, 0, config, false)?
+        let publication = session_test_endpoint(packet_guid(local, SAMPLE_WRITER_ID), std.sys.Net.local_port(pub_user)?, .Reliable)
+        publication.durability = .TransientLocal
+        session_test_match(mut reader, local, [publication])?
+        let durable = session_test_endpoint(packet_guid(remote, SAMPLE_READER_ID), std.sys.Net.local_port(sub_user)?, .Reliable)
+        durable.durability = .TransientLocal
+        let live_port = std.sys.Net.local_port(live_user)?
+        let volatile = packet_guid(remote, [0, 0, 2, 4])
+        let best_effort = packet_guid(remote, [0, 0, 3, 4])
+        let best_effort_endpoint = session_test_endpoint(best_effort, live_port, .BestEffort)
+        best_effort_endpoint.durability = .TransientLocal
+        session_test_match(mut writer, remote, [
+            durable, session_test_endpoint(volatile, live_port, .Reliable), best_effort_endpoint,
+        ])?
+
+        writer.poll(meta, pub_user)?
+        let heartbeat = session_test_datagram(live_user)?
+        let beat = bros.rtps.parse_heartbeat(writer_test_sub(heartbeat, volatile)?)?
+        assert beat.first_sn == 4 && beat.last_sn == 3
+        assert reader.take(meta, sub_user)?.is_none()
+        writer.poll(meta, pub_user)?
+        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 2])
+        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 3])
+        assert reader.take(meta, sub_user)?.is_none()
+        let scratch = std.bytes.Bytes.new()
+        assert bros.udp.receive(live_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+
+        writer.publish(meta, pub_user, [0, 1, 0, 0, 4])?
+        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 4])
+        for guid in [volatile, best_effort] {
+            let packet = session_test_datagram(live_user)?
+            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid)?)?
+            assert sample.reader_id == writer_entity(guid) && sample.writer_sn == 4
+        }
     }
 }
 
