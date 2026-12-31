@@ -17,6 +17,14 @@ caller or observer uses slot 0. In the isolated container below, start
 to see `/map: nav_msgs/srv/GetMap` under Service Servers. This mode accepts
 `--obstacle` and excludes `--blood-peer`, which expects two server slots.
 
+With `--discover-peers`, the server uses a single participant on slot 1
+and discovers up to eight loopback peers in domain 0. Each client's request
+writer and reply reader must share a participant. Start `map-server
+--discover-peers` in an isolated Linux container and run `bros service call
+/map nav_msgs/srv/GetMap --discover-peers` in the same container. Leave
+multicast discovery enabled. Choose only one of `--owned`, `--blood-peer`
+and `--discover-peers`.
+
 Build from the repository root:
 
 ```sh
