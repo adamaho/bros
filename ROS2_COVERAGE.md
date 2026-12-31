@@ -66,6 +66,16 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   `/map`, `/tf_static` and `/robot_description`. On stock playback a
   reliable transient-local subscriber read map width 82 and occupancy
   100 at cell `(45, 41)`.
+- **Late TF listeners at `359b617`:** The [recorded turn](README.md#check-transformed-clouds-during-a-turn)
+  contained 973 messages, including one `/tf_static` sample. With only
+  `/tf` and `/tf_static` selected, both Blood and stock `tf2_echo` joined
+  Blood playback after publication began. Blood also joined stock playback
+  late. All three runs resolved `odom` → `base_scan` with a scanner height
+  of 0.143 m and final yaw of 90.009°. Each process used one participant.
+- **Shape messages:** All four `shape_msgs` hashes matched Lyrical.
+  Stock Fast DDS and Blood exchanged `Mesh` and `SolidPrimitive` in both
+  directions. The [codec tests](shape_msgs/shape_tests.blood) check the
+  three-element bound on `SolidPrimitive.dimensions`.
 - **Trajectory messages:** All four `trajectory_msgs` hashes matched
   Lyrical. Stock and Blood exchanged `JointTrajectory` and
   `MultiDOFJointTrajectory` in both directions. The [wire tests](trajectory_msgs/trajectory_tests.blood)
