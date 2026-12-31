@@ -11,6 +11,7 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic echo /chatter --once
 .blood/bros topic echo /chatter std_msgs/msg/String --raw --once
 .blood/bros topic echo /odom --once --field pose.pose.position.x
+.blood/bros topic echo /odom --field pose.pose.position.x --timeout 5
 .blood/bros topic echo /cmd_vel geometry_msgs/msg/TwistStamped --once --field twist.angular.z
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --no-arr --peer-slot 1
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --field 'ranges.[0]' --peer-slot 1
@@ -91,8 +92,24 @@ select a scalar such as `range_min`, an element such as `ranges.[0]`, or a
 sequence such as `ranges` or `intensities` (printed in full as `array('f', [...])`).
 For JointState, select `header.stamp.sec`, `header.stamp.nanosec`,
 `header.frame_id`, or an element of `name`, `position`, `velocity`, or `effort`
-using zero-based `.[index]` syntax. An out-of-range index exits 1. Echo exits 1
-after 10 seconds without a sample, including any time spent discovering the type.
+using zero-based `.[index]` syntax. An out-of-range index exits 1.
+
+`--timeout SECONDS` (also `--timeout=SECONDS`) accepts positive finite seconds up
+to 60, including fractions and scientific notation. Durations are truncated to
+whole nanoseconds; a positive value below one nanosecond expires immediately.
+Zero, negative, nonfinite, malformed, and above-limit values are usage errors
+(exit 2). With `--once`,
+echo stops at the first sample or at the deadline. With `--timeout` alone, echo
+prints samples until the deadline. For a known type, reaching the explicit
+deadline exits 0 and prints nothing if no sample arrived. If type inference
+finds no type, echo warns and exits 1.
+
+The timeout is one monotonic budget for both discovery and receiving samples.
+Type inference spends up to two seconds checking for competing types. Supply
+an explicit type when the timeout is two seconds or less so that time remains
+for receiving samples. Lyrical starts its timer after type lookup.
+Without `--timeout`, `bros` still requires `--once` and exits 1 if no sample
+arrives within the existing 10-second budget.
 
 Full JointState output quotes joint names.
 

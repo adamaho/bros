@@ -4,7 +4,42 @@ priv const ECHO_NODE: str = "bros_topic_echo"
 // Allow time for both SEDP directions before deciding whether the type is unique.
 priv const ECHO_DISCOVERY_NS: u64 = 2_000_000_000
 priv const ECHO_TIMEOUT_NS: u64 = 10_000_000_000
+priv const ECHO_MAX_TIMEOUT_SECONDS: u64 = 60
 priv const ECHO_POLL_NS: u64 = 10_000_000
+
+@derive(Copy)
+priv struct EchoWait {
+    timer: std.time.Timer,
+    timeout_ns: Option<u64> = .None,
+    once: bool = true,
+}
+
+priv fn is_echo_timeout_option(flag: str) -> bool {
+    flag == "--timeout" || flag.starts_with("--timeout=")
+}
+
+priv fn parse_echo_timeout(args: [str], mut at: u64) -> u64 fails { UsageError } {
+    let flag = args[at]
+    at += 1
+    let text = if flag == "--timeout" {
+        if at == args.len() || args[at].starts_with("--") {
+            fail UsageError { message: "argument --timeout: expected one argument" }
+        }
+        let value = args[at]
+        at += 1
+        value
+    } else { flag[10..flag.len()] }
+    let seconds = std.num.parse_f64(text.trim()) catch {
+        std.Malformed { .. } => fail UsageError { message: "argument --timeout: Expects a floating point number" },
+    }
+    if seconds <= 0.0 {
+        fail UsageError { message: "argument --timeout: Value must be positive" }
+    }
+    if !seconds.is_finite() || seconds > ECHO_MAX_TIMEOUT_SECONDS.to_f64() {
+        fail UsageError { message: "--timeout requires finite seconds, at most $ECHO_MAX_TIMEOUT_SECONDS" }
+    }
+    (seconds * 1_000_000_000.0).to_u64()
+}
 
 priv struct EchoOutput {
     field: Option<str> = .None,
@@ -68,8 +103,8 @@ priv fn parse_echo_action(type_name: str, output: EchoOutput) -> Option<Action>
 }
 
 priv fn resolve_topic_echo(command: TopicCommand, endpoints: [bros.rtps.SedpEndpoint]) -> TopicCommand
-    fails { UsageError, TopicFieldError, bros.TransportError } {
-    let .DiscoverEcho { output, adapt_qos } = command.action else { return command.clone() }
+    fails { UsageError, TopicFieldError, MissingTopicType, bros.TransportError } {
+    let .DiscoverEcho { output, adapt_qos, .. } = command.action else { return command.clone() }
     let config = discovered_topic_subscription(command.topic, endpoints, "echo")?
     let .Some(action) = parse_echo_action(config.type_name, output)? else {
         fail bros.TransportError.Backend {
@@ -77,47 +112,52 @@ priv fn resolve_topic_echo(command: TopicCommand, endpoints: [bros.rtps.SedpEndp
         }
     }
     let qos = if adapt_qos { config.qos } else { command.qos }
-    TopicCommand { topic: command.topic.clone(), action, qos, local_slot: command.local_slot, peer_slot: command.peer_slot }
+    TopicCommand { action, qos, ..command.clone() }
 }
 
 priv fn discover_topic_echo(command: TopicCommand, domain: u32, timer: std.time.Timer) -> TopicCommand
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UsageError, TopicFieldError, bros.TransportError } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { UsageError, TopicFieldError, MissingTopicType, bros.TransportError } {
     let options = GraphListOptions {
-        spin_ns: std.num.min(ECHO_DISCOVERY_NS, ECHO_TIMEOUT_NS.saturating_sub(timer.elapsed_ns())),
+        spin_ns: std.num.min(ECHO_DISCOVERY_NS, command.echo_timeout_ns ?? ECHO_TIMEOUT_NS),
         include_hidden: true, show_types: false, count: false,
         peer_slots: [command.peer_slot], local_slot: command.local_slot,
     }
-    let endpoints = discover_graph_endpoints(domain, options)?
+    let endpoints = discover_graph_endpoints(domain, options, false, .Some(timer))?
     resolve_topic_echo(command, endpoints)?
 }
 
-priv fn echo<M: bros.Message>(topic: str, qos: bros.QoS, timer: std.time.Timer, format: (M) -> str fails E)
+priv fn echo<M: bros.Message>(topic: str, qos: bros.QoS, wait: EchoWait, format: (M) -> str fails E)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, E } {
     let expanded = bros.expand_topic_name(topic, ECHO_NODE, "/")?
     bros.validate_full_topic_name(expanded)?
     let config = bros.EndpointConfig { topic: move expanded, type_name: M.type_name(), qos }
-    echo_sample(config, timer) { payload => format(M.decode(payload)?)? }?
+    echo_sample(config, wait) { payload => format(M.decode(payload)?)? }?
 }
 
-priv fn echo_sample(config: bros.EndpointConfig, timer: std.time.Timer, format: ([u8]) -> str fails E)
+priv fn echo_sample(config: bros.EndpointConfig, wait: EchoWait, format: ([u8]) -> str fails E)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.TransportError, std.sys.IoError, E } {
     let owner = bros.EndpointOwner { name: ECHO_NODE, node_namespace: "/" }
     let id = bros.Transport.subscribe(config, .Some(owner))?
     defer bros.Transport.unsubscribe(id)?
 
-    while timer.elapsed_ns() < ECHO_TIMEOUT_NS {
+    let timeout_ns = wait.timeout_ns ?? ECHO_TIMEOUT_NS
+    while wait.timer.elapsed_ns() < timeout_ns {
         let sample = bros.Transport.take(id)?
-        let remaining = ECHO_TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
+        let remaining = timeout_ns.saturating_sub(wait.timer.elapsed_ns())
         if remaining == 0 { break }
         if sample is .Some(payload) {
             std.sys.Stdio.write_out(format(payload)?)?
-            return
+            if wait.once { return }
+            continue
         }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(ECHO_POLL_NS, remaining)))
     }
-    fail std.sys.IoError { kind: .TimedOut, path: "waiting for a sample on ${config.topic}" }
+    if wait.timeout_ns.is_none() {
+        fail std.sys.IoError { kind: .TimedOut, path: "waiting for a sample on ${config.topic}" }
+    }
 }
 
 // Lyrical prints the bytes representation directly, bypassing YAML truncation.
