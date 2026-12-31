@@ -460,8 +460,11 @@ the MCAP reader, unsupported compression, file errors, and summaries that
 would exceed 4 MiB exit 1 without printing a summary. The reader verifies
 nonzero chunk CRCs against uncompressed records and checks nonzero data section
 and summary CRCs. It validates attachment lengths and nonzero attachment
-CRCs without returning attachment contents. It checks summary offsets
-and skips other indexes.
+CRCs without returning attachment contents. It checks summary offsets,
+Message Index entries against uncompressed message boundaries, and Chunk
+Index entries against the corresponding chunks and message indexes.
+Indexed chunks require summary copies of the channels and nonzero schemas
+used by their messages. Files without these optional indexes are supported.
 
 ## Play selected topics from an MCAP bag
 
