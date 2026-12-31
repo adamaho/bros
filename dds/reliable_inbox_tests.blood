@@ -56,10 +56,26 @@ priv fn rx_nack_frag(replies: [ReaderReply]) -> bros.rtps.NackFrag fails { std.M
     nack
 }
 
-priv fn rx_fragment_heartbeat(reader_id: [u8; 4], count: i32, last: u32) -> Vec<u8> fails { std.Malformed } {
+priv fn rx_fragment_heartbeat(reader_id: [u8; 4], count: i32, last: u32, sn: i64 = 1)
+    -> Vec<u8> fails { std.Malformed } {
     bros.rtps.encode_heartbeat_frag(bros.rtps.HeartbeatFrag {
-        reader_id, writer_id: SAMPLE_WRITER_ID, writer_sn: 1, last_fragment_num: last, count,
+        reader_id, writer_id: SAMPLE_WRITER_ID, writer_sn: sn, last_fragment_num: last, count,
     }, false)?
+}
+
+test "reliable DDS inbox prioritizes an eligible fragment heartbeat when the pending queue is full" {
+    let inbox = ReliableInbox.new(4, "example/msg/Sample")
+    let writers = [rx_writer(1)]
+    let packet = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    for sn in 257..=512 {
+        packet.push_bytes(rx_fragment_heartbeat(SAMPLE_READER_ID, (sn - 256).to_i32(), 2, sn.to_i64())?)
+    }
+    packet.push_bytes(rx_fragment_heartbeat(SAMPLE_READER_ID, 257, 2)?)
+
+    let nack = rx_nack_frag(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?)?
+    assert nack.writer_sn == 1 && nack.count == 1
+    assert nack.fragment_number_state.requests(1) && nack.fragment_number_state.requests(2)
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
 }
 
 test "reliable DDS inbox requests only the lost fragment after applying later DATA_FRAG in the datagram" {
