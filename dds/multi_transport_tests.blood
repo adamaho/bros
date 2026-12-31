@@ -66,6 +66,10 @@ test "multi loopback fans out one history and expires only the idle slot" {
         assert shared_remote_prefix(state.peers[1].remote) == .Some([73; 12])
         assert state.endpoints[0].matches[0].endpoints().is_empty()
         assert state.endpoints[0].matches[1].acked()
+        if state.endpoints[0].session.writer is .Some(writer) {
+            assert writer.readers.len() == 1
+            assert std.bytes.eq(writer.readers[0].guid[..12], [73; 12])
+        }
         publish_multi_writer(mut state.endpoints[0].session, sockets.user, later, state.endpoints[0].matches)?
         poll_shared_sockets(mut second, second_sockets)?
         let third_sample = second.endpoints[0].session.reliable_inbox.take_sample()
@@ -88,5 +92,68 @@ test "multi loopback fans out one history and expires only the idle slot" {
         poll_multi_sockets(mut state, sockets)?
         assert shared_remote_prefix(state.peers[0].remote) == .Some([74; 12])
         assert state.disposals.is_empty()
+
+        let removed = add_multi_endpoint(mut state, config, true, .None)?
+        let _ = add_multi_endpoint(mut state, config, true, .None)?
+        poll_multi_sockets(mut state, sockets)?
+        remove_multi_endpoint(mut state, removed, true)?
+        assert state.disposals[0].pending == 3
+        std.sys.Clock.Test.advance(std.time.Duration { ns: PEER_IDLE_NS.to_i64() })
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_remote_prefix(state.peers[0].remote).is_none()
+
+        bros.udp.send(first_sockets.meta, meta, replacement)?
+        let subscription = endpoint_packet([74; 12], state.local, first_ports.user, config, false, 1)?
+        bros.udp.send(first_sockets.meta, meta, subscription)?
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_remote_prefix(state.peers[0].remote) == .Some([74; 12])
+        assert state.endpoints[0].matches[0].endpoints().len() == 1
+        assert state.disposals.len() == 1 && state.disposals[0].pending == 3
+
+        let delayed = first.sedp.participant_packet(domain, 1, 200)?
+        bros.udp.send(first_sockets.meta, meta, delayed)?
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_remote_prefix(state.peers[0].remote) == .Some([74; 12])
+        assert state.endpoints[0].matches[0].endpoints().len() == 1
+        assert state.disposals.len() == 1 && state.disposals[0].pending == 3
+    }
+}
+
+test "multi loopback retires oldest prefixes only when a full slot admits a new prefix after expiry" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let domain: u32 = 177
+        let slots = new_peer_slots(domain, 0, [1])?
+        let sockets = bind_loopback_primary(slots.local)?
+        defer close_loopback_sockets(move sockets)
+        let state = new_multi_participant([90; 12], domain, 0, move slots)?
+        for i in 1..=SHARED_RETIRED_PREFIX_LIMIT + 1 {
+            let prefix: [u8; 12] = [i.to_u8(); 12]
+            let spdp = participant_packet(prefix, domain, 1, false, 1)?
+            observe_multi_meta(mut state, sockets.meta, 0, prefix, spdp, std.sys.Clock.now())?
+        }
+        let current: [u8; 12] = [(SHARED_RETIRED_PREFIX_LIMIT + 1).to_u8(); 12]
+        let next: [u8; 12] = [91; 12]
+        let spdp = participant_packet(next, domain, 1, false, 1)?
+        assert shared_remote_prefix(state.peers[0].remote) == .Some(current)
+        assert state.peers[0].retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT
+
+        observe_multi_meta(mut state, sockets.meta, 0, next, spdp, std.sys.Clock.now())?
+        assert shared_remote_prefix(state.peers[0].remote) == .Some(current)
+        let lease = std.time.Duration { ns: PEER_IDLE_NS.to_i64() }
+        std.sys.Clock.Test.advance(lease)
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_remote_prefix(state.peers[0].remote).is_none()
+        let reconnect = participant_packet(current, domain, 1, false, 2)?
+        observe_multi_meta(mut state, sockets.meta, 0, current, reconnect, std.sys.Clock.now())?
+        assert shared_remote_prefix(state.peers[0].remote) == .Some(current)
+        assert state.peers[0].retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT
+
+        std.sys.Clock.Test.advance(lease)
+        poll_multi_sockets(mut state, sockets)?
+        observe_multi_meta(mut state, sockets.meta, 0, next, spdp, std.sys.Clock.now())?
+        assert shared_remote_prefix(state.peers[0].remote) == .Some(next)
+        assert state.peers[0].retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT
+        assert !state.peers[0].retired_prefixes.contains([1; 12])
+        assert state.peers[0].retired_prefixes.contains(current)
     }
 }
