@@ -37,6 +37,7 @@ Usage:
   bros bag play PATH --topics TOPIC [TOPIC ...] [-r RATE | --rate RATE] [--start-offset SECONDS]
                [--playback-duration SECONDS] [--playback-until-sec SECONDS | --playback-until-nsec NANOSECONDS]
                [-d SECONDS | --delay SECONDS] [--start-paused [--control-peer-slot SLOT]]
+               [--wait-for-all-acked TIMEOUT]
                [--local-slot SLOT] [--peer-slot SLOT]
                [--clock-topics TOPIC [TOPIC ...] | --clock-topics-all]
   bros param get NODE NAME [--blood-peer]
@@ -172,6 +173,7 @@ priv struct BagPlayback {
     delay_ns: u64 = 0,
     playback_duration_ns: Option<u64> = .None,
     playback_until_ns: Option<u64> = .None,
+    ack_timeout_ms: Option<u64> = .None,
     start_paused: bool = false,
     clock_topics_all: bool = false,
     clock_topics: Vec<str> = [],
@@ -241,6 +243,16 @@ priv fn parse_playback_delay(text: str) -> u64 fails { UsageError } {
     nanos.to_u64()
 }
 
+priv fn parse_ack_timeout(text: str) -> u64 fails { UsageError } {
+    let invalid = UsageError { message: "--wait-for-all-acked requires nonnegative integer milliseconds" }
+    let millis = std.num.parse_i64(text.trim()) catch {
+        std.Malformed { .. } => fail invalid,
+        std.Overflow { .. } => fail UsageError { message: "--wait-for-all-acked is out of range for signed 64-bit milliseconds" },
+    }
+    if millis < 0 { fail invalid }
+    millis.to_u64()
+}
+
 priv fn parse_playback_limit(flag: str, text: str) -> Option<u64> fails { UsageError } {
     let range = UsageError { message: "$flag is out of range for signed 64-bit nanoseconds" }
     if flag == "--playback-until-nsec" {
@@ -269,6 +281,7 @@ priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
     let delay_ns: u64 = 0
     let playback_duration_ns: Option<u64> = .None
     let playback_until_ns: Option<u64> = .None
+    let ack_timeout_ms: Option<u64> = .None
     let start_paused = false
     let clock_topics_all = false
     let clock_topics: Vec<str> = []
@@ -371,17 +384,23 @@ priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
             option => {
                 let equals = option.find("=") catch { NotFound => option.len() }
                 let flag = option[0..equals]
-                if flag != "--playback-duration" && flag != "--playback-until-sec" && flag != "--playback-until-nsec" {
+                if flag != "--playback-duration" && flag != "--playback-until-sec" &&
+                    flag != "--playback-until-nsec" && flag != "--wait-for-all-acked" {
                     fail usage
                 }
-                let limit = if equals < option.len() {
+                let value = if equals < option.len() {
                     at += 1
-                    parse_playback_limit(flag, option[(equals + 1)..option.len()])?
+                    option[(equals + 1)..option.len()]
                 } else {
                     if at + 1 == args.len() { fail UsageError { message: "$flag requires a value" } }
                     at += 2
-                    parse_playback_limit(flag, args[at - 1])?
+                    args[at - 1]
                 }
+                if flag == "--wait-for-all-acked" {
+                    ack_timeout_ms = .Some(parse_ack_timeout(value)?)
+                    continue
+                }
+                let limit = parse_playback_limit(flag, value)?
                 if flag == "--playback-duration" {
                     playback_duration_ns = limit
                 } else {
@@ -413,7 +432,7 @@ priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
     }
     BagPlayback {
         path: args[2].clone(), topics: move topics, start_offset_ns, rate, delay_ns,
-        playback_duration_ns, playback_until_ns, start_paused, clock_topics_all, clock_topics: move clock_topics,
+        playback_duration_ns, playback_until_ns, ack_timeout_ms, start_paused, clock_topics_all, clock_topics: move clock_topics,
         local_slot, peer_slot, control_peer_slot,
     }
 }

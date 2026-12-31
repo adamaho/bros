@@ -69,37 +69,57 @@ priv fn poll_playback(mut cursor: bros.bag.playback.Cursor, duration_ns: u64)
     }
 }
 
-priv fn play_bag(move plan: bros.bag.playback.Plan, delay_ns: u64)
-    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
+priv fn report_bag_ack(topic: str, result: Result<bool, bros.TransportError>) needs { std.sys.Stdio } {
+    match result {
+        .Ok(true) => {},
+        .Ok(false) => std.sys.Stdio.eprintln("bros: Timed out while waiting for all published messages to be acknowledged for topic $topic"),
+        .Err(bros.TransportError.Backend { message }) => {
+            std.sys.Stdio.eprintln("bros: Exception occurred while waiting for all published messages to be acknowledged for topic $topic: $message")
+        },
+        .Err(_) => std.sys.Stdio.eprintln("bros: Error while waiting for all published messages to be acknowledged for topic $topic"),
+    }
+}
+
+priv fn play_bag(move plan: bros.bag.playback.Plan, playback: BagPlayback)
+    needs { bros.Transport, bros.PublicationAcknowledgments, std.sys.Clock, std.sys.Stdio }
+    fails { bros.TransportError, std.tasks.Cancelled } {
     let cursor = plan.open_recorded(bros.QoS.default())?
     defer {
         let _ = cursor.close()?
     }
     // The explicit delay doubles as discovery time, with the usual warmup as a minimum.
-    poll_playback(mut cursor, std.num.max(PLAY_WARMUP_NS, delay_ns))?
+    poll_playback(mut cursor, std.num.max(PLAY_WARMUP_NS, playback.delay_ns))?
     while true {
         cursor.poll()?
         if cursor.wait_step(std.time.millis(1))? is .Finished { break }
     }
-    poll_playback(mut cursor, PLAY_DRAIN_NS)?
+    if playback.ack_timeout_ms is .Some(timeout_ms) {
+        cursor.wait_for_all_acked(timeout_ms) { topic, result => report_bag_ack(topic, result) }?
+    } else {
+        poll_playback(mut cursor, PLAY_DRAIN_NS)?
+    }
 }
 
-priv fn play_bag_paused(move plan: bros.bag.playback.Plan, domain: u32, slot: u64, peer_slot: u64, delay_ns: u64)
-    needs { bros.Transport, std.sys.Clock, std.sys.Net, std.sys.Random }
-    fails { bros.TransportError, bros.services.Error } {
-    let cursor = plan.open_recorded_after(bros.QoS.default(), delay_ns)?
+priv fn play_bag_paused(move plan: bros.bag.playback.Plan, domain: u32, slot: u64, playback: BagPlayback)
+    needs { bros.Transport, bros.PublicationAcknowledgments, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio }
+    fails { bros.TransportError, bros.services.Error, std.tasks.Cancelled } {
+    let cursor = plan.open_recorded_after(bros.QoS.default(), playback.delay_ns)?
     defer {
         let _ = cursor.close()?
     }
     cursor.pause()
     let owner = bros.EndpointOwner { name: "rosbag2_player", node_namespace: "/" }
-    let controls = bros.bag.playback.PlayerControls.open_with_rate(owner, domain, slot, peer_slot, 10)?
+    let controls = bros.bag.playback.PlayerControls.open_with_rate(owner, domain, slot, playback.control_peer_slot, 10)?
     defer controls.close()
     let drain: Option<std.time.Timer> = .None
     while true {
         cursor.poll()?
         let _ = controls.poll(mut cursor)?
         if cursor.wait_step(std.time.millis(1))? is .Finished {
+            if playback.ack_timeout_ms is .Some(timeout_ms) {
+                cursor.wait_for_all_acked(timeout_ms) { topic, result => report_bag_ack(topic, result) }?
+                break
+            }
             if drain is .Some(timer) {
                 if timer.elapsed_ns() >= PLAY_DRAIN_NS { break }
             } else {

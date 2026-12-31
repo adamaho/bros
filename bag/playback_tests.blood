@@ -120,6 +120,62 @@ priv fn clock_bag() -> bros.bag.mcap.Bag {
     }
 }
 
+priv layer PlaybackAckStatus(broken: bros.PublisherId, ready: bros.PublisherId): bros.PublicationAcknowledgments {
+    fn all_acked(id: bros.PublisherId) -> bool fails { bros.TransportError } {
+        if id.value == broken.value { fail .Backend { message: "injected acknowledgment error" } }
+        id.value == ready.value
+    }
+}
+
+test "MCAP playback gives each publisher its own acknowledgment budget and reports failures" {
+    let bag = clock_bag()
+    let topics = ["/clock", "/broken", "/pending", "/ready"]
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    for index in 0..topics.len() {
+        let id = (index + 1).to_u16()
+        bag.channels.insert(id, bros.bag.mcap.Channel {
+            schema_id: 1, topic: topics[index].clone(), message_encoding: "cdr",
+        })
+        bag.messages.push(sample(id, 1, data))
+    }
+    let plan = Plan.with_options(move bag, topics, Options { clock_topics_all: true })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let cursor = plan.open(bros.QoS.default())?
+        for _ in topics { assert cursor.step()? is .Published }
+        assert cursor.step()? is .Finished
+        let .Some(broken) = cursor.publishers[1] else { assert false; return }
+        let .Some(ready) = cursor.publishers[3] else { assert false; return }
+        let start = std.sys.Clock.now()
+        let reported: Vec<str> = []
+        provide { PlaybackAckStatus(broken, ready) } {
+            cursor.wait_for_all_acked(3) { topic, result =>
+                reported.push(topic.clone())
+                let elapsed = std.sys.Clock.now() - start
+                match topic {
+                    "/clock" => assert result is .Ok(false) && elapsed == 3_000_000,
+                    "/broken" => assert result is .Err(bros.TransportError.Backend { .. }) && elapsed == 3_000_000,
+                    "/pending" => assert result is .Ok(false) && elapsed == 6_000_000,
+                    "/ready" => assert result is .Ok(true) && elapsed == 6_000_000,
+                    _ => assert false,
+                }
+            }?
+            scope {
+                std.tasks.scope_token().cancel()
+                let cancelled = try cursor.wait_for_all_acked(0) { _topic, _result => assert false }
+                assert cancelled is .Err(std.tasks.Cancelled {})
+            }
+        }
+        assert reported == topics
+        reported.clear()
+        cursor.wait_for_all_acked(9_223_372_036_855) { topic, result =>
+            reported.push(topic.clone())
+            assert result is .Err(bros.TransportError.Backend { message }) && message.contains("out of range")
+        }?
+        assert reported == topics && std.sys.Clock.now() - start == 6_000_000
+        let _ = cursor.close()?
+    }
+}
+
 test "MCAP clock topics follows exact triggers and steps through non-triggering messages" {
     let bag = clock_bag()
     bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/trigger", message_encoding: "cdr" })
@@ -303,6 +359,8 @@ test "MCAP playback restores agreed publisher offers and ignores unselected QoS"
         sample(3, 2, b"\0\x01\0\0\0\0\0\0\0\0\0\0"),
     ])?
     let plan = Plan.new(bros.bag.mcap.read(bytes)?, ["/durable", "/sensor", "/default"])?
+    assert plan.best_effort_topics(bros.QoS.default()) == ["/sensor"]
+    assert plan.best_effort_topics(bros.QoS.sensor_data()) == ["/sensor", "/default"]
     let durable = bros.QoS { durability: .TransientLocal, ..bros.QoS.default() }
     provide { bros.Transport.Memory, std.sys.Clock.Test } {
         let cursor = plan.open_recorded(bros.QoS.default())?
@@ -335,6 +393,7 @@ test "MCAP playback uses Lyrical defaults for mixed offers across channels" {
     assert qos.lifespan_ns.is_none()
     set_clock_offers(mut bag, 2, SENSOR_PROFILE)
     let mixed = Plan.new(move bag, ["/clock"])?
+    assert mixed.best_effort_topics(bros.QoS.sensor_data()).is_empty()
     let qos = recorded_qos(mixed.topics[0].offers, bros.QoS.default())
     assert qos.reliability is .Reliable
     assert qos.durability is .Volatile

@@ -1380,9 +1380,9 @@ It uses `ROS_DOMAIN_ID` and the same `--local-slot` and `--peer-slot`
 options as `topic pub`. It defaults to local slot 1 and peer slot 0. Setting
 `--peer-slot 1` selects local slot 0 unless you supply another distinct slot.
 Use that setting with the [Blood TF listener](../README.md#check-transformed-clouds-during-a-turn).
-The player polls for discovery for two seconds before playback and for repairs for half
-a second afterward. Start volatile subscribers before playback; success does
-not confirm delivery.
+The player polls for discovery for two seconds before playback and, by
+default, for repairs for half a second afterward. Start volatile subscribers
+before playback; success does not confirm delivery.
 
 `--start-offset` takes nonnegative decimal seconds, with one to nine digits
 after the decimal point if present. The value is converted exactly to
@@ -1487,8 +1487,7 @@ services.
 The duration and absolute timestamp options still limit samples in bag time,
 including samples published by `play_next`. Time spent paused does not count
 toward the playback timeline. With no eligible samples, or after the last
-eligible sample is sent, the player exits after its half-second drain even
-if still paused.
+eligible sample is sent, the player finishes even if still paused.
 
 To watch generated `/clock` updates as you step, use the indexed fixture from
 the [Blood writer probe](../bag/README.md#check-stock-lyrical-interoperability).
@@ -1567,6 +1566,68 @@ wait "$player"
 kill "$subscriber"
 wait "$subscriber" || true
 diff -u <(printf 'early\nmiddle\n') <(grep -v '^---$' /tmp/played)
+SH
+```
+
+### Wait for playback acknowledgments
+
+Pass `--wait-for-all-acked TIMEOUT` to wait after the last selected sample is
+played. `TIMEOUT` is a nonnegative integer in milliseconds, with a separate
+budget for each publisher. `0` waits indefinitely; interrupt the player to
+stop an indefinite wait. Omit the option to keep the usual half-second drain.
+This also works with `--start-paused`: startup, stepping, and resuming behave
+as usual.
+
+Only matched reliable readers are waited on. The player warns about selected
+best-effort bag topics and does not wait for their acknowledgments. A generated
+`/clock` is also best-effort. The wait covers samples still in writer history;
+it cannot recover samples already
+evicted by the configured QoS or confirm that subscriber code processed them.
+As in Lyrical, a timeout is reported to stderr with the topic name and the
+player continues waiting on its other publishers. A timeout alone does not
+change the exit status. If the timeout fits in signed milliseconds but
+overflows a signed nanosecond duration, playback reports a wait error per
+topic, as Lyrical does.
+
+To compare with stock Lyrical, build the CLI and the Blood writer/reader
+probe and generate the indexed fixture:
+
+```sh
+blood build bros_cli.main -o .blood/bros
+blood build bag_writer_probe.main -o .blood/bag-writer-probe
+.blood/bag-writer-probe --indexed > .blood/writer-probe-indexed.mcap
+```
+
+Run the following first with `-e PLAYER=bros` and then with `-e PLAYER=stock`.
+The reliable Blood reader receives both topics but drops its user-data
+replies so the player cannot receive an acknowledgment. Both players should
+exit successfully and report a timeout for each topic.
+
+```sh
+docker run --rm --init -i --pull never --network none \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp -e PLAYER=bros \
+  -v "$PWD/.blood/bros:/bros:ro" \
+  -v "$PWD/.blood/bag-writer-probe:/bag-writer-probe:ro" \
+  -v "$PWD/.blood/writer-probe-indexed.mcap:/probe.mcap:ro" \
+  ros:lyrical-ros-base bash -se <<'SH'
+options=(--topics /mcap_string /clock --delay 3 --rate 10 --wait-for-all-acked 350)
+if [ "$PLAYER" = bros ]; then
+  timeout -k 1s 12s /bros bag play /probe.mcap "${options[@]}" >/tmp/play.log 2>&1 &
+  slot=1
+else
+  timeout -k 1s 12s ros2 bag play /probe.mcap --disable-keyboard-controls \
+    --progress-bar-update-rate 0 "${options[@]}" >/tmp/play.log 2>&1 &
+  slot=0
+fi
+player=$!
+sleep 0.5
+/bag-writer-probe --stall-acks "$slot" >/tmp/reader.log &
+reader=$!
+trap 'kill "$player" "$reader" 2>/dev/null || true' EXIT
+wait "$player"
+grep -F 'received both reliable topics; withholding ACKs' /tmp/reader.log
+grep -F 'Timed out while waiting for all published messages to be acknowledged for topic /mcap_string' /tmp/play.log
+grep -F 'Timed out while waiting for all published messages to be acknowledged for topic /clock' /tmp/play.log
 SH
 ```
 

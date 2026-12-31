@@ -11,6 +11,18 @@ pub fn main() fails { bros.bag.writer.Error, bros.NameError, bros.TransportError
     ]
     provide { std.sys.Host } {
         let mode = std.sys.Env.arg(0)
+        if mode == .Some("--stall-acks") {
+            let peer_slot = match std.sys.Env.arg(1) {
+                .Some("0") => 0u64,
+                .Some("1") => 1u64,
+                _ => fail bros.TransportError.Backend { message: "--stall-acks expects player slot 0 or 1" },
+            }
+            let ports = bros.addressing.unicast_ports(0, peer_slot)?
+            provide { WithholdUserDataReplies(ports.user), bros.dds.SharedLoopback(0, 1 - peer_slot, peer_slot) } {
+                stall_acks()?
+            }
+            return
+        }
         if mode == .Some("--observe") {
             provide { bros.dds.MultiLoopback(0, 1, [0, 2]) } {
                 observe()?
@@ -47,6 +59,39 @@ pub fn main() fails { bros.bag.writer.Error, bros.NameError, bros.TransportError
             let _size = bros.bag.writer.Writer.finish(move writer)?
         }
     }
+}
+
+priv layer WithholdUserDataReplies(writer_port: u16): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, address: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if address.port() == writer_port { return bytes.len }
+        std.sys.Net.send_to(fd, address, bytes)?
+    }
+
+    ..
+}
+
+priv fn stall_acks() needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.sys.IoError, std.Malformed } {
+    let node = bros.Node.new("bag_ack_probe_reader", "/")?
+    let text = node.create_subscription<bros.std_msgs.msg.String>("/mcap_string", bros.QoS.default())?
+    defer text.destroy()?
+    let clock = node.create_subscription<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.default())?
+    defer clock.destroy()?
+    let timer = std.time.Timer.start()
+    let received_text = false
+    let received_clock = false
+    while timer.elapsed_ms() < 5_000 {
+        bros.Transport.poll()?
+        if !received_text && text.take()?.is_some() { received_text = true }
+        if !received_clock && clock.take()?.is_some() { received_clock = true }
+        if received_text && received_clock {
+            std.sys.Stdio.write_out("received both reliable topics; withholding ACKs\n")?
+            std.sys.Clock.sleep(std.time.seconds(10))
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail std.sys.io(.TimedOut, "receiving both bag topics")
 }
 
 priv fn append_string(mut writer: bros.bag.writer.Writer, sequence: u32, received: u64, sent: u64, text: str)

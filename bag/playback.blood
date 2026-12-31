@@ -286,6 +286,18 @@ pub fn Plan.open_recorded(move plan: Plan, fallback: bros.QoS) -> Cursor
     open_publishers(move plan, fallback, true)?
 }
 
+/// Selected bag topics that `open_recorded` will advertise as best-effort.
+/// The generated clock is not a bag topic.
+pub fn Plan.best_effort_topics(plan: Plan, fallback: bros.QoS) -> Vec<str> {
+    let topics: Vec<str> = []
+    for topic in plan.topics {
+        if recorded_qos(topic.offers, fallback).reliability is .BestEffort {
+            topics.push(topic.name.clone())
+        }
+    }
+    topics
+}
+
 /// Advertise immediately, but postpone starting the playback timeline by the
 /// given steady-clock duration. Poll the cursor and controls during this wait.
 pub fn Plan.open_recorded_after(move plan: Plan, fallback: bros.QoS, delay_ns: u64) -> Cursor
@@ -513,6 +525,36 @@ pub fn Cursor.wait_step(mut cursor: Cursor, budget: std.time.Duration) -> Progre
         return cursor.step()?
     }
     progress
+}
+
+/// Wait for each replayed topic's current acknowledgment obligations while its
+/// publisher is still open. Each publisher receives the full timeout, even if
+/// an earlier wait times out or fails. Like rosbag2, the timeout is in whole
+/// milliseconds and zero waits indefinitely. A timeout that exceeds the
+/// nanosecond duration range is reported as an error for each publisher.
+/// Reports are `Ok(true)` on completion, `Ok(false)` on timeout, or `Err`
+/// on a transport error. Cancellation stops the wait without reporting a
+/// timeout. The generated best-effort clock has no acknowledgment obligations.
+pub fn Cursor.wait_for_all_acked(cursor: Cursor, timeout_ms: u64,
+    report: (str, Result<bool, bros.TransportError>) -> ())
+    needs { bros.Transport, bros.PublicationAcknowledgments, std.sys.Clock } fails { std.tasks.Cancelled } {
+    if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    for index in 0..cursor.plan.topics.len() {
+        let .Some(publisher) = cursor.publishers[index] else { continue }
+        let topic = cursor.plan.topics[index].name
+        if timeout_ms > std.i64.MAX.to_u64() / 1_000_000 {
+            report(topic, .Err(bros.TransportError.Backend { message: "timeout is out of range for signed 64-bit nanoseconds" }))
+            continue
+        }
+        let timeout = std.time.millis(if timeout_ms == 0 { -1 } else { timeout_ms.to_i64() })
+        let result: Result<bool, bros.TransportError> = try {
+            .Ok(publisher.wait_for_all_acked(timeout)?)
+        } catch {
+            std.tasks.Cancelled {} => fail std.tasks.Cancelled {},
+            err => .Err(err),
+        }
+        report(topic, result)
+    }
 }
 
 /// Attempt to remove every publisher, returning the first cleanup failure.
