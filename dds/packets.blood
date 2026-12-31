@@ -58,6 +58,10 @@ priv fn service_endpoint_names(config: bros.EndpointConfig, direction: ServiceDi
 
 priv fn validate_endpoint_announcement(local: [u8; 12], remote: [u8; 12], qos: bros.QoS) fails { std.Malformed } {
     if local == [0; 12] || remote == [0; 12] { fail std.Malformed { at: 0 } }
+    validate_sedp_qos(qos)?
+}
+
+priv fn validate_sedp_qos(qos: bros.QoS) fails { std.Malformed } {
     if qos.reliability is .BestEffort && qos.durability is .TransientLocal {
         fail std.Malformed { at: 0 }
     }
@@ -76,8 +80,13 @@ priv fn named_endpoint_packet(local: [u8; 12], remote: [u8; 12], user_port: u16,
 priv fn loopback_sedp_endpoint(local: [u8; 12], user_port: u16, qos: bros.QoS, publisher: bool,
     move topic_name: str, move type_name: str) -> bros.rtps.SedpEndpoint {
     let entity_kind: u8 = if publisher { 3 } else { 4 }
+    loopback_sedp_endpoint_with_id(local, [0, 0, 1, entity_kind], user_port, qos, move topic_name, move type_name)
+}
+
+priv fn loopback_sedp_endpoint_with_id(local: [u8; 12], entity_id: [u8; 4], user_port: u16, qos: bros.QoS,
+    move topic_name: str, move type_name: str) -> bros.rtps.SedpEndpoint {
     bros.rtps.SedpEndpoint {
-        endpoint_guid: packet_guid(local, [0, 0, 1, entity_kind]),
+        endpoint_guid: packet_guid(local, entity_id),
         topic_name: move topic_name,
         type_name: move type_name,
         reliability: qos.reliability,
@@ -92,30 +101,45 @@ priv fn effective_history_depth(depth: u64) -> u64 {
 
 priv fn append_sedp_data(mut packet: std.bytes.Bytes, endpoint: bros.rtps.SedpEndpoint, publisher: bool,
     sn: i64, depth: u64) fails { std.Malformed, std.Overflow } {
-    let builtin_key: u8 = if publisher { 3 } else { 4 }
+    packet.push_bytes(encode_sedp_sample(endpoint, publisher, sn, depth)?)
+}
+
+priv fn encode_sedp_sample(endpoint: bros.rtps.SedpEndpoint, publisher: bool, sn: i64, depth: u64)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
     let kind: bros.rtps.SedpKind = if publisher { .Publication } else { .Subscription }
     let payload = bros.rtps.encode_sedp_with_history(endpoint, kind, effective_history_depth(depth))?
-    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+    encode_sedp_wire_data(publisher, sn, payload, .None)?
+}
+
+priv fn encode_sedp_wire_data(publisher: bool, sn: i64, payload: [u8], inline_qos: Option<[u8]>)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let builtin_key: u8 = if publisher { 3 } else { 4 }
+    bros.rtps.encode_data(bros.rtps.Data {
         reader_id: [0, 0, builtin_key, 0xc7],
         writer_id: [0, 0, builtin_key, 0xc2],
         writer_sn: sn,
-        inline_qos: .None,
+        inline_qos,
         payload,
-    }, true)?)
+    }, true)?
 }
 
 priv fn append_sedp_heartbeat(mut packet: std.bytes.Bytes, publisher: bool, last_sn: i64, count: i32)
     fails { std.Malformed } {
+    packet.push_bytes(encode_sedp_heartbeat(publisher, 1, last_sn, count)?)
+}
+
+priv fn encode_sedp_heartbeat(publisher: bool, first_sn: i64, last_sn: i64, count: i32)
+    -> Vec<u8> fails { std.Malformed } {
     let builtin_key: u8 = if publisher { 3 } else { 4 }
-    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+    bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
         reader_id: [0, 0, builtin_key, 0xc7],
         writer_id: [0, 0, builtin_key, 0xc2],
-        first_sn: 1,
+        first_sn,
         last_sn,
         count,
         final_flag: false,
         liveliness: false,
-    }, true)?)
+    }, true)?
 }
 
 /// Address a discovery reader's ACKNACK to the peer's participant GUID prefix.

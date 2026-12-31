@@ -1,0 +1,142 @@
+namespace bros.dds
+
+priv const SHARED_SEDP_LOCAL: [u8; 12] = b"BROS-local!!"
+priv const SHARED_SEDP_REMOTE: [u8; 12] = b"BROS-remote!"
+priv const SHARED_SEDP_PORT: u16 = 9167
+
+test "shared SEDP batches nine Burger endpoints and the graph writer in independent sequence spaces" {
+    let sedp = SharedSedp.new(SHARED_SEDP_LOCAL, SHARED_SEDP_PORT)?
+    let regular = bros.QoS.default()
+    let sensor = bros.QoS.sensor_data()
+    let latched = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let endpoints: [([u8; 4], str, str, bros.QoS); 9] = [
+        ([0, 0, 3, 3], "/odom", "nav_msgs/msg/Odometry", regular),
+        ([0, 0, 4, 3], "/tf", "tf2_msgs/msg/TFMessage", regular),
+        ([0, 0, 5, 3], "/tf_static", "tf2_msgs/msg/TFMessage", latched),
+        ([0, 0, 6, 4], "/cmd_vel", "geometry_msgs/msg/TwistStamped", regular),
+        ([0, 0, 7, 3], "/scan", "sensor_msgs/msg/LaserScan", sensor),
+        ([0, 0, 8, 3], "/imu", "sensor_msgs/msg/Imu", sensor),
+        ([0, 0, 9, 3], "/joint_states", "sensor_msgs/msg/JointState", regular),
+        ([0, 0, 10, 3], "/clock", "rosgraph_msgs/msg/Clock", sensor),
+        ([0, 0, 11, 3], "/robot_description", "std_msgs/msg/String", latched),
+    ]
+    let samples: Vec<SedpSample> = []
+    for (entity, topic, type_name, qos) in endpoints {
+        let config = bros.EndpointConfig { topic: topic.clone(), type_name: type_name.clone(), qos }
+        samples.push(sedp.announce(entity, config)?)
+    }
+    samples.push(sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?)
+    let limit: u64 = 440
+    let raw = sedp.packets(SHARED_SEDP_REMOTE, samples,
+        .Some(SedpHeartbeat { first_sn: 1, last_sn: 9, count: 19 }),
+        .Some(SedpHeartbeat { first_sn: 1, last_sn: 1, count: 7 }), limit)?
+    assert raw.len() > 1 && raw.len() < samples.len()
+
+    let data_count: u64 = 0
+    let pub_last: i64 = 0
+    let sub_last: i64 = 0
+    let beats: u64 = 0
+    let seen: Vec<[u8; 16]> = []
+    for datagram in raw {
+        assert datagram.len() <= limit
+        let message = bros.rtps.parse_message(datagram)?
+        assert message.header.guid_prefix == SHARED_SEDP_LOCAL
+        let .Some(dst) = message.next()? else { fail std.Malformed { at: 20 } }
+        assert dst.id == 0x0e && std.bytes.eq(dst.body, SHARED_SEDP_REMOTE)
+        while message.next()? is .Some(sub) {
+            if sub.id == bros.rtps.HEARTBEAT {
+                let beat = bros.rtps.parse_heartbeat(sub)?
+                let key: u8 = if beats == 0 { 3 } else { 4 }
+                assert beat.writer_id == [0, 0, key, 0xc2] && beat.reader_id == [0, 0, key, 0xc7]
+                assert beat.first_sn == 1 && !beat.final_flag && !beat.liveliness
+                assert beat.last_sn == (if beats == 0 { 9 } else { 1 })
+                assert beat.count == (if beats == 0 { 19 } else { 7 })
+                beats += 1
+                continue
+            }
+            let .Some(data) = bros.rtps.decode_sedp_data(sub, SHARED_SEDP_LOCAL)?
+                else { fail std.Malformed { at: 36 } }
+            if data.kind is .Publication {
+                pub_last += 1
+                assert data.writer_sn == pub_last
+            } else {
+                sub_last += 1
+                assert data.writer_sn == sub_last
+            }
+            assert data.writer_sn == samples[data_count].sequence_number()
+            assert !seen.contains(data.endpoint.endpoint_guid)
+            seen.push(data.endpoint.endpoint_guid)
+            assert data.endpoint.unicast.len() == 1
+            assert data.endpoint.unicast[0].address == [127, 0, 0, 1]
+            assert data.endpoint.unicast[0].port == SHARED_SEDP_PORT
+            if data_count < endpoints.len() {
+                let (entity, topic, type_name, qos) = endpoints[data_count]
+                assert data.endpoint.endpoint_guid == packet_guid(SHARED_SEDP_LOCAL, entity)
+                assert data.endpoint.topic_name == topic_to_dds(topic)?
+                assert data.endpoint.type_name == type_to_dds(type_name)?
+                assert (data.endpoint.reliability is .Reliable) == (qos.reliability is .Reliable)
+                assert (data.endpoint.durability is .TransientLocal) == (qos.durability is .TransientLocal)
+            } else {
+                assert data.endpoint.endpoint_guid == packet_guid(SHARED_SEDP_LOCAL, GRAPH_WRITER_ID)
+                assert data.endpoint.topic_name == GRAPH_TOPIC && data.endpoint.type_name == GRAPH_TYPE
+                assert data.endpoint.reliability is .Reliable && data.endpoint.durability is .TransientLocal
+            }
+            data_count += 1
+        }
+    }
+    assert data_count == 10 && pub_last == 9 && sub_last == 1 && beats == 2
+
+    let spdp = sedp.participant_packet(7, 3, 1)?
+    let participants = bros.rtps.decode_spdp_packet(spdp)?
+    assert participants.len() == 1 && participants[0].builtin_endpoint_set == 0x3f
+}
+
+test "shared SEDP disposes writer and reader instances and replays their original sequence numbers" {
+    let sedp = SharedSedp.new(SHARED_SEDP_LOCAL, SHARED_SEDP_PORT)?
+    let config = bros.EndpointConfig { topic: "/clock", type_name: "rosgraph_msgs/msg/Clock", qos: bros.QoS.default() }
+    let writer: [u8; 4] = [0, 0, 8, 2]
+    let reader: [u8; 4] = [0, 0, 8, 7]
+    let writer_alive = sedp.announce(writer, config)?
+    let reader_alive = sedp.announce(reader, config)?
+    assert writer_alive.sequence_number() == 1 && writer_alive.kind() is .Publication
+    assert reader_alive.sequence_number() == 1 && reader_alive.kind() is .Subscription
+    let invalid_name: Option<SedpSample> = try sedp.announce_named(writer, config.qos, "", "Clock")
+    let invalid_kind: Option<SedpSample> = try sedp.dispose([0, 0, 3, 0xc2])
+    assert invalid_name.is_none() && invalid_kind.is_none()
+    let retired = [sedp.dispose(writer)?, sedp.dispose(reader)?]
+    let writer_again = sedp.announce(writer, config)?
+    assert writer_again.sequence_number() == 3
+    let publication: Option<SedpHeartbeat> = .Some(SedpHeartbeat { first_sn: 2, last_sn: 3, count: 20 })
+    let subscription: Option<SedpHeartbeat> = .Some(SedpHeartbeat { first_sn: 2, last_sn: 2, count: 8 })
+    // Only one 84-byte DATA plus the 36-byte header fits; the exact limit works.
+    let oversized: Option<Vec<Vec<u8>>> = try sedp.packets(SHARED_SEDP_REMOTE, retired, publication, subscription, 119)
+    assert oversized.is_none()
+    let raw = sedp.packets(SHARED_SEDP_REMOTE, retired, publication, subscription, 120)?
+    assert raw.len() == 3 && raw[0].len() == 120 && raw[1].len() == 120 && raw[2].len() == 100
+    for i in 0..2 {
+        let packet = raw[i]
+        let message = bros.rtps.parse_message(packet)?
+        let _ = message.next()?
+        let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+        assert sub.id == bros.rtps.DATA && sub.flags == 0x0b
+        assert bros.rtps.decode_sedp_data(sub, SHARED_SEDP_LOCAL)?.is_none()
+        let .Some(change) = bros.rtps.decode_sedp_change(sub, SHARED_SEDP_LOCAL)?
+            else { fail std.Malformed { at: 36 } }
+        let .Retired { guid } = change.endpoint else { fail std.Malformed { at: 36 } }
+        assert change.writer_sn == 2
+        assert guid == packet_guid(SHARED_SEDP_LOCAL, if i == 0 { writer } else { reader })
+        assert message.next()?.is_none()
+    }
+    let control = raw[2]
+    let message = bros.rtps.parse_message(control)?
+    let _ = message.next()?
+    let .Some(pub_sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    let pub_beat = bros.rtps.parse_heartbeat(pub_sub)?
+    let .Some(sub_sub) = message.next()? else { fail std.Malformed { at: 68 } }
+    let sub_beat = bros.rtps.parse_heartbeat(sub_sub)?
+    assert pub_beat.first_sn == 2 && pub_beat.last_sn == 3 && pub_beat.count == 20
+    assert sub_beat.first_sn == 2 && sub_beat.last_sn == 2 && sub_beat.count == 8
+    assert message.next()?.is_none()
+    assert sedp.packets(SHARED_SEDP_REMOTE, retired, publication, subscription, 120)? == raw
+    assert sedp.packets(SHARED_SEDP_REMOTE, [], .None, .None, 120)?.is_empty()
+}

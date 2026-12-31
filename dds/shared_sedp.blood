@@ -1,0 +1,141 @@
+namespace bros.dds
+
+priv const SEDP_MAX_DATAGRAM: u64 = 65_507
+
+/// The two builtin SEDP writers for a loopback participant. The caller owns
+/// endpoint ID allocation, retained samples, and heartbeat counts.
+pub struct SharedSedp {
+    priv local: [u8; 12]
+    priv user_port: u16
+    priv last_publication: i64
+    priv last_subscription: i64
+}
+
+/// One encoded DATA change. Keep this value to repair a lost announcement with
+/// the original sequence number, including when announcing to a new peer.
+pub struct SedpSample {
+    priv source: [u8; 12]
+    priv kind: bros.rtps.SedpKind
+    priv sn: i64
+    priv wire: Vec<u8>
+}
+
+@derive(Copy)
+pub struct SedpHeartbeat {
+    pub first_sn: i64
+    pub last_sn: i64
+    pub count: i32
+}
+
+pub fn SharedSedp.new(local: [u8; 12], user_port: u16) -> SharedSedp fails { std.Malformed } {
+    if local == [0; 12] || user_port == 0 { fail std.Malformed { at: 0 } }
+    SharedSedp { local, user_port, last_publication: 0, last_subscription: 0 }
+}
+
+pub fn SharedSedp.participant_packet(sedp: SharedSedp, domain: u32, slot: u64, sn: i64)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    participant_packet_with_endpoints(sedp.local, domain, slot,
+        SEDP_PUBLICATIONS_ANNOUNCER | SEDP_PUBLICATIONS_DETECTOR |
+        SEDP_SUBSCRIPTIONS_ANNOUNCER | SEDP_SUBSCRIPTIONS_DETECTOR, sn)?
+}
+
+pub fn SedpSample.kind(sample: SedpSample) -> bros.rtps.SedpKind { sample.kind }
+
+pub fn SedpSample.sequence_number(sample: SedpSample) -> i64 { sample.sn }
+
+/// Announce a ROS topic. The entity kind octet selects the builtin writer.
+pub fn SharedSedp.announce(mut sedp: SharedSedp, entity_id: [u8; 4], config: bros.EndpointConfig)
+    -> SedpSample fails { std.Malformed, std.Overflow } {
+    sedp.announce_named(entity_id, config.qos, topic_to_dds(config.topic)?, type_to_dds(config.type_name)?)?
+}
+
+/// Announce an endpoint with DDS wire names, such as the ROS graph writer.
+pub fn SharedSedp.announce_named(mut sedp: SharedSedp, entity_id: [u8; 4], qos: bros.QoS,
+    move topic_name: str, move type_name: str) -> SedpSample fails { std.Malformed, std.Overflow } {
+    validate_sedp_qos(qos)?
+    let publisher = sedp_is_publisher(entity_id)?
+    let sn = next_sedp_sn(sedp, publisher)?
+    let endpoint = loopback_sedp_endpoint_with_id(sedp.local, entity_id, sedp.user_port, qos,
+        move topic_name, move type_name)
+    let wire = encode_sedp_sample(endpoint, publisher, sn, qos.depth)?
+    record_sedp_sample(mut sedp, publisher, sn, move wire)
+}
+
+/// Dispose the endpoint instance on the same builtin writer used to announce it.
+pub fn SharedSedp.dispose(mut sedp: SharedSedp, entity_id: [u8; 4])
+    -> SedpSample fails { std.Malformed, std.Overflow } {
+    let publisher = sedp_is_publisher(entity_id)?
+    let sn = next_sedp_sn(sedp, publisher)?
+    let guid = packet_guid(sedp.local, entity_id)
+    let key = std.bytes.Bytes.new()
+    key.push_bytes(b"\x00\x03\x00\x00\x5a\x00\x10\x00") // PL_CDR_LE, PID_ENDPOINT_GUID.
+    key.push_bytes(guid)
+    key.push_bytes(b"\x01\x00\x00\x00") // PID_SENTINEL.
+    let qos = std.bytes.Bytes.new()
+    qos.push_bytes(b"\x70\x00\x10\x00") // PID_KEY_HASH.
+    qos.push_bytes(guid)
+    qos.push_bytes(b"\x71\x00\x04\x00\x00\x00\x00\x01\x01\x00\x00\x00") // Disposed status, sentinel.
+    let wire = encode_sedp_wire_data(publisher, sn, key, .Some(qos.view_of()))?
+    wire[1] = 0x0b // Little-endian, inline QoS, serialized key.
+    record_sedp_sample(mut sedp, publisher, sn, move wire)
+}
+
+priv fn sedp_is_publisher(entity_id: [u8; 4]) -> bool fails { std.Malformed } {
+    match entity_id[3] {
+        0x02 | 0x03 => true,
+        0x04 | 0x07 => false,
+        _ => fail std.Malformed { at: 3 },
+    }
+}
+
+priv fn next_sedp_sn(sedp: SharedSedp, publisher: bool) -> i64 fails { std.Overflow } {
+    let last = if publisher { sedp.last_publication } else { sedp.last_subscription }
+    if last == std.i64.MAX { fail std.Overflow {} }
+    last + 1
+}
+
+priv fn record_sedp_sample(mut sedp: SharedSedp, publisher: bool, sn: i64, move wire: Vec<u8>) -> SedpSample {
+    if publisher { sedp.last_publication = sn } else { sedp.last_subscription = sn }
+    let kind: bros.rtps.SedpKind = if publisher { .Publication } else { .Subscription }
+    SedpSample { source: sedp.local, kind, sn, wire: move wire }
+}
+
+/// Pack retained samples in input order, followed by at most one HEARTBEAT per
+/// writer. Each datagram is directed to the peer and contains complete
+/// submessages. A heartbeat may occupy its own datagram. The limit is the
+/// maximum UDP payload in bytes, including RTPS headers.
+pub fn SharedSedp.packets(sedp: SharedSedp, remote: [u8; 12], samples: [SedpSample],
+    publication: Option<SedpHeartbeat>, subscription: Option<SedpHeartbeat>, max_datagram: u64)
+    -> Vec<Vec<u8>> fails { std.Malformed, std.Overflow } {
+    if remote == [0; 12] { fail std.Malformed { at: 0 } }
+    let header = directed_discovery_packet(sedp.local, remote)
+    if max_datagram < header.len() || max_datagram > SEDP_MAX_DATAGRAM { fail std.Overflow {} }
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(header)
+    let packets: Vec<Vec<u8>> = []
+    for sample in samples {
+        if sample.source != sedp.local { fail std.Malformed { at: 0 } }
+        batch_sedp_submessage(mut packets, mut packet, header, sample.wire, max_datagram)?
+    }
+    if publication is .Some(beat) {
+        let wire = encode_sedp_heartbeat(true, beat.first_sn, beat.last_sn, beat.count)?
+        batch_sedp_submessage(mut packets, mut packet, header, wire, max_datagram)?
+    }
+    if subscription is .Some(beat) {
+        let wire = encode_sedp_heartbeat(false, beat.first_sn, beat.last_sn, beat.count)?
+        batch_sedp_submessage(mut packets, mut packet, header, wire, max_datagram)?
+    }
+    if packet.len() > header.len() { packets.push(std.bytes.Bytes.into_vec(move packet)) }
+    move packets
+}
+
+priv fn batch_sedp_submessage(mut packets: Vec<Vec<u8>>, mut packet: std.bytes.Bytes, header: [u8],
+    wire: [u8], limit: u64) fails { std.Overflow } {
+    if wire.len() > limit - header.len() { fail std.Overflow {} }
+    if wire.len() > limit - packet.len() {
+        let full = std.mem.replace(mut packet, std.bytes.Bytes.new())
+        packets.push(std.bytes.Bytes.into_vec(move full))
+        packet.push_bytes(header)
+    }
+    packet.push_bytes(wire)
+}
