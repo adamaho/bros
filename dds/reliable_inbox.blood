@@ -294,15 +294,27 @@ priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSeq
     if bytes > FRAGMENT_BUFFER_BYTES { return .None }
     let used: u64 = 0
     for entry in inbox.fragments { used += entry.bytes }
-    // Evicted partial samples remain missing and can be repaired by ACKNACK.
+    // Keep assemblies that can advance their writer's reader window. Under
+    // pressure, another sample must wait for repair rather than displace them.
     while used + bytes > FRAGMENT_BUFFER_BYTES || inbox.fragments.len() == FRAGMENT_BUFFER_SAMPLES {
-        used -= inbox.fragments[0].bytes
-        inbox.fragments.drop_front(1)
+        let evictable = inbox.fragments.find_index { entry =>
+            !reliable_fragment_is_next(inbox.writers, entry.sequence)
+        }
+        let .Some(at) = evictable else { return .None }
+        used -= inbox.fragments[at].bytes
+        let _ = inbox.fragments.try_remove(at)
     }
     let assembly = bros.rtps.Reassembly.new(frag.sample_size)
     let .Ok(result) = try assembly.insert(sequence.guid, frag) else { return .None }
     if result.is_none() { inbox.fragments.push(PendingSample { sequence, bytes, assembly: move assembly }) }
     result
+}
+
+priv fn reliable_fragment_is_next(writers: [ReliableWriter], sequence: SampleSequence) -> bool {
+    for writer in writers {
+        if writer.guid == sequence.guid { return writer.reader.fragment_is_next(sequence.sn) }
+    }
+    false
 }
 
 priv fn prune_reliable_fragments(mut inbox: ReliableInbox, i: u64) {
