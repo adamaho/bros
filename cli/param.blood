@@ -36,24 +36,35 @@ priv fn call_parameter_service(domain: u32, service: str, type_name: str, reques
     let client = bros.services.SerializedClient.open(domain, 1, 0, 0, service, type_name, 1)?
     defer client.close()
 
-    let start = std.sys.Clock.now()
-    let pending: Option<bros.services.RequestId> = .None
+    let timer = std.time.Timer.start()
     try {
-        while true {
-            let elapsed = std.sys.Clock.now().saturating_sub(start)
-            if elapsed >= PARAM_TIMEOUT_NS { break }
-            if pending is .Some(id) {
-                if client.take_response(id)? is .Some(payload) { return payload }
-            } else if client.poll()? {
-                pending = .Some(client.send_request(request)?)
+        while timer.elapsed_ns() < PARAM_TIMEOUT_NS {
+            if client.poll()? {
+                let id = client.send_request(request)?
+                let reply = wait_parameter_reply(timer) { client.take_response(id)? }?
+                if reply is .Some(payload) { return payload }
+                break
             }
-            let remaining = PARAM_TIMEOUT_NS.saturating_sub(std.sys.Clock.now().saturating_sub(start))
+            let remaining = PARAM_TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
             std.sys.Clock.sleep(std.time.nanos(std.num.min(PARAM_POLL_NS, remaining)))
         }
     } catch {
         _ => fail ParamError { message: "parameter service call failed ($service)" },
     }
     fail ParamError { message: "timed out waiting for parameter service ($service)" }
+}
+
+priv fn wait_parameter_reply(timer: std.time.Timer, receive: () -> Option<Vec<u8>> fails E)
+    -> Option<Vec<u8>> needs { std.sys.Clock } fails E {
+    while true {
+        // Read immediately after sending and once more after the last bounded sleep.
+        let reply = receive()?
+        if reply.is_some() { return reply }
+        let remaining = PARAM_TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
+        if remaining == 0 { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(PARAM_POLL_NS, remaining)))
+    }
+    .None
 }
 
 priv fn query_parameter(domain: u32, command: ParamCommand) -> str
