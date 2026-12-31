@@ -2,6 +2,7 @@ namespace burger_drive
 
 priv const GOAL_METRES: f64 = 0.3
 priv const MAX_SPEED: f64 = 0.1
+priv const MAX_TURN_SPEED: f64 = 0.6
 priv const FEEDBACK_NS: u64 = 150_000_000
 priv const MAX_STAMP_SKEW_NS: i64 = 60_000_000
 priv const RUN_NS: u64 = 8_000_000_000
@@ -36,17 +37,25 @@ priv fn FeedbackTime.fresh(time: FeedbackTime, now: u64) -> bool {
     time.valid && now >= time.received_ns && now - time.received_ns < FEEDBACK_NS
 }
 
+@derive(Copy)
+priv enum Motion { Straight, TurnLeft }
+
 priv struct Controller {
+    motion: Motion,
     clock: FeedbackTime,
     odom: FeedbackTime,
     origin: Option<(f64, f64)>,
     position: (f64, f64),
+    yaw: Option<f64>,
+    turned: f64,
 }
 
-priv fn new_controller() -> Controller {
+priv fn new_controller(motion: Motion) -> Controller {
     Controller {
+        motion,
         clock: FeedbackTime.new(), odom: FeedbackTime.new(),
         origin: .None, position: (0.0, 0.0),
+        yaw: .None, turned: 0.0,
     }
 }
 
@@ -58,8 +67,39 @@ priv fn observe_pose(mut control: Controller, stamp_ns: i64, x: f64, y: f64, now
     }
 }
 
+priv fn orientation_yaw(q: bros.geometry_msgs.msg.Quaternion) -> Option<f64> {
+    let norm_squared = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if !std.f64.is_finite(norm_squared) || norm_squared <= 0.0 { return .None }
+    // The XY projection of the rotated forward axis, scaled by half the norm squared.
+    let x = 0.5 * norm_squared - (q.y * q.y + q.z * q.z)
+    let y = q.w * q.z + q.x * q.y
+    if x.abs() <= 1e-12 * norm_squared && y.abs() <= 1e-12 * norm_squared { return .None }
+    .Some(std.f64.atan2(y, x))
+}
+
+priv fn observe_turn(mut control: Controller, stamp_ns: i64, x: f64, y: f64,
+    orientation: bros.geometry_msgs.msg.Quaternion, now: u64) {
+    let yaw = orientation_yaw(orientation)
+    let valid_stamp = if std.f64.is_finite(x) && std.f64.is_finite(y) && yaw.is_some() { stamp_ns } else { -1 }
+    if observe_time(mut control.odom, valid_stamp, now) {
+        let .Some(current) = yaw else { return }
+        if control.yaw is .Some(previous) {
+            // Accumulate signed changes across the -pi/pi seam.
+            let delta = current - previous
+            control.turned += if delta < -std.f64.PI {
+                delta + std.f64.TAU
+            } else if delta > std.f64.PI {
+                delta - std.f64.TAU
+            } else {
+                delta
+            }
+        }
+        control.yaw = .Some(current)
+    }
+}
+
 @derive(Copy)
-priv enum Decision { Wait, Forward(f64), Complete(f64), Timeout }
+priv enum Decision { Wait, Forward(f64), TurnLeft(f64), Complete(f64), Timeout }
 
 priv fn decide(control: Controller, now: u64) -> Decision {
     if now >= RUN_NS { return .Timeout }
@@ -67,6 +107,11 @@ priv fn decide(control: Controller, now: u64) -> Decision {
         !control.clock.fresh(now) || !control.odom.fresh(now) ||
         (control.clock.stamp_ns - control.odom.stamp_ns).abs() > MAX_STAMP_SKEW_NS {
         return .Wait
+    }
+    if control.motion is .TurnLeft {
+        let remaining = std.f64.HALF_PI - control.turned
+        if remaining <= 0.0 { return .Complete(control.turned) }
+        return .TurnLeft(std.f64.clamp(remaining * 4.0, 0.03, MAX_TURN_SPEED))
     }
     let .Some((origin_x, origin_y)) = control.origin else { return .Wait }
     let (x, y) = control.position

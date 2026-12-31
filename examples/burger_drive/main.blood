@@ -28,20 +28,20 @@ priv fn observe(odom: bros.Subscription<bros.nav_msgs.msg.Odometry>) -> bool
     false
 }
 
-priv fn command(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, stamp_ns: i64, speed: f64)
+priv fn command(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, stamp_ns: i64, linear: f64, angular: f64)
     needs { bros.Transport } fails { bros.TransportError, std.Malformed, std.Overflow } {
     cmd.publish(bros.geometry_msgs.msg.TwistStamped {
         header: bros.std_msgs.msg.Header {
             stamp: bros.builtin_interfaces.msg.Time.from_ns(std.num.max(stamp_ns, 0))?, frame_id: BASE_FRAME,
         },
         twist: bros.geometry_msgs.msg.Twist {
-            linear: bros.geometry_msgs.msg.Vector3 { x: speed, y: 0.0, z: 0.0 },
-            angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+            linear: bros.geometry_msgs.msg.Vector3 { x: linear, y: 0.0, z: 0.0 },
+            angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: angular },
         },
     })?
 }
 
-priv fn simulate(node: bros.Node, odom: bros.Subscription<bros.nav_msgs.msg.Odometry>) -> bool
+priv fn simulate(node: bros.Node, odom: bros.Subscription<bros.nav_msgs.msg.Odometry>, motion: Motion) -> bool
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
     let clock_qos = bros.QoS { reliability: .BestEffort, ..bros.QoS.keep_last(1) }
@@ -49,10 +49,10 @@ priv fn simulate(node: bros.Node, odom: bros.Subscription<bros.nav_msgs.msg.Odom
     defer clock.destroy()?
     let cmd = node.create_publisher<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", bros.QoS.keep_last(1))?
     defer cmd.destroy()?
-    let control = new_controller()
-    errdefer command(cmd, control.clock.stamp_ns, 0.0) ?? ()
+    let control = new_controller(motion)
+    errdefer command(cmd, control.clock.stamp_ns, 0.0, 0.0) ?? ()
     let timer = std.time.Timer.start()
-    let distance: Option<f64> = .None
+    let progress: Option<f64> = .None
     while true {
         let tick: Option<bros.rosgraph_msgs.msg.Clock> = clock.take() catch {
             std.Malformed { .. } => {
@@ -72,53 +72,73 @@ priv fn simulate(node: bros.Node, odom: bros.Subscription<bros.nav_msgs.msg.Odom
             err => fail err,
         }
         if sample is .Some(message) {
-            let position = message.pose.pose.position
-            observe_pose(mut control, pose_stamp(message), position.x, position.y, timer.elapsed_ns())
+            let pose = message.pose.pose
+            let stamp = pose_stamp(message)
+            let now = timer.elapsed_ns()
+            match motion {
+                .Straight => observe_pose(mut control, stamp, pose.position.x, pose.position.y, now),
+                .TurnLeft => observe_turn(mut control, stamp, pose.position.x, pose.position.y, pose.orientation, now),
+            }
         }
-        let speed: f64 = match decide(control, timer.elapsed_ns()) {
-            .Wait => 0.0,
-            .Forward(value) => value,
+        let velocity: (f64, f64) = match decide(control, timer.elapsed_ns()) {
+            .Wait => (0.0, 0.0),
+            .Forward(value) => (value, 0.0),
+            .TurnLeft(value) => (0.0, value),
             .Complete(value) => {
-                distance = .Some(value)
+                progress = .Some(value)
                 break
             },
             .Timeout => break,
         }
-        command(cmd, control.clock.stamp_ns, speed)?
+        let (linear, angular) = velocity
+        command(cmd, control.clock.stamp_ns, linear, angular)?
         std.sys.Clock.sleep(std.time.nanos(TICK_NS))
     }
     // Leave the publisher up briefly to deliver the stop before removing it.
     for _ in 0..5 {
-        command(cmd, control.clock.stamp_ns, 0.0)?
+        command(cmd, control.clock.stamp_ns, 0.0, 0.0)?
         std.sys.Clock.sleep(std.time.nanos(TICK_NS))
     }
-    if distance is .Some(metres) {
-        std.sys.Stdio.write_out("Burger drive: reached $metres m from initial /odom; sent zero velocity\n")?
+    if progress is .Some(value) {
+        let report = match motion {
+            .Straight => "reached $value m from initial /odom",
+            .TurnLeft => "turned left $value rad from initial /odom",
+        }
+        std.sys.Stdio.write_out("Burger drive: $report; sent zero velocity\n")?
         return true
     }
-    std.sys.Stdio.eprintln("Burger drive: timed out before reaching 0.3 m; sent zero velocity")
+    let goal = match motion {
+        .Straight => "0.3 m",
+        .TurnLeft => "90 degrees",
+    }
+    std.sys.Stdio.eprintln("Burger drive: timed out before reaching $goal; sent zero velocity")
     false
 }
 
-priv fn run(simulation: bool) -> bool needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+priv fn run(motion: Option<Motion>) -> bool needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
     let node = bros.Node.new("burger_drive", "/")?
     let odom = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", bros.QoS.keep_last(1))?
     defer odom.destroy()?
-    if simulation { simulate(node, odom)? } else { observe(odom)? }
+    if motion is .Some(value) { simulate(node, odom, value)? } else { observe(odom)? }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
-        let simulation = args.len() == 1 && args[0] == "--simulate"
-        if !args.is_empty() && !simulation {
-            std.sys.Stdio.eprintln("Usage: burger_drive [--simulate] (isolated Burger simulator only)")
+        let motion: Option<Motion> = if args.is_empty() {
+            .None
+        } else if args.len() == 1 && args[0] == "--simulate" {
+            .Some(.Straight)
+        } else if args.len() == 2 && args[0] == "--simulate" && args[1] == "--turn-left" {
+            .Some(.TurnLeft)
+        } else {
+            std.sys.Stdio.eprintln("Usage: burger_drive [--simulate [--turn-left]] (isolated Burger simulator only)")
             return 2
         }
         try {
             provide { bros.dds.SharedLoopback(0, 0, 1) } {
-                if run(simulation)? { 0 } else { 1 }
+                if run(motion)? { 0 } else { 1 }
             }
         } catch {
             bros.TransportError.Backend { message } => {

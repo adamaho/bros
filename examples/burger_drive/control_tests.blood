@@ -1,7 +1,7 @@
 namespace burger_drive
 
 test "Burger drive requires advancing odometry and an advancing simulator clock at startup" {
-    let control = new_controller()
+    let control = new_controller(.Straight)
     assert decide(control, 0) is .Wait
     observe_time(mut control.clock, 20_000_000, 0)
     observe_time(mut control.clock, 20_000_000, 1)
@@ -23,7 +23,7 @@ test "Burger drive requires advancing odometry and an advancing simulator clock 
 }
 
 test "Burger drive computes displacement from the first observed pose and never requests reverse" {
-    let control = new_controller()
+    let control = new_controller(.Straight)
     observe_pose(mut control, 20_000_000, 1.0, 0.5, 0)
     observe_time(mut control.clock, 20_000_000, 0)
     observe_time(mut control.clock, 40_000_000, 1)
@@ -41,7 +41,7 @@ test "Burger drive computes displacement from the first observed pose and never 
 }
 
 test "Burger drive stops on invalid and expired odometry without refreshing from duplicate stamps" {
-    let control = new_controller()
+    let control = new_controller(.Straight)
     observe_time(mut control.clock, 20_000_000, 0)
     observe_pose(mut control, 20_000_000, 0.0, 0.0, 0)
     observe_time(mut control.clock, 40_000_000, 1)
@@ -68,7 +68,7 @@ test "Burger drive stops on invalid and expired odometry without refreshing from
 }
 
 test "Burger drive stops on a frozen or regressing clock" {
-    let control = new_controller()
+    let control = new_controller(.Straight)
     observe_pose(mut control, 20_000_000, 0.0, 0.0, 0)
     observe_time(mut control.clock, 20_000_000, 0)
     observe_time(mut control.clock, 40_000_000, 1)
@@ -83,4 +83,65 @@ test "Burger drive stops on a frozen or regressing clock" {
     assert decide(control, FEEDBACK_NS + 3) is .Forward(_)
     observe_time(mut control.clock, 20_000_000, FEEDBACK_NS + 4)
     assert decide(control, FEEDBACK_NS + 4) is .Wait
+}
+
+priv fn planar_orientation(yaw: f64) -> bros.geometry_msgs.msg.Quaternion {
+    let (z, w) = std.f64.sin_cos(yaw * 0.5)
+    bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z, w }
+}
+
+test "Burger left turn waits for fresh advancing feedback and rejects invalid orientation" {
+    let control = new_controller(.TurnLeft)
+    let identity = planar_orientation(0.0)
+    let zero = bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    let invalid = bros.geometry_msgs.msg.Quaternion { x: std.f64.NAN, ..identity }
+    assert orientation_yaw(bros.geometry_msgs.msg.Quaternion { y: std.f64.INFINITY, ..identity }).is_none()
+    assert orientation_yaw(bros.geometry_msgs.msg.Quaternion { z: std.f64.NAN, ..identity }).is_none()
+    assert orientation_yaw(bros.geometry_msgs.msg.Quaternion { w: -std.f64.INFINITY, ..identity }).is_none()
+    assert orientation_yaw(bros.geometry_msgs.msg.Quaternion { y: 1.0, w: 1.0, ..identity }).is_none()
+    observe_time(mut control.clock, 20_000_000, 0)
+    observe_turn(mut control, 20_000_000, 0.0, 0.0, zero, 0)
+    assert control.yaw.is_none()
+    observe_time(mut control.clock, 40_000_000, 1)
+    observe_turn(mut control, 40_000_000, 0.0, 0.0, identity, 1)
+    assert decide(control, 1) is .Wait
+    observe_turn(mut control, 60_000_000, 0.0, 0.0, identity, 2)
+    assert decide(control, 2) is .TurnLeft(speed) && speed == MAX_TURN_SPEED
+    observe_turn(mut control, 60_000_000, 0.0, 0.0, invalid, 3)
+    assert decide(control, 3) is .Wait
+    observe_turn(mut control, 80_000_000, 0.0, 0.0, identity, 4)
+    assert decide(control, 4) is .Wait
+    observe_turn(mut control, 100_000_000, 0.0, 0.0, identity, 5)
+    assert decide(control, 5) is .TurnLeft(speed) && speed == MAX_TURN_SPEED
+    observe_time(mut control.clock, 100_000_000, FEEDBACK_NS)
+    observe_turn(mut control, 100_000_000, 0.0, 0.0, identity, FEEDBACK_NS)
+    assert decide(control, FEEDBACK_NS + 5) is .Wait
+    assert decide(control, RUN_NS) is .Timeout
+}
+
+test "Burger left turn counts signed yaw through wrap and slows before 90 degrees" {
+    let control = new_controller(.TurnLeft)
+    observe_time(mut control.clock, 20_000_000, 0)
+    observe_turn(mut control, 20_000_000, 0.0, 0.0, planar_orientation(-3.0), 0)
+    observe_time(mut control.clock, 40_000_000, 1)
+    observe_turn(mut control, 40_000_000, 0.0, 0.0, planar_orientation(3.1), 1)
+    assert control.turned < 0.0
+    assert decide(control, 1) is .TurnLeft(speed) && speed == MAX_TURN_SPEED
+    observe_turn(mut control, 60_000_000, 0.0, 0.0, planar_orientation(-3.1), 2)
+    assert (control.turned + 0.1).abs() < 1e-9
+    observe_time(mut control.clock, 80_000_000, 3)
+    observe_turn(mut control, 80_000_000, 0.0, 0.0, planar_orientation(-1.45), 3)
+    let .TurnLeft(speed) = decide(control, 3) else {
+        assert false
+        return
+    }
+    assert speed > 0.0 && speed < MAX_TURN_SPEED
+    observe_turn(mut control, 80_000_000, 0.0, 0.0, planar_orientation(-1.42), 4)
+    assert decide(control, 4) is .TurnLeft(_)
+    observe_turn(mut control, 100_000_000, 0.0, 0.0, planar_orientation(-1.42), 5)
+    let .Complete(radians) = decide(control, 5) else {
+        assert false
+        return
+    }
+    assert (radians - 1.58).abs() < 1e-9
 }
