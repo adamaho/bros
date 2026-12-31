@@ -599,3 +599,22 @@ Yaw RMS error improved in all four noisy shifted runs, but only two of
 those runs improved occupied-cell IoU. We kept full-pose correction out
 of the controller. The shifted clean capture ended with `NoGrowth`; all
 ten captures stopped at zero twist.
+
+We also tried keeping the matcher's heading while discarding its X/Y
+estimate. We repeated the ten recordings and added twelve shifted-obstacle
+recordings with motion seeds 271, 9871 and 65539. These used the same four
+noisy encoder profiles and stationary calibration seed 101. The table gives
+unweighted means across recordings, including seven incomplete runs.
+
+| Recordings | Replay | Yaw RMS (mrad) | Occupied-cell IoU |
+| --- | --- | ---: | ---: |
+| Original ten | Odometry | 12.49 | 0.6663 |
+| Original ten | Heading correction | 12.72 | 0.5422 |
+| Additional twelve | Odometry | 21.28 | 0.5752 |
+| Additional twelve | Heading correction | 11.70 | 0.6230 |
+
+Heading correction reduced yaw error in ten of the twelve additional
+recordings and improved occupied-cell IoU in six. In the two clean controls,
+occupied-cell IoU fell from 1.000 to 0.380 and 0.467. We kept this variant
+offline too. Changing the motion seed within one layout leaves performance
+in other rooms unknown.
