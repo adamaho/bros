@@ -82,21 +82,33 @@ pub service TopicOffers {
     fn publishers() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError }
 }
 
-priv fn multi_topic_offers(state: MultiParticipant, now: u64) -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
-    let offers: Vec<bros.rtps.SedpEndpoint> = []
+/// Snapshot live publisher and subscriber endpoints for topic type inference.
+pub service TopicEndpoints {
+    fn topic_endpoints() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError }
+}
+
+priv fn multi_topic_endpoints(state: MultiParticipant, now: u64, include_subscriptions: bool)
+    -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
+    let endpoints: Vec<bros.rtps.SedpEndpoint> = []
     for peer in state.peers {
         let .Some(last) = peer.last_spdp else { continue }
         if now.saturating_sub(last) >= PEER_IDLE_NS { continue }
-        let cursor = graph_reader_cursor(state.local, peer.remote.publications.peer_port, .Topics, false)
-        let events = TopicEvents {}
-        seed_shared_remote(peer.remote, mut cursor, mut events) catch {
-            std.Malformed { at } => fail .Backend { message: "invalid cached publisher at byte $at" },
-        }
-        for endpoint in cursor.endpoints() {
-            if endpoint.topic_name != GRAPH_TOPIC { offers.push(endpoint.clone()) }
+        for from_subscriptions in [false, true] {
+            if from_subscriptions && !include_subscriptions { break }
+            let cursor = graph_reader_cursor(state.local, peer.remote.publications.peer_port, .Topics, from_subscriptions)
+            let events = TopicEvents {}
+            seed_shared_remote(peer.remote, mut cursor, mut events) catch {
+                std.Malformed { at } => {
+                    let kind = if from_subscriptions { "subscriber" } else { "publisher" }
+                    fail .Backend { message: "invalid cached $kind at byte $at" }
+                },
+            }
+            for endpoint in cursor.endpoints() {
+                if endpoint.topic_name != GRAPH_TOPIC { endpoints.push(endpoint.clone()) }
+            }
         }
     }
-    move offers
+    move endpoints
 }
 
 /// Direct UDPv4 loopback with one local participant and up to sixteen topic
@@ -105,7 +117,7 @@ priv fn multi_topic_offers(state: MultiParticipant, now: u64) -> Vec<bros.rtps.S
 /// before any peers have been discovered.
 pub layer MultiLoopback(domain: u32, slot: u64, peer_slots: [u64]):
     bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
-    bros.LivelinessEvents, bros.PublicationMatches, MultiDiscovery, SharedSpdp, TopicOffers
+    bros.LivelinessEvents, bros.PublicationMatches, MultiDiscovery, SharedSpdp, TopicOffers, TopicEndpoints
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let slots: PeerSlots = multi_topic_slots(domain, slot, peer_slots)?
     let sockets: LoopbackSockets = bind_multi_sockets(slots)?
@@ -135,7 +147,13 @@ pub layer MultiLoopback(domain: u32, slot: u64, peer_slots: [u64]):
 
     fn publishers() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
         std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
-            try multi_topic_offers(active, std.sys.Clock.now())
+            try multi_topic_endpoints(active, std.sys.Clock.now(), false)
+        })?
+    }
+
+    fn topic_endpoints() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try multi_topic_endpoints(active, std.sys.Clock.now(), true)
         })?
     }
 

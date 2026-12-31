@@ -7,7 +7,8 @@ test "topic echo without a type resolves fields and uses the configured slots" {
     let writer = query_endpoint("rt/scan", "sensor_msgs::msg::dds_::LaserScan_", 1, 0x03)
     writer.reliability = .Reliable
     writer.durability = .TransientLocal
-    let selected = resolve_topic_echo(inferred, [writer.clone()])?
+    let reader = query_endpoint("rt/scan", "sensor_msgs::msg::dds_::LaserScan_", 2, 0x04)
+    let selected = resolve_topic_echo(inferred, [writer.clone(), move reader])?
     assert selected.action is .EchoLaserScan(LaserScanEcho { field: .Some(.Ranges(.Some(7))), no_arr: true })
     assert selected.qos.reliability is .Reliable && selected.qos.durability is .TransientLocal
     let overridden = parse_topic_command(["topic", "echo", "/scan", "--once",
@@ -16,8 +17,8 @@ test "topic echo without a type resolves fields and uses the configured slots" {
     assert custom.qos.reliability is .BestEffort && custom.qos.durability is .Volatile && custom.qos.depth == 2
 }
 
-test "topic echo without a type distinguishes missing, ambiguous, and unsupported types" {
-    let command = parse_topic_command(["topic", "echo", "/_probe", "--once"])?
+test "topic echo without a type distinguishes missing, ambiguous, and unsupported subscriber types" {
+    let command = parse_topic_command(["topic", "echo", "/_probe", "--discover-peers", "--once"])?
     let string = query_endpoint("rt/_probe", "std_msgs::msg::dds_::String_", 1, 0x03)
     let other_topic = query_endpoint("rt/other", "std_msgs::msg::dds_::String_", 2, 0x03)
     let unsupported = query_endpoint("rt/_probe", "example_msgs::msg::dds_::Reading_", 3, 0x04)
@@ -189,20 +190,38 @@ test "topic echo discovers peers with explicit or inferred types and no peer slo
     }
 }
 
-priv layer EchoTestOffers: bros.dds.TopicOffers {
-    fn publishers() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
+priv layer EchoTestEndpoints: bros.dds.TopicEndpoints {
+    fn topic_endpoints() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
         [query_endpoint("rt/probe", "std_msgs::msg::dds_::Int32_", 1, 0x03)]
+    }
+}
+
+test "expired dynamic topic echo returns without binding an occupied slot" {
+    let domain: u32 = 227
+    let explicit = parse_topic_command(["topic", "echo", "/probe", "std_msgs/msg/Int32", "--discover-peers", "--timeout", "1e-10"])?
+    let inferred = parse_topic_command(["topic", "echo", "probe", "--discover-peers", "--timeout", "1e-10"])?
+    let ports = bros.addressing.unicast_ports(domain.to_u64(), inferred.local_slot)?
+    provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Test, std.sys.Stdio.Capture, std.os.Libc } {
+        let occupied = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+        defer std.sys.Net.close_quiet(move occupied)
+        let timer = std.time.Timer.start()
+        assert run_dynamic_topic_echo(explicit, domain, EchoWait { timer, timeout_ns: explicit.echo_timeout_ns })? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert run_dynamic_topic_echo(inferred, domain, EchoWait { timer, timeout_ns: inferred.echo_timeout_ns })? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "WARNING: topic [probe] does not appear to be published yet\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "Could not determine the type for the passed topic\n"
     }
 }
 
 test "dynamic topic echo uses one budget for peer discovery and subscription" {
     let command = parse_topic_command(["topic", "echo", "/probe", "--discover-peers", "--timeout", ".02", "--field", "data"])?
-    provide { bros.Transport.Memory, RejectExpiredEcho, EchoTestOffers, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+    provide { bros.Transport.Memory, RejectExpiredEcho, EchoTestEndpoints, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let timer = std.time.Timer.start()
         let wait = EchoWait { timer, timeout_ns: command.echo_timeout_ns, once: command.echo_once }
         std.sys.Clock.Test.advance(std.time.nanos(15_000_000))
         let .Some(ready) = prepare_topic_echo(command, wait) { spin_ns =>
-            try discover_dynamic_echo_offers(timer, spin_ns, fixed_echo_peers)
+            try discover_dynamic_echo_endpoints(timer, spin_ns, fixed_echo_peers)
         }? else { assert false; return }
         assert ready.action is .EchoScalar(.Int32, true)
         assert timer.elapsed_ns() == 20_000_000
