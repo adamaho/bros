@@ -1,0 +1,97 @@
+namespace static_transform_publisher.retained_benchmark
+
+priv const BENCHMARK_DOMAIN: u32 = 0
+priv const PUBLISHER_SLOT: u64 = 1
+priv const SUBSCRIBER_SLOT: u64 = 2
+priv const DEFAULT_TIMEOUT_NS: u64 = 5_000_000_000
+priv const EXTENDED_TIMEOUT_NS: u64 = 12_000_000_000
+
+priv fn retained_transform_age(message: bros.tf2_msgs.msg.TFMessage,
+    discovery_wall_ns: i64) -> Option<i64> {
+    if message.transforms.len() != 1 { return .None }
+    let sample = message.transforms[0]
+    let translation = sample.transform.translation
+    let rotation = sample.transform.rotation
+    let stamp = sample.header.stamp.to_ns() catch {
+        bros.builtin_interfaces.msg.NanosecondsError.InvalidNanosec => return .None,
+    }
+    if sample.header.frame_id != "map" || sample.child_frame_id != "lidar" ||
+        translation.x != 1.25 || translation.y != -2.0 || translation.z != 3.0 ||
+        rotation.x != 0.5 || rotation.y != 0.5 || rotation.z != 0.5 || rotation.w != 0.5 ||
+        stamp <= 0 || stamp >= discovery_wall_ns {
+        return .None
+    }
+    .Some(discovery_wall_ns - stamp)
+}
+
+priv fn measure_retained_transform(timeout_ns: u64, poll: () -> Result<(), bros.TransportError>) -> u8
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("retained_transform_benchmark", "/")?
+    let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(100) }
+    let reader = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf_static", qos)?
+    defer reader.destroy()?
+
+    // Endpoint registration is local. The first poll starts wire discovery.
+    let discovery_wall_ns = std.time.wall_ns()
+    let start_ns = std.sys.Clock.now()
+    while std.sys.Clock.now().saturating_sub(start_ns) < timeout_ns {
+        poll()?
+        if reader.take()? is .Some(message) {
+            let age = retained_transform_age(message, discovery_wall_ns)
+            let elapsed = std.sys.Clock.now().saturating_sub(start_ns)
+            if elapsed >= timeout_ns { break }
+            if age is .Some(age_ns) {
+                std.sys.Stdio.write_out("verified $elapsed $age_ns $start_ns\n")?
+                return 0
+            }
+            std.sys.Stdio.write_out("invalid_sample $elapsed\n")?
+            return 1
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let elapsed = std.sys.Clock.now().saturating_sub(start_ns)
+    std.sys.Stdio.write_out("subscriber_timeout $elapsed $start_ns\n")?
+    3
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let multicast_only = false
+        let timeout_ns = DEFAULT_TIMEOUT_NS
+        for arg in args {
+            match arg {
+                "--multicast-only" if !multicast_only => { multicast_only = true },
+                "--deadline-12s" if timeout_ns == DEFAULT_TIMEOUT_NS => { timeout_ns = EXTENDED_TIMEOUT_NS },
+                _ => {
+                    std.sys.Stdio.eprintln("Usage: retained-benchmark [--multicast-only] [--deadline-12s]")
+                    return 2
+                },
+            }
+        }
+        try {
+            if multicast_only {
+                provide { std.os.Libc, bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(BENCHMARK_DOMAIN, SUBSCRIBER_SLOT, []) } {
+                    let listener = bros.rtps.LoopbackSpdpListener.open(BENCHMARK_DOMAIN, SUBSCRIBER_SLOT)?
+                    defer bros.rtps.LoopbackSpdpListener.close(move listener)
+                    bros.dds.enable_shared_spdp_multicast()?
+                    return measure_retained_transform(timeout_ns) { try bros.dds.MultiDiscovery.poll_peers(mut listener) }?
+                }
+            }
+            provide { std.os.Libc, bros.dds.SharedLoopback(BENCHMARK_DOMAIN, SUBSCRIBER_SLOT, PUBLISHER_SLOT) } {
+                bros.dds.enable_shared_spdp_multicast()?
+                measure_retained_transform(timeout_ns) { try bros.Transport.poll() }?
+            }
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("retained benchmark: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("retained benchmark: subscriber setup, receive, or output failed")
+                1
+            },
+        }
+    }
+}

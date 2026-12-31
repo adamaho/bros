@@ -1,5 +1,301 @@
 # ROS 2 Lyrical baseline
 
+## Static transform delivery to a late subscriber
+
+The comparison uses the stock Lyrical C++ `tf2_ros/static_transform_publisher`
+executable and the Blood `static_transform_publisher --discover-peers` at
+`41da227`. Each publishes one reliable, transient-local `/tf_static` sample
+with KeepLast(1). Both use the same node name and `map` → `lidar` transform:
+translation `(1.25, -2, 3)` m and quaternion `(0.5, 0.5, 0.5, 0.5)` in
+`x, y, z, w` order. The stock executable is unmodified; its Fast DDS
+profile sets only the participant ID so both publishers use slot 1.
+
+Every trial starts a fresh publisher in a fresh Linux Docker container
+with `--network none`, then starts the same Blood subscriber after the
+hold. The original batches use 20 pairs, stock first on odd pairs and
+Blood first on even pairs. The hold rises from 1.000 to 1.475 s in 25 ms steps to
+sample different discovery phases, is identical within each pair, and is
+excluded from the measurement. The subscriber uses domain 0, local slot 2,
+and a reliable, transient-local KeepLast(100) typed subscription. It
+requests a 1 ms sleep after an empty take. In the directed-discovery
+configuration, it sends both unicast SPDP to publisher slot 1 and
+loopback multicast SPDP so the Blood publisher can discover it. The
+slot fixes the discovery address; participant and endpoint matching
+still happen on the wire. The multicast-only configuration starts with
+no known peer slot and requires a multicast SPDP announcement for initial
+peer admission.
+
+The monotonic clock starts immediately before the first discovery poll,
+after local socket and subscription setup. It stops after the first decoded
+sample passes verification: exactly one transform, matching frame IDs and
+all seven transform components, with a positive message stamp older than
+subscriber discovery. The elapsed time includes participant and endpoint
+discovery, retained delivery, decoding, verification, polling and
+scheduling. The original subscriber deadline is 5 s and the watchdog
+is 10 s; setup, bad samples, and early publisher exits also count as failed
+trials. Separate controls confirmed that the directed subscriber timed
+out with no publisher and rejected a publisher sending the wrong
+translation.
+
+The batches ran on 2026-12-31 on a shared Intel Core i7-7700K, Linux
+7.0.0-48-generic (x86-64). Every container used logical CPU 3; CPU 7 is
+its SMT sibling. The stock image contains tf2_ros 0.45.12, rclcpp 32.0.7,
+rmw_fastrtps_cpp 9.4.12, Fast DDS 3.6.3 and Fast CDR 2.3.8. Blood release
+builds used 0.0.28 (`de7e0ab5`, store `b6a0044a`) and `BLOOD_JOBS=1`.
+
+### Directed discovery
+
+Both publishers delivered a verified retained transform in all 20
+trials. Blood's latency was lower in every pair. Latencies are in
+milliseconds, with nearest-rank percentiles.
+
+| Publisher | Verified | Timeouts | Other failures | Min | p50 | p95 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Lyrical C++ | 20/20 | 0 | 0 | 3,006.328 | 3,007.087 | 3,009.024 | 3,011.628 |
+| Blood `--discover-peers` | 20/20 | 0 | 0 | 273.060 | 277.395 | 281.734 | 282.296 |
+
+Every verified sample was stamped 0.964–1.484 s before subscriber
+discovery. Trial-start host one-minute load ranged from 4.15 to 5.82.
+
+### Multicast-only discovery
+
+Stock C++ verified 0/20 transforms: all 20 trials hit the subscriber's
+5 s deadline. Blood verified 20/20, with a minimum of 524.967 ms,
+nearest-rank p50 of 530.761 ms, p95 of 535.297 ms, and maximum of
+536.977 ms. Every verified sample was stamped 1.019–1.483 s before
+subscriber discovery. There were no other trial failures. Trial-start
+host one-minute load ranged from 4.02 to 10.32.
+
+This batch used the multicast-only version of the subscriber before
+directed discovery was added. The runner was edited during the batch,
+which broke the final summary after all 40 trials had logged their
+individual exit statuses. The counts above use those statuses.
+
+Original per-trial elapsed milliseconds, in pair order. Stock values
+are elapsed times at explicit subscriber timeout, not delivery times.
+
+| Pair | Stock timeout (ms) | Blood verified (ms) |
+| ---: | ---: | ---: |
+| 1 | 5,000.227 | 536.977 |
+| 2 | 5,000.571 | 534.874 |
+| 3 | 5,000.561 | 534.630 |
+| 4 | 5,000.817 | 534.564 |
+| 5 | 5,000.735 | 530.508 |
+| 6 | 5,000.845 | 534.186 |
+| 7 | 5,000.213 | 526.194 |
+| 8 | 5,000.705 | 529.788 |
+| 9 | 5,000.502 | 531.701 |
+| 10 | 5,000.015 | 534.586 |
+| 11 | 5,000.863 | 525.835 |
+| 12 | 5,000.343 | 534.366 |
+| 13 | 5,001.001 | 535.297 |
+| 14 | 5,000.321 | 525.520 |
+| 15 | 5,000.071 | 532.221 |
+| 16 | 5,000.578 | 524.967 |
+| 17 | 5,000.628 | 529.027 |
+| 18 | 5,000.992 | 530.565 |
+| 19 | 5,000.369 | 530.761 |
+| 20 | 5,000.812 | 526.284 |
+
+### 12 s multicast follow-up
+
+Four fresh pairs used the same multicast-only discovery, an extended
+12 s subscriber deadline, and a 17 s watchdog. Both publishers
+verified 4/4 transforms, with zero subscriber timeouts, watchdog
+timeouts, or other failures. All four stock deliveries arrived after
+the original 5 s deadline. Host one-minute load at trial start ranged
+from 4.12 to 5.64.
+
+| Pair | First | Hold (s) | Stock verified (ms) | Blood verified (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Stock | 1.000 | 5,537.459 | 275.507 |
+| 2 | Blood | 1.125 | 5,396.848 | 527.938 |
+| 3 | Stock | 1.250 | 5,279.460 | 275.704 |
+| 4 | Blood | 1.375 | 5,150.762 | 530.493 |
+
+One fresh stock multicast-only control with the 5 s deadline printed
+`subscriber_timeout` at 5,000.221 ms and returned status 3. A separate
+control with a forced 1 s watchdog returned status 124 after the
+watchdog reported sending `TERM`.
+
+### Packet timing
+
+The passive Blood capture tool recorded one additional fresh trial per
+configuration below. Its timing mode uses the SPDP route and flags
+inspection from `3954fcf`. These runs are separate from the latency
+batches. Packet times are userspace observations on the same monotonic
+clock as the subscriber, in milliseconds since its first discovery poll.
+
+| First observed event | Stock multicast-only | Stock directed | Blood multicast-only |
+| --- | ---: | ---: | ---: |
+| Publisher's unicast participant announcement to reader | 0.436 | 0.400 | 0.979 |
+| Reader's `/tf_static` subscription announcement | 2,515.205 | 0.648 | 1.258 |
+| Publisher's `/tf_static` publication announcement | 3,101.900 | 100.823 | 0.995 |
+| Publisher's first user DATA to reader port 7415 | 5,521.115 | 3,006.847 | 274.454 |
+| Reader verified the retained transform | 5,521.518 | 3,007.064 | 274.651 |
+
+Stock answered the multicast-only reader immediately by unicast. The
+reader starts without a known peer slot and admits peers from multicast;
+the first stock multicast announcement after discovery start appeared
+at 2,514.856 ms, followed by the reader's subscription announcement.
+Stock's first user DATA arrived about 3.006 s after that subscription
+announcement. Directed discovery let the reader announce its subscription
+immediately, with a similar wait of about 3.006 s from that announcement
+to stock DATA. The capture locates the two delays on the wire; it does
+not identify the Fast DDS timer or internal state responsible for the
+latter delay.
+
+### Limits
+
+These are end-to-end results for one transform and a Blood reader on
+isolated loopback. They include the different discovery, replay and
+scheduling behavior of the two publishers and the shared subscriber's
+polling delay. The Blood publisher requests a 10 ms sleep between
+polls; the stock publisher uses its normal ROS executor and Fast DDS.
+The results do not isolate a publish call, predict a physical
+network or a stock subscriber, or establish worst-case latency. CPU
+affinity pins the trial to one logical CPU without reserving the core.
+The batches ran sequentially under different host load, so changes
+between batches do not isolate the effect of directed SPDP.
+
+### Reproduce the late-subscriber trials
+
+From the workspace root with Blood 0.0.28, build the publisher and
+subscriber. Build the passive capture tool for the packet observations.
+
+```sh
+export BLOOD_JOBS=1
+mkdir -p .blood/tfbench
+blood build static_transform_publisher.main -o .blood/tfbench/publisher
+blood build static_transform_publisher.retained_benchmark.main -o .blood/tfbench/subscriber
+blood build participant_message_capture.main -o .blood/tfbench/capture
+```
+
+Define these Docker orchestration functions in a Bash shell. All
+measurement and sample verification are in the Blood subscriber.
+
+```bash
+run_tf_trial() {
+  local publisher=$1 hold=$2 watchdog=$3 capture=$4 rc=0
+  shift 4
+  local image=ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5
+  mkdir -p .blood/tfbench/captures
+  docker run --init --rm --pull=never --network none --cpuset-cpus="${BENCHMARK_CPU:-3}" \
+    -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    -v "$PWD/.blood/tfbench:/bench:ro" \
+    -v "$PWD/.blood/tfbench/captures:/captures" "$image" bash -ec '
+      publisher=$1 hold=$2 watchdog=$3 capture=$4
+      shift 4
+      pid= capture_pid=
+      cleanup() {
+        for child in "$pid" "$capture_pid"; do
+          if [[ -n $child ]]; then
+            kill -KILL "$child" 2>/dev/null || :
+            wait "$child" 2>/dev/null || :
+          fi
+        done
+      }
+      trap cleanup EXIT
+      if [[ -n $capture ]]; then
+        capture_log="/captures/$capture"
+        /bench/capture --discovery-timing > "$capture_log" &
+        capture_pid=$!
+        for attempt in {1..40}; do
+          if grep -qx ready "$capture_log"; then break; fi
+          kill -0 "$capture_pid"
+          sleep 0.025
+        done
+        grep -qx ready "$capture_log"
+      fi
+      args=(--frame-id map --child-frame-id lidar --x 1.25 --y -2 --z 3
+            --qx 0.5 --qy 0.5 --qz 0.5 --qw 0.5
+            --ros-args -r __node:=static_transform_publisher)
+      if [[ $publisher == stock ]]; then
+        cat > /tmp/slot.xml <<\XML
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <participant profile_name="benchmark_slot" is_default_profile="true">
+      <rtps><participantID>1</participantID></rtps>
+    </participant>
+  </profiles>
+</dds>
+XML
+        FASTDDS_DEFAULT_PROFILES_FILE=/tmp/slot.xml \
+          /opt/ros/lyrical/lib/tf2_ros/static_transform_publisher "${args[@]}" &
+      else
+        /bench/publisher --discover-peers "${args[@]}" &
+      fi
+      pid=$!
+      sleep "$hold"
+      if ! kill -0 "$pid" || ! grep -q ":1CF4 " /proc/net/udp || ! grep -q ":1CF5 " /proc/net/udp; then
+        echo publisher_setup_failed >&2
+        exit 1
+      fi
+      rc=0
+      timeout --verbose --kill-after=2s "${watchdog}s" /bench/subscriber "$@" || rc=$?
+      if ! kill -0 "$pid"; then
+        echo publisher_exited_during_trial >&2
+        exit 1
+      fi
+      exit "$rc"
+    ' trial "$publisher" "$hold" "$watchdog" "$capture" "$@" || rc=$?
+  case $rc in
+    0) echo 'trial_exit 0 verified' ;;
+    3) echo 'trial_exit 3 subscriber_timeout' ;;
+    124) echo 'trial_exit 124 watchdog_timeout' ;;
+    137) echo 'trial_exit 137 killed (check watchdog diagnostics)' ;;
+    *) printf 'trial_exit %d failure\n' "$rc" ;;
+  esac
+  return "$rc"
+}
+
+run_tf_pairs() {
+  local count=$1 step=$2 watchdog=$3 pair hold publisher load failures=0
+  local -a order
+  shift 3
+  for ((pair=1; pair<=count; pair++)); do
+    printf -v hold '1.%03d' "$(((pair - 1) * step))"
+    order=(stock blood)
+    if ((pair % 2 == 0)); then order=(blood stock); fi
+    for publisher in "${order[@]}"; do
+      read -r load _ < /proc/loadavg
+      printf 'trial %d %s hold=%s host_load1=%s\n' "$pair" "$publisher" "$hold" "$load"
+      run_tf_trial "$publisher" "$hold" "$watchdog" "" "$@" || failures=$((failures + 1))
+    done
+  done
+  printf 'failed_trials %d\n' "$failures"
+  ((failures == 0))
+}
+```
+
+Use the following commands for the original workloads and the separate
+12 s and packet diagnostics. A batch returns nonzero if any trial fails;
+it still runs all requested trials.
+
+```bash
+run_tf_pairs 20 25 10
+run_tf_pairs 20 25 10 --multicast-only
+run_tf_pairs 4 125 17 --multicast-only --deadline-12s
+
+run_tf_trial stock 1.000 17 stock-multicast.log --multicast-only --deadline-12s
+run_tf_trial stock 1.000 17 stock-directed.log --deadline-12s
+run_tf_trial blood 1.000 17 blood-multicast.log --multicast-only --deadline-12s
+
+# Explicit subscriber timeout and forced watchdog controls.
+run_tf_trial stock 1.000 10 "" --multicast-only
+run_tf_trial stock 1.000 1 "" --multicast-only --deadline-12s
+```
+
+The commands default to logical CPU 3 (`BENCHMARK_CPU` overrides it) and
+expect the pinned Lyrical image locally. A `verified` line contains
+elapsed time, sample age at discovery, and the discovery start on the
+monotonic clock, all in nanoseconds. `subscriber_timeout` returns status
+3 from Blood; status 124 comes from the outer `timeout` watchdog.
+Packet logs in `.blood/tfbench/captures` use the same monotonic clock.
+The columns are clock nanoseconds, record kind, source GUID prefix, UDP
+source port, destination IPv4 bytes in hex, UDP destination port, RTPS
+DATA flags, and writer entity ID. Capturing requires `CAP_NET_RAW`.
+
 ## TF2 LookupTransform action round trips
 
 One persistent Blood client per trial sent 200 measured requests after

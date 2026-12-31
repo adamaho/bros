@@ -11,6 +11,7 @@ extern service CaptureFd {
 
 pub fn main() fails { std.os.Errno, std.sys.IoError } {
     provide { std.os.Libc, CaptureFd, std.sys.Host } {
+        let timing = std.sys.Env.arg(0) == .Some("--discovery-timing") && std.sys.Env.arg(1).is_none()
         let fd = std.os.Libc.socket(AF_PACKET, SOCK_DGRAM, ETH_P_IP.swap_bytes().to_i32())?
         defer { let _ = CaptureFd.close(fd)? }
         let buffer = Vec.filled(65_535, 0u8)
@@ -18,15 +19,49 @@ pub fn main() fails { std.os.Errno, std.sys.IoError } {
         loop {
             let capacity = buffer.len()
             let n = std.os.Libc.read(fd, mut buffer.items.slice_mut(0, capacity))?.to_u64()
-            let packet = ipv4_udp_payload(buffer[0..n])
-            if packet.len() < 20 || !std.bytes.eq(packet[0..4], b"RTPS") { continue }
             let ip = buffer[0..n]
+            let packet = ipv4_udp_payload(ip)
+            if packet.len() < 20 || !std.bytes.eq(packet[0..4], b"RTPS") { continue }
             let udp = (ip[0] & 0x0f).to_u64() * 4
-            inspect_rtps(packet, std.bytes.load_u16_be(ip, udp), std.bytes.load_u16_be(ip, udp + 2)) catch {
+            let src = std.bytes.load_u16_be(ip, udp)
+            let dst = std.bytes.load_u16_be(ip, udp + 2)
+            try {
+                if timing {
+                    inspect_discovery_timing(ip, packet, src, dst)?
+                } else {
+                    inspect_rtps(packet, src, dst)?
+                }
+            } catch {
                 std.Malformed { at } => std.sys.Stdio.eprintln("ignoring malformed RTPS at byte $at"),
                 _ => ?,
             }
         }
+    }
+}
+
+priv fn inspect_discovery_timing(ip: [u8], packet: [u8], src: u16, dst: u16)
+    needs { std.sys.Clock, std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+    let now_ns = std.sys.Clock.now()
+    let target_ip = std.enc.hex_str(ip[16..20])
+    let message = bros.rtps.parse_message(packet)?
+    let prefix = message.header.guid_prefix
+    let guid = std.enc.hex_str(prefix)
+    while message.next()? is .Some(sub) {
+        if sub.id != bros.rtps.DATA || sub.body.len() < 20 { continue }
+        let writer = std.bytes.load_u32_be(sub.body, 8)
+        let kind = match writer {
+            0x000100c2 => "SPDP",
+            0x000003c2 | 0x000004c2 => {
+                let .Some(sedp) = bros.rtps.decode_sedp_data(sub, prefix)? else { continue }
+                if sedp.endpoint.topic_name != "rt/tf_static" { continue }
+                if writer == 0x000003c2 { "TF_STATIC_PUBLICATION" } else { "TF_STATIC_SUBSCRIPTION" }
+            },
+            _ => {
+                if sub.body[11] >= 0xc0 { continue }
+                "USER_DATA"
+            },
+        }
+        std.sys.Stdio.write_out("$now_ns $kind $guid $src $target_ip $dst ${sub.flags} ${std.enc.hex_str(sub.body[8..12])}\n")?
     }
 }
 
