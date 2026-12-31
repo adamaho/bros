@@ -65,6 +65,26 @@ test "two nodes exchange String on /chatter" {
 }
 ```
 
+### Run the headless Burger simulation
+
+```sh
+blood run --release burger_sim.main
+```
+
+Two Blood nodes exchange typed messages through `Transport.Memory`.
+The controller sends stamped `/cmd_vel` commands at 20 ms intervals.
+The robot drives at 0.1 m/s for two simulated seconds, pauses, then turns
+at 0.5 rad/s for two more seconds. The expected final pose is **x = 0.20 m,
+y = 0 m, yaw = 1.00 rad**.
+
+The [example](examples/burger_sim/main.blood) exits with an error if the
+received odometry, transforms, wheel positions, IMU, clock or lidar readings
+fail its checks. It also checks late delivery of `/tf_static` and
+`/robot_description`. The [model](sim/) uses 33 mm wheels, 160 mm wheel
+separation, and a centered scanner in a 4 m square room. The motion is
+ideal and the sensors are noiseless. This run uses no network, Gazebo,
+stock ROS installation or physical robot.
+
 ### Command-line tools
 
 Build both binaries from the workspace root:
