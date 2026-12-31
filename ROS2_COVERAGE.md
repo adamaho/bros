@@ -183,6 +183,22 @@ detour. A blocked goal yielded an empty path at 0.13 m tolerance and a
 five-waypoint path at 0.16 m. These checks exercise a grid planner and a DDS service;
 Nav2 replacement remains open.
 
+### Graph and service CLI comparisons
+
+Against Lyrical's `tf2_ros` buffer server in an isolated container,
+`bros action info /tf2_buffer_server -t` matched the stock report of zero
+clients and one server named `/tf_buffer`. `bros node info /tf_buffer
+--include-hidden` matched all 25 lines, including action services.
+`topic find` located the hidden feedback topic when explicitly requested.
+These queries used configured loopback peers. Discovery was sensitive to
+startup timing; the [comparison commands](cli/README.md#inspect-a-node)
+check the server is visible and allow five seconds for Blood discovery.
+
+The [service CLI](cli/README.md) accepts `nav_msgs/srv/GetPlan` requests
+with `header: auto` or `stamp: now`. Tests use an injected clock to verify
+both pose stamps come from the same reading. Live stock and Blood calls
+run at different times, so their timestamps were checked separately.
+
 ### Shared Burger participant and Blood playback
 
 `bros topic list -t` observed 11 topics from `burger_udp --multi-peer
