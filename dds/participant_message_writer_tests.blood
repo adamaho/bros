@@ -17,6 +17,17 @@ priv fn test_assertion_heartbeat(packet: [u8], sn: i64, final_flag: bool) fails 
     assert beat.first_sn == sn && beat.last_sn == sn && beat.final_flag == final_flag && !beat.liveliness
 }
 
+priv fn best_effort_participant_reader(sn: i64) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let announcement = bros.rtps.SpdpAnnouncement.udp_v4(
+        packet_guid(WLP_REMOTE, [0, 0, 1, 0xc1]),
+        SPDP_ENDPOINTS | SEDP_PUBLICATIONS_DETECTOR | SEDP_SUBSCRIPTIONS_ANNOUNCER
+            | bros.rtps.PARTICIPANT_MESSAGE_READER_BIT,
+        0, 1, PACKET_LOOPBACK, PARTICIPANT_LEASE_MS,
+    )?
+    announcement.participant.builtin_endpoint_qos = bros.rtps.BEST_EFFORT_PARTICIPANT_MESSAGE_READER_BIT
+    bros.rtps.encode_spdp_packet(announcement, sn)?
+}
+
 test "Configured automatic DDS writer asserts on metatraffic and repairs one retained participant message" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
@@ -89,5 +100,61 @@ test "Configured automatic DDS writer asserts on metatraffic and repairs one ret
         std.sim.ClockCtrl.advance(USER_HEARTBEAT_NS)
         writer.poll(meta, user)?
         test_assertion_heartbeat(session_test_datagram(peer)?, 2, true)?
+
+        bros.udp.send(peer, target, best_effort_participant_reader(3)?)?
+        provide { FailSpdpSend(writer.peer_meta, .WouldBlock, false) } {
+            writer.poll(meta, user)?
+            writer.poll(meta, user)?
+        }
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        writer.poll(meta, user)?
+        test_assertion_packet(session_test_datagram(peer)?, 3)?
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+        let withdrawn = topic_participant_packet(WLP_REMOTE, 0, 1, false, 4, 0)?
+        bros.udp.send(peer, target, withdrawn)?
+        std.sim.ClockCtrl.advance(500_000_000)
+        writer.poll(meta, user)?
+        let _ = session_test_datagram(peer)? // Periodic SPDP.
+        let _ = session_test_datagram(peer)? // Periodic SEDP.
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+        bros.udp.send(peer, target, best_effort_participant_reader(5)?)?
+        writer.poll(meta, user)?
+        test_assertion_packet(session_test_datagram(peer)?, 4)?
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+    }
+}
+
+test "Configured automatic DDS writer with a zero lease asserts at most once per clock tick" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(7412))?
+        defer std.sys.Net.close_quiet(move peer)
+        let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(meta)?)
+        let config = session_config()
+        config.qos.liveliness_lease_duration_ns = .Some(0)
+        let writer = Session.new(WLP_LOCAL, 0, 0, 1, config, true)?
+        bros.udp.send(peer, target, best_effort_participant_reader(1)?)?
+        writer.poll(meta, user)?
+        let spdp = bros.rtps.decode_spdp_packet(session_test_datagram(peer)?)?
+        assert spdp[0].has_participant_message_writer()
+        let sedp = session_test_datagram(peer)?
+        let message = bros.rtps.parse_message(sedp)?
+        assert message.next()?.get()?.id == PEER_INFO_DST
+        let endpoint = bros.rtps.decode_sedp_data(message.next()?.get()?, WLP_LOCAL)?.get()?
+        assert endpoint.endpoint.liveliness_lease_duration_ns == .Some(0)
+        test_assertion_packet(session_test_datagram(peer)?, 1)?
+
+        writer.poll(meta, user)?
+        let bytes = std.bytes.Bytes.new()
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        std.sim.ClockCtrl.advance(1)
+        writer.poll(meta, user)?
+        test_assertion_packet(session_test_datagram(peer)?, 2)?
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
     }
 }

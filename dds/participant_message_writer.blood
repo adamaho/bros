@@ -5,6 +5,7 @@ priv struct ParticipantMessageWriter {
     reliable: bool = false
     interval: u64
     next_assertion: u64 = 0
+    assertion_pending: bool = false
 }
 
 priv fn new_participant_message_writer(local: [u8; 12], lease: u64)
@@ -32,6 +33,7 @@ priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWri
         messages.writer.readers.clear()
     }
     messages.reliable = reliable
+    messages.assertion_pending = false
     let .Some(guid) = reader else { return }
     if messages.writer.history.match_reader(guid) {
         messages.writer.readers.push(SessionReaderRoute {
@@ -44,14 +46,19 @@ priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWri
 priv fn progress_participant_message_writer(mut messages: ParticipantMessageWriter, meta: std.os.Fd, now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let .Some(reader) = messages.writer.readers.get_cloned(0) else { return }
-    if now >= messages.next_assertion {
+    if !messages.assertion_pending && now >= messages.next_assertion {
         let payload = bros.rtps.participant_liveliness_payload(messages.writer.history.local, .Automatic)?
-        let sn = messages.writer.history.record(payload)?
+        let _ = messages.writer.history.record(payload)?
+        messages.assertion_pending = true
+    }
+    if messages.assertion_pending {
+        // Retry the retained change after socket backpressure without consuming
+        // another sequence number or waiting until the next scheduled assertion.
+        let .Some(packet) = messages.writer.history.data(reader.guid, messages.writer.history.last_sn)? else { return }
+        if !send_session_packet(meta, std.sys.SocketAddr.localhost(reader.port), packet)? { return }
+        messages.assertion_pending = false
         messages.next_assertion = now.saturating_add(messages.interval)
         messages.writer.readers[0].next_heartbeat = 0
-        if messages.writer.history.data(reader.guid, sn)? is .Some(packet) {
-            let _ = send_session_packet(meta, std.sys.SocketAddr.localhost(reader.port), packet)?
-        }
     }
     if messages.reliable { progress_session_writer(mut messages.writer, meta, now)? }
 }
