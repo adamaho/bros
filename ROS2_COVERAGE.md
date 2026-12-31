@@ -127,6 +127,13 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   separately through stock `ros2 bag play` and `ros2 topic echo --field data`
   returned `offer-retained` followed by `offer-live`. The check used a
   three-second playback delay and a reliable transient-local subscription.
+- **Stock wire:** The [multi-reader ACK probe](README.md#acknowledgment-wait-with-two-independent-stock-readers)
+  used `MultiLoopback` with two stock reliable, volatile Lyrical readers in
+  isolated Docker loopback. With one reader stopped after warmup, the other
+  received the exact String and acknowledged it on the wire, but
+  `wait_for_all_acked` timed out. After the stalled reader resumed, it received
+  the same String and acknowledged it, and the wait succeeded with both
+  original readers still matched.
 - **Local behavior:** The [liveliness example](examples/liveliness_loopback/README.md)
   checked a one-second manual-by-topic lease with one and two readers.
   Each reader observed an assertion without data, expiry, and recovery

@@ -1085,6 +1085,82 @@ must still be matched when the check completes, since disconnecting also
 clears its pending acknowledgments. The stock CLI must independently print
 the exact String.
 
+#### Acknowledgment wait with two independent stock readers
+
+The [multi-reader probe](examples/typed_loopback/multi_ack_probe.blood) uses
+`MultiLoopback(0, 9, [0, 1])`. Two separate stock Lyrical `ros2 topic echo`
+processes use reliable, volatile QoS. The publisher waits for both matches and
+ACKs on a warmup String. The driver then checks the warmup from both readers
+and confirms that Linux stopped the second process before triggering the
+probe publication.
+
+From the repository root on Linux amd64:
+
+```bash
+blood build typed_loopback.multi_ack_probe.main -o .blood/multi-ack-probe
+docker run --rm --init --pull never --network none -i \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST -e PYTHONUNBUFFERED=1 \
+  -v "$PWD/.blood/multi-ack-probe:/multi-ack-probe:ro" \
+  ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5 \
+  timeout -k 2s 25s bash -se <<'SH'
+dir=$(mktemp -d)
+mkfifo "$dir"/{fast,slow,control,probe}
+exec 3<>"$dir/fast" 4<>"$dir/slow" 5<>"$dir/control" 6<>"$dir/probe"
+
+reader() {
+  exec ros2 topic echo /publisher_ack_probe std_msgs/msg/String \
+    --no-daemon --qos-reliability reliable --qos-durability volatile --csv
+}
+
+expect() {
+  local fd=$1 seconds=$2 expected=$3 label=$4 actual
+  if ! IFS= read -r -t "$seconds" actual <&"$fd" || [[ "$actual" != "$expected" ]]; then
+    printf '%s: expected [%s], got [%s]\n' "$label" "$expected" "$actual" >&2
+    return 1
+  fi
+  printf '%s: %s\n' "$label" "$actual"
+}
+
+stopped() {
+  local status
+  for status in "/proc/$slow/task/"*/status; do
+    grep -q '^State:[[:space:]]*T' "$status" || return 1
+  done
+}
+
+reader >&3 & fast=$!
+reader >&4 & slow=$!
+/multi-ack-probe <&5 >&6 & probe=$!
+trap 'kill -CONT "$slow" 2>/dev/null || true; kill "$fast" "$slow" "$probe" 2>/dev/null || true' EXIT
+
+expect 6 14 'both readers acknowledged warmup' Blood
+expect 3 2 publisher-ack-warmup fast
+expect 4 2 publisher-ack-warmup slow
+kill -STOP "$slow"
+for attempt in {1..100}; do
+  if stopped; then break; fi
+  sleep 0.01
+done
+stopped
+printf p >&5
+expect 3 2 publisher-ack-wire-probe fast
+expect 6 2 'one wire ACK; wait timed out with both readers matched' Blood
+kill -CONT "$slow"
+expect 4 2 publisher-ack-wire-probe slow
+expect 6 3 'two wire ACKs; wait succeeded with both original readers matched' Blood
+wait "$probe"
+SH
+```
+
+While the slow reader is stopped, the fast reader prints the exact payload and
+sends an RTPS ACKNACK advancing past the probe sequence. Blood checks that
+only one participant sent such an ACK and that the one-second wait timed out
+with both matches still present. After `SIGCONT`, the second stock process
+prints the same payload, Blood observes a second participant ACK, and the wait
+succeeds. The publisher also checks that neither match was replaced, since
+dropping a reader would otherwise clear its outstanding ACKs.
+
 For the Lyrical `NavSatFix` and `BatteryState` codecs, use the same isolated
 container setup. In separate runs, send stock messages to the Blood peer:
 

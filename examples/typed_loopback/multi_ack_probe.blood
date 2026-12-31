@@ -1,0 +1,110 @@
+namespace typed_loopback.multi_ack_probe
+
+priv const TOPIC: str = "/publisher_ack_probe"
+priv const WARMUP: str = "publisher-ack-warmup"
+priv const PAYLOAD: str = "publisher-ack-wire-probe"
+
+priv fn acknowledges_probe(packet: [u8]) -> Option<[u8; 12]> fails { std.Malformed } {
+    let message = bros.rtps.parse_message(packet)?
+    while message.next()? is .Some(sub) {
+        if sub.id != bros.rtps.ACKNACK { continue }
+        let ack = bros.rtps.parse_acknack(sub)?
+        // This participant has one user writer besides the ROS graph writer.
+        // A base past 2 acknowledges the probe sample (sequence 2).
+        if ack.writer_id[3] == 0x03 && ack.writer_id != bros.dds.GRAPH_WRITER_ID
+            && ack.reader_sn_state.base() > 2 {
+            return .Some(message.header.guid_prefix)
+        }
+    }
+    .None
+}
+
+// Observe the very datagrams passed to MultiLoopback, without modifying them.
+priv layer ObserveProbeAcks(readers: std.sync.Shared<std.sync.Mutex<Vec<[u8; 12]>>>): std.sys.Net
+    needs { std.sys.Net } {
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo
+        fails { std.sys.IoError } {
+        let datagram = std.sys.Net.recv_from(fd, mut into, max)?
+        if (acknowledges_probe(into) ?? .None) is .Some(reader) {
+            std.sync.Shared.with_mutex(readers, |mut seen: Vec<[u8; 12]>| {
+                if !seen.contains(reader) { seen.push(reader) }
+            })
+        }
+        datagram
+    }
+
+    ..
+}
+
+priv fn run_probe(readers: std.sync.Shared<std.sync.Mutex<Vec<[u8; 12]>>>)
+    needs { bros.Transport, bros.PublicationMatches, bros.PublicationAcknowledgments, bros.MatchedEvents,
+        std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Overflow, std.Malformed, std.tasks.Cancelled, std.sys.IoError } {
+    let node = bros.Node.new("multi_ack_probe", "/")?
+    let publisher = node.create_publisher<bros.std_msgs.msg.String>(TOPIC, bros.QoS.default())?
+    defer publisher.destroy()?
+
+    let discovery = std.time.Timer.start()
+    while publisher.subscription_count()? < 2 && discovery.elapsed_ms() < 10_000 {
+        bros.Transport.poll()?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if publisher.subscription_count()? != 2 {
+        fail bros.TransportError.Backend { message: "expected two matched stock readers" }
+    }
+    publisher.publish(bros.std_msgs.msg.String { data: WARMUP })?
+    if !publisher.wait_for_all_acked(std.time.millis(3_000))? || publisher.subscription_count()? != 2 {
+        fail bros.TransportError.Backend { message: "both readers must acknowledge the warmup while matched" }
+    }
+    std.sys.Stdio.write_out("both readers acknowledged warmup\n")?
+
+    // The driver sends this byte only after both CLI processes received the
+    // warmup and the slow process is confirmed stopped by Linux.
+    let command = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut command)?
+    if !std.bytes.eq(command, "p") {
+        fail bros.TransportError.Backend { message: "expected publish signal after stopping one reader" }
+    }
+    publisher.publish(bros.std_msgs.msg.String { data: PAYLOAD })?
+    if publisher.wait_for_all_acked(std.time.millis(1_000))? {
+        fail bros.TransportError.Backend { message: "wait succeeded with one reader stopped" }
+    }
+    let first_acks = std.sync.Shared.with_mutex(readers, |mut seen: Vec<[u8; 12]>| seen.len())
+    if first_acks != 1 || publisher.subscription_count()? != 2 {
+        fail bros.TransportError.Backend { message: "expected one wire ACK and two matches at timeout" }
+    }
+    std.sys.Stdio.write_out("one wire ACK; wait timed out with both readers matched\n")?
+
+    let acked = publisher.wait_for_all_acked(std.time.millis(3_000))?
+    let final_acks = std.sync.Shared.with_mutex(readers, |mut seen: Vec<[u8; 12]>| seen.len())
+    if !acked || final_acks != 2 {
+        fail bros.TransportError.Backend { message: "expected two wire ACKs after resuming the reader" }
+    }
+    let status = publisher.take_publication_matched()?
+    if !(status is .Some(matches) && matches.current_count == 2 && matches.total_count == 2) {
+        fail bros.TransportError.Backend { message: "a reader disconnected or rematched during the probe" }
+    }
+    std.sys.Stdio.write_out("two wire ACKs; wait succeeded with both original readers matched\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try {
+            let readers = std.sync.Shared.new_mutex(Vec.new<[u8; 12]>())
+            defer std.sync.Shared.release_mutex(move readers)
+            provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, ObserveProbeAcks(readers) } {
+                provide { bros.dds.MultiLoopback(0, 9, [0, 1]) } { run_probe(readers)? }
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("multi-ack-probe: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("multi-ack-probe: endpoint, message, or I/O error")
+                1
+            },
+        }
+    }
+}
