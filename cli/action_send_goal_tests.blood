@@ -1,0 +1,134 @@
+namespace bros_cli
+
+test "action send_goal parses LookupTransform options and uses a bounded default" {
+    let command = parse_action_goal_command(["tf2_buffer_server", LOOKUP_ACTION_TYPE, "{}"])?
+    assert command.name == "/tf2_buffer_server"
+    assert command.timeout_s == 10
+    assert !command.blood_peer
+
+    let command = parse_command(["action", "send_goal", "-t", "0", "/robot/lookup", LOOKUP_ACTION_TYPE,
+        "---\ntarget_frame: map\n", "--blood-peer"])?
+    let .ActionSendGoal(goal) = command else {
+        assert false
+        return
+    }
+    assert goal.name == "/robot/lookup"
+    assert goal.input.goal.target_frame == "map"
+    assert goal.timeout_s == 0
+    assert goal.blood_peer
+
+    for flag in ["--feedback", "-f", "--stdin"] {
+        assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "{}", flag.clone()])).is_err()
+    }
+    assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "--blood-peer"])).is_err()
+    assert (try parse_action_goal_command(["lookup", "other/action/Type", "{}"])).is_err()
+    assert (try parse_action_goal_command(["/bad//name", LOOKUP_ACTION_TYPE, "{}"])).is_err()
+    assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "{}", "--blood-peer", "--blood-peer"])).is_err()
+    assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "{}", "-t", "1", "--timeout", "2"])).is_err()
+    for value in ["", "-1", "1.5", "18446744074"] {
+        assert (try parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "{}", "--timeout", value.clone()])).is_err()
+    }
+    assert parse_action_goal_command(["lookup", LOOKUP_ACTION_TYPE, "{}", "--timeout", "18446744073"])?.timeout_s == 18_446_744_073
+}
+
+test "LookupTransform YAML defaults and advanced goal fields match ROS messages" {
+    let default = parse_lookup_goal("{}")?
+    assert lookup_goal_yaml(default.goal) ==
+        "target_frame: ''\nsource_frame: ''\nsource_time:\n  sec: 0\n  nanosec: 0\ntimeout:\n  sec: 0\n  nanosec: 0\ntarget_time:\n  sec: 0\n  nanosec: 0\nfixed_frame: ''\nadvanced: false\n"
+    assert !default.source_now && !default.target_now
+
+    let input = parse_lookup_goal("""
+target_frame: map
+source_frame: '001'
+source_time: {sec: -2147483648, nanosec: 4294967295}
+timeout: {nanosec: 250000000}
+target_time: {sec: 2147483647}
+fixed_frame: odom
+advanced: true
+""")?
+    let encoded = input.goal.encode()?
+    let goal = bros.tf2_msgs.action.LookupTransformGoal.decode(encoded)?
+    assert goal.target_frame == "map"
+    assert goal.source_frame == "001"
+    assert goal.source_time.sec == std.i32.MIN && goal.source_time.nanosec == std.u32.MAX
+    assert goal.timeout.sec == 0 && goal.timeout.nanosec == 250_000_000
+    assert goal.target_time.sec == std.i32.MAX && goal.target_time.nanosec == 0
+    assert goal.fixed_frame == "odom" && goal.advanced
+}
+
+test "LookupTransform YAML rejects unknown fields, unsafe constructs and out-of-range values" {
+    for input in [
+        "", "[]", "{frame: map}", "{advanced: true, advanced: false}", "{advanced: 'false'}",
+        "{target_frame: null}", "{target_frame: \"map\\0\"}", "{source_frame: [map]}",
+        "{source_frame: !!str map}", "{target_frame: &frame map, source_frame: *frame}",
+        "{source_time: {sec: 1, sec: 2}}", "{source_time: {sec: -2147483649}}",
+        "{target_time: {sec: 2147483648}}", "{target_time: {other: 2}}",
+        "{target_time: {nanosec: -1}}", "{source_time: {nanosec: 4294967296}}",
+        "{source_time: {nanosec: '1'}}", "{timeout: now}", "{}\n---\n{}",
+    ] {
+        assert (try parse_lookup_goal(input)).is_err()
+    }
+    let oversized = "{} # "
+    for _ in 0..4096 { oversized.push("x") }
+    assert (try parse_lookup_goal(oversized)).is_err()
+}
+
+test "LookupTransform resolves both now fields from one wall-clock reading" {
+    let input = parse_lookup_goal("{source_time: now, target_time: 'now', timeout: {sec: 2}}")?
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(3_000_000_042))
+        std.sys.Clock.Test.set_step(std.time.nanos(1))
+        let goal = stamp_lookup_goal(input)?
+        assert std.sys.Clock.Test.reading() == 3_000_000_043
+        assert goal.source_time.sec == 3 && goal.source_time.nanosec == 42
+        assert goal.target_time.sec == 3 && goal.target_time.nanosec == 42
+        assert goal.timeout.sec == 2 && goal.timeout.nanosec == 0
+    }
+}
+
+test "LookupTransform action goal ID is an RFC v4 UUID printed as 32 hex digits" {
+    provide { std.sys.Random.Fixed } {
+        let id = new_action_goal_id()?
+        let printed = std.enc.hex_str(id.uuid)
+        assert id.uuid != [0; 16]
+        assert (id.uuid[6] & 0xf0) == 0x40
+        assert (id.uuid[8] & 0xc0) == 0x80
+        assert printed.len() == 32 && std.enc.is_lower_hex(printed)
+    }
+}
+
+test "LookupTransform result YAML matches stock identity output and retains TF errors" {
+    let input = parse_lookup_goal("{target_frame: map, source_frame: map}")?
+    let result = bros.tf.Buffer.new().try_lookup_goal(input.goal)
+    assert lookup_result_yaml(result) == """
+transform:
+  header:
+    stamp:
+      sec: 0
+      nanosec: 0
+    frame_id: map
+  child_frame_id: map
+  transform:
+    translation:
+      x: 0.0
+      y: 0.0
+      z: 0.0
+    rotation:
+      x: 0.0
+      y: 0.0
+      z: 0.0
+      w: 1.0
+error:
+  error: 0
+  error_string: ''
+
+"""
+    let result = result.clone()
+    result.error.error = 1
+    result.error.error_string = "\"map\" passed to lookupTransform argument target_frame does not exist. "
+    assert lookup_result_yaml(result).ends_with("  error: 1\n  error_string: '\"map\" passed to lookupTransform argument target_frame does not exist. '\n")
+    assert lookup_goal_status(.Succeeded) == "SUCCEEDED"
+    assert lookup_goal_status(.Aborted) == "ABORTED"
+    assert lookup_goal_status(.Canceled) == "CANCELED"
+    assert lookup_goal_status(.Unknown) == "UNKNOWN"
+}

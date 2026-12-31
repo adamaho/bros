@@ -1,0 +1,121 @@
+namespace bros_cli
+
+priv const LOOKUP_ACTION_TYPE: str = "tf2_msgs/action/LookupTransform"
+priv const ACTION_GOAL_DEFAULT_TIMEOUT_S: u64 = 10
+priv const ACTION_GOAL_NS_PER_SECOND: u64 = 1_000_000_000
+
+priv struct ActionGoalCommand {
+    name: str,
+    input: ActionGoalInput,
+    timeout_s: u64,
+    blood_peer: bool,
+}
+
+priv fn parse_action_goal_command(args: [str]) -> ActionGoalCommand fails { UsageError } {
+    let usage = UsageError { message: "expected action send_goal NAME tf2_msgs/action/LookupTransform YAML [-t | --timeout N] [--blood-peer]" }
+    let operands: Vec<str> = []
+    let timeout_s: Option<u64> = .None
+    let blood_peer = false
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = args[at]
+        at += 1
+        match arg {
+            "-t" | "--timeout" if timeout_s.is_none() => {
+                let error = UsageError { message: "--timeout requires nonnegative integer seconds representable in nanoseconds" }
+                if at == args.len() { fail error }
+                let seconds = decimal(args[at]) catch { _ => fail error }
+                if seconds > std.u64.MAX / ACTION_GOAL_NS_PER_SECOND { fail error }
+                timeout_s = .Some(seconds)
+                at += 1
+            },
+            "--blood-peer" if !blood_peer => blood_peer = true,
+            _ if operands.len() < 3 && (!arg.starts_with("-") ||
+                (operands.len() == 2 && arg.starts_with("---"))) => operands.push(arg.clone()),
+            _ => fail usage,
+        }
+    }
+    if operands.len() != 3 { fail usage }
+    let invalid_name = UsageError { message: "invalid action name: ${std.json.encode(operands[0])}" }
+    let name = bros.expand_topic_name(operands[0], "bros_action_send_goal", "/") catch { _ => fail invalid_name }
+    bros.validate_full_topic_name(name) catch { _ => fail invalid_name }
+    if operands[1] != LOOKUP_ACTION_TYPE {
+        fail UsageError { message: "unsupported action type: ${std.json.encode(operands[1])}", show_usage: false }
+    }
+    let input = parse_lookup_goal(operands[2]) catch {
+        UsageError { message, .. } =>
+            fail UsageError { message: "Failed to populate message fields: $message", show_usage: false },
+    }
+    ActionGoalCommand { name, input, timeout_s: timeout_s ?? ACTION_GOAL_DEFAULT_TIMEOUT_S, blood_peer }
+}
+
+priv fn new_action_goal_id() -> bros.unique_identifier_msgs.msg.UUID
+    needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.Uuid.v4()?
+    let uuid: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        uuid[i] = (random.hi >> (56 - i * 8)).to_u8()
+        uuid[i + 8] = (random.lo >> (56 - i * 8)).to_u8()
+    }
+    bros.unique_identifier_msgs.msg.UUID { uuid }
+}
+
+priv fn send_action_goal(domain: u32, command: ActionGoalCommand)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, bros.tf.LookupTransformClientError,
+        std.Malformed, std.Overflow, std.os.Errno, std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let budget_ns = command.timeout_s * ACTION_GOAL_NS_PER_SECOND
+    let client = if command.blood_peer {
+        bros.tf.LookupTransformClient.open_paired(command.name, domain, 9, 1)?
+    } else {
+        bros.tf.LookupTransformClient.open(command.name, domain, 1, 0, 0)?
+    }
+    defer client.close()
+
+    std.sys.Stdio.write_out("Waiting for an action server to become available...\n")?
+    let ready = wait_service_discovery(timer, budget_ns) { client.poll()? }?
+    if !ready {
+        std.sys.Stdio.write_out("Action server is not available after waiting ${command.timeout_s} seconds.\n")?
+        return
+    }
+
+    let goal_id = new_action_goal_id()?
+    let goal = stamp_lookup_goal(command.input)?
+    std.sys.Stdio.write_out("Sending goal:\n     ${lookup_goal_yaml(goal)}\n")?
+    let request = bros.tf2_msgs.action.LookupTransform_SendGoal_Request { goal_id, goal: move goal }
+    let _ = client.send_goal(request, timer, budget_ns) catch {
+        bros.tf.LookupTransformClientError.Rejected => {
+            std.sys.Stdio.write_out("Goal was rejected.\n")?
+            return
+        },
+        bros.tf.LookupTransformClientError.Timeout => {
+            std.sys.Stdio.write_out("Timed out waiting for goal acceptance after ${command.timeout_s} seconds.\n")?
+            return
+        },
+        _ => ?,
+    }
+
+    std.sys.Stdio.write_out("Goal accepted with ID: ${std.enc.hex_str(goal_id.uuid)}\n\n")?
+    let outcome = client.get_result(goal_id, timer, budget_ns) catch {
+        bros.tf.LookupTransformClientError.Timeout => {
+            std.sys.Stdio.write_out("Timed out waiting for result after ${command.timeout_s} seconds.\n")?
+            return
+        },
+        _ => ?,
+    }
+    if outcome is .Some(reply) {
+        std.sys.Stdio.write_out("Result:\n    ${lookup_result_yaml(reply.result)}\nGoal finished with status: ${lookup_goal_status(reply.status)}\n")?
+    } else {
+        std.sys.Stdio.write_out("Goal finished with status: UNKNOWN\n")?
+    }
+}
+
+priv fn lookup_goal_status(status: bros.actions.GoalStatus) -> str {
+    match status {
+        .Succeeded => "SUCCEEDED",
+        .Canceled => "CANCELED",
+        .Aborted => "ABORTED",
+        _ => "UNKNOWN",
+    }
+}

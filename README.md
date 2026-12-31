@@ -1079,8 +1079,10 @@ ros2 run tf2_ros buffer_server &
 
 The probe uses `bros.tf.LookupTransformClient`. It checks a successful identity
 lookup, an immediate missing-frame lookup (`LOOKUP_ERROR`), and a missing-frame
-lookup that reaches its server-side timeout (`ABORTED`). Run the separate
-`--cancel-test` probe with a [Blood peer](examples/buffer_server/README.md):
+lookup that reaches its server-side timeout (`ABORTED`). To send your own YAML
+goal with the same client, see [`bros action send_goal`](cli/README.md#send-a-tf2-lookup-goal).
+Run the separate `--cancel-test` probe with a
+[Blood peer](examples/buffer_server/README.md):
 stock `tf2_ros` 0.45.12 aborts on the `EXECUTING` to `CANCELED` transition.
 
 ### Live discovery probe

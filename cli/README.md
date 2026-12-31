@@ -458,6 +458,70 @@ uses the same discovery settings as [node list](#list-nodes).
 See [Inspect a node](#inspect-a-node) for a stock ROS 2 comparison of
 `action info`, `node info`, and `topic find` against the same TF2 server.
 
+## Send a TF2 lookup goal
+
+```sh
+.blood/bros action send_goal /tf2_buffer_server tf2_msgs/action/LookupTransform \
+  '{target_frame: map, source_frame: odom}' --timeout 10
+```
+
+Pass one flow or block YAML mapping. The supported goal fields are
+`target_frame`, `source_frame`, `source_time`, `timeout`, `target_time`,
+`fixed_frame`, and `advanced`. Omitted frame strings are empty, `advanced`
+defaults to `false`, and omitted time and duration members default to zero.
+For TF2, a zero lookup time selects the latest transform. `source_time`
+and `target_time` accept `{sec: N, nanosec: N}` or `now` (wall time at
+dispatch). The goal's `timeout` takes the same mapping and controls how
+long TF2 waits for a transform. Seconds and nanoseconds are signed and
+unsigned 32-bit message fields, respectively. YAML is limited to 4096
+bytes and one document; duplicate or unknown fields, anchors, aliases,
+and explicit tags are rejected.
+
+`-t N` / `--timeout N` accepts nonnegative integer seconds. It applies one
+monotonic deadline to discovery, goal acceptance, and the result. The
+default is **10 seconds**, whereas stock `ros2` waits indefinitely by
+default and applies an explicit timeout separately to the phases.
+`--timeout 0` gives discovery no time to wait. `--feedback` / `-f`,
+`--stdin`, and interrupt-driven cancellation are unsupported. A client
+timeout or interruption does not cancel a goal already accepted by the
+server.
+
+The CLI prints the goal, its accepted ID, the TF2 result, and the action
+status. Like stock, it exits 0 for a terminal result (including `ABORTED`
+or `CANCELED`), rejection, or a timeout. Check both the action status and
+the result's `error` field: TF2 can return a lookup error with
+`SUCCEEDED`. An unknown or expired goal prints `UNKNOWN` without a result
+body. Invalid usage exits 2; goal parsing, transport, and I/O errors exit 1.
+
+Use the default loopback slots for a stock Fast DDS server in slot 0.
+For the [Blood buffer server](../examples/buffer_server/README.md), pass
+`--blood-peer` to both commands. It pairs server slots 1–6 with client
+slots 9–14. Both use domain 0 by default; the CLI reads `ROS_DOMAIN_ID`.
+
+To compare with stock Lyrical, run this in a fresh container for each
+client and goal:
+
+```sh
+docker run --rm --init -it --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/bros:/bros:ro" ros:lyrical-ros-base bash
+```
+
+Inside the container:
+
+```sh
+ros2 run tf2_ros buffer_server &
+/bros action send_goal /tf2_buffer_server tf2_msgs/action/LookupTransform \
+  '{target_frame: map, source_frame: map}' -t 10
+```
+
+Replace `/bros` with `ros2` for the stock client. A same-frame goal returns
+`SUCCEEDED` with `error: 0`; a different, missing source at zero goal
+timeout returns `SUCCEEDED` with `error: 1`; a missing lookup with
+`timeout: {sec: 2}` returns `ABORTED` with `error: 0`. The UUIDs differ.
+Use `/absent` and `-t 1` to compare discovery timeouts, or a missing
+lookup with `timeout: {sec: 5}` and `-t 2` to compare result timeouts.
+
 ## List nodes
 
 ```sh

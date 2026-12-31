@@ -273,6 +273,18 @@ These queries used configured loopback peers. Discovery was sensitive to
 startup timing; the [comparison commands](cli/README.md#inspect-a-node)
 check the server is visible and allow five seconds for Blood discovery.
 
+[`bros action send_goal`](cli/README.md#send-a-tf2-lookup-goal) matched
+stock `ros2 action send_goal` stdout after normalizing the random goal ID,
+and matched exit status, in fresh `--network none` containers with Lyrical
+`tf2_ros` 0.45.12 and Fast DDS. The comparisons covered an identity lookup
+with explicit times, an advanced lookup, an immediate TF2 lookup error,
+a server-side abort, missing-server discovery, and a client-side result
+timeout. In a separate `--network none` Ubuntu container without ROS,
+`--blood-peer` returned the Blood server's `(1, 2, 3)` static transform and
+reported a TF2 lookup error and server-side abort. With the server starting
+two seconds late, a three-second CLI deadline still accepted the goal and
+reported a result timeout at about three seconds total.
+
 The [service CLI](cli/README.md) accepts `nav_msgs/srv/GetPlan` requests
 with `header: auto` or `stamp: now`. Tests use an injected clock to verify
 both pose stamps come from the same reading. Live stock and Blood calls

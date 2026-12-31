@@ -23,3 +23,15 @@ Expect `identity lookup: succeeded`, `unknown frame: LOOKUP_ERROR`,
 `expired lookup: aborted`, and `queued lookup: canceled`. Omit `--cancel-test`
 to skip the cancellation check. Omit `--blood-peer` when running either
 binary against a stock ROS 2 peer instead.
+
+To send a goal with `bros` instead of the example client, build the CLI
+with `blood build bros_cli.main -o .blood/bros` and mount it in the same
+network-isolated container as `/bros`. With `/buffer-server --blood-peer`
+running, request the sample static transform:
+
+```sh
+/bros action send_goal /tf2_buffer_server tf2_msgs/action/LookupTransform \
+  '{target_frame: map, source_frame: odom}' --blood-peer
+```
+
+Expect `SUCCEEDED`, `error: 0`, and translation `(1.0, 2.0, 3.0)`.

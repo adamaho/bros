@@ -1,0 +1,133 @@
+namespace bros_cli
+
+priv struct ActionGoalInput {
+    goal: bros.tf2_msgs.action.LookupTransformGoal,
+    source_now: bool,
+    target_now: bool,
+}
+
+priv fn parse_lookup_goal(input: str) -> ActionGoalInput fails { UsageError } {
+    let doc = parse_publication_document(input, "LookupTransform goal")?
+    let .Some(root) = doc.root_id() else { fail UsageError { message: "LookupTransform goal must be a YAML mapping" } }
+    validate_publication_mapping(doc, root,
+        ["target_frame", "source_frame", "source_time", "timeout", "target_time", "fixed_frame", "advanced"],
+        "LookupTransform goal")?
+    let (source_time, source_now) = parse_lookup_time(doc, root, "source_time", true)?
+    let (target_time, target_now) = parse_lookup_time(doc, root, "target_time", true)?
+    let (wait, _) = parse_lookup_time(doc, root, "timeout", false)?
+    let advanced = false
+    if doc.get(root, "advanced") is .Some(node) {
+        let error = UsageError { message: "advanced must be a YAML boolean" }
+        let .Some(text) = publication_scalar(doc, node) else { fail error }
+        advanced = if doc.as_bool(node) is .Some(value) { value } else {
+            if doc.scalar_style(node) != .Plain { fail error }
+            match text {
+                "yes" | "Yes" | "YES" | "on" | "On" | "ON" => true,
+                "no" | "No" | "NO" | "off" | "Off" | "OFF" => false,
+                _ => fail error,
+            }
+        }
+    }
+    ActionGoalInput {
+        goal: bros.tf2_msgs.action.LookupTransformGoal {
+            target_frame: parse_lookup_frame(doc, root, "target_frame")?,
+            source_frame: parse_lookup_frame(doc, root, "source_frame")?,
+            source_time,
+            timeout: bros.builtin_interfaces.msg.Duration { sec: wait.sec, nanosec: wait.nanosec },
+            target_time,
+            fixed_frame: parse_lookup_frame(doc, root, "fixed_frame")?,
+            advanced,
+        },
+        source_now,
+        target_now,
+    }
+}
+
+priv fn parse_lookup_frame(doc: yaml.Doc, root: yaml.NodeId, name: str) -> str fails { UsageError } {
+    let .Some(node) = doc.get(root, name) else { return "" }
+    let error = UsageError { message: "$name must be a YAML string without NUL" }
+    let .Some(value) = publication_scalar(doc, node) else { fail error }
+    if value.contains("\0") || doc.is_null(node) || doc.as_bool(node).is_some() ||
+        doc.as_i64(node).is_some() || doc.as_u64(node).is_some() || doc.as_f64(node).is_some() { fail error }
+    value
+}
+
+priv fn parse_lookup_time(doc: yaml.Doc, root: yaml.NodeId, name: str, allow_now: bool)
+    -> (bros.builtin_interfaces.msg.Time, bool) fails { UsageError } {
+    let time = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let .Some(node) = doc.get(root, name) else { return (time, false) }
+    if allow_now && publication_scalar(doc, node) is .Some("now") { return (time, true) }
+    validate_publication_mapping(doc, node, ["sec", "nanosec"], name)?
+    if doc.get(node, "sec") is .Some(sec) {
+        let error = UsageError { message: "$name.sec must be a signed 32-bit integer" }
+        if publication_scalar(doc, sec).is_none() { fail error }
+        let .Some(value) = doc.as_i64(sec) else { fail error }
+        if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() { fail error }
+        time.sec = value.to_i32()
+    }
+    if doc.get(node, "nanosec") is .Some(nanosec) {
+        let error = UsageError { message: "$name.nanosec must be an unsigned 32-bit integer" }
+        if publication_scalar(doc, nanosec).is_none() { fail error }
+        let .Some(value) = doc.as_u64(nanosec) else { fail error }
+        if value > std.u32.MAX.to_u64() { fail error }
+        time.nanosec = value.to_u32()
+    }
+    (time, false)
+}
+
+priv fn stamp_lookup_goal(input: ActionGoalInput) -> bros.tf2_msgs.action.LookupTransformGoal
+    needs { std.sys.Clock } fails { std.Overflow } {
+    let goal = input.goal.clone()
+    if input.source_now || input.target_now {
+        let now = bros.builtin_interfaces.msg.Time.from_ns(std.sys.Clock.wall().ns)?
+        if input.source_now { goal.source_time = now }
+        if input.target_now { goal.target_time = now }
+    }
+    goal
+}
+
+priv fn lookup_goal_yaml(goal: bros.tf2_msgs.action.LookupTransformGoal) -> str {
+    let output = "target_frame: ${action_yaml_string(goal.target_frame)}\n"
+    output.push("source_frame: ${action_yaml_string(goal.source_frame)}\n")
+    output.push("source_time:\n${time_yaml(goal.source_time, "  ")}")
+    output.push("timeout:\n  sec: ${goal.timeout.sec}\n  nanosec: ${goal.timeout.nanosec}\n")
+    output.push("target_time:\n${time_yaml(goal.target_time, "  ")}")
+    output.push("fixed_frame: ${action_yaml_string(goal.fixed_frame)}\nadvanced: ${goal.advanced}\n")
+    output
+}
+
+priv fn lookup_result_yaml(result: bros.tf2_msgs.action.LookupTransformResult) -> str {
+    let stamped = result.transform
+    let translation = stamped.transform.translation
+    let rotation = stamped.transform.rotation
+    let output = "transform:\n  header:\n    stamp:\n${time_yaml(stamped.header.stamp, "      ")}"
+    output.push("    frame_id: ${action_yaml_string(stamped.header.frame_id)}\n")
+    output.push("  child_frame_id: ${action_yaml_string(stamped.child_frame_id)}\n")
+    output.push("  transform:\n    translation:\n")
+    push_xyz_yaml(mut output, "      ", translation.x, translation.y, translation.z)
+    output.push("    rotation:\n")
+    push_xyz_yaml(mut output, "      ", rotation.x, rotation.y, rotation.z)
+    output.push("      w: ${yaml_float(rotation.w)}\n")
+    output.push("error:\n  error: ${result.error.error}\n  error_string: ${action_yaml_string(result.error.error_string)}\n")
+    output
+}
+
+priv fn action_yaml_string(value: str) -> str {
+    if value.is_empty() { return "''" }
+    // Keep common ROS frame names and diagnostics plain, like stock block YAML.
+    // Quote ambiguous strings, and escape control characters on a single line.
+    for byte in std.bytes.of_str(value) {
+        if byte < 0x20 || byte >= 0x7f { return quoted_yaml_string(value) }
+    }
+    let first = value.byte(0)
+    let indicator = "-?:,[]{}#&*!|>'\"%@`~+."
+    let keyword = match std.text.ascii_lower_str(value) {
+        "y" | "n" | "yes" | "no" | "on" | "off" | "true" | "false" | "null" => true,
+        _ => false,
+    }
+    if value.trim() != value || indicator.contains(value[..1]) || std.text.is_ascii_digit(first) ||
+        value.contains(": ") || value.ends_with(":") || value.contains(" #") || keyword {
+        return "'${value.replace("'", "''")}'"
+    }
+    value.clone()
+}
