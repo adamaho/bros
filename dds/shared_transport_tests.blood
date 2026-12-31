@@ -4,10 +4,11 @@ priv fn shared_string_config(topic: str, qos: bros.QoS) -> bros.EndpointConfig {
     bros.EndpointConfig { topic: topic.clone(), type_name: "std_msgs/msg/String", qos }
 }
 
-priv layer FailSpdpSend(blocked: std.sys.SocketAddr, kind: std.sys.IoKind):
+priv layer FailSpdpSend(blocked: std.sys.SocketAddr, kind: std.sys.IoKind, allow_unicast: bool):
     std.sys.Net needs { std.sys.Net } {
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         if addr == blocked { fail std.sys.IoError { kind, path: "injected SPDP failure" } }
+        assert allow_unicast && addr.ip() == std.sys.SocketAddr.localhost(0).ip()
         bytes.len()
     }
     ..
@@ -22,16 +23,26 @@ test "shared SPDP commits the sequence only after unicast succeeds even if multi
         let group = bros.addressing.multicast_destinations(domain.to_u64())?.discovery
         let state = new_shared_participant([27; 12], domain, 1, 0, ports.user)?
         state.spdp_multicast = .Some(group)
-        provide { FailSpdpSend(state.peer_meta, .WouldBlock) } {
+        provide { FailSpdpSend(state.peer_meta, .Denied, false) } {
+            let rejected = try {
+                poll_shared_sockets(mut state, sockets)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Denied, path: "injected SPDP failure" } => true,
+                _ => ?,
+            }
+            assert rejected && state.spdp_sn == 0
+        }
+        provide { FailSpdpSend(state.peer_meta, .WouldBlock, false) } {
             poll_shared_sockets(mut state, sockets)?
         }
         assert state.spdp_sn == 0
-        provide { FailSpdpSend(group, .WouldBlock) } {
+        provide { FailSpdpSend(group, .WouldBlock, true) } {
             poll_shared_sockets(mut state, sockets)?
         }
         assert state.spdp_sn == 1
         let next = state.next_spdp
-        provide { FailSpdpSend(group, .Denied) } {
+        provide { FailSpdpSend(group, .Denied, true) } {
             poll_shared_sockets(mut state, sockets)?
             assert state.spdp_sn == 1
             std.sys.Clock.sleep(std.time.nanos(ANNOUNCE_NS))

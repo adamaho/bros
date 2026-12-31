@@ -197,7 +197,8 @@ Run `blood run burger_explore.main` to [explore a partially mapped room](example
 The robot plans from lidar observations and a surveyed 17 cm starting
 area, follows the route using wheel odometry, and stops after observing
 more free and occupied space. The baseline uses simulator poses to place
-the scans on the map.
+the scans on the map. To place scans using time-matched wheel estimates
+instead, run `blood run burger_explore.main -- --wheel-pose`.
 
 ### Build an occupancy grid from laser scans
 
@@ -1160,6 +1161,10 @@ publisher. The option sends only participant announcements: `SharedLoopback`
 does not join the multicast group or use the observed slots to find peers.
 For endpoint discovery and data exchange, configure the two participants
 with each other's unicast slots (`rosout` uses local slot 1 and peer slot 0).
+With the Blood CLI on slot 0, `bros topic list -t --discover-peers
+--local-slot 0 --spin-time 4` found `/rosout [rcl_interfaces/msg/Log]`.
+The equivalent `bros node list --discover-peers --local-slot 0 --spin-time 4`
+found `/rosout_demo` in the same isolated Ubuntu container.
 The probe only lists slots whose discovery and user ports lie in the
 domain's default port block.
 
