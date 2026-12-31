@@ -10,6 +10,25 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
 - **Local behavior** means Blood-only implementation or tests. **Wire fixture** means byte-level evidence against stock serialization. **Stock wire** means a named live exchange with a stock peer. **Replacement** requires the package's supported behavior and dependencies to be accounted for and tested with Blood providing the functionality. **Source compatibility** requires unmodified consumers to build/import and run against the replacement; **binary compatibility** requires unmodified compiled consumers to load it and run. Track those separately. A Blood API, byte match or mixed-peer demo cannot establish either compatibility claim.
 - Baseline validation: Blood 0.0.28, `blood check` passed; `blood test --engine native` passed all 257 tests. Two [README.md](README.md) typed-loopback cases were rerun against the pinned stock image in separate `--network none` containers with `ROS_DOMAIN_ID=0` and `rmw_fastrtps_cpp`: Blood received repeated stock `String` messages on `/chatter`; stock received a Blood `Twist` on `/cmd_vel` (`linear.x = 0.33`, `angular.z = -0.5`). Other live probes below are documented evidence from the audited commit.
 
+## Progress since the baseline
+
+At [`93be635`](https://github.com/adamaho/bros/tree/93be635), the
+[headless Burger example](examples/burger_sim/main.blood) runs entirely in
+Blood. Two nodes exchange all seven topic groups in the table below plus
+`/robot_description` through `Transport.Memory`. The 200-step run checks
+0.20 m of travel, pause/resume, a 1.00 rad turn, transforms, wheel angles,
+IMU readings and 20 scans. It uses a simplified robot and room. The stock
+Gazebo comparison and navigation scenarios remain open.
+
+Separate loopback tests cover [lost DATA and repair](dds/repair_integration_tests.blood),
+[fragmented Images](dds/image_loopback_tests.blood) and
+[late static TF delivery](dds/static_tf_loopback_tests.blood).
+Stock Lyrical exchanged reliable String and Twist messages in both directions.
+Multiple local endpoints still target a single remote participant. The
+[topic CLI](cli/README.md), [interface generator](tools/rosidl_gen/),
+[ament index](ament_index/) and [uncompressed MCAP reader](bag/mcap.blood)
+cover subsets of the corresponding tools.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
@@ -30,7 +49,7 @@ All gates are open. The source ledger's scope column maps each repository to the
 
 The external reference is the Lyrical `turtlebot3_gazebo` release `2.3.7-3` at [`2a051e93357d0d7e3d07aabf2e51f70425cb51ed`](https://github.com/ros2-gbp/turtlebot3_simulations-release/tree/2a051e93357d0d7e3d07aabf2e51f70425cb51ed). Its [world launch](https://github.com/ros2-gbp/turtlebot3_simulations-release/blob/2a051e93357d0d7e3d07aabf2e51f70425cb51ed/launch/turtlebot3_world.launch.py) starts Gazebo and robot-state publishing. Its [Burger bridge configuration](https://github.com/ros2-gbp/turtlebot3_simulations-release/blob/2a051e93357d0d7e3d07aabf2e51f70425cb51ed/params/turtlebot3_burger_bridge.yaml) defines these exact default topic types (names are relative in the configuration):
 
-| Topic | Lyrical Burger interface | Gap |
+| Topic | Lyrical Burger interface | Gap at baseline `0983d8d` |
 | --- | --- | --- |
 | `/cmd_vel` | `geometry_msgs/msg/TwistStamped`, ROS → Gazebo | Current `Twist` demo uses a different type. Generate `TwistStamped` and verify stamped command delivery and stopping. |
 | `/scan` | `sensor_msgs/msg/LaserScan`, Gazebo → ROS | Codec fixture exists. Verify repeated, correctly timestamped scans and QoS with concurrent endpoints. |
