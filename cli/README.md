@@ -984,15 +984,14 @@ used by their messages. Files without these optional indexes are supported.
 
 ```sh
 .blood/bros bag play recording.mcap --topics /clock /odom /scan
-.blood/bros bag play capture --topics /clock /odom /scan --start-offset 12.5
+.blood/bros bag play capture --topics /clock /odom /scan --start-offset 12.5 --rate 2
 ```
 
 `bag play` accepts the same standalone files and directories as `bag info`.
 It requires at least one fully qualified topic name after `--topics` and
 publishes only those topics. Before creating publishers it checks topic presence,
 schema names and CDR encapsulation. It forwards serialized message bodies
-without decoding them. Playback preserves the selected messages' log-time
-spacing. Each publisher uses the agreed reliability, durability, deadline,
+without decoding them. Each publisher uses the agreed reliability, durability, deadline,
 liveliness kind and lease duration from its MCAP channel offers, plus the
 first offer's lifespan. DDS uses liveliness for matching only. Like ROS 2
 Lyrical, playback uses KeepLast depth 10 and falls back to reliable, volatile
@@ -1022,6 +1021,14 @@ the wait from the cutoff to the first selected sample after it. If no selected
 samples remain, playback succeeds without publishing any messages. An offset
 or cutoff outside the unsigned 64-bit nanosecond range is an error. Without the
 option, playback starts immediately at the first selected sample.
+
+`-r` (`--rate`) sets a positive finite playback rate. The default `1.0`
+preserves exact log-time spacing. `2` plays twice as fast; `0.5` plays half as
+fast. The offset is always measured in bag time. Playback divides each
+delay from the starting point by the rate and rounds down to a whole
+nanosecond, so rounding does not accumulate between samples. A scaled
+delay outside the unsigned 64-bit nanosecond range is rejected before
+advertising.
 
 ## Message argument
 

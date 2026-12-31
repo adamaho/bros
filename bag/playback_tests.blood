@@ -335,6 +335,67 @@ test "MCAP playback seeks from the whole bag and preserves the gap from the cuto
     }
 }
 
+test "MCAP playback scales absolute delays from a bag-time cutoff" {
+    let bag = clock_bag()
+    bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/other_clock", message_encoding: "cdr" })
+    let data = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+    })?
+    let bag_start = 9_007_199_254_740_993u64
+    bag.messages.push(sample(2, bag_start, data))
+    bag.messages.push(sample(1, bag_start + 1, data))
+    for delta in [3u64, 6, 9] {
+        bag.messages.push(sample(1, bag_start + 2 + delta, data))
+    }
+
+    let qos = bros.QoS.default()
+    for (rate, waits) in [(2.0f64, [1u64, 2, 1]), (0.5f64, [6u64, 6, 6])] {
+        let plan = Plan.with_options(bag.clone(), ["/clock"], Options { start_offset_ns: .Some(2), rate })?
+        provide { bros.Transport.Memory, std.sys.Clock.Test } {
+            let selected = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?
+            let cursor = plan.open(qos)?
+            for wait in waits {
+                assert cursor.step()? is .Pending { wait_ns } && wait_ns == wait
+                assert bros.Transport.take(selected)?.is_none()
+                std.sys.Clock.Test.advance(std.time.nanos(wait))
+                assert cursor.step()? is .Published
+                assert bros.Transport.take(selected)? == .Some(data.clone())
+            }
+            assert cursor.step()? is .Finished
+            let _ = cursor.close()?
+        }
+    }
+}
+
+test "MCAP playback rejects unrepresentable scaled delays during planning" {
+    let bag = clock_bag()
+    let data = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+    })?
+    let half_max = std.u64.MAX / 2
+    bag.messages.push(sample(1, 0, data))
+    bag.messages.push(sample(1, half_max, data))
+    let slow = Options { rate: 0.5 }
+    let near_limit = Plan.with_options(bag.clone(), ["/clock"], slow)?
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let cursor = near_limit.open(bros.QoS.default())?
+        assert cursor.step()? is .Published
+        assert cursor.step()? is .Pending { wait_ns } && wait_ns == std.u64.MAX - 1
+        let _ = cursor.close()?
+    }
+    bag.messages.push(sample(1, half_max + 1, data))
+    assert (try Plan.with_options(bag.clone(), ["/clock"], slow)) is .Err(Error.ScaledSpanOutOfRange)
+    let offset = Plan.with_options(bag.clone(), ["/clock"], Options { start_offset_ns: .Some(1), rate: 0.5 })?
+    assert offset.samples[2].due_ns == std.u64.MAX - 1
+    let tiny = Options { rate: std.f64.from_bits(1) }
+    assert (try Plan.with_options(bag.clone(), ["/clock"], tiny)) is .Err(Error.ScaledSpanOutOfRange)
+    let fast = Plan.with_options(bag, ["/clock"], Options { rate: std.f64.MAX })?
+    assert fast.samples[2].due_ns == 0
+    for rate in [0.0f64, -1.0f64, std.f64.NAN, std.f64.INFINITY] {
+        assert (try Plan.with_options(clock_bag(), ["/clock"], Options { rate })) is .Err(Error.InvalidRate)
+    }
+}
+
 test "MCAP playback bounds fixed-clock waits and cleans endpoints on publish failure" {
     let bag = clock_bag()
     bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/other_clock", message_encoding: "cdr" })

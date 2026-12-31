@@ -15,11 +15,14 @@ pub enum Error {
     UnknownChannel { message_index: u64, channel_id: u16 },
     InvalidCdr { message_index: u64, at: u64 },
     StartOffsetOutOfRange,
+    InvalidRate,
+    ScaledSpanOutOfRange,
 }
 
 priv struct Sample {
     topic_index: u64,
     log_time_ns: u64,
+    due_ns: u64 = 0,
     data: Vec<u8>,
 }
 
@@ -33,7 +36,12 @@ pub struct Plan {
     priv topics: Vec<Topic>,
     priv samples: Vec<Sample>,
     priv first_sample: u64,
-    priv start_log_time_ns: u64,
+}
+
+@derive(Copy)
+pub struct Options {
+    start_offset_ns: Option<u64> = .None,
+    rate: f64 = 1.0,
 }
 
 /// Validate an explicit set of fully qualified topic names before any transport
@@ -42,7 +50,7 @@ pub struct Plan {
 /// message types need no local codec; only the CDR1 LE encapsulation is checked.
 /// Unselected topics have no effect on scheduling or endpoint creation.
 pub fn Plan.new(move bag: bros.bag.mcap.Bag, topics: [str]) -> Plan fails { Error } {
-    Plan.with_start_offset(move bag, topics, .None)?
+    Plan.with_options(move bag, topics, Options {})?
 }
 
 /// When given an offset, start at the earliest log timestamp of the entire
@@ -51,6 +59,14 @@ pub fn Plan.new(move bag: bros.bag.mcap.Bag, topics: [str]) -> Plan fails { Erro
 /// the first selected sample.
 pub fn Plan.with_start_offset(move bag: bros.bag.mcap.Bag, topics: [str], offset_ns: Option<u64>)
     -> Plan fails { Error } {
+    Plan.with_options(move bag, topics, Options { start_offset_ns: offset_ns })?
+}
+
+/// Apply the start offset in bag time, then scale the remaining sample delays
+/// by the positive finite rate. Reject delays outside the elapsed clock's range.
+pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Options) -> Plan fails { Error } {
+    let rate = options.rate
+    if !rate.is_finite() || rate <= 0.0 { fail .InvalidRate }
     if topics.is_empty() { fail .EmptySelection }
     if bag.header.profile != "ros2" { fail .UnsupportedProfile { profile: bag.header.profile.clone() } }
 
@@ -114,7 +130,7 @@ pub fn Plan.with_start_offset(move bag: bros.bag.mcap.Bag, topics: [str], offset
     samples.sort_by_key { sample => sample.log_time_ns }
     let start_log_time_ns: u64 = 0
     let first_sample: u64 = 0
-    if offset_ns is .Some(offset) && !bag.messages.is_empty() {
+    if options.start_offset_ns is .Some(offset) && !bag.messages.is_empty() {
         start_log_time_ns = std.u64.checked_add(bag_start_ns, offset) catch {
             std.Overflow { .. } => fail .StartOffsetOutOfRange,
         }
@@ -124,7 +140,35 @@ pub fn Plan.with_start_offset(move bag: bros.bag.mcap.Bag, topics: [str], offset
     } else if !samples.is_empty() {
         start_log_time_ns = samples[0].log_time_ns
     }
-    Plan { topics: move endpoints, samples: move samples, first_sample, start_log_time_ns }
+    for index in first_sample..samples.len() {
+        let elapsed_ns = samples[index].log_time_ns - start_log_time_ns
+        samples[index].due_ns = scale_delay(elapsed_ns, rate)?
+    }
+    Plan { topics: move endpoints, samples: move samples, first_sample }
+}
+
+priv fn scale_delay(elapsed_ns: u64, rate: f64) -> u64 fails { Error } {
+    if elapsed_ns == 0 || rate == 1.0 { return elapsed_ns }
+    if rate >= 18_446_744_073_709_551_616.0 { return 0 }
+    // Every binary64 rate from 2^52 up to 2^64 is an integer.
+    if rate >= 4_503_599_627_370_496.0 { return elapsed_ns / rate.to_u64() }
+
+    // Divide by the represented binary64 value without rounding the timestamp
+    // or accumulating fractional nanoseconds between consecutive samples.
+    let bits = rate.to_bits()
+    let shift = 1075 - (bits >> 52) // Exponent bias (1023) plus significand fraction bits (52).
+    if shift > 64 + elapsed_ns.leading_zeros() { fail .ScaledSpanOutOfRange }
+    // Subnormal rates have already failed the shift bound for nonzero delays.
+    let significand = (bits & 0x000F_FFFF_FFFF_FFFF) | (1u64 << 52)
+    let numerator = if shift >= 64 {
+        std.u64.Wide { hi: elapsed_ns << (shift - 64), lo: 0 }
+    } else {
+        std.u64.Wide { hi: elapsed_ns >> (64 - shift), lo: elapsed_ns << shift }
+    }
+    let (due_ns, _) = std.u64.div_rem_wide(numerator, significand) catch {
+        _ => fail .ScaledSpanOutOfRange,
+    }
+    due_ns
 }
 
 @derive(Copy)
@@ -195,7 +239,7 @@ pub fn Cursor.step(mut cursor: Cursor) -> Progress needs { bros.Transport, std.s
     let start = cursor.start_ns ?? now
     cursor.start_ns = .Some(start)
     let sample = cursor.plan.samples[cursor.next]
-    let due = sample.log_time_ns - cursor.plan.start_log_time_ns
+    let due = sample.due_ns
     let elapsed = now.saturating_sub(start)
     if elapsed < due { return .Pending { wait_ns: due - elapsed } }
     errdefer {

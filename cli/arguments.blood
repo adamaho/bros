@@ -28,7 +28,7 @@ Usage:
   bros action send_goal NAME tf2_msgs/action/LookupTransform YAML [-t | --timeout N] [--blood-peer]
   bros bag info PATH
   bros bag record -o PATH --topics TOPIC [TOPIC ...] --duration SECONDS [--max-cache-size 0] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
-  bros bag play PATH --topics TOPIC [TOPIC ...] [--start-offset SECONDS] [--local-slot SLOT] [--peer-slot SLOT]
+  bros bag play PATH --topics TOPIC [TOPIC ...] [-r RATE | --rate RATE] [--start-offset SECONDS] [--local-slot SLOT] [--peer-slot SLOT]
   bros param get NODE NAME [--blood-peer]
   bros param list NODE [--blood-peer]
   bros param set NODE NAME VALUE [--blood-peer]
@@ -100,6 +100,7 @@ priv struct BagPlayback {
     path: str,
     topics: Vec<str>,
     start_offset_ns: Option<u64>,
+    rate: f64 = 1.0,
     local_slot: u64 = 1,
     peer_slot: u64 = 0,
 }
@@ -148,11 +149,19 @@ priv fn parse_start_offset(text: str) -> u64 fails { UsageError } {
     std.u64.checked_add(ns, nanos) catch { std.Overflow { .. } => fail range }
 }
 
+priv fn parse_playback_rate(text: str) -> f64 fails { UsageError } {
+    let invalid = UsageError { message: "--rate requires a positive finite number" }
+    let rate = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => fail invalid }
+    if !rate.is_finite() || rate <= 0.0 { fail invalid }
+    rate
+}
+
 priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
-    let usage = UsageError { message: "expected bag play PATH --topics TOPIC [TOPIC ...] [--start-offset SECONDS] [--local-slot SLOT] [--peer-slot SLOT]" }
+    let usage = UsageError { message: "expected bag play PATH --topics TOPIC [TOPIC ...] [-r RATE | --rate RATE] [--start-offset SECONDS] [--local-slot SLOT] [--peer-slot SLOT]" }
     if args.len() < 3 || args[2].is_empty() { fail usage }
     let topics: Vec<str> = []
     let start_offset_ns: Option<u64> = .None
+    let rate: f64 = 1.0
     let local_slot: Option<u64> = .None
     let peer_slot: Option<u64> = .None
     let at: u64 = 3
@@ -161,7 +170,7 @@ priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
             "--topics" => {
                 if !topics.is_empty() { fail usage }
                 at += 1
-                while at < args.len() && !args[at].starts_with("--") {
+                while at < args.len() && !args[at].starts_with("-") {
                     let topic = args[at]
                     bros.validate_full_topic_name(topic) catch {
                         _ => fail UsageError { message: "invalid absolute playback topic: ${std.json.encode(topic)}" },
@@ -192,12 +201,25 @@ priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
                 start_offset_ns = .Some(parse_start_offset(args[at + 1])?)
                 at += 2
             },
+            "-r" | "--rate" => {
+                if at + 1 == args.len() { fail UsageError { message: "--rate requires a value" } }
+                rate = parse_playback_rate(args[at + 1])?
+                at += 2
+            },
+            option if option.starts_with("--rate=") => {
+                rate = parse_playback_rate(option[7..option.len()])?
+                at += 1
+            },
+            option if option.starts_with("-r") => {
+                rate = parse_playback_rate(option[2..option.len()])?
+                at += 1
+            },
             _ => fail usage,
         }
     }
     if topics.is_empty() { fail usage }
     let (local_slot, peer_slot) = topic_slots(local_slot, peer_slot)?
-    BagPlayback { path: args[2].clone(), topics: move topics, start_offset_ns, local_slot, peer_slot }
+    BagPlayback { path: args[2].clone(), topics: move topics, start_offset_ns, rate, local_slot, peer_slot }
 }
 
 priv fn parse_command(args: [str]) -> Command fails { UsageError } {
