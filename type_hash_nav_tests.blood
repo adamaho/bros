@@ -1,0 +1,75 @@
+namespace bros.rtps
+
+// The advertised hashes come from stock Lyrical nav_msgs 5.9.4 JSON.
+// Recompute the message descriptions from the same ROS declarations.
+test "Lyrical navigation topic advertisements use the hashes of their declared schemas" {
+    let point = bros.rosidl.parse_message("nav_msgs", "TrajectoryPoint",
+        "std_msgs/Header header\ngeometry_msgs/Pose pose\ngeometry_msgs/Twist velocity\ngeometry_msgs/Accel acceleration\ngeometry_msgs/Wrench effort")?
+    let dependencies: Vec<bros.rosidl.Message> = [
+        bros.rosidl.parse_message("builtin_interfaces", "Time", "int32 sec\nuint32 nanosec")?,
+        bros.rosidl.parse_message("std_msgs", "Header", "builtin_interfaces/Time stamp\nstring frame_id")?,
+        bros.rosidl.parse_message("geometry_msgs", "Point", "float64 x\nfloat64 y\nfloat64 z")?,
+        bros.rosidl.parse_message("geometry_msgs", "Quaternion", "float64 x\nfloat64 y\nfloat64 z\nfloat64 w")?,
+        bros.rosidl.parse_message("geometry_msgs", "Pose", "Point position\nQuaternion orientation")?,
+        bros.rosidl.parse_message("geometry_msgs", "PoseStamped", "std_msgs/Header header\nPose pose")?,
+        bros.rosidl.parse_message("geometry_msgs", "Vector3", "float64 x\nfloat64 y\nfloat64 z")?,
+        bros.rosidl.parse_message("geometry_msgs", "Twist", "Vector3 linear\nVector3 angular")?,
+        bros.rosidl.parse_message("geometry_msgs", "Accel", "Vector3 linear\nVector3 angular")?,
+        bros.rosidl.parse_message("geometry_msgs", "Wrench", "Vector3 force\nVector3 torque")?,
+    ]
+    let point_hash = bros.rosidl.message_type_hash(point, dependencies)?
+    let point_type = bros.dds.type_to_dds(bros.nav_msgs.msg.TrajectoryPoint.type_name())?
+    assert lyrical_endpoint_user_data("rt/test", point_type) == .Some("typehash=$point_hash;")
+    dependencies.push(move point)
+    for (type_name, definition) in [
+        (bros.nav_msgs.msg.Goals.type_name(), "std_msgs/Header header\ngeometry_msgs/PoseStamped[] goals"),
+        (bros.nav_msgs.msg.GridCells.type_name(), "std_msgs/Header header\nfloat32 cell_width\nfloat32 cell_height\ngeometry_msgs/Point[] cells"),
+        (bros.nav_msgs.msg.Trajectory.type_name(), "std_msgs/Header header\nTrajectoryPoint[] points"),
+    ] {
+        let schema = bros.rosidl.parse_message("nav_msgs", type_name[13..type_name.len()], definition)?
+        let hash = bros.rosidl.message_type_hash(schema, dependencies)?
+        let dds_type = bros.dds.type_to_dds(type_name)?
+        assert lyrical_endpoint_user_data("rt/test", dds_type) == .Some("typehash=$hash;")
+    }
+}
+
+test "Lyrical map service advertisements use distinct request and response hashes plus the service hash" {
+    let dependencies = [
+        bros.rosidl.parse_message("builtin_interfaces", "Time", "int32 sec\nuint32 nanosec")?,
+        bros.rosidl.parse_message("std_msgs", "Header", "builtin_interfaces/Time stamp\nstring frame_id")?,
+        bros.rosidl.parse_message("geometry_msgs", "Point", "float64 x\nfloat64 y\nfloat64 z")?,
+        bros.rosidl.parse_message("geometry_msgs", "Quaternion", "float64 x\nfloat64 y\nfloat64 z\nfloat64 w")?,
+        bros.rosidl.parse_message("geometry_msgs", "Pose", "Point position\nQuaternion orientation")?,
+        bros.rosidl.parse_message("geometry_msgs", "PoseWithCovariance", "Pose pose\nfloat64[36] covariance")?,
+        bros.rosidl.parse_message("geometry_msgs", "PoseWithCovarianceStamped", "std_msgs/Header header\nPoseWithCovariance pose")?,
+        bros.rosidl.parse_message("nav_msgs", "MapMetaData", "builtin_interfaces/Time map_load_time\nfloat32 resolution\nuint32 width\nuint32 height\ngeometry_msgs/Pose origin")?,
+        bros.rosidl.parse_message("nav_msgs", "OccupancyGrid", "std_msgs/Header header\nMapMetaData info\nint8[] data")?,
+        bros.rosidl.parse_message("service_msgs", "ServiceEventInfo",
+            "uint8 event_type\nbuiltin_interfaces/Time stamp\nchar[16] client_gid\nint64 sequence_number")?,
+    ]
+    let set_map = "nav_msgs/OccupancyGrid map\ngeometry_msgs/PoseWithCovarianceStamped initial_pose\n---\nbool success"
+    let load_map = """
+string map_url
+---
+uint8 RESULT_SUCCESS=0
+uint8 RESULT_MAP_DOES_NOT_EXIST=1
+uint8 RESULT_INVALID_MAP_DATA=2
+uint8 RESULT_INVALID_MAP_METADATA=3
+uint8 RESULT_UNDEFINED_FAILURE=255
+nav_msgs/OccupancyGrid map
+uint8 result
+"""
+    for (name, definition, event_hash) in [
+        ("SetMap", set_map, "RIHS01_68371c7e20b5f04c60581c63c676a033f4530beb507dbb88732cdd5750d60d7f"),
+        ("LoadMap", load_map, "RIHS01_a7907dcbaf7a052cc96c8c716992591dc006ad26ee2841329a7e06a4a33339c7"),
+    ] {
+        let schema = bros.rosidl.parse_service("nav_msgs", name, definition)?
+        let hashes = bros.rosidl.service_type_hashes(schema, dependencies)?
+        let names = bros.dds.service_to_dds("/map_test", "nav_msgs/srv/$name")?
+        assert hashes.event == event_hash
+        assert lyrical_endpoint_user_data(names.request.topic_name, names.request.type_name) ==
+            .Some("typehash=${hashes.request};sertypehash=${hashes.service};")
+        assert lyrical_endpoint_user_data(names.response.topic_name, names.response.type_name) ==
+            .Some("typehash=${hashes.response};sertypehash=${hashes.service};")
+    }
+}

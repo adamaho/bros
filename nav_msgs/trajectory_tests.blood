@@ -1,0 +1,70 @@
+namespace bros.nav_msgs.msg
+
+priv const UNSET_ACCEL_BITS: u64 = 0x7ff8000000001234
+priv const UNSET_EFFORT_BITS: u64 = 0x7ff8000000005678
+
+priv fn write_trajectory_fixture_point(mut writer: bros.cdr.Writer, frame: str, position_x: f64)
+    fails { std.Overflow, std.Malformed } {
+    writer.write_i32(-3)
+    writer.write_u32(123)
+    writer.write_string(frame)?
+    for value in [position_x, -2.5, 3.75, 0.0, 0.0, 0.0, 1.0] { writer.write_f64(value) }
+    let velocity: [f64; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    for value in velocity { writer.write_f64(value) }
+    writer.write_u64(UNSET_ACCEL_BITS)
+    let acceleration_rest: [f64; 5] = [8.0, 9.0, 10.0, 11.0, 12.0]
+    for value in acceleration_rest { writer.write_f64(value) }
+    writer.write_u64(UNSET_EFFORT_BITS)
+    let effort_rest: [f64; 5] = [14.0, 15.0, 16.0, 17.0, 18.0]
+    for value in effort_rest { writer.write_f64(value) }
+}
+
+test "Trajectory and TrajectoryPoint preserve both nested headers, vector order and NaN bits" {
+    let writer = bros.cdr.Writer.new()
+    writer.write_i32(8)
+    writer.write_u32(789)
+    writer.write_string("map")?
+    writer.write_u32(2)
+    write_trajectory_fixture_point(mut writer, "測", 1.25)?
+    write_trajectory_fixture_point(mut writer, "", -6.5)?
+    let fixture = writer.finish()
+    let trajectory: Trajectory = bros.Message.decode(fixture)?
+    assert trajectory.header.frame_id == "map" && trajectory.header.stamp.nanosec == 789
+    assert trajectory.points.len() == 2 && trajectory.points[1].header.frame_id.is_empty()
+    assert trajectory.points[1].pose.position.x == -6.5
+    let first = trajectory.points[0]
+    assert first.header.frame_id == "測" && first.header.stamp.sec == -3
+    assert first.pose.position.x == 1.25 && first.pose.orientation.w == 1.0
+    assert first.velocity.linear.x == 1.0 && first.velocity.angular.z == 6.0
+    assert first.acceleration.linear.x.to_bits() == UNSET_ACCEL_BITS && first.acceleration.angular.z == 12.0
+    assert first.effort.force.x.to_bits() == UNSET_EFFORT_BITS && first.effort.torque.z == 18.0
+    assert trajectory.encode()? == fixture
+
+    let writer = bros.cdr.Writer.new()
+    write_trajectory_fixture_point(mut writer, "測", 1.25)?
+    let standalone = writer.finish()
+    assert first.encode()? == standalone
+    let point: TrajectoryPoint = bros.Message.decode(standalone)?
+    assert point.effort.force.x.to_bits() == UNSET_EFFORT_BITS && point.effort.torque.z == 18.0
+
+    for length in 0..fixture.len() {
+        let truncated: Result<Trajectory, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert truncated.is_err()
+    }
+    let corrupt = fixture.clone()
+    corrupt[36] = 0xff
+    let invalid_frame: Result<Trajectory, std.Malformed> = try bros.Message.decode(corrupt)
+    assert invalid_frame is .Err(std.Malformed { at: 36 })
+
+    fixture[20] = 3
+    let oversized: Result<Trajectory, std.Malformed> = try bros.Message.decode(fixture)
+    assert oversized is .Err(std.Malformed { at: 24 })
+    for index in 20..24 { fixture[index] = 0xff }
+    let huge: Result<Trajectory, std.Malformed> = try bros.Message.decode(fixture)
+    assert huge is .Err(std.Malformed { at: 24 })
+
+    for index in 20..24 { fixture[index] = 0 }
+    let empty: Trajectory = bros.Message.decode(fixture[..24])?
+    assert empty.header.frame_id == "map" && empty.points.is_empty()
+    assert empty.encode()? == fixture[..24].to_vec()
+}
