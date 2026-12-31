@@ -1451,14 +1451,18 @@ a node snapshot arriving before most endpoint metadata.
 
 Run the same test source with the cache code from each revision. To run
 the base, copy `graph/cache_first_query_bench_tests.blood` from the
-indexed revision into a checkout of `f6fee50`. The benchmark is opt-in,
-uses no sockets, and warms each case once before emitting five batches.
+indexed revision into a checkout of `7beaaaf` (the integrated version of
+`f6fee50`). Run three times per revision, keeping each log. Each run
+warms each case once before emitting five batches. No sockets are used.
 
 ```sh
 export TMPDIR="$PWD/.blood/tmp" BLOOD_JOBS=1 BROS_GRAPH_BENCH=1
 mkdir -p "$TMPDIR"
-taskset -c 5 blood --frozen test --release --engine native --timeout 90 \
-  --show-output -k 'benchmark first graph node membership' 2>&1 | tee graph-query.log
+for run in 1 2 3; do
+  BLOOD_NO_VERDICT_CACHE=1 taskset -c 5 blood --frozen test --release --engine native \
+    --timeout 90 --show-output -k 'benchmark first graph node membership' \
+    >"graph-query-$(git rev-parse --short HEAD)-$run.log" 2>&1 || exit 1
+done
 ```
 
 The `graph-bench` rows give participant count, endpoints per participant,
