@@ -1,0 +1,51 @@
+namespace bros_cli
+
+priv const PLAY_WARMUP_MS: u64 = 2_000
+priv const PLAY_DRAIN_MS: u64 = 500
+priv const PLAY_POLL_MS: u64 = 10
+
+priv fn plan_bag_playback(playback: BagPlayback) -> bros.bag.playback.Plan
+    needs { std.sys.Fs } fails { BagError, std.sys.IoError } {
+    let bag = read_bag(playback.path)?
+    bros.bag.playback.Plan.new(move bag, playback.topics) catch {
+        err => {
+            let reason = match err {
+                .EmptySelection => "at least one topic must be selected",
+                .InvalidTopic { topic } => "invalid absolute topic: ${std.json.encode(topic)}",
+                .MissingTopic { topic } => "topic not in the bag: ${std.json.encode(topic)}",
+                .UnsupportedProfile { .. } => "expected the ros2 MCAP profile",
+                .UnsupportedMessageEncoding { channel_id, .. } => "expected CDR encoding on channel $channel_id",
+                .UnknownSchema { channel_id, schema_id } => "channel $channel_id refers to unknown schema $schema_id",
+                .UnsupportedSchema { schema_id, .. } => "unsupported ROS 2 schema $schema_id",
+                .ConflictingTypes { topic, .. } => "conflicting types for topic ${std.json.encode(topic)}",
+                .UnknownChannel { message_index, channel_id } => "message $message_index refers to unknown channel $channel_id",
+                .InvalidCdr { message_index, at } => "invalid CDR at byte $at of message $message_index",
+            }
+            fail BagError { message: "cannot play ${playback.path}: $reason" }
+        },
+    }
+}
+
+priv fn poll_playback(mut cursor: bros.bag.playback.Cursor, duration_ms: u64)
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < duration_ms {
+        cursor.poll()?
+        let remaining = duration_ms.saturating_sub(timer.elapsed_ms())
+        std.sys.Clock.sleep(std.time.millis(std.num.min(PLAY_POLL_MS, remaining).to_i64()))
+    }
+}
+
+priv fn play_bag(move plan: bros.bag.playback.Plan)
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
+    let cursor = plan.open(bros.QoS.default())?
+    defer {
+        let _ = cursor.close()?
+    }
+    poll_playback(mut cursor, PLAY_WARMUP_MS)?
+    while true {
+        cursor.poll()?
+        if cursor.wait_step(std.time.millis(1))? is .Finished { break }
+    }
+    poll_playback(mut cursor, PLAY_DRAIN_MS)?
+}

@@ -62,6 +62,22 @@ the MCAP reader, unsupported compression, file errors, and summaries that
 would exceed 4 MiB exit 1 without printing a summary. The reader does not
 verify CRCs or indexes.
 
+## Play selected topics from an MCAP bag
+
+```sh
+.blood/bros bag play recording.mcap --topics /clock /odom /scan
+```
+
+`bag play` uses the same bounded MCAP reader as `bag info`. It requires
+at least one fully qualified topic name after `--topics` and publishes
+only those topics. A missing topic or invalid recording exits before
+any publisher is created. Playback preserves the selected messages'
+log-time spacing and uses reliable, volatile KeepLast QoS (depth 10).
+It uses the same loopback and `ROS_DOMAIN_ID` settings as `topic pub`,
+polling for discovery for two seconds before playback and for repairs
+for half a second afterward. Start the subscriber before playback;
+success does not confirm delivery.
+
 ## Message argument
 
 Pass a single-line flow mapping with exactly one unquoted `data` key:
