@@ -3,8 +3,9 @@
 The Blood server exposes all six ROS 2 parameter services under
 `/blood_parameters`. It polls for 30 seconds, then closes its sockets. The
 server uses DDS domain 0 and local participant slots 1–12 (one request/reply
-pair per service). It expects one stock Fast DDS participant at slot 0, so
-run the stock CLI calls sequentially in the same container.
+pair per service). By default it expects one stock Fast DDS participant at
+slot 0. With `--blood-peer`, it expects a Blood client at request slot 13
+and reply slot 14. Run CLI calls sequentially in the same container.
 
 | Parameter | Initial value | Access |
 | --- | --- | --- |
@@ -20,7 +21,46 @@ mkdir -p .blood
 blood build parameter_server.main -o .blood/parameter-server
 ```
 
-Run the server and call it with the stock ROS 2 Lyrical CLI over loopback:
+## Blood CLI over loopback
+
+Build the Blood CLI from the repository root:
+
+```sh
+blood build bros_cli.main -o .blood/bros
+```
+
+Start the server with `--blood-peer` and append the same flag to each
+`bros param` command. The CLI uses server slot pairs 1/2 for `get`, 3/4
+for `set`, 5/6 for `list`, and 11/12 for `describe`.
+
+```sh
+docker run --rm --network none \
+  -e ROS_DOMAIN_ID=0 \
+  -v "$PWD/.blood/parameter-server:/parameter-server:ro" \
+  -v "$PWD/.blood/bros:/bros:ro" \
+  ubuntu:26.04 bash -ec '
+    /parameter-server --blood-peer &
+    server=$!
+    trap "kill $server 2>/dev/null || true" EXIT
+
+    /bros param get /blood_parameters camera.rate --blood-peer
+    /bros param list /blood_parameters --blood-peer
+    /bros param describe /blood_parameters camera.model --blood-peer
+    /bros param set /blood_parameters camera.rate 60 --blood-peer
+    /bros param get /blood_parameters camera.rate --blood-peer
+    status=0
+    /bros param set /blood_parameters camera.model changed --blood-peer || status=$?
+    test "$status" -eq 1
+    /bros param get /blood_parameters camera.model --blood-peer
+  '
+```
+
+Expect rate `30`, the four camera parameter names, and a descriptor with
+`Read only: true`. Setting rate succeeds and the next `get` prints `60`.
+Setting the model fails with a read-only rejection; the final `get` still
+prints `demo`.
+
+## Stock ROS 2 Lyrical CLI over loopback
 
 ```sh
 docker run --rm --network none \

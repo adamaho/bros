@@ -13,10 +13,13 @@ priv enum ParamAction { Get(str), List, Set(bros.parameters.Parameter), Describe
 priv struct ParamCommand {
     service: str,
     action: ParamAction,
+    blood_peer: bool,
 }
 
 priv fn parse_param_command(args: [str]) -> ParamCommand fails { UsageError } {
-    let (action, suffix) = match args.len() {
+    let blood_peer = args.len() > 2 && args[args.len() - 1] == "--blood-peer"
+    let operands = args.len() - if blood_peer { 1 } else { 0 }
+    let (action, suffix) = match operands {
         4 if args[1] == "get" && valid_parameter_operand(args[3]) =>
             (ParamAction.Get(args[3].clone()), "get_parameters"),
         3 if args[1] == "list" => (ParamAction.List, "list_parameters"),
@@ -32,7 +35,7 @@ priv fn parse_param_command(args: [str]) -> ParamCommand fails { UsageError } {
     bros.validate_full_topic_name(service) catch {
         _ => fail UsageError { message: "invalid node name for parameter service: ${std.json.encode(node)}" },
     }
-    ParamCommand { service, action }
+    ParamCommand { service, action, blood_peer }
 }
 
 priv fn valid_parameter_operand(name: str) -> bool {
@@ -57,10 +60,22 @@ priv fn parse_parameter_update(name: str, text: str) -> bros.parameters.Paramete
     bros.parameters.Parameter { name: name.clone(), value: move value }
 }
 
-priv fn call_parameter_service(domain: u32, service: str, type_name: str, request: [u8]) -> Vec<u8>
+priv fn call_parameter_service(domain: u32, command: ParamCommand, type_name: str, request: [u8]) -> Vec<u8>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { bros.TransportError, ParamError } {
-    let client = bros.services.SerializedClient.open(domain, 1, 0, 0, service, type_name, 1)?
+    let service = command.service
+    let client = if command.blood_peer {
+        // Match the six consecutive pairs of ParameterServer.open starting at slot 1.
+        let peer_request: u64 = match command.action {
+            .Get(_) => 1,
+            .Set(_) => 3,
+            .List => 5,
+            .Describe(_) => 11,
+        }
+        bros.services.SerializedClient.open(domain, 13, peer_request, peer_request + 1, service, type_name, 1)?
+    } else {
+        bros.services.SerializedClient.open(domain, 1, 0, 0, service, type_name, 1)?
+    }
     defer client.close()
 
     let timer = std.time.Timer.start()
@@ -101,12 +116,12 @@ priv fn query_parameter(domain: u32, command: ParamCommand) -> str
         match command.action {
             .Get(name) => {
                 let request = bros.rcl_interfaces.srv.GetParametersRequest { names: [name.clone()] }.encode()?
-                let payload = call_parameter_service(domain, command.service, GET_PARAMETERS_TYPE, request)?
+                let payload = call_parameter_service(domain, command, GET_PARAMETERS_TYPE, request)?
                 format_parameter_get(bros.rcl_interfaces.srv.GetParametersResponse.decode(payload)?, name)?
             },
             .List => {
                 let request = bros.rcl_interfaces.srv.ListParametersRequest {}.encode()?
-                let payload = call_parameter_service(domain, command.service, LIST_PARAMETERS_TYPE, request)?
+                let payload = call_parameter_service(domain, command, LIST_PARAMETERS_TYPE, request)?
                 format_parameter_list(bros.rcl_interfaces.srv.ListParametersResponse.decode(payload)?)
             },
             .Set(parameter) => {
@@ -114,10 +129,10 @@ priv fn query_parameter(domain: u32, command: ParamCommand) -> str
                     parameters: [bros.rcl_interfaces.msg.Parameter.from_parameter(parameter)],
                 }.encode()?
                 if request.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
-                let payload = call_parameter_service(domain, command.service, SET_PARAMETERS_TYPE, request)?
+                let payload = call_parameter_service(domain, command, SET_PARAMETERS_TYPE, request)?
                 format_parameter_set(bros.rcl_interfaces.srv.SetParametersResponse.decode(payload)?)?
             },
-            .Describe(name) => describe_parameter(domain, command.service, name)?,
+            .Describe(name) => describe_parameter(domain, command, name)?,
         }
     } catch {
         std.Malformed { .. } => fail ParamError { message: "invalid parameter service data (${command.service})" },
