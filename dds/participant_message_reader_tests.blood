@@ -51,6 +51,34 @@ test "Participant-message reliable reader bounds holes, handles history jumps an
     assert reply.is_none() && !asserted
 }
 
+test "Unsupported participant-message kinds resolve reliable receipt without renewing leases" {
+    let reader = ParticipantMessageReader {}
+    let unsupported = test_wlp_data(1)?
+    unsupported[43] = 7 // Last octet of the participant-message kind in the CDR payload.
+    let malformed = unsupported.clone()
+    malformed[44] = 8 // Sequence length exceeds the remaining payload.
+    let invalid = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+    invalid.push_bytes(malformed)
+    assert (try observe_participant_messages(mut reader, invalid, WLP_LOCAL, WLP_REMOTE)) is .Err(std.Malformed { at: 20 })
+
+    let packet = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+    packet.push_bytes(unsupported)
+    for sn in 2..257 {
+        packet.push_bytes(test_wlp_data(sn.to_i64(), WLP_REMOTE, .ManualByParticipant)?)
+    }
+    packet.push_bytes(test_wlp_heartbeat(1, 256, 1)?)
+    let (reply, asserted) = observe_participant_messages(mut reader, packet, WLP_LOCAL, WLP_REMOTE)?
+    let ack = reply.get()?
+    assert !asserted && ack.reader_sn_state.base() == 257 && ack.reader_sn_state.num_bits() == 0
+
+    let next = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+    next.push_bytes(test_wlp_data(257)?)
+    next.push_bytes(test_wlp_heartbeat(1, 257, 2)?)
+    let (reply, asserted) = observe_participant_messages(mut reader, next, WLP_LOCAL, WLP_REMOTE)?
+    let ack = reply.get()?
+    assert asserted && ack.reader_sn_state.base() == 258 && ack.reader_sn_state.num_bits() == 0
+}
+
 test "Configured DDS reader renews only for fresh admitted automatic participant DATA" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?

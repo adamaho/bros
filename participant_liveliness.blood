@@ -17,13 +17,20 @@ pub struct ParticipantLiveliness {
     pub writer_sn: i64,
 }
 
+@derive(Copy)
+pub struct ParticipantMessage {
+    pub writer_sn: i64,
+    /// None for a valid DATA change whose message kind is not a known assertion.
+    pub liveliness: Option<ParticipantLivelinessKind>,
+}
+
 /// Parse an alive, ordinary ParticipantMessageData DATA submessage. Pass the
-/// effective RTPS source prefix (after INFO_SRC). The caller handles INFO_DST,
-/// participant admission, reliable delivery and assertion dispatch.
-/// Other endpoints, control/teardown DATA and other message kinds return None.
-/// Malformed offsets are relative to the layer that rejected the input.
-pub fn parse_participant_liveliness(sub: Submessage, source: [u8; 12])
-    -> Option<ParticipantLiveliness> fails { std.Malformed } {
+/// effective RTPS source prefix (after INFO_SRC). The caller handles INFO_DST
+/// and participant admission. Valid unknown kinds still carry a sequence
+/// number for reliable receipt. Malformed offsets are relative to the layer
+/// that rejected the input.
+pub fn parse_participant_message(sub: Submessage, source: [u8; 12])
+    -> Option<ParticipantMessage> fails { std.Malformed } {
     if sub.id != DATA || (sub.flags & 4) == 0 { return .None }
     if sub.body.len() < 12 { fail std.Malformed { at: sub.body.len() } }
     if !std.bytes.eq(sub.body[8..12], PARTICIPANT_MESSAGE_WRITER_ID) { return .None }
@@ -34,11 +41,6 @@ pub fn parse_participant_liveliness(sub: Submessage, source: [u8; 12])
     if raw.len() < 24 { fail std.Malformed { at: raw.len() } }
     let representation = std.bytes.load_u16_be(raw, 0)
     if representation > 1 { fail std.Malformed { at: 0 } } // CDR_BE or CDR_LE.
-    let kind: ParticipantLivelinessKind = match std.bytes.load_u32_be(raw, 16) {
-        1 => .Automatic,
-        2 => .ManualByParticipant,
-        _ => return .None,
-    }
     if source == [0; 12] || !std.bytes.eq(raw[4..16], source) { fail std.Malformed { at: 4 } }
     let length = read_u32(raw, 20, representation == 1).to_u64()
     if length > raw.len() - 24 { fail std.Malformed { at: 20 } }
@@ -48,7 +50,21 @@ pub fn parse_participant_liveliness(sub: Submessage, source: [u8; 12])
     let fast_dds_empty = length == 0 && padding == 4 && std.bytes.load_u32_be(raw, 24) == 0
     let alignment = (4 - length % 4) % 4
     if padding != 0 && padding != alignment && !fast_dds_empty { fail std.Malformed { at: end } }
-    .Some(ParticipantLiveliness { participant_prefix: source, kind, writer_sn: data.writer_sn })
+    let liveliness: Option<ParticipantLivelinessKind> = match std.bytes.load_u32_be(raw, 16) {
+        1 => .Some(.Automatic),
+        2 => .Some(.ManualByParticipant),
+        _ => .None,
+    }
+    .Some(ParticipantMessage { writer_sn: data.writer_sn, liveliness })
+}
+
+/// Parse a known participant liveliness assertion. Other endpoints,
+/// control/teardown DATA and unsupported message kinds return None.
+pub fn parse_participant_liveliness(sub: Submessage, source: [u8; 12])
+    -> Option<ParticipantLiveliness> fails { std.Malformed } {
+    let .Some(message) = parse_participant_message(sub, source)? else { return .None }
+    let .Some(kind) = message.liveliness else { return .None }
+    .Some(ParticipantLiveliness { participant_prefix: source, kind, writer_sn: message.writer_sn })
 }
 
 /// Encode a DATA submessage for the non-secure built-in reader, using the

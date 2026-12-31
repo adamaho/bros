@@ -708,7 +708,9 @@ advertised built-in writer restarts the subscription's lease timer for each
 such writer. HEARTBEAT and GAP control messages do not renew leases. This
 automatic support is specific to the configured `Loopback` subscription;
 it does not add automatic DDS publisher assertions or `.ManualByParticipant`
-events.
+events. The receive path accepts loopback datagrams from ephemeral UDP
+source ports and checks the RTPS prefix against the discovered participant.
+That prefix check does not authenticate the sender.
 
 The [DDS liveliness loopback example](examples/liveliness_loopback/README.md)
 uses `LivelinessEvents` on two live UDP peers to check an assertion without
