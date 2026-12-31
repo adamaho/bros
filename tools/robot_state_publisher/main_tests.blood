@@ -1,0 +1,61 @@
+namespace robot_state_publisher
+
+test "robot_state_publisher requires a single file path and validates the loopback domain" {
+    assert urdf_path(["robot.urdf"])? == .Some("robot.urdf")
+    assert urdf_path(["--help"])?.is_none()
+    assert (try urdf_path([])).is_err()
+    assert (try urdf_path(["robot.urdf", "other.urdf"])).is_err()
+    assert (try urdf_path(["--unknown"])).is_err()
+    assert parse_domain(.None)? == 0
+    assert parse_domain(.Some("232"))? == 232
+    assert (try parse_domain(.Some("233"))).is_err()
+    assert (try parse_domain(.Some("+1"))).is_err()
+}
+
+test "robot_state_publisher loads the original URDF and rejects invalid or oversized files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("robot_state_publisher")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let path = temp.join("robot.urdf")?
+        assert (try read_urdf(path)).is_err()
+
+        let original = bros.sim.robot_description().data
+        std.sys.write_text(path, original)?
+        let (source, tree) = read_urdf(path)?
+        assert source == original
+        assert tree.root == "base_footprint"
+
+        std.sys.Fs.write(path, [255])?
+        assert (try read_urdf(path)).is_err()
+        std.sys.write_text(path, "<robot>")?
+        assert (try read_urdf(path)).is_err()
+        std.sys.Fs.write(path, Vec.filled(MAX_URDF_BYTES + 1, 32))?
+        let oversized = try read_urdf(path)
+        assert oversized.is_err()
+        if oversized is .Err(error) {
+            assert error.message.starts_with("expected a regular URDF file")
+        }
+    }
+}
+
+test "robot_state_publisher retains its exact description on the resolved topic" {
+    let args = bros.parse_ros_arguments([
+        "--ros-args", "-r", "__ns:=/burger", "-r", "robot_description:=model",
+    ])?
+    let node = bros.Node.with_ros_arguments("robot_state_publisher", "/", args)?
+    let source = bros.sim.robot_description().data
+    provide { bros.Transport.Memory } {
+        let publisher = publish_description(node, source.clone())?
+        defer publisher.destroy()?
+        let reader = bros.Node.new("reader", "/")?
+        let subscription = reader.create_subscription<bros.std_msgs.msg.String>("/burger/model",
+            bros.QoS { depth: 1, reliability: .Reliable, durability: .TransientLocal })?
+        defer subscription.destroy()?
+        let .Some(sample) = subscription.take()? else {
+            assert false
+            return
+        }
+        assert sample.data == source
+        assert subscription.take()?.is_none()
+    }
+}

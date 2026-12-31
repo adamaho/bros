@@ -1,0 +1,104 @@
+namespace robot_state_publisher
+
+priv const USAGE: str = "Usage: robot_state_publisher URDF_PATH [--ros-args -r FROM:=TO ...]\n"
+// Leave room for the CDR encapsulation, string length, and NUL terminator.
+priv const MAX_URDF_BYTES: u64 = bros.dds.WRITER_MAX_SAMPLE_BYTES - 9
+priv const DESCRIPTION_QOS: bros.QoS = bros.QoS { depth: 1, reliability: .Reliable, durability: .TransientLocal }
+
+priv struct UsageError { message: str }
+priv struct UrdfError { message: str }
+
+priv fn urdf_path(args: [str]) -> Option<str> fails { UsageError } {
+    if args.len() == 1 {
+        let path = args[0]
+        if path == "-h" || path == "--help" { return .None }
+        if !path.is_empty() && !path.starts_with("-") { return .Some(path.clone()) }
+    }
+    fail UsageError { message: "expected one URDF path" }
+}
+
+priv fn parse_domain(value: Option<str>) -> u32 fails { UsageError } {
+    let .Some(text) = value else { return 0 }
+    let error = UsageError { message: "ROS_DOMAIN_ID must be a decimal integer from 0 to 232" }
+    if std.text.skip_bytes(text, 0, std.text.is_ascii_digit) != text.len() { fail error }
+    let domain = std.num.parse_u64(text) catch { _ => fail error }
+    let _ = bros.addressing.unicast_ports(domain, 2) catch { _ => fail error }
+    domain.to_u32()
+}
+
+priv fn read_urdf(path: str) -> (str, bros.urdf.Tree) needs { std.sys.Fs } fails { UrdfError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_URDF_BYTES) catch {
+        std.sys.IoError { kind: .Invalid, .. } =>
+            fail UrdfError { message: "expected a regular URDF file up to $MAX_URDF_BYTES bytes ($path)" },
+        std.sys.IoError { kind, .. } => fail UrdfError { message: "$path: ${kind.message()}" },
+    }
+    let source = bytes.to_str() catch {
+        std.Malformed { at } => fail UrdfError { message: "$path: invalid UTF-8 at byte $at" },
+    }
+    let tree = bros.urdf.parse(source) catch {
+        error => fail UrdfError { message: "$path: ${std.text.show(error)}" },
+    }
+    (move source, move tree)
+}
+
+priv fn publish_description(node: bros.Node, move source: str) -> bros.Publisher<bros.std_msgs.msg.String>
+    needs { bros.Transport } fails { bros.NameError, bros.TransportError, std.Overflow, std.Malformed } {
+    let publisher = node.create_publisher<bros.std_msgs.msg.String>("robot_description", DESCRIPTION_QOS)?
+    errdefer { let _ = try publisher.destroy() }
+    publisher.publish(bros.std_msgs.msg.String { data: move source })?
+    publisher
+}
+
+priv fn serve(node: bros.Node, move source: str, move tree: bros.urdf.Tree)
+    needs { bros.Transport, std.sys.Clock }
+    fails { bros.NameError, bros.TransportError, bros.robot_state_publisher.Error, bros.urdf.KinematicsError,
+        bros.tf.TransformError, std.Overflow, std.Malformed } {
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(std.time.wall_ns())?
+    let state = bros.robot_state_publisher.RobotStatePublisher.new(node, move tree,
+        bros.robot_state_publisher.Options {}, stamp)?
+    defer state.destroy()?
+    let description = publish_description(node, move source)?
+    defer description.destroy()?
+    while true {
+        let _ = state.poll(std.time.wall_ns())?
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        try {
+            let args = bros.parse_ros_arguments(std.os.args())?
+            let .Some(path) = urdf_path(args.non_ros)? else {
+                std.sys.Stdio.write_out(USAGE)?
+                return 0
+            }
+            let node = bros.Node.with_ros_arguments("robot_state_publisher", "/", args)?
+            let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
+            let (source, tree) = read_urdf(path)?
+            provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+                provide { bros.dds.MultiLoopback(domain, 2, [0, 1]) } {
+                    serve(node, move source, move tree)?
+                }
+            }
+            0
+        } catch {
+            UsageError { message } => {
+                std.sys.Stdio.eprintln("robot_state_publisher: $message\n$USAGE")
+                2
+            },
+            UrdfError { message } | bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("robot_state_publisher: $message")
+                1
+            },
+            bros.RosArgumentError.UnsupportedArgument { index } => {
+                std.sys.Stdio.eprintln("robot_state_publisher: unsupported ROS argument at argv index $index")
+                2
+            },
+            _ => {
+                std.sys.Stdio.eprintln("robot_state_publisher: invalid ROS arguments, endpoint, or transform")
+                1
+            },
+        }
+    }
+}
