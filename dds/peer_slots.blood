@@ -1,0 +1,93 @@
+namespace bros.dds
+
+@derive(Copy)
+priv struct PeerSlot {
+    slot: u64
+    ports: bros.addressing.UnicastPorts
+}
+
+priv struct PeerSlots {
+    local: bros.addressing.UnicastPorts
+    peers: Vec<PeerSlot>
+}
+
+priv fn new_peer_slots(domain: u32, slot: u64, peer_slots: [u64]) -> PeerSlots
+    fails { bros.TransportError } {
+    if peer_slots.is_empty() || peer_slots.len() > 8 {
+        fail .Backend { message: "loopback requires one to eight peer slots" }
+    }
+    let local = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
+        std.Overflow { .. } => fail .Backend { message: "loopback local RTPS ports out of range" },
+    }
+    let peers: Vec<PeerSlot> = []
+    for i in 0..peer_slots.len() {
+        let peer_slot = peer_slots[i]
+        if peer_slot == slot { fail .Backend { message: "loopback requires distinct local and peer slots" } }
+        if (peers.any { peer => peer.slot == peer_slot }) {
+            fail .Backend { message: "loopback peer slots must be unique" }
+        }
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
+            std.Overflow { .. } => fail .Backend { message: "loopback peer RTPS ports out of range" },
+        }
+        peers.push(PeerSlot { slot: peer_slot, ports })
+    }
+    PeerSlots { local, peers: move peers }
+}
+
+/// Return the configured peer index and RTPS prefix. The current prefix slice
+/// is aligned to `slots.peers`. A new prefix requires live, applicable SPDP for
+/// a single configured slot. The caller decides whether to commit a replacement
+/// or refresh and owns lease, sequence, and retired-prefix state.
+priv fn route_peer_meta(slots: PeerSlots, local: [u8; 12], current_prefixes: [Option<[u8; 12]>], raw: [u8])
+    -> Option<(u64, [u8; 12])> fails { std.Malformed } {
+    if current_prefixes.len() != slots.peers.len() { return .None }
+    let message = bros.rtps.parse_message(raw)?
+    let prefix = message.header.guid_prefix
+    if prefix == local || prefix == [0; 12] { return .None }
+
+    let selected: Option<u64> = .None
+    for i in 0..current_prefixes.len() {
+        if current_prefixes[i] != .Some(prefix) { continue }
+        if selected.is_some() { return .None }
+        selected = .Some(i)
+    }
+
+    let from_peer = true
+    let destination: [u8; 12] = [0; 12]
+    while message.next()? is .Some(sub) {
+        if sub.id == PEER_INFO_SRC {
+            if sub.body.len() < 20 { fail std.Malformed { at: sub.body.len() } }
+            from_peer = std.bytes.eq(sub.body[8..20], prefix)
+            continue
+        }
+        if sub.id == PEER_INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            for i in 0..12 { destination[i] = sub.body[i] }
+            continue
+        }
+        if !from_peer || (destination != local && destination != [0; 12]) { continue }
+
+        if sub.id != bros.rtps.DATA || (sub.flags & 4) == 0 { continue }
+        if sub.body.len() < 12 { fail std.Malformed { at: sub.body.len() } }
+        if !std.bytes.eq(sub.body[8..12], PEER_SPDP_WRITER) { continue }
+        let reader = sub.body[4..8]
+        if !std.bytes.eq(reader, PEER_SPDP_READER) && !std.bytes.eq(reader, [0; 4]) { continue }
+
+        let .Some(data) = bros.rtps.parse_live_data(sub)? else { continue }
+        let spdp = bros.rtps.decode_spdp(data.payload)?
+        if !std.bytes.eq(spdp.participant_guid[..12], prefix) { continue }
+        // Match the endpoint masks accepted by either shared discovery cursor.
+        let publications = SEDP_PUBLICATIONS_ANNOUNCER | SEDP_SUBSCRIPTIONS_DETECTOR
+        let subscriptions = SEDP_SUBSCRIPTIONS_ANNOUNCER | SEDP_PUBLICATIONS_DETECTOR
+        let endpoints = spdp.builtin_endpoint_set
+        if (endpoints & publications) != publications && (endpoints & subscriptions) != subscriptions { continue }
+
+        for locator in spdp.metatraffic_unicast {
+            if locator.address != PEER_LOOPBACK { continue }
+            let .Some(i) = slots.peers.find_index { peer => peer.ports.discovery == locator.port } else { continue }
+            if selected is .Some(previous) && previous != i { return .None }
+            selected = .Some(i)
+        }
+    }
+    if selected is .Some(i) { .Some((i, prefix)) } else { .None }
+}

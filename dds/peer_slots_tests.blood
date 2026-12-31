@@ -1,0 +1,103 @@
+namespace bros.dds
+
+test "peer slots validate bounds and preserve configured order" {
+    let slots = new_peer_slots(7, 0, [8, 2, 7, 3, 6, 4, 5, 1])?
+    assert slots.local.user == 9161
+    assert slots.peers.len() == 8
+    assert slots.peers[0].slot == 8
+    assert slots.peers[0].ports.discovery == 9176
+    assert slots.peers[7].slot == 1
+    assert (try new_peer_slots(7, 0, [])).is_err()
+    assert (try new_peer_slots(7, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9])).is_err()
+    assert (try new_peer_slots(7, 1, [1])).is_err()
+    assert (try new_peer_slots(7, 0, [1, 2, 1])).is_err()
+    assert (try new_peer_slots(233, 0, [1])).is_err()
+    assert (try new_peer_slots(7, std.u64.MAX, [1])).is_err()
+    assert (try new_peer_slots(7, 0, [std.u64.MAX])).is_err()
+}
+
+test "peer slots route two prefixes independently when one SPDP is delayed" {
+    let local: [u8; 12] = [1; 12]
+    let first: [u8; 12] = [2; 12]
+    let second: [u8; 12] = [3; 12]
+    let replacement: [u8; 12] = [4; 12]
+    let slots = new_peer_slots(7, 0, [8, 2])?
+    let current: [Option<[u8; 12]>; 2] = [.None, .None]
+    let first_spdp = participant_packet(first, 7, 8, true, 1)?
+    let second_spdp = participant_packet(second, 7, 2, false, 10)?
+    let replacement_spdp = participant_packet(replacement, 7, 8, true, 1)?
+    let first_sedp = directed_discovery_packet(first, local)
+    let second_sedp = directed_discovery_packet(second, local)
+    append_sedp_heartbeat(mut first_sedp, true, 1, 1)?
+    append_sedp_heartbeat(mut second_sedp, false, 1, 1)?
+
+    assert route_peer_meta(slots, local, current, first_spdp)? == .Some((0, first))
+    current[0] = .Some(first)
+    assert route_peer_meta(slots, local, current, first_sedp)? == .Some((0, first))
+    assert route_peer_meta(slots, local, current, second_sedp)?.is_none()
+    assert route_peer_meta(slots, local, current, second_spdp)? == .Some((1, second))
+    current[1] = .Some(second)
+    assert route_peer_meta(slots, local, current, second_sedp)? == .Some((1, second))
+    assert route_peer_meta(slots, local, current, first_spdp)? == .Some((0, first))
+
+    assert route_peer_meta(slots, local, current, replacement_spdp)? == .Some((0, replacement))
+    current[0] = .Some(replacement)
+    assert route_peer_meta(slots, local, current, first_sedp)?.is_none()
+    assert route_peer_meta(slots, local, current, second_sedp)? == .Some((1, second))
+}
+
+test "peer slots reject cross-slot claims and ambiguous SPDP" {
+    let local: [u8; 12] = [1; 12]
+    let first: [u8; 12] = [2; 12]
+    let slots = new_peer_slots(7, 0, [8, 2])?
+    let unbound: [Option<[u8; 12]>; 2] = [.None, .None]
+    let first_known: [Option<[u8; 12]>; 2] = [.Some(first), .None]
+    let spoof = participant_packet(first, 7, 2, false, 1)?
+    assert route_peer_meta(slots, local, first_known, spoof)?.is_none()
+    assert route_peer_meta(slots, local, [.Some(first), .Some(first)], spoof)?.is_none()
+
+    let guid = packet_guid(first, [0, 0, 1, 0xc1])
+    let announcement = bros.rtps.SpdpAnnouncement.udp_v4(guid, 0x3f, 7, 8, PEER_LOOPBACK, 5000)?
+    let spdp = bros.rtps.encode_spdp_packet(announcement, 2)?
+    announcement.participant.metatraffic_unicast.push(bros.rtps.Udpv4Locator {
+        address: PEER_LOOPBACK, port: slots.peers[1].ports.discovery,
+    })
+    let ambiguous = bros.rtps.encode_spdp_packet(announcement, 2)?
+    assert route_peer_meta(slots, local, unbound, ambiguous)?.is_none()
+    announcement.participant.metatraffic_unicast[1].address = [192, 0, 2, 1]
+    let one_matching_slot = bros.rtps.encode_spdp_packet(announcement, 2)?
+    assert route_peer_meta(slots, local, unbound, one_matching_slot)? == .Some((0, first))
+
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(spdp)
+    combined.push_bytes(spoof.view_of()[20..])
+    assert route_peer_meta(slots, local, unbound, combined)?.is_none()
+
+    let wrong_destination = directed_discovery_packet(first, [9; 12])
+    wrong_destination.push_bytes(spdp.view_of()[20..])
+    assert route_peer_meta(slots, local, unbound, wrong_destination)?.is_none()
+    let wrong_guid = directed_discovery_packet([9; 12], local)
+    wrong_guid.push_bytes(spdp.view_of()[20..])
+    assert route_peer_meta(slots, local, unbound, wrong_guid)?.is_none()
+}
+
+test "peer slots use advertised metatraffic even when the UDP source port differs" {
+    provide { std.sys.Net.Live } {
+        let tx = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let rx = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let slots = new_peer_slots(7, 0, [8, 2])?
+        let sent_from = std.sys.Net.local_port(tx)?
+        let i: u64 = if sent_from == slots.peers[0].ports.discovery { 1 } else { 0 }
+        let prefix: [u8; 12] = [3; 12]
+        let spdp = participant_packet(prefix, 7, slots.peers[i].slot, true, 1)?
+        let destination = std.sys.SocketAddr.localhost(std.sys.Net.local_port(rx)?)
+        bros.udp.send(tx, destination, spdp)?
+        let bytes = std.bytes.Bytes.new()
+        let received = std.sys.Net.recv_from(rx, mut bytes, 1500)?
+        assert received.addr.port() == sent_from
+        assert received.addr.port() != slots.peers[i].ports.discovery
+        assert route_peer_meta(slots, [1; 12], [.None, .None], bytes)? == .Some((i, prefix))
+    }
+}
