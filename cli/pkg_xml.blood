@@ -62,9 +62,8 @@ priv fn read_package_manifest(prefix: str, name: str) -> str
     let directory = std.path.join_in(flavor, root, "share/$name")
     let path = std.path.join_in(flavor, directory, "package.xml")
     let missing = PkgXmlError { message: "Package XML manifest not found" }
-    let base = std.path.resolve(directory) catch { std.sys.IoError { .. } => fail missing }
     let resolved = std.path.resolve(path) catch { std.sys.IoError { .. } => fail missing }
-    if !std.path.is_under_in(flavor, base, root) || !std.path.is_under_in(flavor, resolved, base) {
+    if !std.path.is_under_in(flavor, resolved, directory) {
         fail PkgXmlError { message: "Package XML manifest escapes its installation directory" }
     }
     let relative = std.path.relative_in(flavor, root, resolved)
@@ -141,14 +140,16 @@ priv fn pkg_xml_matches(selector: PkgXmlSelector, stack: [PkgXmlFrame], token: x
 }
 
 priv fn format_package_manifest(source: str, move selector: Option<PkgXmlSelector>) -> str fails { PkgXmlError } {
-    let normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    let document = std.text.strip_prefix(source, "\u{feff}") ?? source.clone()
+    let invalid = PkgXmlError { message: "Invalid package XML manifest" }
+    if document.starts_with("\u{feff}") { fail invalid }
+    let normalized = document.replace("\r\n", "\n").replace("\r", "\n")
     let scanner = xml.Scanner.with_options(xml.Options {
         max_token_bytes: PKG_XML_BYTES,
         max_attributes: 128,
         max_buffer_bytes: PKG_XML_BYTES,
     })
     let doc = PkgXmlDocument { selector: move selector }
-    let invalid = PkgXmlError { message: "Invalid package XML manifest" }
     scanner.try_push(normalized) catch { _ => fail invalid }
     scanner.finish()
     loop {
@@ -224,7 +225,48 @@ priv fn PkgXmlDocument.read(mut doc: PkgXmlDocument, token: xml.Token, buf: [u8]
             }
         },
         .Declaration => fail PkgXmlError { message: "Package XML manifest declarations are not supported" },
-        .Comment | .Pi => (),
+        .Pi => {
+            if std.bytes.eq(token.qualified(buf), "xml") { validate_pkg_xml_prolog(token.content(buf))? }
+        },
+        .Comment => (),
+    }
+}
+
+// The scanner checks declaration placement. Its PI payload must still have
+// the quoted fields of an XML declaration, in their prescribed order.
+priv fn validate_pkg_xml_prolog(body: [u8]) fails { PkgXmlError } {
+    let invalid = PkgXmlError { message: "Invalid package XML declaration" }
+    let scanner = xml.Scanner.with_options(xml.Options { max_attributes: 3 })
+    scanner.push("<xml")
+    scanner.push(body)
+    scanner.push(">")
+    scanner.finish()
+    let step = scanner.next() catch { _ => fail invalid }
+    let .Token { token } = step else { fail invalid }
+    let buf = scanner.buffer()
+    if !(token.kind is .StartTag) || token.end != buf.len() { fail invalid }
+    let attrs = token.attrs(buf)
+    let .Some(version) = attrs.next(buf) else { fail invalid }
+    let number = version.raw_value(buf)
+    if !std.bytes.eq(version.qualified(buf), "version") || number.len() < 3
+        || number[0] != '1' || number[1] != '.' { fail invalid }
+    for digit in number[2..number.len()] {
+        if !std.text.is_ascii_digit(digit) { fail invalid }
+    }
+    let next = attrs.next(buf)
+    if next is .Some(encoding) && std.bytes.eq(encoding.qualified(buf), "encoding") {
+        let name = encoding.raw_value(buf)
+        if name.is_empty() || !std.text.is_ascii_alpha(name[0]) { fail invalid }
+        for c in name[1..name.len()] {
+            if !(std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-') { fail invalid }
+        }
+        next = attrs.next(buf)
+    }
+    if next is .Some(standalone) {
+        let value = standalone.raw_value(buf)
+        if !std.bytes.eq(standalone.qualified(buf), "standalone")
+            || !(std.bytes.eq(value, "yes") || std.bytes.eq(value, "no"))
+            || attrs.next(buf).is_some() { fail invalid }
     }
 }
 

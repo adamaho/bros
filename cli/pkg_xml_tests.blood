@@ -32,6 +32,25 @@ test "pkg xml formats the manifest and selects ElementTree-style element text" {
     assert missing == "XML tag not found"
 }
 
+test "pkg xml strips one leading BOM and validates the XML prolog" {
+    let source = "<?xml version='1.0' encoding='utf-8' standalone='yes'?>\n<package><version>1</version></package>"
+    let whole = "<package><version>1</version></package>\n"
+    assert format_package_manifest("\u{feff}$source", .None)? == whole
+    assert format_package_manifest("\u{feff}\n<package>\u{feff}</package>", .None)? == "<package>\u{feff}</package>\n"
+    let invalid = [
+        "\u{feff}\u{feff}<package/>",
+        "<?xml nonsense?><package/>",
+        "<?xml encoding='utf-8'?><package/>",
+        "<?xml version='1.x'?><package/>",
+        "<?xml version='1.0' encoding='utf 8'?><package/>",
+        "<?xml version='1.0' standalone='maybe'?><package/>",
+        "<?xml version='1.0' standalone='yes' encoding='UTF-8'?><package/>",
+    ]
+    for manifest in invalid {
+        assert (try format_package_manifest(manifest, .None)).is_err()
+    }
+}
+
 test "pkg xml rejects invalid selectors, declarations, and malformed manifests" {
     let paths = ["/export/build_type", "../version", "export//", "depend[@condition]"]
     for path in paths {
@@ -66,9 +85,11 @@ test "pkg xml uses the first overlay and confines bounded manifest reads" {
         std.sys.Fs.make_dir_all("$overlay/share/common")?
         std.sys.Fs.make_dir_all("$underlay/share/common")?
         std.sys.write_text("$overlay/$markers/common", "")?
+        std.sys.write_text("$overlay/$markers/aliased", "")?
         std.sys.write_text("$underlay/$markers/common", "")?
         std.sys.write_text("$underlay/share/common/package.xml", "<package><version>underlay</version></package>")?
         std.sys.write_text("$overlay/share/common/manifest.xml", "<package><version>overlay</version></package>")?
+        std.sys.Fs.symlink("common", "$overlay/share/aliased")?
         let manifest = "$overlay/share/common/package.xml"
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("AMENT_PREFIX_PATH", "$overlay:$underlay")
@@ -80,6 +101,12 @@ test "pkg xml uses the first overlay and confines bounded manifest reads" {
             assert missing == "Package XML manifest not found"
             std.sys.Fs.symlink("manifest.xml", manifest)?
             assert package_output(command)? == "overlay\n"
+            let alias = parse_pkg_command(["pkg", "xml", "aliased"])?
+            let other_package = package_output(alias) catch {
+                PkgXmlError { message } => message,
+                _ => ?,
+            }
+            assert other_package == "Package XML manifest escapes its installation directory"
             std.sys.Fs.remove(manifest)?
             std.sys.Fs.symlink("$underlay/share/common/package.xml", manifest)?
             let escaped = package_output(command) catch {
