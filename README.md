@@ -193,6 +193,14 @@ the observed part of the ray. Space behind a hit stays unknown until another
 ray observes it. The mapper requires an external pose estimate; it does not
 localize the robot or correct odometry drift.
 
+The [Burger mapper](examples/burger_mapper/README.md) pairs live `/scan`
+and `/odom` messages by timestamp and publishes a retained `/map`. Run the
+simulator with `--multi-peer --obstacle` and omit `--map` so the mapper
+is the only map publisher. In an isolated run it published 49 updates.
+After the simulator exited, a stock Lyrical subscriber received the final
+83 × 83 grid at 10 seconds, with the obstacle marked occupied and a cell
+behind it still unknown.
+
 ### Drive the simulator over DDS without ROS
 
 For a live detour, the [route follower](examples/burger_follow/README.md)
