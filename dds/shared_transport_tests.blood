@@ -58,6 +58,45 @@ test "shared SPDP commits the sequence only after unicast succeeds even if multi
     }
 }
 
+test "shared participant assertions respect each reader's requested liveliness" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let sockets = bind_loopback_primary(loopback_ports(0, 0, 1)?)?
+        defer close_loopback_sockets(move sockets)
+        let state = new_shared_participant(WLP_LOCAL, 0, 0, 1, 7411)?
+        let qos = bros.QoS { liveliness_lease_duration_ns: .Some(10), ..bros.QoS.default() }
+        for kind in [bros.Liveliness.Automatic, .ManualByParticipant, .ManualByTopic] {
+            let config = shared_string_config("/mixed", bros.QoS { liveliness: kind, ..qos })
+            let _ = add_shared_participant_endpoint(mut state, config, false, .None)?
+        }
+        let sedp = SharedSedp.new(WLP_REMOTE, 7413)?
+        let spdp = shared_sedp_participant_packet(sedp, 0, 1, 1, bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT)?
+        observe_shared_meta(mut state, sockets.meta, spdp, std.sys.Clock.now())?
+        let participant = sedp.announce([0, 0, 4, 3], shared_string_config("/mixed",
+            bros.QoS { liveliness: .ManualByParticipant, ..qos }))?
+        let topic = sedp.announce([0, 0, 5, 3], shared_string_config("/mixed",
+            bros.QoS { liveliness: .ManualByTopic, ..qos }))?
+        for packet in sedp.packets(WLP_LOCAL, [participant, topic], .None, .None, SESSION_MAX_DATAGRAM)? {
+            observe_shared_meta(mut state, sockets.meta, packet, std.sys.Clock.now())?
+        }
+        assert state.endpoints[2].session.peer.endpoints().len() == 1
+        let automatic = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        automatic.push_bytes(test_wlp_data(1)?)
+        observe_shared_meta(mut state, sockets.meta, automatic, std.sys.Clock.now())?
+        let alive = bros.LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+        }
+        assert state.endpoints[0].session.take_liveliness_changed()? == .Some(alive)
+        assert state.endpoints[1].session.take_liveliness_changed()?.is_none()
+        assert state.endpoints[2].session.take_liveliness_changed()?.is_none()
+        let manual = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        manual.push_bytes(test_wlp_data(2, WLP_REMOTE, .ManualByParticipant)?)
+        observe_shared_meta(mut state, sockets.meta, manual, std.sys.Clock.now())?
+        assert state.endpoints[0].session.take_liveliness_changed()?.is_none()
+        assert state.endpoints[1].session.take_liveliness_changed()? == .Some(alive)
+        assert state.endpoints[2].session.take_liveliness_changed()?.is_none()
+    }
+}
+
 test "SharedLoopback acknowledges participant messages once and renews only matching automatic writers" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let sockets = bind_loopback_primary(loopback_ports(0, 0, 1)?)?
