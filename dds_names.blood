@@ -1,0 +1,94 @@
+namespace bros.dds
+
+// DDSI-RTPS 2.5 Table 9.18 allows 256 bytes. Lyrical Fast DDS 3.6.3
+// uses string_255 in fastdds/rtps/builtin/data/TopicDescription.hpp;
+// enforce its smaller bound for lossless discovery.
+priv const DDS_NAME_MAX: u64 = 255
+priv const TOPIC_PREFIX: str = "rt"
+priv const ROS_MESSAGE_SCOPE: str = "/msg/"
+priv const DDS_MESSAGE_SCOPE: str = "::msg::dds_::"
+priv const DDS_TYPE_SUFFIX: str = "_"
+
+// Lyrical rmw_fastrtps_shared_cpp/src/namespace_prefix.cpp defines and
+// resolves "rt/" as the ordinary ROS topic prefix.
+/// Convert a valid fully qualified ROS topic (e.g. `/chatter`) to its DDS name.
+pub fn topic_to_dds(topic: str) -> str fails { std.Malformed } {
+    bros.validate_full_topic_name(topic) catch {
+        bros.NameError.InvalidTopicName { at } => fail std.Malformed { at },
+        _ => fail std.Malformed { at: 0 },
+    }
+    "$TOPIC_PREFIX$topic"
+}
+
+/// Recover a fully qualified ROS topic from a DDS name with the `rt/` prefix.
+/// DDS names over the discovery limit fail with `std.Overflow`.
+pub fn topic_from_dds(topic: str) -> str fails { std.Malformed, std.Overflow } {
+    if topic.len() > DDS_NAME_MAX { fail std.Overflow {} }
+    if !topic.starts_with("${TOPIC_PREFIX}/") { fail std.Malformed { at: 0 } }
+    let offset = TOPIC_PREFIX.len()
+    let ros_topic = topic[offset..topic.len()]
+    bros.validate_full_topic_name(ros_topic) catch {
+        bros.NameError.InvalidTopicName { at } => fail std.Malformed { at: offset + at },
+        _ => fail std.Malformed { at: 0 },
+    }
+    ros_topic.clone()
+}
+
+// Lyrical rosidl_adapter/rosidl_adapter/parser.py defines the ordinary
+// .msg package and message spellings.
+priv fn validate_message_parts(package_name: str, message: str, message_offset: u64) -> () fails { std.Malformed } {
+    if package_name.is_empty() { fail std.Malformed { at: 0 } }
+    let first = package_name.byte(0)
+    if first < 'a' || first > 'z' { fail std.Malformed { at: 0 } }
+    for at in 1..package_name.len() {
+        let c = package_name.byte(at)
+        if c == '_' {
+            if package_name.byte(at - 1) == '_' || at + 1 == package_name.len() {
+                fail std.Malformed { at }
+            }
+        } else if !(c >= 'a' && c <= 'z') && !std.text.is_ascii_digit(c) {
+            fail std.Malformed { at }
+        }
+    }
+
+    if message.is_empty() { fail std.Malformed { at: message_offset } }
+    let initial = message.byte(0)
+    if initial < 'A' || initial > 'Z' { fail std.Malformed { at: message_offset } }
+    for at in 1..message.len() {
+        if !std.text.is_ascii_alnum(message.byte(at)) {
+            fail std.Malformed { at: message_offset + at }
+        }
+    }
+}
+
+// Lyrical rmw_fastrtps_shared_cpp/src/TypeSupport_impl.cpp's _create_type_name
+// appends "::dds_::" to the message namespace and "_" to the message name.
+/// Convert a canonical ROS `.msg` type such as `std_msgs/msg/String` to its DDS name.
+/// DDS names over the discovery limit fail with `std.Overflow`.
+pub fn type_to_dds(ros_type: str) -> str fails { std.Malformed, std.Overflow } {
+    let overhead = DDS_MESSAGE_SCOPE.len() + DDS_TYPE_SUFFIX.len() - ROS_MESSAGE_SCOPE.len()
+    if ros_type.len() > DDS_NAME_MAX - overhead { fail std.Overflow {} }
+    let scope = ros_type.find(ROS_MESSAGE_SCOPE) catch {
+        std.NotFound { .. } => fail std.Malformed { at: 0 }
+    }
+    let message_offset = scope + ROS_MESSAGE_SCOPE.len()
+    let package_name = ros_type[0..scope]
+    let message = ros_type[message_offset..ros_type.len()]
+    validate_message_parts(package_name, message, message_offset)?
+    "$package_name$DDS_MESSAGE_SCOPE$message$DDS_TYPE_SUFFIX"
+}
+
+/// Recover a canonical ROS `.msg` type from an exact ROS-style DDS name.
+/// DDS names over the discovery limit fail with `std.Overflow`.
+pub fn type_from_dds(dds_type: str) -> str fails { std.Malformed, std.Overflow } {
+    if dds_type.len() > DDS_NAME_MAX { fail std.Overflow {} }
+    if !dds_type.ends_with(DDS_TYPE_SUFFIX) { fail std.Malformed { at: dds_type.len() } }
+    let scope = dds_type.find(DDS_MESSAGE_SCOPE) catch {
+        std.NotFound { .. } => fail std.Malformed { at: 0 }
+    }
+    let message_offset = scope + DDS_MESSAGE_SCOPE.len()
+    let package_name = dds_type[0..scope]
+    let message = dds_type[message_offset..(dds_type.len() - DDS_TYPE_SUFFIX.len())]
+    validate_message_parts(package_name, message, message_offset)?
+    "$package_name$ROS_MESSAGE_SCOPE$message"
+}

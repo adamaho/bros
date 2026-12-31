@@ -1,0 +1,105 @@
+namespace bros.dds
+
+// Live SEDP from ros:lyrical-ros-base with rmw_fastrtps_cpp and Fast DDS 3.6.3
+// advertised /chatter (String) and /robot/cmd_vel (Twist) with these DDS names.
+test "Lyrical ordinary ROS topic names round trip through DDS" {
+    assert topic_to_dds("/chatter")? == "rt/chatter"
+    assert topic_from_dds("rt/chatter")? == "/chatter"
+    assert topic_to_dds("/robot/cmd_vel")? == "rt/robot/cmd_vel"
+    assert topic_from_dds("rt/robot/cmd_vel")? == "/robot/cmd_vel"
+    assert topic_to_dds("/robot/_camera__2/raw")? == "rt/robot/_camera__2/raw"
+    assert topic_from_dds("rt/robot/_camera__2/raw")? == "/robot/_camera__2/raw"
+    assert topic_from_dds("rt/rosout")? == "/rosout"
+}
+
+test "DDS topic mapping rejects unrelated wire names and malformed ROS paths" {
+    for topic in ["", "chatter", "/", "//chatter", "/chatter/", "/robot//chatter", "/robot/2camera",
+        "/{node}", "/~chatter", "/café", "/chatter\0more"] {
+        assert (try topic_to_dds(topic)).is_err()
+    }
+    for topic in ["", "DCPSParticipant", "DCPSPublication", "ros_discovery_info", "/chatter",
+        "rq/chatter", "rr/chatter", "RT/chatter", "rt", "rtt/chatter", "rt/", "rt//chatter",
+        "rt/chatter/", "rt/robot/2camera", "rt/café", "rt/chatter\0more"] {
+        let converted: Option<str> = try topic_from_dds(topic)
+        assert converted.is_none()
+    }
+    let bad = try {
+        topic_from_dds("rt/robot/2camera")?
+        false
+    } catch {
+        std.Malformed { at } => at == 9,
+        std.Overflow { .. } => false,
+    }
+    assert bad
+}
+
+test "DDS topic mapping respects the Lyrical RMW and discovery byte bounds" {
+    let topic = "/"
+    for _ in 0..246 { topic.push("a") }
+    let dds_topic = topic_to_dds(topic)?
+    assert dds_topic.len() == 249
+    assert topic_from_dds(dds_topic)? == topic
+    assert (try topic_to_dds("${topic}a")).is_err()
+    let over_ros_limit: Option<str> = try topic_from_dds("${dds_topic}a")
+    assert over_ros_limit.is_none()
+    let over_dds_limit = try {
+        topic_from_dds("${dds_topic}aaaaaaaa")?
+        false
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => true,
+    }
+    assert over_dds_limit
+}
+
+test "Lyrical ordinary ROS message type names round trip through DDS" {
+    assert type_to_dds("std_msgs/msg/String")? == "std_msgs::msg::dds_::String_"
+    assert type_from_dds("std_msgs::msg::dds_::String_")? == "std_msgs/msg/String"
+    assert type_to_dds("geometry_msgs/msg/Twist")? == "geometry_msgs::msg::dds_::Twist_"
+    assert type_from_dds("geometry_msgs::msg::dds_::Twist_")? == "geometry_msgs/msg/Twist"
+    assert type_from_dds(type_to_dds("custom_2/msg/GPSFix2")?)? == "custom_2/msg/GPSFix2"
+}
+
+test "DDS message type mapping requires canonical package, scope and message names" {
+    for name in ["", "/std_msgs/msg/String", "std_msgs/String", "std_msgs.msg.String",
+        "/msg/String", "std_msgs/msg/", "std_msgs/msg/string", "std_msgs/msg/Str_ing",
+        "std_msgs/msg/Stríng", "std_msgs/msg/String\0", "std_msgs/msg/String/Other",
+        "Std_msgs/msg/String", "_pkg/msg/String", "pkg_/msg/String", "a__b/msg/String",
+        "2pkg/msg/String", "std_srvs/srv/Empty", "action_msgs/action/Example"] {
+        let converted: Option<str> = try type_to_dds(name)
+        assert converted.is_none()
+    }
+    for name in ["", "_", "DCPS::ParticipantBuiltinTopicData", "std_msgs::msg::String_",
+        "std_msgs::msg::dds_::String", "std_msgs::msg::dds_::String__", "std_msgs::msg::dds_::_",
+        "::msg::dds_::String_", "::std_msgs::msg::dds_::String_", "a::b::msg::dds_::String_",
+        "std_msgs::msg::dds_::string_", "std_msgs::msg::dds_::Nested::Type_",
+        "std_msgs::msg::dds_::Str\0ing_", "std_msgs::msg::dds_::Stríng_",
+        "a__b::msg::dds_::String_", "std_srvs::srv::dds_::Empty_Request_"] {
+        let converted: Option<str> = try type_from_dds(name)
+        assert converted.is_none()
+    }
+}
+
+test "DDS message type mapping counts the DDS scope and suffix in the discovery limit" {
+    let type_name = "p/msg/T"
+    for _ in 0..239 { type_name.push("a") }
+    let max_dds = type_to_dds(type_name)?
+    assert max_dds.len() == 255
+    assert type_from_dds(max_dds)? == type_name
+    let too_long_ros = try {
+        type_to_dds("${type_name}a")?
+        false
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => true,
+    }
+    assert too_long_ros
+    let too_long_dds = try {
+        type_from_dds("${max_dds}a")?
+        false
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => true,
+    }
+    assert too_long_dds
+}
