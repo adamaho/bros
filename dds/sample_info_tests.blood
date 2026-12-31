@@ -1,0 +1,65 @@
+namespace bros.dds
+
+test "DDS source timestamps apply only to subsequent DATA in the same datagram" {
+    let best = Inbox.new(8, "example/msg/Sample")
+    let reliable = ReliableInbox.new(8, "example/msg/Sample")
+    let writers = [rx_writer(1)]
+    let packet = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    packet.push_bytes(bros.rtps.encode_info_timestamp(.Some(-123), false)?)
+    lifespan_data(mut packet, 1, 1)?
+    lifespan_data(mut packet, 2, 2)?
+    packet.push_bytes(bros.rtps.encode_info_timestamp(.None, true)?)
+    lifespan_data(mut packet, 3, 3)?
+    packet.push_bytes(bros.rtps.encode_info_timestamp(.Some(123), true)?)
+    lifespan_data(mut packet, 4, 4)?
+    packet.push_bytes([bros.rtps.INFO_TS, 1, 4, 0, 0, 0, 0, 0])
+    lifespan_data(mut packet, 5, 5)?
+    packet.push_bytes(bros.rtps.encode_info_timestamp(.Some(456), true)?)
+    lifespan_data(mut packet, 6, 6)?
+    let next = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_data(mut next, 7, 7)?
+    best.receive(packet, RX_LOCAL, RX_REMOTE, writers)?
+    best.receive(next, RX_LOCAL, RX_REMOTE, writers)?
+    let _ = reliable.receive(packet, RX_LOCAL, RX_REMOTE, writers)?
+    let _ = reliable.receive(next, RX_LOCAL, RX_REMOTE, writers)?
+
+    let expected: [i64; 7] = [-123, -123, 0, 123, 0, 456, 0]
+    for index in 0..expected.len() {
+        let best_sample = take_best_effort_sample(mut best, .None).get()?
+        let reliable_sample = reliable.take_sample().get()?
+        assert best_sample.payload == lifespan_payload((index + 1).to_u8())
+        assert reliable_sample.payload == best_sample.payload
+        assert best_sample.info.source_timestamp_ns == expected[index]
+        assert reliable_sample.info.source_timestamp_ns == expected[index]
+    }
+}
+
+test "DDS source timestamp survives fragment reordering and whole-sample repair without lifespan" {
+    let best = Inbox.new(3, "example/msg/Sample")
+    let reliable = ReliableInbox.new(3, "example/msg/Sample")
+    let writers = [rx_writer(1)]
+    let second = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_fragment(mut second, 1, 2, [1, 0, 0, 0])?
+    let first = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    first.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
+    lifespan_fragment(mut first, 1, 1, [0, 1, 0, 0])?
+    first.push_bytes(bros.rtps.encode_info_timestamp(.Some(200), true)?)
+    lifespan_fragment(mut first, 2, 1, [0, 1, 0, 0])?
+    let repair = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_data(mut repair, 2, 2)?
+    best.receive_at(second, RX_LOCAL, RX_REMOTE, writers, 1_000)?
+    best.receive_at(first, RX_LOCAL, RX_REMOTE, writers, 2_000)?
+    best.receive_at(repair, RX_LOCAL, RX_REMOTE, writers, 3_000)?
+    let _ = reliable.receive_at(second, RX_LOCAL, RX_REMOTE, writers, 1_000)?
+    let _ = reliable.receive_at(first, RX_LOCAL, RX_REMOTE, writers, 2_000)?
+    let _ = reliable.receive_at(repair, RX_LOCAL, RX_REMOTE, writers, 3_000)?
+
+    for number in 1..=2 {
+        let best_sample = take_best_effort_sample(mut best, .Some(4_000)).get()?
+        let reliable_sample = reliable.take_sample_at(4_000).get()?
+        assert best_sample.payload == lifespan_payload(number.to_u8())
+        assert reliable_sample.payload == best_sample.payload
+        assert best_sample.info.source_timestamp_ns == number.to_i64() * 100
+        assert reliable_sample.info.source_timestamp_ns == best_sample.info.source_timestamp_ns
+    }
+}

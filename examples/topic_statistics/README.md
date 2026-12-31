@@ -6,10 +6,11 @@ passes each delivered sample to an injected
 It runs ten one-second windows and publishes both reports on `/statistics`
 as `statistics_msgs/msg/MetricsMessage` with reliable, volatile QoS.
 
-The typed subscription does not expose the middleware source timestamp.
-The example passes `0` to the collector, so the `message_age` reports have
-sample count `0` and NaN for the other statistics. The `message_period`
-reports measure time between deliveries in milliseconds.
+The example reads the writer's middleware source timestamp through
+`subscription.take_with_info()`. Samples without a source timestamp still
+contribute to `message_period`. A window with no stamped samples has a
+`message_age` sample count of `0` and NaN for the other age statistics.
+
 The example takes one sample per poll and sleeps 10 ms between polls.
 That limits throughput to roughly 100 samples per second. Scheduling
 and processing time can extend the one-second windows.
@@ -41,9 +42,6 @@ The two stock peers use DDS slots 0 and 1, and the example uses slot 2.
 After discovery, look for `measurement_source_name: statistics_listener`,
 `unit: ms`, and `message_period` reports with `data_type: 1` (average) near
 100 ms and `data_type: 5` (sample count) near 10 per window. Timing varies
-with discovery and polling. The paired `message_age` reports should show
-`.nan` and a count of `0.0`.
-
-In the isolated Lyrical/Fast DDS run, the stock subscriber received eight
-report pairs. Period averages ranged from 99.45 to 100.57 ms, and every
-age report had zero samples.
+with discovery and polling. With the stock Fast DDS publisher, look for
+`message_age` reports with finite millisecond values and nonzero counts
+once the subscription is receiving samples.

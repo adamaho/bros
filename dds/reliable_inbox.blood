@@ -9,6 +9,7 @@ pub struct ReceivedSample {
     pub identity: bros.rtps.SampleIdentity,
     pub related: Option<bros.rtps.SampleIdentity>,
     pub payload: Vec<u8>,
+    pub info: bros.MessageInfo = bros.MessageInfo {},
 }
 
 priv struct ExpectedReply {
@@ -293,7 +294,8 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
                 data.payload
             }
             let i = reliable_writer_slot(mut inbox, guid)
-            let released = inbox.writers[i].reader.on_data_expiring(data.writer_sn, payload, related, expires_at)
+            let released = inbox.writers[i].reader.on_data_expiring(
+                data.writer_sn, payload, related, expires_at, first.source ?? 0)
             prune_reliable_fragments(mut inbox, i)
             released
         },
@@ -339,6 +341,7 @@ priv fn release_reliable_history(mut inbox: ReliableInbox, guid: [u8; 16], move 
             identity: bros.rtps.SampleIdentity { writer_guid: guid, sequence_number: sample.sn },
             related: sample.related,
             payload: std.mem.take(mut sample.payload),
+            info: bros.MessageInfo { source_timestamp_ns: sample.source_timestamp_ns },
         }
         enqueue_reliable_sample(mut inbox, TimedSample { sample: move received, expires_at: sample.expires_at }, now)
     }
@@ -442,8 +445,8 @@ priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.r
     -> Vec<bros.rtps.ReliableSample> {
     if !inbox.writers[i].reader.awaits_fragment(frag.writer_sn) { return [] }
     let sequence = SampleSequence { guid: inbox.writers[i].guid, sn: frag.writer_sn }
-    let expires_at = remember_reliable_fragment_time(mut inbox.writers[i], sequence.sn, time, lifespan)
-    if sample_expired(expires_at, time.now) {
+    let timing = remember_reliable_fragment_time(mut inbox.writers[i], sequence.sn, time, lifespan)
+    if sample_expired(timing.expires_at, time.now) {
         let released = inbox.writers[i].reader.on_data(sequence.sn, [])
         prune_reliable_fragments(mut inbox, i)
         return released
@@ -464,7 +467,8 @@ priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.r
         // always enter, since it releases immediately rather than waiting.
         if used + bytes > FRAGMENT_BUFFER_BYTES { return [] }
     }
-    let released = inbox.writers[i].reader.on_reassembled_data_expiring(frag.writer_sn, move payload, expires_at)
+    let released = inbox.writers[i].reader.on_reassembled_data_expiring(
+        frag.writer_sn, move payload, timing.expires_at, timing.time.source ?? 0)
     prune_reliable_fragments(mut inbox, i)
     released
 }
@@ -474,20 +478,18 @@ priv fn reliable_fragment_time_index(writer: ReliableWriter, sn: i64) -> Option<
 }
 
 priv fn remember_reliable_fragment_time(mut writer: ReliableWriter, sn: i64, time: SampleTime,
-    lifespan: Option<u64>) -> Option<i64> {
-    if time.now.is_none() || lifespan.is_none() { return .None }
+    lifespan: Option<u64>) -> ReliableFragmentTime {
     let index = reliable_fragment_time_index(writer, sn)
     let first = if index is .Some(at) { fragment_sample_time(writer.fragment_times[at].time, time) } else { time }
-    let expires_at = sample_expiry(first, lifespan)
-    let entry = ReliableFragmentTime { sn, time: first, expires_at }
+    let entry = ReliableFragmentTime { sn, time: first, expires_at: sample_expiry(first, lifespan) }
     // Keep timing even if memory pressure rejects or evicts the payload. The
     // caller admits only missing sequences in this writer's receive window.
     if index is .Some(at) {
         writer.fragment_times[at] = entry
-    } else {
+    } else if first.source.is_some() || (first.now.is_some() && lifespan.is_some()) {
         writer.fragment_times.push(entry)
     }
-    expires_at
+    entry
 }
 
 priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSequence, frag: bros.rtps.DataFrag)

@@ -188,6 +188,24 @@ priv fn poll_loopback_endpoints(mut active: Vec<Option<LoopbackEndpoint>>, skip:
     if move first_error is .Some(err) { fail err }
 }
 
+priv fn take_loopback_sample(state: std.sync.Shared<std.sync.Mutex<Vec<Option<LoopbackEndpoint>>>>,
+    primary: LoopbackSockets, id: bros.SubscriptionId) -> Option<bros.SerializedSample>
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+        try {
+            let .Some(offset) = find_loopback_endpoint(active, id.value, false) else { fail bros.TransportError.UnknownSubscription }
+            poll_loopback_endpoints(mut active, .Some(offset), primary) ?? ()
+            let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownSubscription }
+            defer put_loopback_slot(mut active[offset], move endpoint)
+            if endpoint.extra is .Some(sockets) {
+                endpoint.session.take_with_info(sockets.meta, sockets.user)?
+            } else {
+                endpoint.session.take_with_info(primary.meta, primary.user)?
+            }
+        }
+    })?
+}
+
 /// Scoped UDPv4 transport for KeepLast endpoints. Each
 /// endpoint uses its own participant and addresses the same configured peer.
 /// The primary slot is reserved for the scope; additional endpoints use free
@@ -257,19 +275,12 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport, bros
     }
 
     fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
-        std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
-            try {
-                let .Some(offset) = find_loopback_endpoint(active, id.value, false) else { fail bros.TransportError.UnknownSubscription }
-                poll_loopback_endpoints(mut active, .Some(offset), primary) ?? ()
-                let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownSubscription }
-                defer put_loopback_slot(mut active[offset], move endpoint)
-                if endpoint.extra is .Some(sockets) {
-                    endpoint.session.take(sockets.meta, sockets.user)?
-                } else {
-                    endpoint.session.take(primary.meta, primary.user)?
-                }
-            }
-        })?
+        let .Some(sample) = move take_loopback_sample(state, primary, id)? else { return .None }
+        .Some(std.mem.take(mut sample.payload))
+    }
+
+    fn take_with_info(id: bros.SubscriptionId) -> Option<bros.SerializedSample> fails { bros.TransportError } {
+        take_loopback_sample(state, primary, id)?
     }
 
     fn ready(id: bros.SubscriptionId) -> bool fails { bros.TransportError } {

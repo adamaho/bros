@@ -59,7 +59,7 @@ pub struct Inbox {
     priv depth: u64
     priv string_type: bool
     priv reader_id: [u8; 4]
-    priv samples: std.VecDeque<TimedSample<Vec<u8>>>
+    priv samples: std.VecDeque<TimedSample<bros.SerializedSample>>
     priv next_expiry: Option<i64>
     priv sequences: Vec<SampleSequence>
     priv pending: Vec<PendingSample>
@@ -153,7 +153,11 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             let expires_at = sample_expiry(first, lifespan)
             record_sample_sequence(mut inbox, sequence)
             if !sample_expired(expires_at, now) {
-                store_sample(mut inbox, data.payload[..size].to_vec(), expires_at, now)
+                let sample = bros.SerializedSample {
+                    payload: data.payload[..size].to_vec(),
+                    info: bros.MessageInfo { source_timestamp_ns: first.source ?? 0 },
+                }
+                store_sample(mut inbox, TimedSample { sample: move sample, expires_at }, now)
             }
         } else if sub.id == bros.rtps.DATA_FRAG {
             let frag = bros.rtps.parse_data_frag(sub) catch { std.Malformed { .. } => continue }
@@ -163,27 +167,28 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             if limit_writers && !can_admit_sample_writer(inbox, guid, index) { continue }
             let sequence = SampleSequence { guid, sn: frag.writer_sn }
             let .Some(sample) = assemble_sample(mut inbox, sequence, frag, time, lifespan) else { continue }
-            let payload = std.mem.take(mut sample.sample)
-            let size = sample_length(inbox, payload) catch { std.Malformed { .. } => continue }
-            payload.truncate(size)
+            let size = sample_length(inbox, sample.sample.payload) catch { std.Malformed { .. } => continue }
+            sample.sample.payload.truncate(size)
             record_sample_sequence(mut inbox, sequence)
-            store_sample(mut inbox, move payload, sample.expires_at, now)
+            store_sample(mut inbox, move sample, now)
         }
     }
 }
 
 pub fn Inbox.take(mut inbox: Inbox) -> Option<Vec<u8>> {
-    take_sample_payload(mut inbox, .None)
+    let .Some(sample) = move take_best_effort_sample(mut inbox, .None) else { return .None }
+    .Some(std.mem.take(mut sample.payload))
 }
 
 pub fn Inbox.take_at(mut inbox: Inbox, now: i64) -> Option<Vec<u8>> {
-    take_sample_payload(mut inbox, .Some(now))
+    let .Some(sample) = move take_best_effort_sample(mut inbox, .Some(now)) else { return .None }
+    .Some(std.mem.take(mut sample.payload))
 }
 
-priv fn take_sample_payload(mut inbox: Inbox, now: Option<i64>) -> Option<Vec<u8>> {
+priv fn take_best_effort_sample(mut inbox: Inbox, now: Option<i64>) -> Option<bros.SerializedSample> {
     expire_sample_fragments(mut inbox, now)
-    while inbox.samples.pop_front() is .Some(sample) {
-        if !sample_expired(sample.expires_at, now) { return .Some(std.mem.take(mut sample.sample)) }
+    while move inbox.samples.pop_front() is .Some(sample) {
+        if !sample_expired(sample.expires_at, now) { return .Some(move sample.sample) }
     }
     .None
 }
@@ -271,7 +276,7 @@ priv fn expire_sample_fragments(mut inbox: Inbox, now: Option<i64>) {
     }
 }
 
-priv fn store_sample(mut inbox: Inbox, move payload: Vec<u8>, expires_at: Option<i64>, now: Option<i64>) {
+priv fn store_sample(mut inbox: Inbox, move received: TimedSample<bros.SerializedSample>, now: Option<i64>) {
     if inbox.samples.len() == inbox.depth && sample_expired(inbox.next_expiry, now) {
         inbox.next_expiry = .None
         for _ in 0..inbox.samples.len() {
@@ -283,8 +288,8 @@ priv fn store_sample(mut inbox: Inbox, move payload: Vec<u8>, expires_at: Option
         }
     }
     if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
-    inbox.next_expiry = earliest_sample_expiry(inbox.next_expiry, expires_at)
-    inbox.samples.push_back(TimedSample { sample: move payload, expires_at })
+    inbox.next_expiry = earliest_sample_expiry(inbox.next_expiry, received.expires_at)
+    inbox.samples.push_back(move received)
 }
 
 priv fn pending_sample_index(inbox: Inbox, sequence: SampleSequence) -> Option<u64> {
@@ -294,11 +299,12 @@ priv fn pending_sample_index(inbox: Inbox, sequence: SampleSequence) -> Option<u
 }
 
 priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.rtps.DataFrag, time: SampleTime,
-    lifespan: Option<u64>) -> Option<TimedSample<Vec<u8>>> {
+    lifespan: Option<u64>) -> Option<TimedSample<bros.SerializedSample>> {
     let pending = pending_sample_index(inbox, sequence)
     let first = if pending is .Some(at) { fragment_sample_time(inbox.pending[at].time, time) } else { time }
     let expires_at = sample_expiry(first, lifespan)
     let timed = first.now.is_some() && lifespan.is_some()
+    let info = bros.MessageInfo { source_timestamp_ns: first.source ?? 0 }
     if sample_expired(expires_at, time.now) {
         record_sample_sequence(mut inbox, sequence)
         return .None
@@ -307,7 +313,7 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
         let .Ok(result) = try inbox.pending[at].assembly.insert(sequence.guid, frag) else { return .None }
         if move result is .Some(payload) {
             let _ = inbox.pending.try_remove(at)
-            return .Some(TimedSample { sample: move payload, expires_at })
+            return .Some(TimedSample { sample: bros.SerializedSample { payload: move payload, info }, expires_at })
         }
         inbox.pending[at].time = first
         inbox.pending[at].expires_at = expires_at
@@ -337,7 +343,9 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
     }
     let assembly = bros.rtps.Reassembly.new(frag.sample_size)
     let .Ok(result) = try assembly.insert(sequence.guid, frag) else { return .None }
-    if move result is .Some(payload) { return .Some(TimedSample { sample: move payload, expires_at }) }
+    if move result is .Some(payload) {
+        return .Some(TimedSample { sample: bros.SerializedSample { payload: move payload, info }, expires_at })
+    }
     inbox.pending.push(PendingSample { sequence, bytes, assembly: move assembly, time, expires_at, timed })
     .None
 }

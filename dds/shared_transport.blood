@@ -46,6 +46,18 @@ priv fn close_shared_participant(move state: std.sync.Shared<std.sync.Mutex<Shar
     std.sync.Shared.release_mutex(move state)
 }
 
+priv fn take_shared_sample(state: std.sync.Shared<std.sync.Mutex<SharedParticipant>>,
+    sockets: LoopbackSockets, id: bros.SubscriptionId) -> Option<bros.SerializedSample>
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+        try {
+            let offset = find_shared_endpoint(active, id.value, false)?
+            poll_shared_participant(mut active, sockets)?
+            take_session_queued(mut active.endpoints[offset].session, std.time.wall_ns())
+        }
+    })?
+}
+
 /// Direct UDPv4 loopback with one participant, one ROS graph writer and up to
 /// sixteen KeepLast topic endpoints on the same metatraffic and user sockets.
 /// As with Loopback, all discovery targets the one configured peer slot.
@@ -100,13 +112,12 @@ pub layer SharedLoopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
     }
 
     fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
-        std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
-            try {
-                let offset = find_shared_endpoint(active, id.value, false)?
-                poll_shared_participant(mut active, sockets)?
-                take_session_queued(mut active.endpoints[offset].session, std.time.wall_ns())
-            }
-        })?
+        let .Some(sample) = move take_shared_sample(state, sockets, id)? else { return .None }
+        .Some(std.mem.take(mut sample.payload))
+    }
+
+    fn take_with_info(id: bros.SubscriptionId) -> Option<bros.SerializedSample> fails { bros.TransportError } {
+        take_shared_sample(state, sockets, id)?
     }
 
     fn ready(id: bros.SubscriptionId) -> bool fails { bros.TransportError } {

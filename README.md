@@ -81,7 +81,10 @@ message probe exchanges `String`.
 
 [Subscription topic statistics](topic_statistics/README.md) collect message
 age and period and return typed `statistics_msgs/msg/MetricsMessage` reports
-for publication.
+for publication. `Subscription.take_with_info()` consumes from the same queue
+as `take()` and also returns `MessageInfo.source_timestamp_ns` from the writer's
+RTPS `INFO_TS`. The value is zero when unavailable, as with in-memory delivery
+or unstamped DDS data.
 
 `lib.blood` emits unpadded little-endian CDR1 and accepts that representation
 and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`

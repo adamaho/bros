@@ -1,10 +1,11 @@
 # Subscription topic statistics
 
 Use one `bros.topic_statistics.SubscriptionTopicStatistics` per subscription.
-Construct it with the node's unqualified name, then call `record` at delivery
-with the middleware's source timestamp in Unix-epoch nanoseconds. Pass `0`
-when the source timestamp is unavailable. `new`, `record`, and `finish_window`
-read wall time through the injectable `std.sys.Clock` service.
+Construct it with the node's unqualified name. After
+`subscription.take_with_info()` returns `(message, info)`, call
+`collector.record(info.source_timestamp_ns)` at delivery. The source timestamp
+is in Unix-epoch nanoseconds, with `0` meaning unavailable. `new`, `record`,
+and `finish_window` read wall time through the injectable `std.sys.Clock` service.
 
 Call `finish_window` on your reporting schedule. It returns the
 `message_age` and `message_period` reports, in that order, as two typed
