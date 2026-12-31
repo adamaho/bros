@@ -86,10 +86,8 @@ pub fn GraphWriter.acked(graph: GraphWriter) -> bool { graph.discovery.acked() }
 /// Reset graph discovery and matched readers when the direct peer expires or
 /// changes. Keep the latest snapshot for the next participant.
 pub fn GraphWriter.reset_peer(mut graph: GraphWriter) {
+    if graph.discovery.remote() is .Some(remote) { reconcile_graph_readers(mut graph, remote, [], []) }
     graph.discovery = graph_discovery(graph.discovery.local, graph.discovery.peer_port)
-    for reader in graph.writer.readers { graph.writer.history.unmatch_reader(reader.guid) }
-    graph.writer.readers.clear()
-    graph.writer.next_repair = 0
 }
 
 /// Pass every accepted metatraffic datagram after selecting the ordinary peer.
@@ -99,7 +97,10 @@ pub fn GraphWriter.observe_meta(mut graph: GraphWriter, raw: [u8], remote: [u8; 
     if bros.rtps.parse_message(raw)?.header.guid_prefix != remote { return .None }
     if graph.discovery.remote() is .Some(previous) && previous != remote { graph.reset_peer() }
     let (reply, retired) = graph.discovery.observe_with_retirements(raw)?
-    reconcile_graph_readers(mut graph, retired)
+    if graph.discovery.remote() is .Some(prefix) {
+        let endpoints = graph.discovery.endpoints()
+        reconcile_graph_routes(mut graph.writer, prefix, endpoints, retired)
+    }
     if graph.publisher { .None } else { reply }
 }
 
@@ -114,24 +115,37 @@ priv fn graph_reader_port(endpoints: [bros.rtps.SedpEndpoint], guid: [u8; 16]) -
     .None
 }
 
-priv fn reconcile_graph_readers(mut graph: GraphWriter, retired: Vec<[u8; 16]>) {
-    let endpoints = graph.discovery.endpoints()
-    for reader in graph.writer.readers {
-        if retired.contains(reader.guid) || graph_reader_port(endpoints, reader.guid).is_none() {
-            graph.writer.history.unmatch_reader(reader.guid)
+/// Reconcile one participant's complete set of matching graph subscriptions.
+/// Supply an empty set when the participant expires. A retired GUID still in
+/// the set is a new match and starts again from the retained graph snapshot.
+pub fn reconcile_graph_readers(mut graph: GraphWriter, remote: [u8; 12],
+    endpoints: [bros.rtps.SedpEndpoint], retired: [[u8; 16]]) {
+    reconcile_graph_routes(mut graph.writer, remote, endpoints, retired)
+}
+
+priv fn reconcile_graph_routes(mut writer: SessionWriter, remote: [u8; 12],
+    endpoints: [bros.rtps.SedpEndpoint], retired: [[u8; 16]]) {
+    for reader in writer.readers {
+        if !std.bytes.eq(reader.guid[..12], remote) { continue }
+        if (retired.any { guid => guid == reader.guid }) || graph_reader_port(endpoints, reader.guid).is_none() {
+            writer.history.unmatch_reader(reader.guid)
         }
     }
-    graph.writer.readers.retain { reader => !retired.contains(reader.guid) && graph_reader_port(endpoints, reader.guid).is_some() }
+    writer.readers.retain { reader =>
+        !std.bytes.eq(reader.guid[..12], remote)
+            || (!(retired.any { guid => guid == reader.guid }) && graph_reader_port(endpoints, reader.guid).is_some())
+    }
     for endpoint in endpoints {
         let guid = endpoint.endpoint_guid
+        if !std.bytes.eq(guid[..12], remote) { continue }
         let .Some(port) = graph_reader_port(endpoints, guid) else { continue }
-        if (graph.writer.readers.find_index { reader => reader.guid == guid }) is .Some(i) {
-            if graph.writer.readers[i].port != port {
-                graph.writer.readers[i].port = port
-                graph.writer.readers[i].next_heartbeat = 0
+        if (writer.readers.find_index { reader => reader.guid == guid }) is .Some(i) {
+            if writer.readers[i].port != port {
+                writer.readers[i].port = port
+                writer.readers[i].next_heartbeat = 0
             }
-        } else if graph.writer.history.match_durable_reader(guid) {
-            graph.writer.readers.push(SessionReaderRoute { guid, port, next_heartbeat: 0, prefer_whole_repair: false })
+        } else if writer.history.match_durable_reader(guid) {
+            writer.readers.push(SessionReaderRoute { guid, port, next_heartbeat: 0, prefer_whole_repair: false })
         }
     }
 }
@@ -144,15 +158,52 @@ pub fn GraphWriter.observe_user(mut graph: GraphWriter, raw: [u8]) fails { std.M
 /// Advance DATA repair and HEARTBEATs after user datagrams have been drained.
 pub fn GraphWriter.progress(mut graph: GraphWriter, user: std.os.Fd, now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if !graph.acked() { return }
+    let .Some(remote) = graph.discovery.remote() else { return }
+    progress_graph_writer(mut graph, user, now, [remote])?
+}
+
+priv fn graph_route_is_eligible(guid: [u8; 16], eligible_prefixes: [[u8; 12]]) -> bool {
+    for prefix in eligible_prefixes {
+        if std.bytes.eq(guid[..12], prefix) { return true }
+    }
+    false
+}
+
+/// Send DATA, repairs and HEARTBEATs only to participants whose graph writer
+/// announcement is ready. The caller supplies their prefixes each poll.
+pub fn progress_graph_writer(mut graph: GraphWriter, user: std.os.Fd, now: u64, eligible_prefixes: [[u8; 12]])
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let sn = graph.writer.history.last_sn
-    if !graph.acked() || sn == 0 { return }
+    if sn == 0 || eligible_prefixes.is_empty() { return }
     // Send the retained change immediately for a new route or snapshot. The
     // periodic heartbeat also recovers a lost or blocked first send.
     for reader in graph.writer.readers {
-        if reader.next_heartbeat != 0 { continue }
+        if reader.next_heartbeat != 0 || !graph_route_is_eligible(reader.guid, eligible_prefixes) { continue }
         if graph.writer.history.data(reader.guid, sn)? is .Some(packet) {
             let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reader.port), packet)?
         }
     }
-    progress_session_writer(mut graph.writer, user, now)?
+    // Bound repair work to one batch and rotate across ready readers.
+    let count = graph.writer.readers.len()
+    for offset in 0..count {
+        let i = (graph.writer.next_repair + offset) % count
+        let reader = graph.writer.readers[i]
+        if !graph_route_is_eligible(reader.guid, eligible_prefixes) { continue }
+        let .Some(repair) = graph.writer.history.repair(reader.guid)? else { continue }
+        graph.writer.next_repair = (i + 1) % count
+        let addr = std.sys.SocketAddr.localhost(reader.port)
+        if send_reliable_repair(mut graph.writer.history, user, addr, repair)? {
+            graph.writer.history.complete_repair(repair)
+            if repair.heartbeat { graph.writer.readers[i].next_heartbeat = now.saturating_add(USER_HEARTBEAT_NS) }
+        }
+        break
+    }
+    for reader in mut graph.writer.readers {
+        if now < reader.next_heartbeat || !graph_route_is_eligible(reader.guid, eligible_prefixes) { continue }
+        let .Some(packet) = graph.writer.history.heartbeat(reader.guid)? else { continue }
+        if send_session_packet(user, std.sys.SocketAddr.localhost(reader.port), packet)? {
+            reader.next_heartbeat = now.saturating_add(USER_HEARTBEAT_NS)
+        }
+    }
 }

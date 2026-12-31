@@ -168,3 +168,73 @@ test "graph writer discovers a late reader through interleaved SUBSCRIPTIONS and
         assert !graph.acked() && graph.writer.readers.is_empty() && graph.writer.history.last_sn == 2
     }
 }
+
+test "graph writer replays to a second peer and keeps its repair after the first expires" {
+    provide { std.sys.Net.Live } {
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let first = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move first)
+        let late = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move late)
+        let late_prefix: [u8; 12] = [3; 12]
+        let first_reader = match_endpoint(GRAPH_TEST_READER)
+        first_reader.topic_name = GRAPH_TOPIC
+        first_reader.type_name = GRAPH_TYPE
+        first_reader.reliability = .Reliable
+        first_reader.durability = .TransientLocal
+        first_reader.unicast = [bros.rtps.Udpv4Locator { address: PACKET_LOOPBACK, port: std.sys.Net.local_port(first)? }]
+        let late_reader = first_reader.clone()
+        late_reader.endpoint_guid = packet_guid(late_prefix, GRAPH_TEST_READER)
+        late_reader.unicast[0].port = std.sys.Net.local_port(late)?
+        let first_guid = first_reader.endpoint_guid
+        let late_guid = late_reader.endpoint_guid
+
+        let graph = GraphWriter.new(GRAPH_TEST_LOCAL, GRAPH_TEST_PORT, true)?
+        reconcile_graph_readers(mut graph, GRAPH_TEST_REMOTE, [first_reader], [])
+        graph.record(graph_test_snapshot("evicted"))?
+        graph.record(graph_test_snapshot("retained"))?
+        progress_graph_writer(mut graph, user, 0, [GRAPH_TEST_REMOTE])?
+        let first_wire = session_test_datagram(first)?
+        assert bros.rtps.parse_data(writer_test_sub(first_wire, first_guid)?)?.writer_sn == 2
+        let first_beat_wire = session_test_datagram(first)?
+        assert !bros.rtps.parse_heartbeat(writer_test_sub(first_beat_wire, first_guid)?)?.final_flag
+        let ack = directed_discovery_packet(GRAPH_TEST_REMOTE, GRAPH_TEST_LOCAL)
+        ack.push_bytes(match_ack(GRAPH_TEST_READER, GRAPH_WRITER_ID, 3, [])?)
+        graph.observe_user(ack)?
+
+        reconcile_graph_readers(mut graph, late_prefix, [late_reader], [first_guid])
+        let scratch = std.bytes.Bytes.new()
+        progress_graph_writer(mut graph, user, USER_HEARTBEAT_NS, [GRAPH_TEST_REMOTE])?
+        let first_final_wire = session_test_datagram(first)?
+        assert bros.rtps.parse_heartbeat(writer_test_sub(first_final_wire, first_guid)?)?.final_flag
+        assert bros.udp.receive(late, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+
+        progress_graph_writer(mut graph, user, USER_HEARTBEAT_NS + 1, [GRAPH_TEST_REMOTE, late_prefix])?
+        let late_wire = session_test_datagram(late)?
+        let replay = bros.rtps.parse_data(writer_test_sub(late_wire, late_guid)?)?
+        assert replay.writer_id == GRAPH_WRITER_ID && replay.writer_sn == 2
+        let snapshot = bros.rmw_dds_common.msg.ParticipantEntitiesInfo.decode(replay.payload)?
+        assert snapshot.node_entities_info_seq[0].node_name == "retained"
+        let late_beat_wire = session_test_datagram(late)?
+        let late_beat = bros.rtps.parse_heartbeat(writer_test_sub(late_beat_wire, late_guid)?)?
+        assert !late_beat.final_flag && late_beat.first_sn == 2 && late_beat.last_sn == 2
+
+        let nack = directed_discovery_packet(late_prefix, GRAPH_TEST_LOCAL)
+        nack.push_bytes(match_ack(GRAPH_TEST_READER, GRAPH_WRITER_ID, 2, [2])?)
+        graph.observe_user(nack)?
+        progress_graph_writer(mut graph, user, USER_HEARTBEAT_NS + 2, [GRAPH_TEST_REMOTE])?
+        assert bros.udp.receive(late, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+        reconcile_graph_readers(mut graph, GRAPH_TEST_REMOTE, [], [])
+        progress_graph_writer(mut graph, user, USER_HEARTBEAT_NS + 3, [GRAPH_TEST_REMOTE, late_prefix])?
+        assert std.bytes.eq(session_test_datagram(late)?, late_wire)
+        let repair_beat_wire = session_test_datagram(late)?
+        assert !bros.rtps.parse_heartbeat(writer_test_sub(repair_beat_wire, late_guid)?)?.final_flag
+
+        graph.record(graph_test_snapshot("new"))?
+        progress_graph_writer(mut graph, user, USER_HEARTBEAT_NS + 4, [GRAPH_TEST_REMOTE, late_prefix])?
+        let next_wire = session_test_datagram(late)?
+        assert bros.rtps.parse_data(writer_test_sub(next_wire, late_guid)?)?.writer_sn == 3
+        assert bros.udp.receive(first, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+    }
+}
