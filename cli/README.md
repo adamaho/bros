@@ -1140,7 +1140,7 @@ ROS_DOMAIN_ID=42 ros2 bag play burger_capture --message-order received --delay 3
 
 ```sh
 .blood/bros bag info recording.mcap
-.blood/bros bag info capture
+.blood/bros bag info capture --topic-name --sort count
 ```
 
 `bag info` runs offline and ignores `ROS_DOMAIN_ID`. It reports the total
@@ -1150,14 +1150,20 @@ topic and schema type with a message count, combining channels that
 share both. Channels without a schema are shown as `<unknown>`. An
 empty bag has no start or end time and a duration of zero.
 
+`-t` (`--topic-name`) prints one bare topic name per line, omitting service
+events and action internals. For a rosbag2 directory, this view uses the topic
+list from `metadata.yaml` when present. `--sort name` is the default;
+`--sort count` orders counts from lowest to highest, and `--sort type`
+orders by schema type. Equal keys are not secondarily sorted by name.
+
 `PATH` can be a standalone MCAP file or a rosbag2 directory recorded by
 stock ROS or Blood. A directory must have a regular `metadata.yaml` up to
 1 MiB, declare `storage_identifier: mcap`, and list exactly one `.mcap`
 filename directly inside the directory. If metadata includes `files`, it
 must name that same file. Split bags, additional `.mcap` entries, rosbag2-level
 compression, and symbolic links at the bag directory or either of its required
-files are rejected. Counts, topic types, and timestamps come from the MCAP
-records.
+files are rejected. The summary's counts, topic types, and timestamps come
+from the MCAP records.
 
 The command reads one regular MCAP file up to 64 MiB into memory. It
 supports direct records and chunks with no compression, Zstandard compression,

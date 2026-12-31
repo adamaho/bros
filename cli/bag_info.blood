@@ -3,17 +3,143 @@ namespace bros_cli
 priv const BAG_INFO_OUTPUT_LIMIT: u64 = 4 * 1024 * 1024
 
 @derive(Copy)
+priv enum BagInfoSort { Name, Count, Type }
+
+@derive(Copy)
+priv struct BagInfoOptions {
+    topic_names: bool = false,
+    sort: BagInfoSort = .Name,
+}
+
+priv struct BagInfoCommand {
+    path: str,
+    options: BagInfoOptions = BagInfoOptions {},
+}
+
+priv fn parse_bag_info(args: [str]) -> BagInfoCommand fails { UsageError } {
+    let path = ""
+    let options = BagInfoOptions {}
+    let parse_flags = true
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if parse_flags && arg == "--" {
+            parse_flags = false
+        } else if parse_flags && arg.len() > 1 && arg.starts_with("-") {
+            let equals = arg.find("=") ?? arg.len()
+            let flag = arg[..equals]
+            if flag.starts_with("-t") || (flag.len() > 2 && "--topic-name".starts_with(flag)) {
+                if equals < arg.len() {
+                    fail UsageError { message: "$flag does not take a value" }
+                }
+                if flag.starts_with("-t") {
+                    for at in 2..flag.len() {
+                        if flag.byte(at) != 't' {
+                            fail UsageError { message: "unknown bag info option ${std.json.encode(arg)}" }
+                        }
+                    }
+                }
+                options.topic_names = true
+            } else if flag.len() > 3 && "--sort".starts_with(flag) {
+                let value = if equals < arg.len() { arg[equals + 1..].clone() } else {
+                    if index == args.len() || args[index].starts_with("-") {
+                        fail UsageError { message: "--sort expects one value: count, name, or type" }
+                    }
+                    let value = args[index]
+                    index += 1
+                    value.clone()
+                }
+                options.sort = match value {
+                    "count" => .Count,
+                    "name" => .Name,
+                    "type" => .Type,
+                    _ => fail UsageError { message: "invalid --sort value ${std.json.encode(value)}; expected count, name, or type" },
+                }
+            } else {
+                fail UsageError { message: "unknown bag info option ${std.json.encode(arg)}" }
+            }
+        } else {
+            if !path.is_empty() || arg.is_empty() {
+                fail UsageError { message: "bag info requires exactly one nonempty path" }
+            }
+            path = arg.clone()
+        }
+    }
+    if path.is_empty() { fail UsageError { message: "bag info requires a path" } }
+    BagInfoCommand { path: move path, options }
+}
+
+@derive(Copy)
 priv struct TopicCount {
     channel_index: u64,
     type_rank: u64,
     count: u64,
+    source_rank: u64,
 }
 
-priv fn bag_info(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { BagError, std.sys.IoError } {
-    format_bag_info(read_bag(path)?)?
+priv fn bag_info(path: str, options: BagInfoOptions = BagInfoOptions {}) -> str
+    needs { std.sys.Fs, std.os.Libc } fails { BagError, std.sys.IoError } {
+    let (bag, topics) = read_bag_input(path, options.topic_names || !(options.sort is .Name))?
+    if options.topic_names {
+        return match move topics {
+            .Some(entries) => format_metadata_topic_names(move entries, options.sort)?,
+            .None => format_bag_info(bag, options)?,
+        }
+    }
+    format_bag_info(bag, options, topics)?
 }
 
-priv fn format_bag_info(bag: bros.bag.mcap.Bag) -> str fails { BagError } {
+priv fn is_bag_internal_topic(name: str, type_name: str) -> bool {
+    let service_suffix = "/_service_event"
+    if name.len() > service_suffix.len() && name.ends_with(service_suffix) && !name.contains("/_action/") {
+        return type_name.contains("/srv/") && type_name.ends_with("_Event")
+    }
+    if name.len() > "/_action/status".len() && name.ends_with("/_action/status") {
+        return type_name == "action_msgs/msg/GoalStatusArray"
+    }
+    if name.len() > "/_action/cancel_goal/_service_event".len() && name.ends_with("/_action/cancel_goal/_service_event") {
+        return type_name == "action_msgs/srv/CancelGoal_Event"
+    }
+    let action = type_name.find("/action/") ?? 0
+    if action == 0 { return false }
+    for (topic_suffix, type_suffix) in [
+        ("/_action/send_goal/_service_event", "SendGoal_Event"),
+        ("/_action/get_result/_service_event", "GetResult_Event"),
+        ("/_action/feedback", "_FeedbackMessage"),
+    ] {
+        if name.len() > topic_suffix.len() && name.ends_with(topic_suffix) && type_name.ends_with(type_suffix) &&
+            type_name.len() > action + "/action/".len() + type_suffix.len() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn append_bag_topic_name(mut out: str, name: str, type_name: str) fails { BagError } {
+    if is_bag_internal_topic(name, type_name) { return }
+    if name.len() + 1 > BAG_INFO_OUTPUT_LIMIT - out.len() {
+        fail BagError { message: "MCAP bag info summary exceeds 4 MiB" }
+    }
+    out.push(name)
+    out.push("\n")
+}
+
+priv fn format_metadata_topic_names(move topics: Vec<BagMetadataTopic>, sort: BagInfoSort) -> str fails { BagError } {
+    topics.sort_by { left, right =>
+        match sort {
+            .Name => std.text.cmp(left.name, right.name),
+            .Count => left.count.cmp(right.count),
+            .Type => std.text.cmp(left.type_name, right.type_name),
+        }
+    }
+    let out = ""
+    for topic in topics { append_bag_topic_name(mut out, topic.name, topic.type_name)? }
+    out
+}
+
+priv fn format_bag_info(bag: bros.bag.mcap.Bag, options: BagInfoOptions = BagInfoOptions {},
+    metadata: Option<Vec<BagMetadataTopic>> = .None) -> str fails { BagError } {
     let counts: Map<u16, u64> = Map.new()
     let start = std.u64.MAX
     let end: u64 = 0
@@ -43,51 +169,94 @@ priv fn format_bag_info(bag: bros.bag.mcap.Bag) -> str fails { BagError } {
 
     let channels = bag.channels.values_view()
     let channel_ids = bag.channels.keys_view()
+    let source_ranks: Map<u16, u64> = Map.new()
+    if !(options.sort is .Name) {
+        // Stock reads standalone metadata in MCAP's channel-map iteration order,
+        // which is reverse summary insertion order for the usual small, dense bags.
+        let order = if bag.summary_channel_ids.is_empty() { channel_ids } else { bag.summary_channel_ids.view_of() }
+        for index in 0..order.len { source_ranks.insert(order[index], order.len - 1 - index) }
+    }
+    let metadata_ranks: Map<str, u64> = Map.new()
+    if metadata is .Some(topics) {
+        for index in 0..topics.len() { metadata_ranks.insert(topics[index].name.clone(), index) }
+    }
     let rows: Vec<TopicCount> = Vec.with_capacity(channels.len())
     for index in 0..channels.len() {
+        let channel_id = channel_ids[index]
         rows.push(TopicCount {
             channel_index: index,
             type_rank: type_ranks.lookup(channels[index].schema_id) ?? unknown_rank,
-            count: counts.lookup(channel_ids[index]) ?? 0,
+            count: counts.lookup(channel_id) ?? 0,
+            source_rank: metadata_ranks.lookup(channels[index].topic) ??
+                (metadata_ranks.len() + (source_ranks.lookup(channel_id) ?? (source_ranks.len() + index))),
         })
     }
-    rows.sort_by { left, right =>
-        let topic_order = std.text.cmp(channels[left.channel_index].topic, channels[right.channel_index].topic)
-        if topic_order is .Equal { left.type_rank.cmp(right.type_rank) }
-        else { topic_order }
+
+    let row_count = if options.topic_names { rows.len() } else {
+        rows.sort_by { left, right =>
+            let topic_order = std.text.cmp(channels[left.channel_index].topic, channels[right.channel_index].topic)
+            if topic_order is .Equal { left.type_rank.cmp(right.type_rank) }
+            else { topic_order }
+        }
+
+        let grouped: u64 = 0
+        for index in 0..rows.len() {
+            let row = rows[index]
+            if grouped > 0 && rows[grouped - 1].type_rank == row.type_rank &&
+                channels[rows[grouped - 1].channel_index].topic == channels[row.channel_index].topic {
+                rows[grouped - 1].count += row.count
+                rows[grouped - 1].source_rank = std.num.min(rows[grouped - 1].source_rank, row.source_rank)
+            } else {
+                rows[grouped] = row
+                grouped += 1
+            }
+        }
+        grouped
+    }
+    let active_rows = rows.items.slice_mut(0, row_count)
+    match options.sort {
+        .Name if options.topic_names =>
+            active_rows.sort_by { left, right => std.text.cmp(channels[left.channel_index].topic, channels[right.channel_index].topic) },
+        .Name => (),
+        .Count => active_rows.sort_by { left, right =>
+            if left.count == right.count { left.source_rank.cmp(right.source_rank) } else { left.count.cmp(right.count) }
+        },
+        .Type => active_rows.sort_by { left, right =>
+            if left.type_rank == right.type_rank { left.source_rank.cmp(right.source_rank) } else { left.type_rank.cmp(right.type_rank) }
+        },
     }
 
-    let out = "Messages: ${bag.messages.len()}\n"
-    if bag.messages.is_empty() {
-        out.push("Start (Unix ns): n/a\nEnd (Unix ns): n/a\nDuration (ns): 0\n")
-    } else {
-        out.push("Start (Unix ns): $start\nEnd (Unix ns): $end\nDuration (ns): ${end - start}\n")
-    }
-    out.push("Topics:\n")
-    let at: u64 = 0
-    while at < rows.len() {
-        let row = rows[at]
-        let channel_index = row.channel_index
-        let count = row.count
-        at += 1
-        while at < rows.len() && rows[at].type_rank == row.type_rank &&
-            channels[rows[at].channel_index].topic == channels[channel_index].topic {
-            count += rows[at].count
-            at += 1
+    let out = ""
+    if !options.topic_names {
+        out.push("Messages: ${bag.messages.len()}\n")
+        if bag.messages.is_empty() {
+            out.push("Start (Unix ns): n/a\nEnd (Unix ns): n/a\nDuration (ns): 0\n")
+        } else {
+            out.push("Start (Unix ns): $start\nEnd (Unix ns): $end\nDuration (ns): ${end - start}\n")
         }
+        out.push("Topics:\n")
+    }
+    for row in active_rows {
+        let topic = channels[row.channel_index].topic
+        let count = row.count
         let unknown = row.type_rank == unknown_rank
+        let type_name = if unknown { "<unknown>" } else { schemas[schema_order[row.type_rank]].name }
+        if options.topic_names {
+            append_bag_topic_name(mut out, topic, type_name)?
+            continue
+        }
         let type_length = if unknown { "<unknown>".len() }
-            else { std.json.str_encoded_len(schemas[schema_order[row.type_rank]].name) }
+            else { std.json.str_encoded_len(type_name) }
         let suffix = " | Count: $count\n"
-        let line_length = "  ".len() + std.json.str_encoded_len(channels[channel_index].topic) +
+        let line_length = "  ".len() + std.json.str_encoded_len(topic) +
             " | Type: ".len() + type_length + suffix.len()
         if line_length > BAG_INFO_OUTPUT_LIMIT - out.len() {
             fail BagError { message: "MCAP bag info summary exceeds 4 MiB" }
         }
         out.push("  ")
-        out.push(std.json.encode(channels[channel_index].topic))
+        out.push(std.json.encode(topic))
         out.push(" | Type: ")
-        out.push(if unknown { "<unknown>" } else { std.json.encode(schemas[schema_order[row.type_rank]].name) })
+        out.push(if unknown { "<unknown>" } else { std.json.encode(type_name) })
         out.push(suffix)
     }
     out
