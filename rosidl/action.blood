@@ -9,6 +9,7 @@ pub enum ActionError {
 }
 
 pub struct Action {
+    priv name: MessageName,
     priv goal: Message,
     priv result: Message,
     priv feedback: Message,
@@ -32,7 +33,8 @@ pub fn Action.feedback(action: Action) -> view Message {
 pub fn parse_action(package_name: str, action_name: str, source: str) -> Action
     fails { ActionError } {
     let feedback_name = "${action_name}Feedback"
-    if action_name.is_empty() || !is_message_name(feedback_name) {
+    let longest_generated_name = "${action_name}_GetResult_Response"
+    if action_name.is_empty() || !is_message_name(feedback_name) || longest_generated_name.len() > 128 {
         fail .InvalidActionName { name: action_name.clone() }
     }
     if !is_lower_name(package_name) {
@@ -58,7 +60,7 @@ pub fn parse_action(package_name: str, action_name: str, source: str) -> Action
         std.text.join(lines.slice(goal_end + 1, result_end), "\n"), goal_end + 1)?
     let feedback = parse_action_section(name, feedback_name,
         std.text.join(lines.slice(result_end + 1, lines.len()), "\n"), result_end + 1)?
-    Action { goal: move goal, result: move result, feedback: move feedback }
+    Action { name: move name, goal: move goal, result: move result, feedback: move feedback }
 }
 
 priv fn parse_action_section(action: MessageName, section_name: str, source: str,
@@ -70,19 +72,57 @@ priv fn parse_action_section(action: MessageName, section_name: str, source: str
     }
 }
 
-/// Emit `<Name>Goal`, `<Name>Result`, and `<Name>Feedback` in
-/// `bros.<package>.action`, with inherent CDR1 cursor and payload codecs.
-/// Nested fields still refer to `.msg` types. Empty sections use the Lyrical
-/// IDL dummy byte; their payload decoders also accept the Fast DDS reserved tail.
+/// Emit `<Name>Goal`, `<Name>Result`, `<Name>Feedback`, and the ROS feedback,
+/// send-goal, and get-result envelopes in `bros.<package>.action`, with
+/// inherent CDR1 cursor and payload codecs. Fields declared in the `.action`
+/// still refer to `.msg` types. Empty sections use the Lyrical IDL dummy byte;
+/// their payload decoders also accept the Fast DDS reserved tail.
 /// The same field and inline array limits as `generate_message` apply.
 pub fn generate_action(action: Action) -> str fails { GenerateError } {
-    let name = action.goal.name()
-    let namespace_name = "bros.${blood_identifier(name.package_name)}.action"
+    let namespace_name = action_namespace(action.name.package_name)
     let source = "namespace $namespace_name\n\n"
     source.push(generate_payload_type(action.goal, namespace_name, true)?)
     source.push("\n")
     source.push(generate_payload_type(action.result, namespace_name, true)?)
     source.push("\n")
     source.push(generate_payload_type(action.feedback, namespace_name, true)?)
+    let goal_id = action_field("goal_id", .Nested {
+        name: MessageName { package_name: "unique_identifier_msgs", name: "UUID" },
+    })
+    let stamp = action_field("stamp", .Nested {
+        name: MessageName { package_name: "builtin_interfaces", name: "Time" },
+    })
+    let goal = action_field("goal", .Nested { name: action.goal.name() })
+    let result = action_field("result", .Nested { name: action.result.name() })
+    let feedback = action_field("feedback", .Nested { name: action.feedback.name() })
+    let accepted = action_field("accepted", .Primitive { kind: .Bool })
+    let status = action_field("status", .Primitive { kind: .Int8 })
+    for envelope in [
+        action_envelope(action.name, "FeedbackMessage", [goal_id.clone(), move feedback], .Some("feedback")),
+        action_envelope(action.name, "SendGoal_Request", [goal_id.clone(), move goal], .Some("goal")),
+        action_envelope(action.name, "SendGoal_Response", [move accepted, move stamp], .None),
+        action_envelope(action.name, "GetResult_Request", [move goal_id], .None),
+        action_envelope(action.name, "GetResult_Response", [move status, move result], .Some("result")),
+    ] {
+        source.push("\n")
+        source.push(generate_payload_type(envelope, namespace_name, false)?)
+    }
     source
+}
+
+priv fn action_namespace(package_name: str) -> str {
+    "bros.${blood_identifier(package_name)}.action"
+}
+
+priv fn action_field(name: str, move element: ElementType) -> Field {
+    Field { name: name.clone(), element: move element, cardinality: .Scalar }
+}
+
+priv fn action_envelope(action: MessageName, suffix: str, move fields: Vec<Field>,
+    move action_payload_field: Option<str>) -> Message {
+    Message {
+        name: MessageName { package_name: action.package_name.clone(), name: "${action.name}_$suffix" },
+        fields: move fields,
+        action_payload_field: move action_payload_field,
+    }
 }
