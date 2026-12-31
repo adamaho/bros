@@ -1,0 +1,84 @@
+namespace bros.rtps
+
+// OMG DDSI-RTPS 2.5, §§8.3.8.3 and 9.4.5.5.
+pub const DATA_FRAG: u8 = 0x16
+priv const DATA_FRAG_FIELDS_SIZE: u64 = 32
+
+@derive(Copy)
+pub struct DataFrag {
+    pub reader_id: [u8; 4],
+    pub writer_id: [u8; 4],
+    pub writer_sn: i64,
+    pub fragment_starting_num: u32,
+    pub fragments_in_submessage: u16,
+    pub fragment_size: u16,
+    pub sample_size: u32,
+    /// Opaque wire parameters including PID_SENTINEL, in submessage byte order.
+    pub inline_qos: Option<[u8]>,
+    /// Consecutive bytes of the serialized sample, excluding submessage padding.
+    pub payload: [u8],
+}
+
+/// Parses ordinary DATA_FRAG with K/N clear. Error offsets are relative to the body.
+pub fn parse_data_frag(sub: Submessage) -> DataFrag fails { std.Malformed } {
+    if sub.id != DATA_FRAG || (sub.flags & 0x0c) != 0 {
+        fail std.Malformed { at: 0 }
+    }
+    let body = sub.body
+    if body.len() < DATA_FRAG_FIELDS_SIZE { fail std.Malformed { at: body.len() } }
+    let little = (sub.flags & 1) != 0
+    let fields_end = 4 + read_u16(body, 2, little).to_u64()
+    if fields_end < DATA_FRAG_FIELDS_SIZE || fields_end > body.len() {
+        fail std.Malformed { at: 2 }
+    }
+    let high = read_u32(body, 12, little)
+    let low = read_u32(body, 16, little)
+    if high > std.i32.MAX.to_u32() || (high == 0 && low == 0) {
+        fail std.Malformed { at: 12 }
+    }
+    let fragment_starting_num = read_u32(body, 20, little)
+    let fragments_in_submessage = read_u16(body, 24, little)
+    let fragment_size = read_u16(body, 26, little)
+    let sample_size = read_u32(body, 28, little)
+    if fragment_starting_num == 0 { fail std.Malformed { at: 20 } }
+    if fragments_in_submessage == 0 { fail std.Malformed { at: 24 } }
+    if sample_size.to_u64() < ENCAPSULATION_SIZE { fail std.Malformed { at: 28 } }
+    if fragment_size == 0 || fragment_size.to_u32() > sample_size {
+        fail std.Malformed { at: 26 }
+    }
+
+    // Widen before doing arithmetic on the untrusted wire fields.
+    let size = fragment_size.to_u64()
+    let total_fragments = (sample_size.to_u64() + size - 1) / size
+    let first = fragment_starting_num.to_u64()
+    let count = fragments_in_submessage.to_u64()
+    if first > total_fragments { fail std.Malformed { at: 20 } }
+    if count > total_fragments - first + 1 { fail std.Malformed { at: 24 } }
+    let sample_offset = (first - 1) * size
+    let payload_size = std.num.min(count * size, sample_size.to_u64() - sample_offset)
+
+    let payload_start = fields_end
+    let inline_qos: Option<[u8]> = .None
+    if (sub.flags & 2) != 0 {
+        payload_start = qos_end(body, fields_end, little)?
+        inline_qos = .Some(body[fields_end..payload_start])
+    }
+    if payload_size > body.len() - payload_start { fail std.Malformed { at: body.len() } }
+    let payload_end = payload_start + payload_size
+    // A terminal submessage can be unpadded; an aligned one may carry padding.
+    let padding = (4 - payload_end % 4) % 4
+    if payload_end != body.len() && body.len() - payload_end != padding {
+        fail std.Malformed { at: payload_end }
+    }
+    DataFrag {
+        reader_id: [body[4], body[5], body[6], body[7]],
+        writer_id: [body[8], body[9], body[10], body[11]],
+        writer_sn: (high.to_i64() << 32) | low.to_i64(),
+        fragment_starting_num,
+        fragments_in_submessage,
+        fragment_size,
+        sample_size,
+        inline_qos,
+        payload: body[payload_start..payload_end],
+    }
+}

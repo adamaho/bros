@@ -1,0 +1,152 @@
+namespace bros.rtps
+
+// Hand-written DDSI-RTPS 2.5 wire fixture: fragments 1 and 2 of a 21-byte sample,
+// with an 8-byte fragment size and a PAD submessage after the 48-byte body.
+priv fn little_fragment_packet() -> Vec<u8> {
+    [
+        'R', 'T', 'P', 'S', 2, 5, 1, 15,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        0x16, 1, 48, 0,
+        0, 0, 28, 0, 0, 0, 2, 4, 0, 1, 3, 2,
+        2, 0, 0, 0, 4, 3, 2, 1,
+        1, 0, 0, 0, 2, 0, 8, 0, 21, 0, 0, 0,
+        0, 1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        1, 1, 0, 0,
+    ]
+}
+
+// Fragment 3 of an 18-byte sample, with a 4-byte header extension, one inline
+// parameter and sentinel, then two sample bytes and two alignment octets.
+priv fn big_fragment_body() -> Vec<u8> {
+    [
+        0, 0, 0, 32, 0, 0, 0, 0, 0, 1, 3, 2,
+        0, 0, 0, 3, 5, 6, 7, 8,
+        0, 0, 0, 3, 0, 1, 0, 8, 0, 0, 0, 18,
+        0xdd, 0xee, 0xff, 0xaa,
+        0x80, 4, 0, 4, 10, 20, 30, 40, 0, 1, 0, 0,
+        0x92, 0x93, 0xab, 0xcd,
+    ]
+}
+
+test "little-endian DATA_FRAG fixture reads two fragments from one bounded submessage" {
+    let raw = little_fragment_packet()
+    let message = parse_message(raw)?
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 20 } }
+    let frag = parse_data_frag(sub)?
+    assert std.bytes.load_u32_be(frag.reader_id, 0) == 0x00000204
+    assert std.bytes.load_u32_be(frag.writer_id, 0) == 0x00010302
+    assert frag.writer_sn == 0x0000000201020304
+    assert frag.fragment_starting_num == 1
+    assert frag.fragments_in_submessage == 2
+    assert frag.fragment_size == 8
+    assert frag.sample_size == 21
+    assert frag.inline_qos.is_none()
+    let expected: [u8; 16] = [0, 1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    assert std.bytes.cmp(frag.payload, expected) == .Equal
+    let .Some(pad) = message.next()? else { fail std.Malformed { at: 72 } }
+    assert pad.id == 1
+    assert message.next()?.is_none()
+}
+
+test "big-endian DATA_FRAG fixture skips extended fields and returns a short final fragment" {
+    let body = big_fragment_body()
+    let frag = parse_data_frag(Submessage { id: DATA_FRAG, flags: 0x82, body })?
+    assert std.bytes.load_u32_be(frag.writer_id, 0) == 0x00010302
+    assert frag.writer_sn == 0x0000000305060708
+    assert frag.fragment_starting_num == 3
+    assert frag.fragments_in_submessage == 1
+    assert frag.fragment_size == 8
+    assert frag.sample_size == 18
+    let .Some(qos) = frag.inline_qos else { fail std.Malformed { at: 36 } }
+    let expected_qos: [u8; 12] = [0x80, 4, 0, 4, 10, 20, 30, 40, 0, 1, 0, 0]
+    assert std.bytes.cmp(qos, expected_qos) == .Equal
+    let expected_payload: [u8; 2] = [0x92, 0x93]
+    assert std.bytes.cmp(frag.payload, expected_payload) == .Equal
+
+    let unpadded = parse_data_frag(Submessage { id: DATA_FRAG, flags: 2, body: body[..50] })?
+    assert std.bytes.cmp(unpadded.payload, expected_payload) == .Equal
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 2, body: body[..51] })).is_err()
+}
+
+test "DATA_FRAG rejects invalid envelopes, QoS and payload lengths" {
+    let packet = little_fragment_packet()
+    let body = packet[24..72]
+    assert (try parse_data_frag(Submessage { id: DATA, flags: 1, body })).is_err()
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 5, body })).is_err()
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 9, body })).is_err()
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body: body[..31] })).is_err()
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body: body[..47] })).is_err()
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body: packet[24..73] })).is_err()
+
+    let qos_body = big_fragment_body()
+    qos_body[3] = 27
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 2, body: qos_body })).is_err()
+    qos_body[3] = 49
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 2, body: qos_body })).is_err()
+    qos_body[3] = 32
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 2, body: qos_body[..44] })).is_err()
+    qos_body[39] = 3
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 2, body: qos_body })).is_err()
+    qos_body[39] = 20
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 2, body: qos_body })).is_err()
+}
+
+test "DATA_FRAG rejects zero and out-of-range fragment geometry and writer sequence numbers" {
+    let packet = little_fragment_packet()
+    let body = packet.slice(24, 72)
+    body[20] = 0
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    body[20] = 4
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    body[20] = 3
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    body[20] = 1
+    body[24] = 0
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    body[24] = 2
+    body[26] = 0
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    body[26] = 22
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    body[26] = 8
+    body[28] = 0
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    body[28] = 21
+    body[15] = 0x80
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    for at in 12..20 { body[at] = 0 }
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+}
+
+test "DATA_FRAG requires room for encapsulation across the whole sample" {
+    let body: Vec<u8> = [
+        0, 0, 28, 0, 0, 0, 0, 0, 0, 1, 3, 2,
+        0, 0, 0, 0, 1, 0, 0, 0,
+        1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0,
+        0,
+    ]
+    for sample_size in 1..4 {
+        body[28] = sample_size.to_u8()
+        assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+    }
+    body[28] = 4
+    let frag = parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })?
+    assert frag.sample_size == 4 && frag.payload.len() == 1
+}
+
+test "DATA_FRAG geometry at the u32 limit does not wrap" {
+    let body: Vec<u8> = [
+        0, 0, 28, 0, 0, 0, 0, 0, 0, 1, 3, 2,
+        0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 1, 0, 1, 0, 0xff, 0xff, 0xff, 0xff,
+        0x42,
+    ]
+    let frag = parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })?
+    assert frag.writer_sn == std.i64.MAX
+    assert frag.sample_size == std.u32.MAX
+    assert frag.fragment_starting_num == std.u32.MAX
+    assert frag.payload.len() == 1 && frag.payload[0] == 0x42
+
+    body[24] = 2
+    assert (try parse_data_frag(Submessage { id: DATA_FRAG, flags: 1, body })).is_err()
+}
