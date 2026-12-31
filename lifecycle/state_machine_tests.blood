@@ -2,7 +2,8 @@ namespace bros.lifecycle
 
 // IDs from the installed Lyrical lifecycle_msgs 2.4.5 State.msg/Transition.msg.
 // Labels, order, and endpoints read from the unmodified rcl_lifecycle 10.4.6
-// default state machine in ros:lyrical-ros-base (fcc6bb91c412).
+// default state machine and confirmed through stock lifecycle services in
+// ros:lyrical-ros-base (fcc6bb91c412), running Docker with --network none.
 priv const STOCK_STATES: [(State, u8, str); 11] = [
     (.Unknown, 0, "unknown"),
     (.Unconfigured, 1, "unconfigured"),
@@ -112,6 +113,54 @@ priv fn machine_in(state: State) -> StateMachine fails { TransitionError } {
         },
     }
     machine
+}
+
+test "lifecycle introspection returns the Lyrical state map and ordered transition graph" {
+    let states_request = bros.lifecycle_msgs.srv.GetAvailableStatesRequest {}
+    let transitions_request = bros.lifecycle_msgs.srv.GetAvailableTransitionsRequest {}
+    for (state, state_id, _) in STOCK_STATES {
+        if state == .Unknown { continue }
+        let machine = machine_in(state)?
+        let previous = machine.callback_previous_state()
+        let states = machine.handle_get_available_states(states_request)
+        assert states.available_states.len() == STOCK_STATES.len()
+        for i in 0..STOCK_STATES.len() {
+            let (_, id, label) = STOCK_STATES[i]
+            assert states.available_states[i].id == id
+            assert states.available_states[i].label == label
+        }
+
+        let graph = machine.handle_get_transition_graph(transitions_request)
+        let outgoing = machine.handle_get_available_transitions(transitions_request)
+        assert graph.available_transitions.len() == STOCK_EDGES.len()
+        let outgoing_index: u64 = 0
+        for i in 0..STOCK_EDGES.len() {
+            let (id, label, start, goal) = STOCK_EDGES[i]
+            let edge = graph.available_transitions[i]
+            assert edge.transition.id == id
+            assert edge.transition.label == label
+            assert edge.start_state.id == start
+            assert edge.goal_state.id == goal
+            for (_, stock_id, stock_label) in STOCK_STATES {
+                if stock_id == start { assert edge.start_state.label == stock_label }
+                if stock_id == goal { assert edge.goal_state.label == stock_label }
+            }
+            if start == state_id {
+                assert outgoing_index < outgoing.available_transitions.len()
+                let available = outgoing.available_transitions[outgoing_index]
+                assert available.transition.id == id
+                assert available.transition.label == label
+                assert available.start_state.id == start
+                assert available.start_state.label == edge.start_state.label
+                assert available.goal_state.id == goal
+                assert available.goal_state.label == edge.goal_state.label
+                outgoing_index += 1
+            }
+        }
+        assert outgoing_index == outgoing.available_transitions.len()
+        assert machine.state() == state
+        assert machine.callback_previous_state() == previous
+    }
 }
 
 test "Lyrical lifecycle accepts only public edges by ID and label in each reachable state" {
