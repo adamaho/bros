@@ -148,6 +148,59 @@ test "DDS best-effort reader lifespan does not revive expired fragments on unsta
     assert inbox.take_at(110) == .Some(lifespan_payload(2))
 }
 
+test "DDS best-effort reader cannot revive a timed sample evicted before expiry" {
+    let inbox = Inbox.new(2, "example/msg/Sample")
+    let writers = [lifespan_writer(), rx_writer(2)]
+    let first = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    first.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
+    lifespan_fragment(mut first, 1, 1, [0, 1, 0, 0])?
+    inbox.receive_peer_at(first, RX_LOCAL, RX_REMOTE, writers, 100)?
+    let partials = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    for sn in 2..=FRAGMENT_BUFFER_SAMPLES {
+        lifespan_fragment(mut partials, sn.to_i64(), 1, [0, 1, 0, 0])?
+    }
+    inbox.receive_peer_at(partials, RX_LOCAL, RX_REMOTE, writers, 101)?
+    assert inbox.pending.len() == FRAGMENT_BUFFER_SAMPLES
+
+    // Another writer completes a sample while evicting the oldest assembly.
+    let pressure = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    let other = lifespan_payload(9)
+    let complete = sample_test_piece(1, 1, other)
+    complete.writer_id = writer_entity(writers[1].endpoint_guid)
+    complete.fragments_in_submessage = 2
+    pressure.push_bytes(bros.rtps.encode_data_frag(complete, true)?)
+    inbox.receive_peer_at(pressure, RX_LOCAL, RX_REMOTE, writers, 101)?
+    assert inbox.pending.len() == FRAGMENT_BUFFER_SAMPLES - 1
+
+    let retry = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_fragment(mut retry, 1, 1, [0, 1, 0, 0])?
+    lifespan_fragment(mut retry, 1, 2, [1, 2, 3, 4])?
+    inbox.receive_peer_at(retry, RX_LOCAL, RX_REMOTE, writers, 110)?
+    assert inbox.take_at(110) == .Some(other)
+    assert inbox.take_at(110).is_none()
+    assert inbox.sequences.len() == 2
+}
+
+test "DDS best-effort reader cannot revive a timed sample rejected by the fragment budget" {
+    let inbox = Inbox.new(2, "example/msg/Sample")
+    let writers = [lifespan_writer()]
+    let first = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    first.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
+    let oversized = sample_test_piece(1, 1, [0, 1, 0, 0])
+    // The payload alone fills the budget, so its receipt bitmap cannot fit.
+    oversized.sample_size = FRAGMENT_BUFFER_BYTES.to_u32()
+    first.push_bytes(bros.rtps.encode_data_frag(oversized, true)?)
+    inbox.receive_at(first, RX_LOCAL, RX_REMOTE, writers, 100)?
+    assert inbox.pending.is_empty()
+
+    let retry = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_data(mut retry, 1, 1)?
+    lifespan_data(mut retry, 2, 2)?
+    inbox.receive_at(retry, RX_LOCAL, RX_REMOTE, writers, 110)?
+    assert inbox.take_at(110) == .Some(lifespan_payload(2))
+    assert inbox.take_at(110).is_none()
+}
+
 test "DDS reliable reader lifespan remembers an evicted fragment deadline" {
     let inbox = ReliableInbox.new(2, "example/msg/Sample")
     let writers = [lifespan_writer()]

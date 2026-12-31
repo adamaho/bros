@@ -52,6 +52,7 @@ priv struct PendingSample {
     assembly: bros.rtps.Reassembly
     time: SampleTime
     expires_at: Option<i64>
+    timed: bool
 }
 
 pub struct Inbox {
@@ -150,7 +151,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
                 fragment_sample_time(inbox.pending[at].time, time)
             } else { time }
             let expires_at = sample_expiry(first, lifespan)
-            record_sample_sequence(mut inbox, index, sequence)
+            record_sample_sequence(mut inbox, sequence)
             if !sample_expired(expires_at, now) {
                 store_sample(mut inbox, data.payload[..size].to_vec(), expires_at, now)
             }
@@ -165,7 +166,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             let payload = std.mem.take(mut sample.sample)
             let size = sample_length(inbox, payload) catch { std.Malformed { .. } => continue }
             payload.truncate(size)
-            record_sample_sequence(mut inbox, index, sequence)
+            record_sample_sequence(mut inbox, sequence)
             store_sample(mut inbox, move payload, sample.expires_at, now)
         }
     }
@@ -250,7 +251,8 @@ priv fn sample_is_new(inbox: Inbox, index: u64, sn: i64) -> bool {
     index == inbox.sequences.len() || sn > inbox.sequences[index].sn
 }
 
-priv fn record_sample_sequence(mut inbox: Inbox, index: u64, sequence: SampleSequence) {
+priv fn record_sample_sequence(mut inbox: Inbox, sequence: SampleSequence) {
+    let index = sample_sequence_index(inbox, sequence.guid)
     if index == inbox.sequences.len() {
         inbox.sequences.push(sequence)
     } else {
@@ -263,10 +265,9 @@ priv fn expire_sample_fragments(mut inbox: Inbox, now: Option<i64>) {
     if now.is_none() { return }
     while (inbox.pending.find_index { entry => sample_expired(entry.expires_at, now) }) is .Some(at) {
         let sequence = inbox.pending[at].sequence
-        let index = sample_sequence_index(inbox, sequence.guid)
         // Resolve an expired sample like expired DATA. The writer watermark
         // remembers it after reassembly storage is freed.
-        record_sample_sequence(mut inbox, index, sequence)
+        record_sample_sequence(mut inbox, sequence)
     }
 }
 
@@ -297,9 +298,9 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
     let pending = pending_sample_index(inbox, sequence)
     let first = if pending is .Some(at) { fragment_sample_time(inbox.pending[at].time, time) } else { time }
     let expires_at = sample_expiry(first, lifespan)
+    let timed = first.now.is_some() && lifespan.is_some()
     if sample_expired(expires_at, time.now) {
-        let index = sample_sequence_index(inbox, sequence.guid)
-        record_sample_sequence(mut inbox, index, sequence)
+        record_sample_sequence(mut inbox, sequence)
         return .None
     }
     if pending is .Some(at) {
@@ -310,24 +311,34 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
         }
         inbox.pending[at].time = first
         inbox.pending[at].expires_at = expires_at
+        inbox.pending[at].timed = timed
         return .None
     }
     // Match Reassembly's two exact-size buffers, including the rounded-up bitmap.
     let size = frag.sample_size.to_u64()
     let bits = (size + frag.fragment_size.to_u64() - 1) / frag.fragment_size.to_u64()
     let bytes = size + (bits + 7) / 8
-    if bytes > FRAGMENT_BUFFER_BYTES { return .None }
-    let used: u64 = 0
-    for entry in inbox.pending { used += entry.bytes }
+    if bytes > FRAGMENT_BUFFER_BYTES {
+        if timed { record_sample_sequence(mut inbox, sequence) }
+        return .None
+    }
     // Best effort: discard the oldest incomplete samples to admit new ones.
-    while used + bytes > FRAGMENT_BUFFER_BYTES || inbox.pending.len() == FRAGMENT_BUFFER_SAMPLES {
-        used -= inbox.pending[0].bytes
-        inbox.pending.drop_front(1)
+    while (inbox.pending.fold(0u64) { total, entry => total + entry.bytes }) + bytes > FRAGMENT_BUFFER_BYTES
+        || inbox.pending.len() == FRAGMENT_BUFFER_SAMPLES {
+        if inbox.pending[0].timed {
+            let retired = inbox.pending[0].sequence
+            // Discard the sequence as well as the payload so an unstamped
+            // retransmission cannot start a new lifespan.
+            record_sample_sequence(mut inbox, retired)
+            if retired.guid == sequence.guid && sequence.sn <= retired.sn { return .None }
+        } else {
+            inbox.pending.drop_front(1)
+        }
     }
     let assembly = bros.rtps.Reassembly.new(frag.sample_size)
     let .Ok(result) = try assembly.insert(sequence.guid, frag) else { return .None }
     if move result is .Some(payload) { return .Some(TimedSample { sample: move payload, expires_at }) }
-    inbox.pending.push(PendingSample { sequence, bytes, assembly: move assembly, time, expires_at })
+    inbox.pending.push(PendingSample { sequence, bytes, assembly: move assembly, time, expires_at, timed })
     .None
 }
 
