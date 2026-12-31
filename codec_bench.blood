@@ -1,0 +1,115 @@
+namespace bros
+
+priv const SHORT_TEXT: str = "0123456789abcdef"
+
+priv fn long_text() -> str {
+    let text = ""
+    for _ in 0..256 { text.push(SHORT_TEXT) }
+    text
+}
+
+priv fn string_wire(text: str) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(text.len() + 9)
+    raw.push_u32_le(256) // Little-endian CDR1 encapsulation.
+    raw.push_u32_le((text.len() + 1).to_u32())
+    raw.push_str(text)
+    raw.push_byte(0)
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn checked_encode(text: str) -> Vec<u8> {
+    let encoded: Option<Vec<u8>> = try encode_string(text)
+    let .Some(raw) = encoded else {
+        assert false
+        return []
+    }
+    raw
+}
+
+priv fn checked_decode(raw: [u8]) -> str {
+    decode_string(raw) catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn measure_string_encode(mut b: std.perf.Bencher, move text: str) -> u64 {
+    let expected = string_wire(text)
+    assert checked_encode(text) == expected
+    b.set_bytes_per_iter(text.len())
+
+    // Hide the input selection from the optimizer without copying the string.
+    let inputs: Vec<str> = [move text]
+    let checksum: u64 = 0
+    while b.step() {
+        let raw = checked_encode(inputs[(0u64).black_box()])
+        assert raw.len() == expected.len()
+        checksum = checksum.wrapping_add(raw[(8u64).black_box()].to_u64())
+    }
+    checksum
+}
+
+priv fn measure_string_decode(mut b: std.perf.Bencher, text: str) -> u64 {
+    let raw = string_wire(text)
+    assert checked_decode(raw) == text
+    b.set_bytes_per_iter(text.len())
+
+    let checksum: u64 = 0
+    while b.step() {
+        let decoded = checked_decode(raw.view_of()[(0u64).black_box()..])
+        assert decoded.len() == text.len()
+        checksum = checksum.wrapping_add(decoded.byte((0u64).black_box()).to_u64())
+    }
+    checksum
+}
+
+pub fn bench_encode_string_16(mut b: std.perf.Bencher) -> u64 {
+    measure_string_encode(mut b, SHORT_TEXT.clone())
+}
+
+pub fn bench_encode_string_4096(mut b: std.perf.Bencher) -> u64 {
+    measure_string_encode(mut b, long_text())
+}
+
+pub fn bench_decode_string_16(mut b: std.perf.Bencher) -> u64 {
+    measure_string_decode(mut b, SHORT_TEXT)
+}
+
+pub fn bench_decode_string_4096(mut b: std.perf.Bencher) -> u64 {
+    measure_string_decode(mut b, long_text())
+}
+
+priv fn sample_rtps_data(raw: [u8]) -> u64 fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    assert message.header.minor == 5
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 20 } }
+    let data = bros.rtps.parse_data(sub)?
+    assert data.writer_sn == 0x0000000105060708 && data.payload.len() == 16
+    data.writer_sn.to_u64() + data.payload[8].to_u64()
+}
+
+pub fn bench_parse_rtps_data(mut b: std.perf.Bencher) -> u64 {
+    // RTPS 2.5 header, one little-endian DATA submessage, and a CDR1 string.
+    let raw: [u8; 60] = [
+        'R', 'T', 'P', 'S', 2, 5, 1, 15,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        0x15, 5, 36, 0, 0, 0, 16, 0,
+        0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 8, 7, 6, 5,
+        0, 1, 0, 0, 8, 0, 0, 0, 'p', 'a', 'y', 'l', 'o', 'a', 'd', 0,
+    ]
+    b.set_bytes_per_iter(raw.len())
+
+    let checksum: u64 = 0
+    while b.step() {
+        let sample = sample_rtps_data(raw[(0u64).black_box()..]) catch {
+            std.Malformed { .. } => {
+                assert false
+                return 0
+            }
+        }
+        checksum = checksum.wrapping_add(sample)
+    }
+    checksum
+}
