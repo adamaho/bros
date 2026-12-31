@@ -3,14 +3,18 @@ namespace parameter_server
 priv const NODE_NAME: str = "blood_parameters"
 priv const RUN_MS: u64 = 30_000
 priv const POLL_MS: i64 = 10
+priv const BENCHMARK_POLL_NS: u64 = 100_000
 
-priv fn serve(blood_peer: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn serve(blood_peer: bool, benchmark: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { bros.NameError, bros.parameters.Error, bros.TransportError, bros.services.Error, std.sys.IoError } {
     let node = bros.Node.new(NODE_NAME, "/")?
     let _ = node.declare_parameter("camera.enabled", .Bool(true), bros.parameters.Descriptor {})?
     let _ = node.declare_parameter("camera.rate", .Integer(30), bros.parameters.Descriptor {})?
     let _ = node.declare_parameter("camera.gain", .Double(1.25), bros.parameters.Descriptor {})?
     let _ = node.declare_parameter("camera.model", .String("demo"), bros.parameters.Descriptor { read_only: true })?
+    if benchmark {
+        let _ = node.declare_parameter("use_sim_time", .Bool(true), bros.parameters.Descriptor {})?
+    }
 
     // DDS domain 0, local slots 1–12. The Blood client uses separate request and reply slots.
     let (request_slot, reply_slot): (u64, u64) = if blood_peer { (13, 14) } else { (0, 0) }
@@ -18,22 +22,24 @@ priv fn serve(blood_peer: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Rand
     defer server.close()
     std.sys.Stdio.write_out("Serving /$NODE_NAME parameter services for ${RUN_MS / 1000}s\n")?
     let timer = std.time.Timer.start()
+    let delay = if benchmark { std.time.nanos(BENCHMARK_POLL_NS) } else { std.time.millis(POLL_MS) }
     while timer.elapsed_ms() < RUN_MS {
         let _ = server.poll()?
-        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+        std.sys.Clock.sleep(delay)
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
-        let blood_peer = args.len() == 1 && args[0] == "--blood-peer"
+        let benchmark = args.len() == 1 && args[0] == "--benchmark"
+        let blood_peer = benchmark || (args.len() == 1 && args[0] == "--blood-peer")
         if !args.is_empty() && !blood_peer {
-            std.sys.Stdio.eprintln("Usage: parameter-server [--blood-peer]")
+            std.sys.Stdio.eprintln("Usage: parameter-server [--blood-peer | --benchmark]")
             return 2
         }
         try {
-            serve(blood_peer)?
+            serve(blood_peer, benchmark)?
             0
         } catch {
             bros.TransportError.Backend { message } => {

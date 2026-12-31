@@ -1,7 +1,7 @@
 namespace parameter_loopback
 
-// Run in the same isolated container as a single stock Fast DDS participant
-// (domain 0, slot 0). The request and response endpoints use slots 1 and 2.
+// Domain 0: with a stock Fast DDS peer at slot 0, the local endpoints use
+// slots 1 and 2. The standalone Blood server uses slots 1–12 instead.
 priv const DOMAIN: u32 = 0
 priv const WAIT_MS: u64 = 15_000
 priv const POLL_MS: i64 = 10
@@ -18,14 +18,16 @@ priv linear struct Endpoint {
     user: std.os.Fd
 }
 
-priv fn open_endpoint(config: bros.EndpointConfig, publisher: bool, direction: bros.dds.ServiceDirection) -> Endpoint from {}
+priv fn open_endpoint(config: bros.EndpointConfig, publisher: bool, direction: bros.dds.ServiceDirection,
+    blood_peer: bool) -> Endpoint from {}
     needs { std.sys.Net, std.sys.Random }
     fails { bros.TransportError, std.sys.IoError, std.Overflow, std.os.Errno } {
-    let slot: u64 = if direction is .Request { 1 } else { 2 }
+    let leg: u64 = if direction is .Request { 0 } else { 1 }
+    let (slot, peer_slot): (u64, u64) = if blood_peer { (13 + leg, 1 + leg) } else { (1 + leg, 0) }
     let random = std.sys.Random.bytes(12)?
     let prefix: [u8; 12] = [0; 12]
     for i in 0..12 { prefix[i] = random[i] }
-    let session = bros.dds.Session.new_service(prefix, DOMAIN, slot, 0, config, publisher, direction)?
+    let session = bros.dds.Session.new_service(prefix, DOMAIN, slot, peer_slot, config, publisher, direction)?
     let ports = bros.addressing.unicast_ports(DOMAIN.to_u64(), slot)?
     let meta = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
     errdefer std.sys.Net.close_quiet(move meta)
@@ -158,16 +160,16 @@ priv fn serve_parameter(mut rx: Endpoint, mut tx: Endpoint, node: bros.Node, ser
     fail bros.TransportError.Backend { message: "timed out waiting for a request on $service" }
 }
 
-priv fn run(node_name: str, client: bool, benchmark: bool)
+priv fn run(node_name: str, client: bool, benchmark: bool, blood_peer: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
     fails { bros.NameError, bros.TransportError, bros.services.Error, bros.parameters.Error,
         std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
     let node = bros.Node.new(node_name, "/")?
     let service = "/$node_name/get_parameters"
     let config = bros.EndpointConfig { topic: service.clone(), type_name: SERVICE_TYPE, qos: bros.QoS.default() }
-    let request = open_endpoint(config, client, .Request)?
+    let request = open_endpoint(config, client, .Request, blood_peer)?
     defer close_endpoint(move request)
-    let response = open_endpoint(config, !client, .Response)?
+    let response = open_endpoint(config, !client, .Response, blood_peer)?
     defer close_endpoint(move response)
 
     if client {
@@ -181,13 +183,14 @@ priv fn run(node_name: str, client: bool, benchmark: bool)
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
-        let benchmark = args.len() == 3 && args[0] == "--client" && args[2] == "--benchmark"
+        let blood_peer = args.len() == 4 && args[3] == "--blood-peer"
+        let benchmark = (args.len() == 3 || blood_peer) && args[0] == "--client" && args[2] == "--benchmark"
         if !benchmark && (args.len() != 2 || (args[0] != "--client" && args[0] != "--server")) {
-            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark] | --server NODE")
+            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark [--blood-peer]] | --server NODE")
             return 2
         }
         try {
-            run(args[1], args[0] == "--client", benchmark)?
+            run(args[1], args[0] == "--client", benchmark, blood_peer)?
             0
         } catch {
             bros.TransportError.Backend { message } => {

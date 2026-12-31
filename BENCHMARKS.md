@@ -1,6 +1,89 @@
 # ROS 2 Lyrical baseline
 
-## GetParameters round trips to a stock C++ node
+## Blood and stock C++ GetParameters servers
+
+Both servers answer `/blood_parameters/get_parameters` with `use_sim_time`
+set to `true`. The same Blood client executable sends one request at a time
+over reliable DDS. On each fresh run it discovers the server, completes
+10 warmup calls, then measures 1,000 calls. Timing starts before request
+encoding and ends after correlated response decoding and boolean type
+validation. For both servers the client requests a 100 µs sleep after an
+empty reply poll. The Blood server uses the standard six-service
+`ParameterServer` and requests a 100 µs sleep between polls in benchmark
+mode; the stock C++ server runs its normal executor. The client's
+`--blood-peer` option changes only DDS routing: local request/reply slots
+13/14 talk to server slots 1/2, instead of local slots 1/2 talking to the
+single stock participant at slot 0.
+
+All six runs completed 1,000 measured calls after their 10 warmups.
+The table shows per-run nearest-rank percentiles in microseconds, in execution
+order within each pair.
+
+| Pair | Server | Completed | p50 (µs) | p95 (µs) | p99 (µs) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Blood | 1,000 | 184.837 | 317.453 | 325.489 |
+| 1 | Stock C++ | 1,000 | 174.620 | 185.522 | 210.130 |
+| 2 | Stock C++ | 1,000 | 174.820 | 207.173 | 359.841 |
+| 2 | Blood | 1,000 | 171.327 | 309.356 | 312.834 |
+| 3 | Blood | 1,000 | 171.725 | 306.237 | 312.031 |
+| 3 | Stock C++ | 1,000 | 174.978 | 186.078 | 224.142 |
+
+The median of the three p50s was close: 171.725 µs for Blood and
+174.820 µs for stock C++. Stock C++ had a lower p95 in all three pairs,
+while p99 varied enough for the ordering to reverse in pair 2.
+
+This is an end-to-end round-trip comparison for two server configurations.
+It includes loopback transport, DDS, serialization, and scheduling. The
+client sleep can hide differences below its effective polling gap, and the
+Blood server's polling and the stock executor's wakeups contribute
+differently. It does not isolate handler cost or predict performance with
+concurrent requests or a physical network.
+
+The host was a shared Intel Core i7-7700K running Linux 7.0.0-48-generic
+(x86-64). Both processes were pinned to logical CPU 3 for every run. The
+Lyrical image contained tf2_ros 0.45.12, rclcpp 32.0.7, rmw_fastrtps_cpp
+9.4.12, Fast DDS 3.6.3, and Fast CDR 2.3.8.
+
+### Reproduce the paired run
+
+From the workspace root with Blood 0.0.28, build both executables in order:
+
+```sh
+export BLOOD_JOBS=1
+mkdir -p .blood
+blood build parameter_loopback.main -o .blood/parameters
+blood build parameter_server.main -o .blood/parameter-server
+```
+
+Run the six trials in fresh containers. The stock node is launched directly
+from the Lyrical image. DDS uses domain 0, and both processes share the
+container's loopback interface. CPU 3 was available on the measurement host.
+
+```sh
+image=ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5
+for server in blood stock stock blood blood stock; do
+  docker run --init --rm --network none --cpuset-cpus=3 \
+    -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    -v "$PWD/.blood/parameters:/parameters:ro" \
+    -v "$PWD/.blood/parameter-server:/parameter-server:ro" \
+    "$image" bash -ec '
+      client_args=(--client blood_parameters --benchmark)
+      if [[ $1 == blood ]]; then
+        /parameter-server --benchmark &
+        client_args+=(--blood-peer)
+      else
+        /opt/ros/lyrical/lib/tf2_ros/static_transform_publisher \
+          --frame-id map --child-frame-id odom --ros-args \
+          -r __node:=blood_parameters -p use_sim_time:=true &
+      fi
+      pid=$!
+      trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+      /parameters "${client_args[@]}"
+    ' benchmark "$server" || break
+done
+```
+
+## Historical GetParameters round trips to a stock C++ node
 
 In the [isolated parameter example](README.md#exchange-a-parameter-service-request),
 start the stock `static_transform_publisher` and run
