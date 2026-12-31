@@ -30,7 +30,7 @@ volatile, best-effort KeepLast QoS with depth 5 by default:
 - `--qos-depth DEPTH`: positive decimal integer up to 2,147,483,647
   (up to 1,000 for a reliable publisher).
 
-The CLI uses UDPv4 loopback with one DDS peer. `ROS_DOMAIN_ID` must be a
+These two commands use UDPv4 loopback with one DDS peer. `ROS_DOMAIN_ID` must be a
 decimal integer in `0`–`232` and defaults to `0` when unset. `--peer-slot`
 defaults to `0`; `--local-slot` defaults to `1` unless the peer slot is `1`,
 in which case it defaults to `0`. Both slots must be distinct nonnegative
@@ -168,6 +168,30 @@ Subscription count: 1
 $ /bros topic type /cmd_vel --peer-slot 1 --spin-time 2
 geometry_msgs/msg/TwistStamped
 ```
+
+## Measure a topic's receiving rate
+
+```sh
+.blood/bros topic hz /chatter --window 100 --wall-time
+```
+
+`topic hz` discovers the topic type and subscribes to serialized samples, so
+ordinary ROS message types do not need Blood bindings. It reports an error if
+the topic type cannot be discovered or the topic has multiple types. It uses
+the same `ROS_DOMAIN_ID`, `--spin-time` (five seconds by default), and local and
+repeatable peer-slot settings as [node list](#list-nodes). Its depth is 5; it
+requests reliable or transient-local delivery only if every discovered
+publisher offers that policy.
+
+The report shows the average receiving rate in Hz, the minimum, maximum,
+and population standard deviation of inter-arrival times in seconds, and the
+number of intervals measured. `-w` or `--window` sets the maximum number of
+recent intervals to retain (a positive integer, default 10,000). The first
+sample establishes a timestamp. After at least two arrivals, the command
+prints about once a second when there is fresh data, until interrupted.
+`--wall-time` uses system wall time rather than `/clock`; this is also the
+default because the CLI does not enable simulated time. The receiving rate
+can differ from the publisher's configured rate.
 
 ## Discover services
 
@@ -676,6 +700,18 @@ wait "$peer"
 ```
 
 Expect `data: hello` followed by `---` from the stock subscriber.
+
+To measure the receiving rate, start a fresh container and run:
+
+```sh
+ros2 topic pub /chatter std_msgs/msg/String '{data: from ROS}' \
+  --rate 10 --qos-reliability best_effort >/dev/null &
+peer=$!
+timeout 10s /bros topic hz /chatter --window 20 --wall-time
+kill "$peer"
+```
+
+Expect `average rate:` near `10.000` and, once full, `window: 20`.
 
 For topic discovery, start a fresh container with the same options. In it,
 start the stock publisher before the stock subscriber so they occupy slots

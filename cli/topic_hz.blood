@@ -1,0 +1,176 @@
+namespace bros_cli
+
+priv const HZ_NODE: str = "bros_topic_hz"
+priv const HZ_DEFAULT_WINDOW: u64 = 10_000
+priv const HZ_REPORT_NS: u64 = 1_000_000_000
+priv const HZ_POLL_NS: u64 = 5_000_000
+
+priv struct TopicHz {
+    topic: str,
+    window: u64,
+    options: GraphListOptions,
+}
+
+priv fn parse_topic_hz(args: [str]) -> TopicHz fails { UsageError } {
+    let name: Option<str> = .None
+    let window: Option<u64> = .None
+    let wall_time = false
+    let graph_args: Vec<str> = []
+    let at: u64 = 0
+    while at < args.len() {
+        let flag = args[at]
+        at += 1
+        match flag {
+            "-w" | "--window" if window.is_none() => {
+                let error = UsageError { message: "--window requires a positive decimal integer" }
+                if at == args.len() { fail error }
+                let size = decimal(args[at]) catch { _ => fail error }
+                if size == 0 { fail error }
+                window = .Some(size)
+                at += 1
+            },
+            // The CLI has no use_sim_time override, so its default ROS time is
+            // already system time. Accept the stock flag as an explicit choice.
+            "--wall-time" if !wall_time => wall_time = true,
+            "--spin-time" | "--peer-slot" | "--local-slot" => {
+                if at == args.len() { fail UsageError { message: "$flag requires a value" } }
+                graph_args.push(flag.clone())
+                graph_args.push(args[at].clone())
+                at += 1
+            },
+            _ if name.is_none() && !flag.starts_with("-") => name = .Some(flag.clone()),
+            _ => fail UsageError { message: "unexpected or repeated option: $flag" },
+        }
+    }
+    let .Some(name) = name else { fail UsageError { message: "topic hz requires NAME" } }
+    let topic = bros.expand_topic_name(name, HZ_NODE, "/") catch {
+        _ => fail UsageError { message: "invalid topic name" },
+    }
+    validate_topic_argument(topic)?
+    TopicHz { topic, window: window ?? HZ_DEFAULT_WINDOW, options: parse_graph_list(graph_args, .TopicQuery)? }
+}
+
+priv fn hz_subscription(topic: str, endpoints: [bros.rtps.SedpEndpoint]) -> bros.EndpointConfig
+    fails { bros.TransportError } {
+    let dds_topic = bros.dds.topic_to_dds(topic) catch {
+        std.Malformed { .. } => fail .Backend { message: "invalid topic name '$topic'" },
+    }
+    let dds_type: Option<str> = .None
+    let saw_publisher = false
+    let all_reliable = true
+    let all_transient = true
+    for endpoint in endpoints {
+        if endpoint.topic_name != dds_topic { continue }
+        if !valid_discovered_type(endpoint.type_name) { continue }
+        if dds_type is .Some(previous) {
+            if previous != endpoint.type_name {
+                fail .Backend { message: "Cannot measure topic '$topic', as it contains more than one type" }
+            }
+        } else {
+            dds_type = .Some(endpoint.type_name.clone())
+        }
+        if endpoint.endpoint_guid[15] == 0x02 || endpoint.endpoint_guid[15] == 0x03 {
+            saw_publisher = true
+            if endpoint.reliability is .BestEffort { all_reliable = false }
+            if endpoint.durability is .Volatile { all_transient = false }
+        }
+    }
+    let .Some(dds_type) = dds_type else {
+        fail .Backend { message: "Could not discover the type of topic '$topic'" }
+    }
+    let type_name = bros.dds.type_from_dds(dds_type) catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail .Backend { message: "Unsupported DDS type '$dds_type' for topic '$topic'" },
+    }
+    let qos = bros.QoS.sensor_data()
+    if saw_publisher && all_reliable { qos.reliability = .Reliable }
+    if saw_publisher && all_transient { qos.durability = .TransientLocal }
+    bros.EndpointConfig { topic: topic.clone(), type_name, qos }
+}
+
+priv struct HzMeasurements {
+    window: u64,
+    intervals: std.VecDeque<u64>,
+    last_arrival: Option<i64> = .None,
+    last_printed_arrival: Option<i64> = .None,
+    last_report_ns: u64,
+}
+
+priv fn start_hz_measurements(window: u64) -> HzMeasurements needs { std.sys.Clock } {
+    HzMeasurements { window, intervals: std.VecDeque.new(), last_report_ns: std.sys.Clock.now() }
+}
+
+priv fn record_hz_arrival(mut measurements: HzMeasurements) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let previous = measurements.last_arrival
+    measurements.last_arrival = if now > 0 { .Some(now) } else { .None }
+    let .Some(previous) = previous else { return }
+    if now < previous {
+        measurements.intervals.clear()
+        measurements.last_printed_arrival = .None
+        return
+    }
+    if measurements.intervals.len() == measurements.window {
+        let _ = measurements.intervals.pop_front()
+    }
+    measurements.intervals.push_back((now - previous).to_u64())
+}
+
+priv fn report_hz(mut measurements: HzMeasurements) -> Option<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now.saturating_sub(measurements.last_report_ns) < HZ_REPORT_NS { return .None }
+    measurements.last_report_ns = now
+    let count = measurements.intervals.len()
+    if count == 0 || measurements.last_arrival == measurements.last_printed_arrival { return .None }
+    measurements.last_printed_arrival = measurements.last_arrival
+
+    let min_ns: u64 = std.u64.MAX
+    let max_ns: u64 = 0
+    let mean: f64 = 0.0
+    let squared_deviations: f64 = 0.0
+    for i in 0..count {
+        let .Some(interval) = measurements.intervals.get(i) else { break }
+        let ns: u64 = interval
+        min_ns = std.num.min(min_ns, ns)
+        max_ns = std.num.max(max_ns, ns)
+        let delta = ns.to_f64() - mean
+        mean += delta / (i + 1).to_f64()
+        squared_deviations += delta * (ns.to_f64() - mean)
+    }
+    let rate = if mean > 0.0 { 1_000_000_000.0 / mean } else { 0.0 }
+    let deviation = std.f64.sqrt(squared_deviations / count.to_f64())
+    let output = "average rate: "
+    std.text.push_f64_ties_even(mut output, rate, 3)
+    output.push("\n\tmin: ")
+    std.text.push_f64_ties_even(mut output, min_ns.to_f64() / 1_000_000_000.0, 3)
+    output.push("s max: ")
+    std.text.push_f64_ties_even(mut output, max_ns.to_f64() / 1_000_000_000.0, 3)
+    output.push("s std dev: ")
+    std.text.push_f64_ties_even(mut output, deviation / 1_000_000_000.0, 5)
+    output.push("s window: $count\n")
+    .Some(output)
+}
+
+priv fn monitor_topic_hz(config: bros.EndpointConfig, window: u64)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio } fails { bros.TransportError, std.sys.IoError } {
+    let owner = bros.EndpointOwner { name: HZ_NODE, node_namespace: "/" }
+    let id = bros.Transport.subscribe(config, .Some(owner))?
+    defer bros.Transport.unsubscribe(id)?
+    let measurements = start_hz_measurements(window)
+    loop {
+        let received = bros.Transport.take(id)?.is_some()
+        if received { record_hz_arrival(mut measurements) }
+        if report_hz(mut measurements) is .Some(output) { std.sys.Stdio.write_out(output)? }
+        if !received { std.sys.Clock.sleep(std.time.nanos(HZ_POLL_NS)) }
+    }
+}
+
+priv fn topic_hz(command: TopicHz)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { UsageError, bros.TransportError, std.sys.IoError } {
+    let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), command.options)?
+    let config = hz_subscription(command.topic, discover_graph_endpoints(domain, command.options)?)?
+    provide { bros.dds.MultiLoopback(domain, command.options.local_slot, command.options.peer_slots) } {
+        monitor_topic_hz(config, command.window)?
+    }
+}

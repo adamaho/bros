@@ -350,6 +350,9 @@ With a best-effort publisher in participant slot 0, run
 uses `ROS_DOMAIN_ID` and waits up to ten seconds. Both topic commands accept
 explicit reliability, durability, history depth and participant slots for
 exchanges with stock ROS or another Blood peer.
+Use [topic hz](cli/README.md#measure-a-topics-receiving-rate) to discover a
+topic's type and report its receiving rate over a rolling window:
+`.blood/bros topic hz /chatter --window 100 --wall-time`.
 
 To generate bindings, pass a package name and the interface files. For
 example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes
