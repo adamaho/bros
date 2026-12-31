@@ -1,0 +1,65 @@
+namespace bros.rtps
+
+// Compare the actual SEDP user data lookup against an external stock share
+// directory. Read each definition independently so a dependency cannot stand
+// in for a missing root definition.
+priv fn installed_service_hashes_match(name: str, endpoints: bros.dds.ServiceNames, hashes: Map<str, str>) -> bool
+    fails { std.NotFound } {
+    let service = hashes.get(name)?
+    let request = hashes.get("${name}_Request")?
+    let response = hashes.get("${name}_Response")?
+    lyrical_endpoint_user_data(endpoints.request.topic_name, endpoints.request.type_name) ==
+        .Some("typehash=$request;sertypehash=$service;") &&
+    lyrical_endpoint_user_data(endpoints.response.topic_name, endpoints.response.type_name) ==
+        .Some("typehash=$response;sertypehash=$service;")
+}
+
+test "stock Lyrical interface inventory matches DDS endpoint identifiers" {
+    provide { std.sys.Host } {
+        let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
+            std.r#test.skip("BROS_LYRICAL_SHARE is not set")
+            return
+        }
+        let index = "$share/ament_index/resource_index/rosidl_interfaces"
+        let counts: [u64; 3] = [0; 3]
+        let failures: Vec<str> = []
+        let names: Set<str> = Set.new()
+        for entry in std.sys.Fs.list(index)? {
+            let marker = std.sys.Fs.read_text("$index/${entry.name}")?
+            for line in marker.lines() {
+                if !line.ends_with(".idl") { continue }
+                let name = "${entry.name}/${line[0..line.len() - 4]}"
+                assert names.insert(name.clone())
+                let bytes = std.sys.Fs.read("$share/$name.json")?
+                let document = std.json.Cursor.new(bytes)
+                assert document.field("type_description_msg")?.field("type_description")?.field("type_name")?.as_str()? == name
+                let entries = document.field("type_hashes")?
+                let hashes: Map<str, str> = Map.new()
+                while entries.next_elem()? is .Some(item) {
+                    hashes.insert(item.field("type_name")?.as_str()?, item.field("hash_string")?.as_str()?)
+                }
+                let root = hashes.get(name)?
+                let correct = if line.starts_with("msg/") {
+                    counts[0] += 1
+                    lyrical_endpoint_user_data("rt/probe", bros.dds.type_to_dds(name)?) == .Some("typehash=$root;")
+                } else if line.starts_with("srv/") {
+                    counts[1] += 1
+                    installed_service_hashes_match(name, bros.dds.service_to_dds("/probe", name)?, hashes)?
+                } else {
+                    counts[2] += 1
+                    assert name == "tf2_msgs/action/LookupTransform"
+                    let action = bros.dds.action_to_dds("/probe", name)?
+                    let feedback = hashes.get("${name}_FeedbackMessage")?
+                    lyrical_endpoint_user_data(action.feedback.topic_name, action.feedback.type_name) ==
+                        .Some("typehash=$feedback;") &&
+                    installed_service_hashes_match("${name}_SendGoal", action.send_goal, hashes)? &&
+                    installed_service_hashes_match("${name}_GetResult", action.get_result, hashes)?
+                }
+                if !correct { failures.push(name.clone()) }
+            }
+        }
+        for name in failures { std.sys.Stdio.eprintln("Missing or mismatched DDS identifiers: $name") }
+        assert counts == [172, 46, 1]
+        assert failures.is_empty()
+    }
+}

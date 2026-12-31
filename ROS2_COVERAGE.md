@@ -12,6 +12,27 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
 
 ## Progress since the baseline
 
+### Installed DDS identifiers
+
+The [inventory test](type_hash_install_tests.blood) reads the pinned Lyrical
+ament markers and JSON definitions. It checks the DDS user data for 172
+messages, both request and response directions of 46 services, and the
+feedback, SendGoal and GetResult endpoints of LookupTransform. Its status and
+cancellation endpoints use GoalStatusArray and CancelGoal, also in the
+inventory. This checks discovery metadata. Payloads, default values, service
+execution and action behavior need separate tests.
+
+```sh
+mkdir -p .blood/lyrical-share
+docker run --rm --network none \
+  ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5 \
+  bash -ec 'cd /opt/ros/lyrical/share
+    tar -cf - */msg/*.json */srv/*.json */action/*.json ament_index/resource_index/rosidl_interfaces' \
+  | tar -xf - -C .blood/lyrical-share
+BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" \
+  blood test --engine native type_hash_install_tests.blood --show-output
+```
+
 ### Loopback discovery and publisher QoS
 
 - **Stock wire:** Two concurrent Blood [SPDP listeners](README.md#live-discovery-probe)
