@@ -77,6 +77,24 @@ priv fn new_multi_peer(local: [u8; 12], port: u16) -> MultiPeer {
     }
 }
 
+// Expired participants cannot acknowledge a disposal. Keep their replay data
+// outside the active window, with a hard aggregate bound even across repeated
+// expiry and return without acknowledgments.
+priv fn multi_history_full(state: MultiParticipant) -> bool {
+    let reserved = state.endpoints.len() + state.disposals.len()
+    if reserved < SHARED_HISTORY_LIMIT { return false }
+    if !state.dynamic || reserved >= MULTI_PEER_LIMIT * SHARED_HISTORY_LIMIT { return true }
+    let active: u8 = 0
+    for i in 0..state.peers.len() {
+        if state.peers[i].last_spdp.is_some() { active |= 1 << i.to_u8() }
+    }
+    let used = state.endpoints.len()
+    for disposal in state.disposals {
+        if (disposal.pending & active) != 0 { used += 1 }
+    }
+    used >= SHARED_HISTORY_LIMIT
+}
+
 priv fn add_multi_endpoint(mut state: MultiParticipant, config: bros.EndpointConfig,
     publisher: bool, owner: Option<bros.EndpointOwner>,
     service: Option<ServiceDirection> = .None, service_peer: Option<u64> = .None) -> u64
@@ -84,7 +102,7 @@ priv fn add_multi_endpoint(mut state: MultiParticipant, config: bros.EndpointCon
     if state.endpoints.len() == SHARED_ENDPOINT_LIMIT {
         fail bros.TransportError.Backend { message: "multi loopback has no free endpoint slots" }
     }
-    if state.endpoints.len() + state.disposals.len() == SHARED_HISTORY_LIMIT {
+    if multi_history_full(state) {
         fail bros.TransportError.Backend { message: "multi loopback is waiting for SEDP disposal acknowledgments" }
     }
     let ownership = state.ownership.clone()

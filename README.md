@@ -1160,8 +1160,11 @@ The example waits up to 15 seconds for a sample on each topic. Peers must
 announce over loopback multicast and advertise standard loopback discovery
 ports. Up to eight peers can be active. After five seconds without a fresh
 announcement a slot becomes reusable. Pending endpoint removals are retained
-for a returning participant until replacement, subject to the bounded
-disposal history. Loopback announcements are unauthenticated.
+for a returning participant until replacement. New endpoints require room
+in a 32-entry window counting endpoints and removals owed to active peers.
+The aggregate limit including expired peers is 256 entries. A returning
+peer can delay new registrations until it acknowledges pending removals.
+Loopback announcements are unauthenticated.
 
 On Linux, a `bros.dds.SharedLoopback` participant can opt in to multicast
 SPDP by calling `bros.dds.enable_shared_spdp_multicast()` inside the layer

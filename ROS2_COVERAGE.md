@@ -20,6 +20,13 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   0 listener returned no slots. These probes ran on Linux in isolated
   containers. Passive discovery requires a multicast announcement during
   the listening window and does not establish a subscription.
+- **Stock wire:** The [continuous listener](examples/discover_once/follow.blood)
+  registered `/first` and `/second` with no configured peers. It received
+  `alpha` and `beta` from two stock reliable `String` publishers started
+  three seconds apart in an isolated Linux container. This covers up to
+  eight dynamically admitted loopback participants in the implementation;
+  the live run used two. The ninth-peer, expiry, slot reuse, conflicting
+  domain and disposal replay checks use simulated networking.
 - **Stock wire:** A stock `ros2 topic echo` requesting reliable delivery
   received `data: checking` from `bros topic pub` without QoS overrides.
   Stock verbose inspection of a default Lyrical publisher reported reliable,
@@ -30,6 +37,14 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   on the original match. The writer reported one loss in each run.
 
 ### Sensor data, mapping and recording
+
+- **Local behavior:** In [offline exploration](examples/burger_explore/README.md),
+  ideal wheel odometry reached one frontier in 316 motion ticks. Opposing
+  1% wheel scale errors prevented completion in both directions. Integrating
+  ideal IMU angular velocity while retaining wheel translation restored
+  agreement with maps rebuilt from those same scans at simulator poses,
+  but both runs reached the 1,200-tick limit. This measures pose error
+  and map consistency in one room; unobserved cells remain untested.
 
 - **Stock wire:** Blood exchanged `NavSatFix` and `BatteryState` in both
   directions with Lyrical, including NaN measurements. The

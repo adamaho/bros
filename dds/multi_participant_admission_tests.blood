@@ -1,5 +1,40 @@
 namespace bros.dds
 
+test "dynamic endpoint creation preserves expired disposal history outside the live window" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let state = new_dynamic_multi_participant([90; 12], 7, 0)?
+        let local = bros.udp.bind(std.sys.SocketAddr.localhost(state.slots.local.discovery))?
+        defer std.sys.Net.close_quiet(move local)
+        let config = shared_string_config("/churn", bros.QoS.default())
+        let prefix: [u8; 12] = [91; 12]
+        let limit = MULTI_PEER_LIMIT * SHARED_HISTORY_LIMIT
+        let now: u64 = 0
+        for cycle in 0..(limit / SHARED_ENDPOINT_LIMIT) {
+            let ids: Vec<u64> = []
+            for _i in 0..SHARED_ENDPOINT_LIMIT {
+                ids.push(add_multi_endpoint(mut state, config, true, .None)?)
+            }
+            let packet = participant_packet_with_endpoints(prefix, 7, 1, 0x3f, cycle.to_i64() + 1)?
+            assert admit_multi_peer(mut state, local, 1, packet, now)? == .Some(0)
+            now += PEER_IDLE_NS
+            expire_multi_peers(mut state, now)
+            for id in ids { remove_multi_endpoint(mut state, id, true)? }
+            assert state.disposals.len() == (cycle + 1) * SHARED_ENDPOINT_LIMIT
+        }
+        assert multi_history_full(state)
+        let packet = participant_packet_with_endpoints(prefix, 7, 1, 0x3f, 100)?
+        assert admit_multi_peer(mut state, local, 1, packet, now)? == .Some(0)
+        assert multi_sedp_history(state, 0, .Publication).len() == limit + 1
+        let denied: Option<u64> = try add_multi_endpoint(mut state, config, true, .None)
+        assert denied.is_none()
+        let ack = directed_discovery_packet(prefix, state.local)
+        ack.push_bytes(match_ack(PEER_PUBLICATIONS_READER, PEER_PUBLICATIONS_WRITER, state.sedp.last_publication + 1, [])?)
+        observe_multi_meta(mut state, local, 0, prefix, ack, now)?
+        assert state.disposals.is_empty()
+        let _ = add_multi_endpoint(mut state, config, true, .None)?
+    }
+}
+
 test "dynamic unicast SPDP rejects another domain even with the admitted GUID and port" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let domain: u32 = 7
