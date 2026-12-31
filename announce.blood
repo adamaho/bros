@@ -1,0 +1,148 @@
+namespace bros.rtps
+
+// DDSI-RTPS 2.5 §§8.5.3, 9.3.2, and 9.6.2.2.
+priv const SPDP_PROTOCOL_MINOR: u8 = 3
+priv const VENDOR_ID_UNKNOWN: [u8; 2] = [0, 0]
+priv const PID_SENTINEL: u16 = 0x0001
+priv const PID_PARTICIPANT_LEASE_DURATION: u16 = 0x0002
+priv const PID_DOMAIN_ID: u16 = 0x000f
+priv const PID_PROTOCOL_VERSION: u16 = 0x0015
+priv const PID_VENDOR_ID: u16 = 0x0016
+priv const PID_DEFAULT_UNICAST_LOCATOR: u16 = 0x0031
+priv const PID_METATRAFFIC_UNICAST_LOCATOR: u16 = 0x0032
+priv const PID_METATRAFFIC_MULTICAST_LOCATOR: u16 = 0x0033
+priv const PID_DEFAULT_MULTICAST_LOCATOR: u16 = 0x0048
+priv const PID_PARTICIPANT_GUID: u16 = 0x0050
+priv const PID_BUILTIN_ENDPOINT_SET: u16 = 0x0058
+
+priv const MAX_UDPV4_PAYLOAD: u64 = 65507
+priv const DATA_PAYLOAD_OFFSET: u64 = 44 // RTPS header + DATA header and fixed fields
+priv const LOCATOR_PARAMETER_SIZE: u64 = 28
+
+pub struct SpdpAnnouncement {
+    pub participant: SpdpParticipant
+    pub domain_id: u32
+    /// Positive finite lease in milliseconds.
+    pub lease_ms: u64
+    pub metatraffic_multicast: Vec<Udpv4Locator>
+    pub default_unicast: Vec<Udpv4Locator>
+    pub default_multicast: Vec<Udpv4Locator>
+}
+
+/// Configure discovery and user unicast locators with the standard DDS ports.
+/// Advertise the address peers can reach; multicast locators are opt-in.
+pub fn SpdpAnnouncement.udp_v4(
+    participant_guid: [u8; 16],
+    builtin_endpoint_set: u32,
+    domain_id: u32,
+    participant_id: u64,
+    address: [u8; 4],
+    lease_ms: u64,
+) -> SpdpAnnouncement fails { std.Overflow } {
+    let ports = bros.addressing.unicast_ports(domain_id.to_u64(), participant_id)?
+    SpdpAnnouncement {
+        participant: SpdpParticipant {
+            participant_guid,
+            builtin_endpoint_set,
+            metatraffic_unicast: [Udpv4Locator { address, port: ports.discovery }],
+        },
+        domain_id,
+        lease_ms,
+        metatraffic_multicast: [],
+        default_unicast: [Udpv4Locator { address, port: ports.user }],
+        default_multicast: [],
+    }
+}
+
+/// Encode one alive SPDP sample in an RTPS 2.3 UDPv4 datagram. Supply a unique
+/// participant GUID ending in ENTITYID_PARTICIPANT (00.00.01.c1), the actual
+/// built-in endpoint set, and a positive sequence number for the SPDP writer.
+/// Malformed offsets refer to the corresponding datagram position.
+pub fn encode_spdp_packet(announcement: SpdpAnnouncement, writer_sn: i64) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let participant = announcement.participant
+    let guid = participant.participant_guid
+    let prefix: [u8; 12] = [0; 12]
+    for i in 0..12 {
+        prefix[i] = guid[i]
+    }
+    if prefix == [0; 12] { fail std.Malformed { at: 8 } }
+
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(b"\x00\x03\x00\x00") // PL_CDR_LE, zero representation options
+    spdp_parameter(mut payload, PID_PROTOCOL_VERSION, 4)
+    payload.push_bytes([2, SPDP_PROTOCOL_MINOR, 0, 0])
+    spdp_parameter(mut payload, PID_VENDOR_ID, 4)
+    payload.push_bytes(VENDOR_ID_UNKNOWN)
+    payload.push_u16_le(0)
+    spdp_parameter(mut payload, PID_DOMAIN_ID, 4)
+    payload.push_u32_le(announcement.domain_id)
+    spdp_parameter(mut payload, PID_PARTICIPANT_GUID, 16)
+    if std.bytes.load_u32_be(guid, 12) != 0x000001c1 {
+        fail std.Malformed { at: DATA_PAYLOAD_OFFSET + payload.len() + 12 }
+    }
+    payload.push_bytes(guid)
+    spdp_parameter(mut payload, PID_BUILTIN_ENDPOINT_SET, 4)
+    payload.push_u32_le(participant.builtin_endpoint_set)
+    spdp_parameter(mut payload, PID_PARTICIPANT_LEASE_DURATION, 8)
+    let seconds = announcement.lease_ms / 1000
+    if announcement.lease_ms == 0 { fail std.Malformed { at: DATA_PAYLOAD_OFFSET + payload.len() } }
+    if seconds > std.i32.MAX.to_u64() { fail std.Overflow {} }
+    let fraction = ((announcement.lease_ms % 1000) << 32) / 1000
+    payload.push_u32_le(seconds.to_u32())
+    payload.push_u32_le(fraction.to_u32())
+
+    let locator_count = participant.metatraffic_unicast.len() + announcement.metatraffic_multicast.len()
+        + announcement.default_unicast.len() + announcement.default_multicast.len()
+    let fixed_size = DATA_PAYLOAD_OFFSET + payload.len() + 4 // Include PID_SENTINEL.
+    if locator_count > (MAX_UDPV4_PAYLOAD - fixed_size) / LOCATOR_PARAMETER_SIZE {
+        fail std.Overflow {}
+    }
+    spdp_locators(mut payload, PID_METATRAFFIC_UNICAST_LOCATOR, participant.metatraffic_unicast, false)?
+    spdp_locators(mut payload, PID_METATRAFFIC_MULTICAST_LOCATOR, announcement.metatraffic_multicast, true)?
+    spdp_locators(mut payload, PID_DEFAULT_UNICAST_LOCATOR, announcement.default_unicast, false)?
+    spdp_locators(mut payload, PID_DEFAULT_MULTICAST_LOCATOR, announcement.default_multicast, true)?
+    spdp_parameter(mut payload, PID_SENTINEL, 0)
+
+    let header = Header { minor: SPDP_PROTOCOL_MINOR, vendor_id: VENDOR_ID_UNKNOWN, guid_prefix: prefix }
+    let data = encode_data(Data {
+        reader_id: [0; 4], // ENTITYID_UNKNOWN: any SPDP reader.
+        writer_id: [0, 1, 0, 0xc2], // ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER.
+        writer_sn,
+        inline_qos: .None,
+        payload: payload.view_of(),
+    }, true) catch {
+        std.Malformed { at } => fail std.Malformed { at: 24 + at },
+        std.Overflow {} => fail std.Overflow {},
+    }
+    let packet = std.bytes.Bytes.with_capacity(fixed_size + locator_count * LOCATOR_PARAMETER_SIZE)
+    packet.push_bytes(encode_header(header))
+    packet.push_bytes(data)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn spdp_parameter(mut payload: std.bytes.Bytes, pid: u16, size: u16) {
+    payload.push_u16_le(pid)
+    payload.push_u16_le(size)
+}
+
+priv fn spdp_locators(
+    mut payload: std.bytes.Bytes,
+    pid: u16,
+    locators: [Udpv4Locator],
+    multicast: bool,
+) fails { std.Malformed } {
+    for locator in locators {
+        let value = DATA_PAYLOAD_OFFSET + payload.len() + 4
+        if locator.port == 0 { fail std.Malformed { at: value + 4 } }
+        let address = locator.address
+        let is_multicast = address[0] >= 224 && address[0] <= 239
+        if address == [0; 4] || address == [255; 4] || is_multicast != multicast {
+            fail std.Malformed { at: value + 20 }
+        }
+        spdp_parameter(mut payload, pid, 24)
+        payload.push_u32_le(1) // LOCATOR_KIND_UDPv4
+        payload.push_u32_le(locator.port.to_u32())
+        payload.push_bytes([0; 12])
+        payload.push_bytes(address)
+    }
+}

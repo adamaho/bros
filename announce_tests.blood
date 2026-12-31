@@ -1,0 +1,99 @@
+namespace bros.rtps
+
+priv const ANNOUNCE_TEST_GUID: [u8; 16] = b"BROS\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00\x01\xc1"
+
+priv fn announce_test_input() -> SpdpAnnouncement fails { std.Overflow } {
+    SpdpAnnouncement.udp_v4(ANNOUNCE_TEST_GUID, 0x00000003, 7, 3, [192, 0, 2, 1], 20500)?
+}
+
+priv fn spdp_is_malformed(announcement: SpdpAnnouncement, writer_sn: i64) -> bool {
+    let _ = encode_spdp_packet(announcement, writer_sn) catch {
+        std.Malformed { .. } => return true,
+        std.Overflow {} => return false,
+    }
+    false
+}
+
+priv fn spdp_overflows(announcement: SpdpAnnouncement) -> bool {
+    let _ = encode_spdp_packet(announcement, 1) catch {
+        std.Malformed { .. } => return false,
+        std.Overflow {} => return true,
+    }
+    false
+}
+
+test "outbound SPDP has interoperable wire framing and parameters" {
+    let announcement = announce_test_input()?
+    announcement.participant.metatraffic_unicast.push(Udpv4Locator { address: [198, 51, 100, 2], port: 65535 })
+    announcement.metatraffic_multicast.push(Udpv4Locator { address: [239, 255, 0, 1], port: 9150 })
+    announcement.default_multicast.push(Udpv4Locator { address: [239, 255, 0, 1], port: 9151 })
+    let packet = encode_spdp_packet(announcement, 0x123456789)?
+
+    // Literal wire values: they do not depend on the decoder or encoder constants.
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(b"RTPS\x02\x03\x00\x00BROS\x01\x02\x03\x04\x05\x06\x07\x08")
+    // DATA, E+D, length 232, inline-QoS offset 16, unknown reader, SPDP writer, SN high/low.
+    expected.push_bytes(b"\x15\x05\xe8\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x01\x00\xc2\x01\x00\x00\x00\x89\x67\x45\x23")
+    expected.push_bytes(b"\x00\x03\x00\x00") // PL_CDR_LE
+    expected.push_bytes(b"\x15\x00\x04\x00\x02\x03\x00\x00") // Protocol 2.3
+    expected.push_bytes(b"\x16\x00\x04\x00\x00\x00\x00\x00") // Unknown vendor
+    expected.push_bytes(b"\x0f\x00\x04\x00\x07\x00\x00\x00") // Domain 7
+    expected.push_bytes(b"\x50\x00\x10\x00BROS\x01\x02\x03\x04\x05\x06\x07\x08\x00\x00\x01\xc1")
+    expected.push_bytes(b"\x58\x00\x04\x00\x03\x00\x00\x00") // SPDP writer and reader
+    expected.push_bytes(b"\x02\x00\x08\x00\x14\x00\x00\x00\x00\x00\x00\x80") // 20.5 seconds
+    expected.push_bytes(b"\x32\x00\x18\x00\x01\x00\x00\x00\xce\x23\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01")
+    expected.push_bytes(b"\x32\x00\x18\x00\x01\x00\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc6\x33\x64\x02")
+    expected.push_bytes(b"\x33\x00\x18\x00\x01\x00\x00\x00\xbe\x23\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xef\xff\x00\x01")
+    expected.push_bytes(b"\x31\x00\x18\x00\x01\x00\x00\x00\xcf\x23\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01")
+    expected.push_bytes(b"\x48\x00\x18\x00\x01\x00\x00\x00\xbf\x23\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xef\xff\x00\x01")
+    expected.push_bytes(b"\x01\x00\x00\x00") // Sentinel
+    assert packet.view_of() == expected.view_of()
+
+    let participants = decode_spdp_packet(packet)?
+    assert participants.len() == 1
+    let participant = participants[0]
+    assert participant.participant_guid == ANNOUNCE_TEST_GUID
+    assert participant.builtin_endpoint_set == 0x00000003
+    assert participant.metatraffic_unicast.len() == 2
+    assert participant.metatraffic_unicast[0].address == [192, 0, 2, 1]
+    assert participant.metatraffic_unicast[0].port == 9166
+    assert participant.metatraffic_unicast[1].address == [198, 51, 100, 2]
+    assert participant.metatraffic_unicast[1].port == 65535
+}
+
+test "outbound SPDP rejects invalid identities, lease and sequence number" {
+    let announcement = announce_test_input()?
+    assert spdp_is_malformed(announcement, 0)
+    assert spdp_is_malformed(announcement, -1)
+    announcement.lease_ms = 0
+    assert spdp_is_malformed(announcement, 1)
+    announcement.lease_ms = (std.i32.MAX.to_u64() + 1) * 1000
+    assert spdp_overflows(announcement)
+    announcement.lease_ms = 1000
+    announcement.participant.participant_guid[15] = 0xc2
+    assert spdp_is_malformed(announcement, 1)
+    announcement.participant.participant_guid = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xc1]
+    assert spdp_is_malformed(announcement, 1)
+}
+
+test "outbound SPDP rejects unusable locators and bounds the IPv4 UDP datagram" {
+    let announcement = announce_test_input()?
+    announcement.default_unicast[0].port = 0
+    assert spdp_is_malformed(announcement, 1)
+    announcement.default_unicast[0].port = 9167
+    announcement.default_unicast[0].address = [0; 4]
+    assert spdp_is_malformed(announcement, 1)
+    announcement.default_unicast[0].address = [239, 255, 0, 1]
+    assert spdp_is_malformed(announcement, 1)
+    announcement.default_unicast[0].address = [192, 0, 2, 1]
+    announcement.metatraffic_multicast.push(Udpv4Locator { address: [192, 0, 2, 1], port: 9150 })
+    assert spdp_is_malformed(announcement, 1)
+    announcement.metatraffic_multicast.clear()
+
+    // Each locator adds 28 bytes; 2335 fit but 2336 exceed the IPv4 UDP limit.
+    let locator = announcement.default_unicast[0]
+    announcement.default_unicast = Vec.filled(2334, locator)
+    assert encode_spdp_packet(announcement, 1)?.len() == 65496
+    announcement.default_unicast.push(locator)
+    assert spdp_overflows(announcement)
+}
