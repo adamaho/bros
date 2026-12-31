@@ -1,0 +1,178 @@
+namespace bros.local.benchmark
+
+priv fn header(sequence: u64, frame: str) -> bros.std_msgs.msg.Header {
+    bros.std_msgs.msg.Header {
+        stamp: bros.builtin_interfaces.msg.Time { sec: 42, nanosec: sequence.to_u32() },
+        frame_id: frame.clone(),
+    }
+}
+
+priv fn scan(sequence: u64, count: u64) -> bros.sensor_msgs.msg.LaserScan {
+    let ranges: Vec<f32> = Vec.with_capacity(count)
+    let intensities: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        ranges.push(0.5 + ((i + sequence) % 192).to_f32() / 16.0)
+        intensities.push(((i * 3 + sequence) % 256).to_f32())
+    }
+    bros.sensor_msgs.msg.LaserScan {
+        header: header(sequence, "front_laser"),
+        angle_min: -3.14159,
+        angle_max: 3.14159,
+        angle_increment: 6.28318 / (count - 1).to_f32(),
+        time_increment: 0.1 / count.to_f32(),
+        scan_time: 0.1,
+        range_min: 0.12,
+        range_max: 12.5,
+        ranges,
+        intensities,
+    }
+}
+
+priv fn image(sequence: u64, width: u64) -> bros.sensor_msgs.msg.Image {
+    let height: u64 = 480
+    let stride = width * 3
+    let size = height * stride
+    let data: Vec<u8> = Vec.filled(size, (sequence % 256).to_u8())
+    data[size / 2] = ((sequence + 17) % 256).to_u8()
+    data[size - 1] = ((sequence + 33) % 256).to_u8()
+    bros.sensor_msgs.msg.Image {
+        header: header(sequence, "camera_optical_frame"),
+        height: height.to_u32(),
+        width: width.to_u32(),
+        encoding: "rgb8",
+        is_bigendian: 0,
+        step: stride.to_u32(),
+        data,
+    }
+}
+
+priv fn scan_checksum(sample: bros.sensor_msgs.msg.LaserScan) -> u64 {
+    let sequence = sample.header.stamp.nanosec.to_u64()
+    let index = sequence.black_box() % sample.ranges.len()
+    sequence + sample.ranges[index].to_bits().to_u64() + sample.intensities[index].to_bits().to_u64()
+}
+
+priv fn image_checksum(sample: bros.sensor_msgs.msg.Image) -> u64 {
+    let sequence = sample.header.stamp.nanosec.to_u64()
+    let middle = (sample.data.len() / 2).black_box()
+    sequence + sample.data[0].to_u64() + sample.data[middle].to_u64() + sample.data[sample.data.len() - 1].to_u64()
+}
+
+// Overfill both depth-five paths, then compare complete CDR bytes in FIFO order.
+// This also exercises both routes before the timed batches.
+priv fn verify<M: bros.Message>(mut queue: bros.local.SensorQueue<M>, publisher: bros.Publisher<M>, subscription: bros.Subscription<M>,
+    make: fn(u64, u64) -> M, size: u64) -> u64
+    needs { bros.Transport } fails { bros.TransportError, std.Overflow, std.Malformed, NotFound } {
+    let depth = bros.QoS.sensor_data().depth
+    let published = depth + 2
+    let wire_size: u64 = 0
+    for i in 0..published {
+        let sample = make(i, size)
+        publisher.publish(sample)?
+        let dropped = queue.publish(move sample)
+        assert dropped == (i >= depth)
+    }
+    for i in (published - depth)..published {
+        let expected = make(i, size).encode()?
+        let local = queue.take().get()?
+        let memory = subscription.take()?.get()?
+        assert std.bytes.cmp(local.encode()?, expected) == .Equal
+        assert std.bytes.cmp(memory.encode()?, expected) == .Equal
+        wire_size = expected.len()
+    }
+    assert queue.take().is_none()
+    assert subscription.take()?.is_none()
+    wire_size
+}
+
+@derive(Copy)
+priv struct Measurement {
+    ns: u64
+    allocs: u64
+    bytes: u64
+    checksum: u64
+}
+
+priv fn measure<M: bros.Message>(local: bool, mut queue: bros.local.SensorQueue<M>, publisher: bros.Publisher<M>,
+    subscription: bros.Subscription<M>, make: fn(u64, u64) -> M, checksum: fn(M) -> u64,
+    size: u64, batch_size: u64, batches: u64) -> Measurement
+    needs { bros.Transport } fails { bros.TransportError, std.Overflow, std.Malformed, NotFound } {
+    let total = Measurement { ns: 0, allocs: 0, bytes: 0, checksum: 0 }
+    for batch_index in 0..batches {
+        // Each path starts with fresh owned messages. The memory API borrows
+        // the input, so its producer releases it after publish in this loop.
+        let batch: Vec<M> = Vec.with_capacity(batch_size)
+        let expected: u64 = 0
+        for i in 0..batch_size {
+            let sample = make(batch_index * batch_size + i, size)
+            expected += checksum(sample)
+            batch.push(move sample)
+        }
+
+        let allocs = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        let start = std.perf.now_ns()
+        let observed: u64 = 0
+        if local {
+            for sample in move batch {
+                let dropped = queue.publish(move sample)
+                assert !dropped
+                let received = queue.take().get()?
+                observed += checksum(received).black_box()
+            }
+        } else {
+            for sample in move batch {
+                publisher.publish(sample)?
+                let received = subscription.take()?.get()?
+                observed += checksum(received).black_box()
+            }
+        }
+        total.ns += std.perf.now_ns() - start
+        total.allocs += std.perf.heap_allocs() - allocs
+        total.bytes += std.perf.heap_bytes() - bytes
+        assert observed == expected
+        total.checksum += observed
+    }
+    total
+}
+
+priv fn compare<M: bros.Message>(name: str, make: fn(u64, u64) -> M, checksum: fn(M) -> u64,
+    size: u64, batch_size: u64, batches: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError, bros.NameError, bros.TransportError, std.Overflow, std.Malformed, NotFound } {
+    provide { bros.Transport.Memory } {
+        let qos = bros.QoS.sensor_data()
+        let talker = bros.Node.new("talker", "/")?
+        let listener = bros.Node.new("listener", "/")?
+        let publisher = talker.create_publisher<M>("/bench/sensor", qos)?
+        defer publisher.destroy()?
+        let subscription = listener.create_subscription<M>("/bench/sensor", qos)?
+        defer subscription.destroy()?
+        let queue: bros.local.SensorQueue<M> = bros.local.SensorQueue.new()
+        let wire_size = verify(mut queue, publisher, subscription, make, size)?
+        let pairs = batch_size * batches
+        std.sys.Stdio.write_out("$name: $wire_size CDR bytes, $pairs pairs/trial, $batch_size samples/batch\n")?
+        for trial in 0..6 {
+            for order in 0..2 {
+                let local = (trial + order) % 2 == 0
+                let path = if local { "SensorQueue" } else { "Node/Memory" }
+                let result = measure(local, mut queue, publisher, subscription, make, checksum, size, batch_size, batches)?
+                let ns = result.ns.to_f64() / pairs.to_f64()
+                let allocs = result.allocs.to_f64() / pairs.to_f64()
+                let bytes = result.bytes.to_f64() / pairs.to_f64()
+                std.sys.Stdio.write_out("$trial $path $ns ns/pair $allocs allocs/pair $bytes allocated B/pair checksum=${result.checksum}\n")?
+            }
+        }
+    }
+}
+
+/// Run with `blood run --release bros.local.benchmark.main`.
+/// Timed batches cover same-thread, single-reader delivery and consumption,
+/// with an immediate take per publish. Setup, production and CDR checks are
+/// untimed. Runtime allocation deltas are per thread; this does not measure DDS.
+pub fn main() fails { std.sys.IoError, bros.NameError, bros.TransportError, std.Overflow, std.Malformed, NotFound } {
+    provide { std.sys.Host } {
+        compare<bros.sensor_msgs.msg.LaserScan>("LaserScan/360", scan, scan_checksum, 360, 128, 200)?
+        compare<bros.sensor_msgs.msg.LaserScan>("LaserScan/1080", scan, scan_checksum, 1080, 128, 200)?
+        compare<bros.sensor_msgs.msg.Image>("Image/640x480/rgb8", image, image_checksum, 640, 16, 64)?
+    }
+}
