@@ -1,0 +1,150 @@
+namespace bros.rviz.camera
+
+priv const MIN_DISTANCE: f64 = 0.01
+priv const MAX_DISTANCE: f64 = 10_000.0
+priv const TARGET_LIMIT: f64 = 1_000_000.0
+priv const NEAR_DEPTH: f64 = 0.000_001
+// 0.5 / tan(60 degrees / 2).
+priv const FOCAL_PER_HEIGHT: f64 = 0.866_025_403_784_438_6
+
+/// Orbit state in right-handed ROS world coordinates, in meters and radians.
+@derive(Copy)
+pub struct Camera {
+    priv target: [f64; 3],
+    priv yaw: f64,
+    priv elevation: f64,
+    priv distance: f64,
+}
+
+priv struct Axes {
+    right: [f64; 3],
+    up: [f64; 3],
+    forward: [f64; 3],
+}
+
+/// Projection prepared once for a viewport; reuse it for each world point.
+pub struct View {
+    priv target: [f64; 3],
+    priv distance: f64,
+    priv axes: Axes,
+    priv center_x: f64,
+    priv center_y: f64,
+    priv focal_pixels: f64,
+}
+
+/// At zero yaw and elevation, the eye is on the target's +X side. Positive
+/// yaw moves toward +Y and positive elevation raises the eye toward +Z.
+/// Rejects nonfinite inputs; clamps elevation to the poles, distance to
+/// 0.01–10,000 m, and each target coordinate to ±1,000,000 m.
+pub fn Camera.new(target: [f64; 3], yaw: f64, elevation: f64, distance: f64) -> Option<Camera> {
+    if !finite_vector(target) || !std.f64.is_finite(yaw) ||
+        !std.f64.is_finite(elevation) || !std.f64.is_finite(distance) {
+        return .None
+    }
+    .Some(Camera {
+        target: bounded_target(target),
+        yaw: std.f64.rem_euclid(yaw, std.f64.TAU),
+        elevation: std.f64.clamp(elevation, -std.f64.HALF_PI, std.f64.HALF_PI),
+        distance: std.f64.clamp(distance, MIN_DISTANCE, MAX_DISTANCE),
+    })
+}
+
+/// Applies angular deltas in radians, stopping at either pole.
+pub fn Camera.orbit(mut camera: Camera, yaw_delta: f64, elevation_delta: f64) {
+    if !std.f64.is_finite(yaw_delta) || !std.f64.is_finite(elevation_delta) {
+        return
+    }
+    let yaw_step = std.f64.rem_euclid(yaw_delta, std.f64.TAU)
+    camera.yaw = std.f64.rem_euclid(camera.yaw + yaw_step, std.f64.TAU)
+    camera.elevation = std.f64.clamp(camera.elevation + elevation_delta, -std.f64.HALF_PI, std.f64.HALF_PI)
+}
+
+/// Drags the scene at the target's depth, with +Y downward. Deltas and
+/// viewport height use the same pixel units.
+/// Uses the target bounds from `new`; ignores a zero height or nonfinite deltas.
+pub fn Camera.pan(mut camera: Camera, dx: f64, dy: f64, height: u32) {
+    if height == 0 || !std.f64.is_finite(dx) || !std.f64.is_finite(dy) {
+        return
+    }
+    let axes = orbit_axes(camera.yaw, camera.elevation)
+    let meters_per_pixel = camera.distance / (FOCAL_PER_HEIGHT * height.to_f64())
+    let target = camera.target
+    for i in 0..3 {
+        let drag = dy * axes.up[i] - dx * axes.right[i]
+        target[i] = target[i] + drag * meters_per_pixel
+    }
+    camera.target = bounded_target(target)
+}
+
+/// Multiplies eye distance by a positive finite factor, keeping the target fixed.
+/// Factors below one zoom in; the distance bounds from `new` still apply.
+/// Other factors are ignored.
+pub fn Camera.zoom(mut camera: Camera, factor: f64) {
+    if std.f64.is_finite(factor) && factor > 0.0 {
+        camera.distance = std.f64.clamp(camera.distance * factor, MIN_DISTANCE, MAX_DISTANCE)
+    }
+}
+
+/// Uses a 60 degree vertical field of view. A zero-sized viewport has no view.
+pub fn Camera.view(camera: Camera, width: u32, height: u32) -> Option<View> {
+    if width == 0 || height == 0 {
+        return .None
+    }
+    .Some(View {
+        target: camera.target,
+        distance: camera.distance,
+        axes: orbit_axes(camera.yaw, camera.elevation),
+        center_x: width.to_f64() * 0.5,
+        center_y: height.to_f64() * 0.5,
+        focal_pixels: height.to_f64() * FOCAL_PER_HEIGHT,
+    })
+}
+
+/// Returns [x pixels, y pixels, forward depth in meters] from the top-left
+/// origin. Rejects depth ≤ 1 µm and nonfinite results. Offscreen coordinates
+/// remain valid so callers can clip lines or points as needed.
+pub fn View.project(viewport: View, point: [f64; 3]) -> Option<[f64; 3]> {
+    let offset: [f64; 3] = [
+        point[0] - viewport.target[0],
+        point[1] - viewport.target[1],
+        point[2] - viewport.target[2],
+    ]
+    let depth = viewport.distance + dot(offset, viewport.axes.forward)
+    if !std.f64.is_finite(depth) || depth <= NEAR_DEPTH {
+        return .None
+    }
+    let x = viewport.center_x + (dot(offset, viewport.axes.right) / depth) * viewport.focal_pixels
+    let y = viewport.center_y - (dot(offset, viewport.axes.up) / depth) * viewport.focal_pixels
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return .None
+    }
+    .Some([x, y, depth])
+}
+
+priv fn orbit_axes(yaw: f64, elevation: f64) -> Axes {
+    let (sin_yaw, cos_yaw) = std.f64.sin_cos(yaw)
+    let (sin_elevation, cos_elevation) = std.f64.sin_cos(elevation)
+    // The azimuth defines screen right even at a pole, where crossing forward
+    // with world +Z would leave that direction undefined.
+    Axes {
+        right: [-sin_yaw, cos_yaw, 0.0],
+        up: [-cos_yaw * sin_elevation, -sin_yaw * sin_elevation, cos_elevation],
+        forward: [-cos_yaw * cos_elevation, -sin_yaw * cos_elevation, -sin_elevation],
+    }
+}
+
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn bounded_target(target: [f64; 3]) -> [f64; 3] {
+    [
+        std.f64.clamp(target[0], -TARGET_LIMIT, TARGET_LIMIT),
+        std.f64.clamp(target[1], -TARGET_LIMIT, TARGET_LIMIT),
+        std.f64.clamp(target[2], -TARGET_LIMIT, TARGET_LIMIT),
+    ]
+}
+
+priv fn finite_vector(v: [f64; 3]) -> bool {
+    std.f64.is_finite(v[0]) && std.f64.is_finite(v[1]) && std.f64.is_finite(v[2])
+}
