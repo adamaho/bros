@@ -93,17 +93,23 @@ output also includes the header. Use `--field` with `linear.x`, `linear.y`,
 `linear.z`, `angular.x`, `angular.y`, or `angular.z` for Twist, adding the
 `twist.` prefix for TwistStamped. Clock supports `clock.sec` and `clock.nanosec`.
 
-For LaserScan and JointState message output, arrays longer than 128 elements
-end with a separate `'...'` item after the first 128. A `header.frame_id` or
-joint name longer than 128 Unicode characters is shortened to 128 plus `...`.
-Use `--no-arr` to print the element type and original length of each array.
-An explicit `--field` bypasses truncation and `--no-arr`: for LaserScan,
+Use `--truncate-length N` (`-l N`) to limit each array to its first N elements
+in typed YAML output, with a separate `'...'` item if more elements follow.
+Strings are limited to N Unicode characters plus `...` if shortened. Zero is
+valid. `--full-length` (`-f`) overrides the limit regardless of flag order.
+Without either option, the existing 128-element and 128-character limits
+apply, except that String `data` and Odometry `child_frame_id` remain unbounded.
+On types that support `--no-arr`, it prints array summaries using the original
+size even when a limit is set.
+
+Directly selected scalars and sequences bypass truncation and `--no-arr`;
+selected submessages use the YAML limit. For LaserScan,
 select a scalar such as `range_min`, an element such as `ranges.[0]`, or a
 sequence such as `ranges` or `intensities` (printed in full as `array('f', [...])`).
 For PointCloud2, `fields.[0].name` selects the first field's name and
-`data.[0]` reads the first unsigned byte. Full message output shows up to
-128 entries per sequence. `--no-arr` summarizes the sequences. Explicitly
-selecting `data` or `fields` prints the entire sequence.
+`data.[0]` reads the first unsigned byte. Explicitly selecting `data` or
+`fields` prints the entire sequence; `fields.[0]` prints YAML for the first
+PointField, so the limit still applies to its name.
 
 For Imu, select quaternion or vector components such as `orientation.w`
 and `linear_acceleration.x`. The three covariance arrays use zero-based

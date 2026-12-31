@@ -130,6 +130,33 @@ test "String topic echo prints padded samples, unquoted fields and long strings"
     }
 }
 
+test "typed topic echo applies explicit limits to YAML strings after type inference" {
+    let writer = query_endpoint("rt/chatter", "std_msgs::msg::dds_::String_", 1, 0x03)
+    writer.durability = .TransientLocal
+    let value = "😀é文"
+    let cases: Vec<(Vec<str>, str)> = [
+        (["--truncate-length", "2"], "data: \"😀é...\"\n---\n"),
+        (["-l", "0"], "data: \"...\"\n---\n"),
+        (["-l", "3"], "data: \"😀é文\"\n---\n"),
+        (["-f", "-l", "1"], "data: \"😀é文\"\n---\n"),
+        (["-l", "1", "--full-length"], "data: \"😀é文\"\n---\n"),
+        (["-l", "0", "--field", "data"], "$value\n---\n"),
+    ]
+    for (flags, expected) in cases {
+        let args: Vec<str> = ["topic", "echo", "/chatter", "--once"]
+        for flag in flags { args.push(flag.clone()) }
+        let ready = resolve_topic_echo(parse_topic_command(args)?, [writer.clone()])?
+        provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let pub_id = bros.Transport.advertise(bros.EndpointConfig {
+                topic: "/chatter", type_name: "std_msgs/msg/String", qos: ready.qos,
+            })?
+            bros.Transport.publish(pub_id, bros.encode_string(value)?)?
+            run_echo(ready, EchoWait { timer: std.time.Timer.start() }, fixed_echo_peers)?
+            assert std.sys.Stdio.Capture.stdout_text()? == expected
+        }
+    }
+}
+
 test "topic echo only waits for a sample within the remaining overall budget" {
     provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let timer = std.time.Timer.start()
@@ -322,8 +349,9 @@ test "raw topic echo rejects conflicting and malformed flags before subscription
         ["--raw", "--once", "--truncate-length", "-1"],
         ["--raw", "--once", "-l", "2", "--truncate-length", "3"],
         ["--raw", "--once", "-f", "--full-length"],
-        ["--once", "--truncate-length", "4"],
-        ["--once", "--full-length"],
+        ["--once", "--truncate-length", "18446744073709551616"],
+        ["--once", "--truncate-length", "1.5"],
+        ["--once", "--full-length", "-f"],
     ]
     for flags in cases {
         let args: Vec<str> = ["topic", "echo", "/probe"]
