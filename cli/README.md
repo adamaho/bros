@@ -47,15 +47,18 @@ names are printed once per advertised node and produce a warning on stderr.
 If no visible nodes are discovered, the command exits 0 with no output.
 Invalid arguments exit 2; transport and output errors exit 1.
 
-This is direct UDPv4 loopback discovery in `ROS_DOMAIN_ID` for a single peer
-that publishes the ROS DDS graph. `--peer-slot` accepts a nonnegative decimal
-participant slot (default `0`) whose DDS discovery and data ports fit in
-`ROS_DOMAIN_ID`. `--local-slot` accepts a slot in the same range and must
-differ from `--peer-slot`. If omitted, `bros` uses local slot `1` unless
-the peer is at slot `1`, in which case it uses local slot `0`. Run the peer
-first and choose an unused local slot. There is no daemon, multi-participant
-aggregation, or discovery across hosts. A short window or an incompatible
-peer can yield an empty list.
+This is direct UDPv4 loopback discovery in `ROS_DOMAIN_ID`. Repeat
+`--peer-slot` to list nodes from up to eight distinct ROS DDS participants.
+Each slot is a nonnegative decimal integer whose DDS discovery and data ports
+fit in `ROS_DOMAIN_ID`. With no `--peer-slot`, the command targets slot `0`.
+
+Use `--local-slot` to select a free slot that differs from every peer slot
+and fits in the same domain. With multiple peers, the default is the lowest
+slot absent from the peer list. With one peer, the default is slot `1`
+unless the peer is at slot `1`, in which case it is slot `0`. If another
+process owns the default local slot, specify a different one. Run the peers
+first. There is no daemon or discovery across hosts. A short window or an
+incompatible peer can yield an empty list.
 
 The Blood Burger simulator uses domain `0` and slot `1`. To discover it
 with the Blood CLI, run both binaries in the same loopback environment:
@@ -286,6 +289,25 @@ kill "$peer"
 
 Expect `/robot/static_tf` from both commands. Run the list commands
 sequentially so each can use participant slot 1.
+
+To list two stock participants, start a fresh container. Start the first
+publisher and wait for it to report it is spinning before starting the second,
+so they occupy slots `0` and `1` respectively:
+
+```sh
+ros2 run tf2_ros static_transform_publisher --frame-id map --child-frame-id first \
+  --ros-args -r __node:=first_tf &
+```
+
+Once the first publisher is spinning:
+
+```sh
+ros2 run tf2_ros static_transform_publisher --frame-id map --child-frame-id second \
+  --ros-args -r __node:=second_tf &
+/bros node list --peer-slot 0 --peer-slot 1
+```
+
+Expect `/first_tf` and `/second_tf`. The CLI uses local slot `2`.
 
 Stock ROS parameter server → `bros param`, inside a fresh container:
 

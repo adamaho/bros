@@ -3,12 +3,12 @@ namespace bros_cli
 priv const DEFAULT_NODE_SPIN_NS: u64 = 5_000_000_000
 priv const MAX_NODE_SPIN_SECONDS: u64 = 10
 priv const NODE_POLL_NS: u64 = 10_000_000
+priv const MAX_NODE_PEERS: u64 = 8
 
-@derive(Copy)
 priv struct NodeListOptions {
     spin_ns: u64,
     include_hidden: bool,
-    peer_slot: u64,
+    peer_slots: Vec<u64>,
     local_slot: u64,
 }
 
@@ -17,7 +17,7 @@ priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
         fail UsageError { message: "expected node list" }
     }
     let spin_ns: Option<u64> = .None
-    let peer_slot: Option<u64> = .None
+    let peer_slots: Vec<u64> = []
     let local_slot: Option<u64> = .None
     let include_hidden = false
     let at: u64 = 2
@@ -34,10 +34,17 @@ priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
                 spin_ns = .Some((seconds * 1_000_000_000.0).to_u64())
                 at += 1
             },
-            "--peer-slot" if peer_slot.is_none() => {
+            "--peer-slot" => {
                 let error = UsageError { message: "--peer-slot requires a nonnegative decimal integer" }
                 if at == args.len() { fail error }
-                peer_slot = .Some(decimal(args[at]) catch { _ => fail error })
+                let slot = decimal(args[at]) catch { _ => fail error }
+                if peer_slots.contains(slot) {
+                    fail UsageError { message: "--peer-slot $slot was specified more than once" }
+                }
+                if peer_slots.len() == MAX_NODE_PEERS {
+                    fail UsageError { message: "--peer-slot accepts at most $MAX_NODE_PEERS distinct slots" }
+                }
+                peer_slots.push(slot)
                 at += 1
             },
             "--local-slot" if local_slot.is_none() => {
@@ -49,18 +56,27 @@ priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
             _ => fail UsageError { message: "unexpected or repeated option: $flag" },
         }
     }
-    let peer = peer_slot ?? 0
-    let local = local_slot ?? (if peer == 1 { 0 } else { 1 })
-    if local == peer {
-        fail UsageError { message: "--local-slot and --peer-slot must be different" }
+    if peer_slots.is_empty() { peer_slots.push(0) }
+    let local = if local_slot is .Some(slot) {
+        if peer_slots.contains(slot) {
+            fail UsageError { message: "--local-slot $slot must differ from every --peer-slot" }
+        }
+        slot
+    } else {
+        // Retain the original default for single-peer calls.
+        let slot: u64 = if peer_slots.len() == 1 && peer_slots[0] != 1 { 1 } else { 0 }
+        while peer_slots.contains(slot) { slot += 1 }
+        slot
     }
-    NodeListOptions { spin_ns: spin_ns ?? DEFAULT_NODE_SPIN_NS, include_hidden, peer_slot: peer, local_slot: local }
+    NodeListOptions { spin_ns: spin_ns ?? DEFAULT_NODE_SPIN_NS, include_hidden, peer_slots: move peer_slots, local_slot: local }
 }
 
 priv fn node_list_domain(value: Option<str>, options: NodeListOptions) -> u32 fails { UsageError } {
     let domain = parse_domain(value)?
-    let _ = bros.addressing.unicast_ports(domain.to_u64(), options.peer_slot) catch {
-        std.Overflow { .. } => fail UsageError { message: "--peer-slot ${options.peer_slot} is out of range for ROS_DOMAIN_ID $domain" },
+    for slot in options.peer_slots {
+        let _ = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
+            std.Overflow { .. } => fail UsageError { message: "--peer-slot $slot is out of range for ROS_DOMAIN_ID $domain" },
+        }
     }
     let _ = bros.addressing.unicast_ports(domain.to_u64(), options.local_slot) catch {
         std.Overflow { .. } => fail UsageError { message: "--local-slot ${options.local_slot} is out of range for ROS_DOMAIN_ID $domain" },
@@ -82,7 +98,7 @@ priv fn visible_node_names(nodes: [bros.graph.NodeInfo], include_hidden: bool) -
 priv fn discover_node_names(domain: u32, options: NodeListOptions) -> Vec<str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let cache = bros.graph.Cache.new()
-    let reader = bros.dds.GraphReader.open(domain, options.local_slot, options.peer_slot)?
+    let reader = bros.dds.GraphReader.open_many(domain, options.local_slot, options.peer_slots)?
     defer reader.close(mut cache)
 
     let timer = std.time.Timer.start()
