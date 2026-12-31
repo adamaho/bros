@@ -134,11 +134,13 @@ Both isolated runs ended with zero linear and angular velocity.
 ### Burger obstacle and planning checks
 
 Stock Lyrical read `100` at cell (45, 41) on `/map` and a 0.200031 m
-return on beam 1 of `/scan` from `burger_udp --obstacle --map --points`.
+return on beam 1 of `/scan` from
+`burger_udp --obstacle --map --points --multi-peer`.
 In a separate isolated run, stock commanded 0.1 m/s for 20 messages at
 10 Hz. The simulated robot stopped at x = 0.10 m with zero twist.
 The [offline route](examples/burger_route/README.md) followed 15 waypoints
 around this obstacle in 438 motion ticks and stopped at (0.50 m, 0 m).
+The planner and collision checks shared the same cell bounds.
 
 The [Blood GetPlan probe](examples/plan_client/README.md) uses an empty
 room. It received 16 waypoints for a reachable goal and an empty path
