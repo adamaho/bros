@@ -59,3 +59,52 @@ test "robot_state_publisher retains its exact description on the resolved topic"
         assert subscription.take()?.is_none()
     }
 }
+
+test "robot_state_publisher drops bad joint samples and publishes the next valid sample" {
+    provide { bros.Transport.Memory } {
+        let node = bros.Node.new("robot_state_publisher", "/")?
+        let tree = bros.urdf.parse(bros.sim.robot_description().data)?
+        let stamp = bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 }
+        let state = bros.robot_state_publisher.RobotStatePublisher.new(node, move tree,
+            bros.robot_state_publisher.Options {}, stamp)?
+        defer state.destroy()?
+        let joints = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/joint_states",
+            type_name: "sensor_msgs/msg/JointState",
+            qos: bros.QoS.sensor_data(),
+        })?
+        defer bros.Transport.unadvertise(joints)?
+        let moving = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", bros.QoS.default())?
+        defer moving.destroy()?
+
+        bros.Transport.publish(joints, [0])?
+        poll_state(mut state, 1_000_000_000)?
+        assert moving.take()?.is_none()
+
+        let sample = bros.sim.Drive.new().joint_state(stamp)
+        sample.position[0] = std.f64.NAN
+        bros.Transport.publish(joints, bros.Message.encode(sample)?)?
+        poll_state(mut state, 1_000_000_000)?
+        assert moving.take()?.is_none()
+
+        sample.position[0] = 1.0
+        bros.Transport.publish(joints, bros.Message.encode(sample)?)?
+        poll_state(mut state, 1_000_000_000)?
+        let .Some(update) = moving.take()? else { assert false; return }
+        assert update.transforms.len() == 2
+        assert update.transforms[0].child_frame_id == "wheel_left_link"
+        assert (update.transforms[0].transform.rotation.y - (sample.position[0] * 0.5).sin()).abs() < 1e-12
+
+        provide { bros.Transport.Memory } {
+            // The receiving transport has no registered subscription.
+            let transport_failed = try {
+                poll_state(mut state, 1_000_000_000)?
+                false
+            } catch {
+                bros.TransportError.UnknownSubscription => true,
+                _ => ?,
+            }
+            assert transport_failed
+        }
+    }
+}
