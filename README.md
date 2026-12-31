@@ -346,6 +346,17 @@ an isolated Ubuntu container. It defaults to a stationary check.
 Use `--simulate` for a 0.30 m drive or `--simulate --turn-left` for
 a quarter turn. Both modes stop using odometry feedback.
 
+For an independent pose estimate, feed timestamped `JointState` messages to
+[`WheelOdometry.update`](sim/wheel_odometry.blood). The first sample sets
+the encoder baseline. Later samples produce `Odometry` using the configured
+wheel radius and separation. Use `reset_baseline()` after an encoder or
+clock reset to keep the estimated pose.
+
+The [grid planner](navigation/README.md) finds a shortest four-connected
+path through free cell centers in the simulated room. It checks the
+robot's circular footprint at the endpoints and cell centers. Callers
+must check the short segments connecting exact poses to cell centers.
+
 To inspect the robot's frames, pass the URDF string to
 [`bros.urdf.parse`](urdf/parse.blood). The returned tree provides
 [`fixed_transforms(stamp)` and `moving_transforms(joint_state)`](urdf/kinematics.blood).
