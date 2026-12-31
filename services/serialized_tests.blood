@@ -114,3 +114,37 @@ test "serialized server retains request correlation after an oversized response 
         }
     }
 }
+
+test "graph-owned serialized server exchanges correlated RPC with split peer slots" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let slot: u64 = 120
+        let peer = slot + 1
+        let name = "/service_udp/owned"
+        let owner = bros.EndpointOwner { name: "owned_server", node_namespace: "/service_udp" }
+        let server = SerializedServer.open_owned(domain, slot, peer, peer + 1, name, "example_interfaces/srv/AddTwoInts", 1, owner)?
+        defer server.close()
+        provide { AddTwoIntsTransport.Loopback(domain, peer, slot, slot, .Client, 2) } {
+            let client = AddTwoIntsTransport.create_client(name)
+            match_serialized_server(mut server, client)?
+            let first_id = client.send_request(bros.example_interfaces.srv.AddTwoIntsRequest { a: 20, b: 22 })?
+            let second_id = client.send_request(bros.example_interfaces.srv.AddTwoIntsRequest { a: 7, b: 8 })?
+            let .Some(first) = server.take_request()? else { fail Error.UnknownRequest }
+            assert first.id.sequence == first_id.sequence
+            assert server.take_request()?.is_none()
+            let message = bros.example_interfaces.srv.AddTwoIntsRequest.decode(first.payload)?
+            server.send_response(first.id, bros.example_interfaces.srv.AddTwoIntsResponse { sum: message.a + message.b }.encode())?
+            let .Some(response) = client.take_response(first_id)? else { fail Error.UnknownRequest }
+            assert response.sum == 42
+            for _ in 0..8 {
+                std.sys.Clock.Test.advance(std.time.millis(100))
+                assert client.server_is_ready()?
+                if server.take_request()? is .Some(second) {
+                    assert second.id.sequence == second_id.sequence
+                    return
+                }
+            }
+            fail Error.UnknownRequest
+        }
+    }
+}

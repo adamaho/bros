@@ -6,6 +6,7 @@ priv struct MultiEndpoint {
     announcement: SedpSample
     matches: Vec<Peer>
     advertised: u8
+    service_peer: Option<u64>
 }
 
 priv struct MultiDisposal {
@@ -68,7 +69,8 @@ priv fn new_multi_participant(local: [u8; 12], domain: u32, slot: u64, move slot
 }
 
 priv fn add_multi_endpoint(mut state: MultiParticipant, config: bros.EndpointConfig,
-    publisher: bool, owner: Option<bros.EndpointOwner>) -> u64
+    publisher: bool, owner: Option<bros.EndpointOwner>,
+    service: Option<(ServiceDirection, u64)> = .None) -> u64
     fails { bros.TransportError, std.Malformed, std.Overflow } {
     if state.endpoints.len() == SHARED_ENDPOINT_LIMIT {
         fail bros.TransportError.Backend { message: "multi loopback has no free endpoint slots" }
@@ -76,10 +78,16 @@ priv fn add_multi_endpoint(mut state: MultiParticipant, config: bros.EndpointCon
     if state.endpoints.len() + state.disposals.len() == SHARED_HISTORY_LIMIT {
         fail bros.TransportError.Backend { message: "multi loopback is waiting for SEDP disposal acknowledgments" }
     }
-    validate_loopback_config(config)?
     let ownership = state.ownership.clone()
     let entity = ownership.add(owner, publisher)?
-    let session = new_shared_session(state.local, state.domain, state.slot, state.slots.peers[0].slot, config, entity)?
+    let peer_slot = state.slots.peers[0].slot
+    let (session, service_peer): (Session, Option<u64>) = if service is .Some((direction, peer)) {
+        let session = new_session(state.local, state.domain, state.slot, peer_slot, config, entity, publisher, .Some(direction))?
+        (move session, .Some(peer))
+    } else {
+        validate_loopback_config(config)?
+        (new_shared_session(state.local, state.domain, state.slot, peer_slot, config, entity)?, .None)
+    }
     let matches: Vec<Peer> = []
     for peer in state.peers {
         let match_state = new_multi_matcher(session.peer, peer.meta.port())
@@ -87,10 +95,10 @@ priv fn add_multi_endpoint(mut state: MultiParticipant, config: bros.EndpointCon
         matches.push(move match_state)
     }
     let sedp = state.sedp.clone()
-    let announcement = sedp.announce(entity, config)?
+    let announcement = sedp.announce_named(entity, config.qos, session.peer.topic.clone(), session.peer.type_name.clone())?
     state.graph.record(ownership.snapshot())?
     let id = std.sync.next_unique_id()
-    state.endpoints.push(MultiEndpoint { id, session, announcement, matches, advertised: 0 })
+    state.endpoints.push(MultiEndpoint { id, session, announcement, matches, advertised: 0, service_peer })
     state.ownership = move ownership
     state.sedp = move sedp
     replay_multi_sedp(mut state.peers)

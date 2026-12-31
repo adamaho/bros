@@ -135,10 +135,13 @@ pub struct SerializedRequest {
 /// An independently owned loopback UDP service with bounded in-flight requests.
 pub linear struct SerializedServer {
     priv server: Server
-    priv sessions: ServiceSessions
+    priv transport: Option<ServerTransport>
     priv calls: ServerCorrelation
-    priv writer: ServiceSockets
-    priv reader: ServiceSockets
+}
+
+priv linear enum ServerTransport {
+    Split { sessions: ServiceSessions, writer: ServiceSockets, reader: ServiceSockets },
+    Owned(bros.dds.OwnedService),
 }
 
 /// Bind the request leg at `slot` and the reply leg at `slot + 1`.
@@ -154,26 +157,78 @@ pub fn SerializedServer.open(domain: u32, slot: u64, peer_request_slot: u64, pee
     let writer = bind_service_leg(config, true)?
     errdefer close_service_sockets(move writer)
     let reader = bind_service_leg(config, false)?
-    SerializedServer { server, sessions: move sessions, calls: ServerCorrelation.new(max_pending), writer: move writer, reader: move reader }
+    let transport = ServerTransport.Split { sessions: move sessions, writer: move writer, reader: move reader }
+    SerializedServer { server, transport: .Some(move transport), calls: ServerCorrelation.new(max_pending) }
+}
+
+/// Advertise the service under one ROS node on a single DDS participant.
+/// Only `slot` is bound locally; use the same peer slot for both directions
+/// when the remote client or graph observer uses a single participant.
+pub fn SerializedServer.open_owned(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    name: str, type_name: str, max_pending: u64, owner: bros.EndpointOwner,
+) -> SerializedServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let wire = bros.dds.OwnedService.open(domain, slot, peer_request_slot, peer_reply_slot, name, type_name, max_pending, owner)?
+    SerializedServer {
+        server: Server { id: std.sync.next_unique_id() },
+        transport: .Some(.Owned(move wire)),
+        calls: ServerCorrelation.new(max_pending),
+    }
 }
 
 pub fn SerializedServer.close(move server: SerializedServer) needs { std.sys.Net } {
-    let SerializedServer { server: _, sessions: _, calls: _, writer, reader } = move server
-    close_service_sockets(move reader)
-    close_service_sockets(move writer)
+    let SerializedServer { transport, .. } = move server
+    close_server_transport(move transport)
+}
+
+priv fn close_server_transport(move transport: Option<ServerTransport>) needs { std.sys.Net } {
+    let .Some(active) = move transport else { return }
+    match move active {
+        .Split { writer, reader, .. } => {
+            close_service_sockets(move reader)
+            close_service_sockets(move writer)
+        },
+        .Owned(wire) => wire.close(),
+    }
+}
+
+priv fn restore_server_transport(mut transport: Option<ServerTransport>, move active: ServerTransport)
+    needs { std.sys.Net } {
+    close_server_transport(move std.mem.replace(mut transport, .Some(move active)))
 }
 
 /// Pump discovery and reliable traffic on both legs without taking a request.
 /// Returns true when both endpoints are matched.
 pub fn SerializedServer.poll(mut server: SerializedServer) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    poll_service(mut server.sessions, server.writer, server.reader)?
+    let .Some(active) = move std.mem.take(mut server.transport) else { fail .Unavailable }
+    match move active {
+        .Split { sessions, writer, reader } => {
+            defer restore_server_transport(mut server.transport, .Split { sessions: move sessions, writer: move writer, reader: move reader })
+            poll_service(mut sessions, writer, reader)?
+        },
+        .Owned(wire) => {
+            defer restore_server_transport(mut server.transport, .Owned(move wire))
+            wire.poll() catch { _ => fail .Unavailable }
+        },
+    }
 }
 
 /// Takes one request when replies can be sent and there is pending capacity.
 /// The caller must respond or discard the request to release that capacity.
 pub fn SerializedServer.take_request(mut server: SerializedServer) -> Option<SerializedRequest>
     needs { std.sys.Net, std.sys.Clock } fails { Error, std.Malformed } {
-    let .Some(sample) = take_service_call(mut server.sessions, server.calls, server.writer, server.reader)? else { return .None }
+    let .Some(active) = move std.mem.take(mut server.transport) else { fail .Unavailable }
+    let incoming: Option<bros.dds.ReceivedSample> = match move active {
+        .Split { sessions, writer, reader } => {
+            defer restore_server_transport(mut server.transport, .Split { sessions: move sessions, writer: move writer, reader: move reader })
+            take_service_call(mut sessions, server.calls, writer, reader)?
+        },
+        .Owned(wire) => {
+            defer restore_server_transport(mut server.transport, .Owned(move wire))
+            let matched = wire.poll() catch { _ => fail .Unavailable }
+            if matched && server.calls.requests.len() < server.calls.max_pending { wire.take_request() } else { .None }
+        },
+    }
+    let .Some(sample) = move incoming else { return .None }
     let .Some(id) = server.calls.track_request(server.server, sample.identity, sample.related)? else { return .None }
     .Some(SerializedRequest { id, payload: move sample.payload })
 }
@@ -182,7 +237,20 @@ pub fn SerializedServer.take_request(mut server: SerializedServer) -> Option<Ser
 /// leaves the request pending so the caller can retry or discard it.
 pub fn SerializedServer.send_response(mut server: SerializedServer, id: RequestId, payload: [u8])
     needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    send_service_reply(mut server.sessions, mut server.calls, server.server, id, payload, server.writer, server.reader)?
+    let .Some(active) = move std.mem.take(mut server.transport) else { fail .Unavailable }
+    match move active {
+        .Split { sessions, writer, reader } => {
+            defer restore_server_transport(mut server.transport, .Split { sessions: move sessions, writer: move writer, reader: move reader })
+            send_service_reply(mut sessions, mut server.calls, server.server, id, payload, writer, reader)?
+        },
+        .Owned(wire) => {
+            defer restore_server_transport(mut server.transport, .Owned(move wire))
+            let related = server.calls.response_identity(server.server, id)?
+            if !(wire.poll() catch { _ => fail .Unavailable }) { fail .Unavailable }
+            wire.send_response(payload, related) catch { _ => fail .Unavailable }
+            let _ = server.calls.remove_request(server.server, id)
+        },
+    }
 }
 
 /// Release a pending request without replying, e.g. after a payload fails decoding.

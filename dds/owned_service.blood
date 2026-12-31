@@ -1,0 +1,59 @@
+namespace bros.dds
+
+/// Request reader, response writer, and ROS graph writer on one participant.
+pub linear struct OwnedService {
+    priv state: MultiParticipant
+    priv sockets: LoopbackSockets
+}
+
+pub fn OwnedService.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    name: str, type_name: str, depth: u64, owner: bros.EndpointOwner,
+) -> OwnedService from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    if depth == 0 || depth > SERVICE_MAX_DEPTH { fail .InvalidDepth }
+    bros.validate_node_name(owner.name) catch { _ => fail .Backend { message: "invalid service graph node name" } }
+    bros.validate_namespace(owner.node_namespace) catch { _ => fail .Backend { message: "invalid service graph node namespace" } }
+    let peer_slots: Vec<u64> = if peer_request_slot == peer_reply_slot { [peer_request_slot] } else { [peer_request_slot, peer_reply_slot] }
+    let slots = new_peer_slots(domain, slot, peer_slots)?
+    let local = loopback_prefix(std.sync.next_unique_id())?
+    local[11] |= 1
+    let state = new_multi_participant(local, domain, slot, slots.clone()) catch {
+        std.Malformed { at } => fail .Backend { message: "service participant is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "service participant is out of range" },
+    }
+    let config = bros.EndpointConfig { topic: name.clone(), type_name: type_name.clone(), qos: bros.QoS.keep_last(depth) }
+    let reply_peer = slots.peers.len() - 1
+    try {
+        let _ = add_multi_endpoint(mut state, config, false, .Some(owner.clone()), .Some((.Request, 0)))?
+        let _ = add_multi_endpoint(mut state, config, true, .Some(owner.clone()), .Some((.Response, reply_peer)))?
+    } catch {
+        std.Malformed { at } => fail .Backend { message: "service endpoint is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "service endpoint is out of range" },
+        err => fail err,
+    }
+    let sockets = bind_multi_sockets(slots)?
+    OwnedService { state: move state, sockets: move sockets }
+}
+
+pub fn OwnedService.close(move service: OwnedService) needs { std.sys.Net } {
+    let OwnedService { state: _, sockets } = move service
+    close_loopback_sockets(move sockets)
+}
+
+pub fn OwnedService.poll(mut service: OwnedService) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    poll_multi_participant(mut service.state, service.sockets)?
+    let request = service.state.endpoints[0].matches[0]
+    let reply = service.state.endpoints[1].session
+    request.acked() && !request.endpoints().is_empty()
+        && (reply.writer is .Some(writer) && !writer.readers.is_empty())
+}
+
+pub fn OwnedService.take_request(mut service: OwnedService) -> Option<ReceivedSample> needs { std.sys.Clock } {
+    service.state.endpoints[0].session.reliable_inbox.take_sample_at(std.time.wall_ns())
+}
+
+pub fn OwnedService.send_response(mut service: OwnedService, payload: [u8], related: bros.rtps.SampleIdentity)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    validate_session_sample(service.state.endpoints[1].session, payload.len(), true)?
+    let _ = send_session_sample(mut service.state.endpoints[1].session, service.sockets.user, payload, .Some(related))?
+}
