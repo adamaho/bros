@@ -1,0 +1,97 @@
+namespace burger_udp
+
+priv const RUN_NS: u64 = 10_000_000_000
+priv const STEP_NS: u64 = 20_000_000
+priv const COMMAND_TIMEOUT_NS: u64 = 500_000_000
+priv const SCAN_STEPS: u64 = 10
+
+priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
+    bros.NameError, bros.TransportError, std.Malformed, std.Overflow, bros.sim.DriveError,
+} {
+    let robot = bros.Node.new("burger", "/")?
+    let command_sub = robot.create_subscription<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", bros.QoS.keep_last(1))?
+    defer command_sub.destroy()?
+    let odom = robot.create_publisher<bros.nav_msgs.msg.Odometry>("/odom", bros.QoS.default())?
+    defer odom.destroy()?
+    let tf = bros.tf.TransformBroadcaster.new(robot)?
+    defer tf.destroy()?
+    let static_tf = bros.tf.StaticTransformBroadcaster.new(robot)?
+    defer static_tf.destroy()?
+    let scan = robot.create_publisher<bros.sensor_msgs.msg.LaserScan>("/scan", bros.QoS.sensor_data())?
+    defer scan.destroy()?
+    let imu = robot.create_publisher<bros.sensor_msgs.msg.Imu>("/imu", bros.QoS.sensor_data())?
+    defer imu.destroy()?
+    let joints = robot.create_publisher<bros.sensor_msgs.msg.JointState>("/joint_states", bros.QoS.default())?
+    defer joints.destroy()?
+    let clock = move bros.sim.SimulationClock.new(robot)?
+    defer bros.sim.SimulationClock.destroy(move clock)?
+    let description_qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let description = robot.create_publisher<bros.std_msgs.msg.String>("/robot_description", description_qos)?
+    defer description.destroy()?
+
+    static_tf.send_transforms(bros.sim.fixed_transforms())?
+    description.publish(bros.sim.robot_description())?
+
+    let timer = std.time.Timer.start()
+    let drive = bros.sim.Drive.new()
+    let linear: f64 = 0.0
+    let angular: f64 = 0.0
+    let command_deadline: u64 = 0
+    let steps: u64 = 0
+    while timer.elapsed_ns() < RUN_NS {
+        let command = command_sub.take()?
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= RUN_NS { break }
+        if command is .Some(sample) {
+            let x = sample.twist.linear.x
+            let z = sample.twist.angular.z
+            if x.is_finite() && z.is_finite() {
+                linear = x
+                angular = z
+                // The publisher's header stamp may use a different clock.
+                command_deadline = elapsed + COMMAND_TIMEOUT_NS
+            }
+        }
+        if elapsed >= command_deadline {
+            linear = 0.0
+            angular = 0.0
+        }
+        drive.step(linear, angular, STEP_NS)?
+        let stamp = clock.step(STEP_NS)?
+        odom.publish(drive.odometry(stamp))?
+        tf.send_transforms([drive.transform(stamp)])?
+        imu.publish(drive.imu(stamp))?
+        joints.publish(drive.joint_state(stamp))?
+        steps += 1
+        if steps % SCAN_STEPS == 0 {
+            // The scanner's fixed offset is vertical; use the drive's XY pose.
+            scan.publish(bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp))?
+        }
+
+        // Stay on the wall-clock cadence without racing to catch up after a delay.
+        let next_tick = (elapsed / STEP_NS + 1) * STEP_NS
+        let now = timer.elapsed_ns()
+        if now < next_tick { std.sys.Clock.sleep(std.time.nanos(next_tick - now)) }
+    }
+    "Burger UDP final pose: x=${drive.x} m, y=${drive.y} m, yaw=${drive.yaw} rad; linear=$linear m/s, angular=$angular rad/s ($steps steps)\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        try {
+            provide { bros.dds.Loopback(0, 1, 0) } {
+                std.sys.Stdio.write_out(simulate()?)?
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("burger_udp: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("burger_udp: simulation or message error")
+                1
+            },
+        }
+    }
+}
