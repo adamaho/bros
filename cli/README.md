@@ -101,6 +101,39 @@ docker run --rm --network none \
 Expect `/cmd_vel [geometry_msgs/msg/TwistStamped]` from the Burger's
 subscription, alongside its published topics such as `/odom [nav_msgs/msg/Odometry]`.
 
+## Inspect a topic
+
+```sh
+.blood/bros topic info /odom --peer-slot 1
+.blood/bros topic type /cmd_vel --peer-slot 1
+```
+
+Both commands take a fully qualified topic name and use the same loopback
+discovery, slots, and `--spin-time` as `topic list`. `info` prints the type
+and counts every discovered publisher and subscription on the topic, including
+for hidden topics. When a topic advertises multiple types, `info` prints a
+quoted list, for example `Type: ['std_msgs/msg/Bool', 'std_msgs/msg/String']`.
+`type` prints the sorted distinct types, one per line, and excludes hidden
+topics. If no matching topic is discovered, both exit 1; `info` writes
+`Unknown topic '/name'` to stderr and `type` exits silently. Invalid arguments
+exit 2; transport and output errors exit 1.
+
+In the isolated Burger container above, replace the `topic list` command
+with these queries (use `--spin-time 2` for each):
+
+```text
+$ /bros topic info /odom --peer-slot 1 --spin-time 2
+Type: nav_msgs/msg/Odometry
+Publisher count: 1
+Subscription count: 0
+$ /bros topic info /cmd_vel --peer-slot 1 --spin-time 2
+Type: geometry_msgs/msg/TwistStamped
+Publisher count: 0
+Subscription count: 1
+$ /bros topic type /cmd_vel --peer-slot 1 --spin-time 2
+geometry_msgs/msg/TwistStamped
+```
+
 ## List nodes
 
 ```sh

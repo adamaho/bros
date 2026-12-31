@@ -1,0 +1,59 @@
+namespace bros_cli
+
+test "topic info and type accept graph discovery options and require an absolute topic" {
+    let .TopicQuery(info) = parse_command(["topic", "info", "/odom"])? else {
+        assert false
+        return
+    }
+    assert info.kind is .Info
+    assert info.name == "/odom" && info.options.peer_slots == [0] && info.options.local_slot == 1
+    let .TopicQuery(query) = parse_command(["topic", "type", "/cmd_vel", "--spin-time", "0.5",
+        "--peer-slot", "1", "--peer-slot", "0", "--local-slot", "3"])? else {
+        assert false
+        return
+    }
+    assert query.kind is .Type
+    assert query.name == "/cmd_vel" && query.options.spin_ns == 500_000_000
+    assert query.options.peer_slots == [1, 0] && query.options.local_slot == 3
+    assert (try parse_command(["topic", "info"])).is_err()
+    assert (try parse_command(["topic", "type", "odom"])).is_err()
+    assert (try parse_command(["topic", "info", "/odom", "-t"])).is_err()
+    assert (try parse_command(["topic", "type", "/odom", "--include-hidden-topics"])).is_err()
+    assert (try parse_command(["topic", "type", "/odom", "--local-slot", "0"])).is_err()
+}
+
+priv fn query_endpoint(topic_name: str, type_name: str, key: u8, kind: u8) -> bros.rtps.SedpEndpoint {
+    let guid: [u8; 16] = [0; 16]
+    guid[14] = key
+    guid[15] = kind
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: guid, topic_name: topic_name.clone(), type_name: type_name.clone(),
+        reliability: .BestEffort, durability: .Volatile, lifespan_ns: .None, unicast: [],
+    }
+}
+
+test "topic info counts endpoints across distinct types while topic type lists each type once" {
+    let endpoints = [
+        query_endpoint("rt/target", "std_msgs::msg::dds_::String_", 1, 0x03),
+        query_endpoint("rt/target", "std_msgs::msg::dds_::String_", 2, 0x02),
+        query_endpoint("rt/target", "std_msgs::msg::dds_::Bool_", 3, 0x04),
+        query_endpoint("rt/target", "std_msgs::msg::dds_::Bool_", 4, 0x07),
+        query_endpoint("rt/target", "Invalid\nType", 5, 0x03),
+        query_endpoint("rt/target/other", "std_msgs::msg::dds_::Bool_", 6, 0x03),
+        query_endpoint("rq/target", "std_srvs::srv::dds_::Trigger_Request_", 7, 0x03),
+    ]
+    let info = parse_topic_query(["topic", "info", "/target"])?
+    assert format_topic_query(endpoints, info) == .Some("Type: ['std_msgs/msg/Bool', 'std_msgs/msg/String']\nPublisher count: 2\nSubscription count: 2\n")
+    let query = parse_topic_query(["topic", "type", "/target"])?
+    assert format_topic_query(endpoints, query) == .Some("std_msgs/msg/Bool\nstd_msgs/msg/String\n")
+}
+
+test "topic info supports subscription-only hidden topics and topic type follows stock visibility" {
+    let endpoints = [query_endpoint("rt/robot/_hidden", "std_msgs::msg::dds_::String_", 1, 0x04)]
+    let info = parse_topic_query(["topic", "info", "/robot/_hidden"])?
+    assert format_topic_query(endpoints, info) == .Some("Type: std_msgs/msg/String\nPublisher count: 0\nSubscription count: 1\n")
+    let hidden = parse_topic_query(["topic", "type", "/robot/_hidden"])?
+    assert format_topic_query(endpoints, hidden).is_none()
+    let missing = parse_topic_query(["topic", "info", "/missing"])?
+    assert format_topic_query(endpoints, missing).is_none()
+}

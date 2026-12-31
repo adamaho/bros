@@ -1,0 +1,73 @@
+namespace bros_cli
+
+@derive(Copy)
+priv enum TopicQueryKind { Info, Type }
+
+priv struct TopicQuery {
+    name: str,
+    kind: TopicQueryKind,
+    options: GraphListOptions,
+}
+
+priv fn parse_topic_query(args: [str]) -> TopicQuery fails { UsageError } {
+    let verb = args[1]
+    if args.len() < 3 || args[2].starts_with("-") {
+        fail UsageError { message: "topic $verb requires TOPIC" }
+    }
+    let name = args[2]
+    validate_topic_argument(name)?
+    let kind = if verb == "info" { TopicQueryKind.Info } else { TopicQueryKind.Type }
+    TopicQuery { name: name.clone(), kind, options: parse_graph_options(args[3..args.len()], .TopicQuery)? }
+}
+
+priv fn format_topic_query(endpoints: [bros.rtps.SedpEndpoint], query: TopicQuery) -> Option<str> {
+    if query.kind is .Type && query.name.contains("/_") { return .None }
+    let types: Vec<str> = []
+    let publishers: u64 = 0
+    let subscriptions: u64 = 0
+    for endpoint in endpoints {
+        let topic = bros.dds.topic_from_dds(endpoint.topic_name) catch {
+            std.Malformed { .. } | std.Overflow { .. } => continue,
+        }
+        if topic != query.name { continue }
+        if !valid_discovered_type(endpoint.type_name) { continue }
+        // SEDP distinguishes keyed and unkeyed user writers and readers.
+        match endpoint.endpoint_guid[15] {
+            0x02 | 0x03 => publishers += 1,
+            0x04 | 0x07 => subscriptions += 1,
+            _ => continue,
+        }
+        let message_type = topic_list_type(endpoint.type_name)
+        if !types.contains(message_type) { types.push(move message_type) }
+    }
+    if types.is_empty() { return .None }
+    types.sort()
+    if query.kind is .Type { return .Some("${std.text.join(types, "\n")}\n") }
+    let display_type = types[0].clone()
+    if types.len() > 1 {
+        let quoted: Vec<str> = []
+        for message_type in types {
+            let quote = if message_type.contains("'") && !message_type.contains("\"") { "\"" } else { "'" }
+            let escaped = message_type.replace("\\", "\\\\").replace(quote, "\\$quote")
+            quoted.push("$quote$escaped$quote")
+        }
+        display_type = "[${std.text.join(quoted, ", ")}]"
+    }
+    .Some("Type: $display_type\nPublisher count: $publishers\nSubscription count: $subscriptions\n")
+}
+
+priv fn topic_query(query: TopicQuery) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { UsageError, bros.TransportError, std.sys.IoError } {
+    let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), query.options)?
+    let cache = bros.graph.Cache.new()
+    let reader = bros.dds.GraphReader.open_topics(domain, query.options.local_slot, query.options.peer_slots)?
+    defer reader.close(mut cache)
+    poll_graph_list(mut reader, mut cache, query.options.spin_ns)?
+    if format_topic_query(reader.topic_endpoints(), query) is .Some(output) {
+        std.sys.Stdio.write_out(output)?
+        return 0
+    }
+    if query.kind is .Info { std.sys.Stdio.eprintln("Unknown topic '${query.name}'") }
+    1
+}
