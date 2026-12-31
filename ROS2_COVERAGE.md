@@ -66,6 +66,12 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   `/map`, `/tf_static` and `/robot_description`. On stock playback a
   reliable transient-local subscriber read map width 82 and occupancy
   100 at cell `(45, 41)`.
+- **Ten-topic playback at `359b617`:** One stock Lyrical recorder received
+  all 803 messages from Blood playback with default QoS discovery: 154 each
+  on `/clock`, `/imu`, `/joint_states`, `/odom` and `/tf`, 15 each on
+  `/points` and `/scan`, and one each on `/map`, `/robot_description` and
+  `/tf_static`. A second run with explicit QoS overrides matched the same
+  per-topic counts. Neither run compared payloads.
 - **Late TF listeners at `359b617`:** The [recorded turn](README.md#check-transformed-clouds-during-a-turn)
   contained 973 messages, including one `/tf_static` sample. With only
   `/tf` and `/tf_static` selected, both Blood and stock `tf2_echo` joined

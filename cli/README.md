@@ -47,10 +47,12 @@ overrides as explicit-type `echo`:
   system default is `automatic`. ROS's `unknown` and `best_available` are
   unsupported.
 - `--qos-liveliness-lease-duration-seconds SECONDS`: finite, nonnegative
-  seconds below 2,147,483,648, truncated to whole nanoseconds. A value that
-  converts to zero keeps the profile default (an infinite lease).
+  seconds below 2,147,483,648 after floating-point parsing, truncated to
+  whole nanoseconds. For example, `2147483647.999999999` rounds up to the
+  excluded limit. A value that converts to zero keeps the profile default
+  (an infinite lease).
 
-Liveliness flags affect DDS endpoint negotiation only. Blood does not
+These CLI flags affect DDS endpoint negotiation only. The CLI does not
 assert liveliness or enforce lease expiry.
 
 These two commands use UDPv4 loopback with one DDS peer. `ROS_DOMAIN_ID` must be a
