@@ -1,0 +1,139 @@
+namespace bros.nav_msgs.msg
+
+priv fn sample_odometry() -> Odometry {
+    let pose_covariance: [f64; 36] = [0.0; 36]
+    let twist_covariance: [f64; 36] = [0.0; 36]
+    for index in 0..36 {
+        pose_covariance[index] = index.to_f64() * 0.25 - 4.0
+        twist_covariance[index] = 12.0 - index.to_f64() * 0.5
+    }
+    Odometry {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: -123, nanosec: 987654321 },
+            frame_id: "map",
+        },
+        child_frame_id: "base_center",
+        pose: bros.geometry_msgs.msg.PoseWithCovariance {
+            pose: bros.geometry_msgs.msg.Pose {
+                position: bros.geometry_msgs.msg.Point { x: 1.5, y: -2.25, z: 3.125 },
+                orientation: bros.geometry_msgs.msg.Quaternion { x: 0.125, y: -0.25, z: 0.5, w: 0.75 },
+            },
+            covariance: pose_covariance,
+        },
+        twist: bros.geometry_msgs.msg.TwistWithCovariance {
+            twist: bros.geometry_msgs.msg.Twist {
+                linear: bros.geometry_msgs.msg.Vector3 { x: 4.5, y: -5.25, z: 6.125 },
+                angular: bros.geometry_msgs.msg.Vector3 { x: -7.5, y: 8.25, z: -9.125 },
+            },
+            covariance: twist_covariance,
+        },
+    }
+}
+
+// rclpy.serialization.serialize_message on ros:lyrical-ros-base with --network none.
+// Both frame IDs end on alignment boundaries so the fixture has no unspecified padding bytes.
+priv fn lyrical_odometry() -> Vec<u8> fails { std.Malformed } {
+    let hex = std.text.join([
+        "0001000085ffffffb168de3a040000006d6170000c000000626173655f63656e",
+        "74657200000000000000f83f00000000000002c0000000000000094000000000",
+        "0000c03f000000000000d0bf000000000000e03f000000000000e83f00000000",
+        "000010c00000000000000ec00000000000000cc00000000000000ac000000000",
+        "000008c000000000000006c000000000000004c000000000000002c000000000",
+        "000000c0000000000000fcbf000000000000f8bf000000000000f4bf00000000",
+        "0000f0bf000000000000e8bf000000000000e0bf000000000000d0bf00000000",
+        "00000000000000000000d03f000000000000e03f000000000000e83f00000000",
+        "0000f03f000000000000f43f000000000000f83f000000000000fc3f00000000",
+        "0000004000000000000002400000000000000440000000000000064000000000",
+        "000008400000000000000a400000000000000c400000000000000e4000000000",
+        "0000104000000000000011400000000000001240000000000000134000000000",
+        "0000124000000000000015c000000000008018400000000000001ec000000000",
+        "0080204000000000004022c00000000000002840000000000000274000000000",
+        "0000264000000000000025400000000000002440000000000000234000000000",
+        "00002240000000000000214000000000000020400000000000001e4000000000",
+        "00001c400000000000001a400000000000001840000000000000164000000000",
+        "00001440000000000000124000000000000010400000000000000c4000000000",
+        "0000084000000000000004400000000000000040000000000000f83f00000000",
+        "0000f03f000000000000e03f0000000000000000000000000000e0bf00000000",
+        "0000f0bf000000000000f8bf00000000000000c000000000000004c000000000",
+        "000008c00000000000000cc000000000000010c000000000000012c000000000",
+        "000014c000000000000016c0",
+    ], "")
+    std.enc.hex_decode_vec(hex)?
+}
+
+priv fn assert_wire_match<M: bros.Message>(message: M, type_name: str, fixture: [u8])
+    fails { std.Overflow, std.Malformed } {
+    assert M.type_name() == type_name
+    let serialized = message.encode()?
+    assert serialized.view_of() == fixture
+    let decoded: M = bros.Message.decode(fixture)?
+    let reserialized = decoded.encode()?
+    assert reserialized.view_of() == fixture
+}
+
+// The stock standalone geometry payloads are the same encapsulation and these
+// aligned spans of the Odometry fixture, verified with the ROS serializers.
+priv fn geometry_fixture(odometry: [u8], start: u64, end: u64) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(4 + end - start)
+    bytes.push_bytes(odometry[..4])
+    bytes.push_bytes(odometry[start..end])
+    bytes
+}
+
+test "Odometry and its geometry messages match stock ROS Lyrical CDR1" {
+    let fixture = lyrical_odometry()?
+    let expected = sample_odometry()
+    assert_wire_match(expected, "nav_msgs/msg/Odometry", fixture)?
+    assert_wire_match(expected.pose.pose.position, "geometry_msgs/msg/Point", geometry_fixture(fixture, 36, 60))?
+    assert_wire_match(expected.pose.pose, "geometry_msgs/msg/Pose", geometry_fixture(fixture, 36, 92))?
+    assert_wire_match(expected.pose, "geometry_msgs/msg/PoseWithCovariance", geometry_fixture(fixture, 36, 380))?
+    assert_wire_match(expected.twist, "geometry_msgs/msg/TwistWithCovariance", geometry_fixture(fixture, 380, 716))?
+}
+
+test "nested Odometry uses the enclosing CDR alignment origin and preserves later fields" {
+    let expected = sample_odometry()
+    let fixture = lyrical_odometry()?
+    let writer = bros.cdr.Writer.new()
+    writer.write_u8(0x55)
+    expected.write_cdr(mut writer)?
+    writer.write_u16(0x1234)
+    let payload = writer.finish()
+    assert payload.view_of()[4..8] == [0x55, 0, 0, 0]
+    assert payload.view_of()[8..40] == fixture.view_of()[4..36]
+    assert payload.view_of()[40..44] == [0, 0, 0, 0]
+    assert payload.view_of()[44..724] == fixture.view_of()[36..]
+
+    let reader = bros.cdr.Reader.new(payload)?
+    assert reader.read_u8()? == 0x55
+    let nested = Odometry.read_cdr(mut reader)?
+    assert_wire_match(nested, "nav_msgs/msg/Odometry", fixture)?
+    assert reader.read_u16()? == 0x1234
+    reader.finish()?
+}
+
+test "Odometry rejects truncated fields, excess bytes and malformed frame IDs" {
+    let fixture = lyrical_odometry()?
+    for length in 0..fixture.len() {
+        let result: Result<Odometry, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert result.is_err()
+    }
+    fixture.push(0)
+    let trailing: Result<Odometry, std.Malformed> = try bros.Message.decode(fixture)
+    assert trailing is .Err(std.Malformed { at: 716 })
+
+    let invalid = lyrical_odometry()?
+    invalid[35] = 1
+    let invalid_frame: Result<Odometry, std.Malformed> = try bros.Message.decode(invalid)
+    assert invalid_frame is .Err(std.Malformed { at: 35 })
+
+    let message = sample_odometry()
+    message.child_frame_id = "base\0center"
+    let invalid_child = try {
+        let _ = message.encode()?
+        false
+    } catch {
+        std.Malformed { at } => at == 4,
+        std.Overflow {} => false,
+    }
+    assert invalid_child
+}
