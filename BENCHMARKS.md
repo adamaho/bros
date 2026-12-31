@@ -1184,3 +1184,80 @@ latency or establish a comparison with the in-memory or rclcpp paths above.
   rclcpp 32.0.7, rmw_fastrtps_cpp 9.4.12, Fast DDS 3.6.3, Fast CDR 2.3.8.
   The C++ harness is external to the Blood repository; `blood bench`
   reproduces only the Blood side.
+
+## Local sensor publish and take
+
+The local sensor benchmark compares `bros.local.SensorQueue<M>` with a typed
+publisher and subscription on two
+`Node`s using `Transport.Memory`. Both paths use the depth-five KeepLast
+setting from `QoS.sensor_data()` (best effort and volatile on the typed
+endpoints). The fixtures are LaserScan messages with 360 or 1,080 ranges
+and an equal number of intensities, and a 640×480 packed RGB8 Image with
+921,600 pixel bytes. The corresponding complete CDR sizes are 2,944,
+8,704, and 921,668 bytes.
+
+Before timing each fixture, the runner sends seven distinct samples without
+taking. It checks the local drop flags, encodes the five retained samples
+from each path, compares their complete CDR bytes with the corresponding
+source fixtures in FIFO order, and checks both queues are empty.
+
+Each timed batch starts with freshly constructed, owned messages in a
+bounded vector. Both paths consume the vector; `SensorQueue` takes ownership
+of each input and `Node` borrows it for publish, so the producer releases its
+input in the same iteration. The loop publishes once, immediately takes
+once, and checksums the received timestamp and selected payload elements.
+The checksum is compared with the source checksum after every batch and
+printed for each trial. The timer includes draining the vector, the
+publish/take calls, the sampled checksum and message destruction. Endpoint
+setup, message construction, source checksums, full CDR checks, and output
+are outside the timer. Allocation counts and allocated bytes are deltas of
+Blood's per-thread runtime counters over each batch, excluding fixture
+construction and preallocation.
+
+Each path ran six trials, alternating which ran first. Each scan trial
+processed 200 batches of 128 samples (25,600 publish/take pairs); each image
+trial processed 64 batches of 16 (1,024 pairs).
+
+The native release run on 2026-12-31 used Blood 0.0.28 (`de7e0ab5`, store
+`b6a0044a`) on a shared Intel Core i7-7700K, Linux 7.0.0-48-generic
+(x86-64), without CPU pinning. Trial times are the sum of the batch times
+divided by the number of pairs. Allocations and allocated bytes per pair
+were constant across all trials for each fixture and path.
+
+| Fixture | Path | Median ns/pair (trial range) | Allocations/pair | Allocated bytes/pair |
+| --- | --- | ---: | ---: | ---: |
+| LaserScan, 360 ranges | SensorQueue | 105.47 (69.53–106.66) | 0 | 0 |
+| LaserScan, 360 ranges | Node/Memory | 865.45 (863.20–867.07) | 4 | 9,248 |
+| LaserScan, 1,080 ranges | SensorQueue | 106.35 (92.24–116.94) | 0 | 0 |
+| LaserScan, 1,080 ranges | Node/Memory | 1,701.09 (1,330.93–1,969.00) | 4 | 26,080 |
+| Image, 640×480 RGB8 | SensorQueue | 364.50 (332.23–473.93) | 0 | 0 |
+| Image, 640×480 RGB8 | Node/Memory | 179,220.15 (174,919.88–196,282.75) | 5 | 2,892,076 |
+
+| Fixture | Path | Trial means, ns/pair in trial order |
+| --- | --- | --- |
+| LaserScan, 360 ranges | SensorQueue | 106.51, 106.66, 105.51, 69.53, 105.44, 105.29 |
+| LaserScan, 360 ranges | Node/Memory | 867.07, 866.02, 866.18, 863.20, 864.88, 864.71 |
+| LaserScan, 1,080 ranges | SensorQueue | 108.68, 92.24, 92.61, 116.94, 105.57, 107.14 |
+| LaserScan, 1,080 ranges | Node/Memory | 1,605.04, 1,399.80, 1,330.93, 1,969.00, 1,877.43, 1,797.13 |
+| Image, 640×480 RGB8 | SensorQueue | 351.25, 379.36, 377.75, 344.91, 332.23, 473.93 |
+| Image, 640×480 RGB8 | Node/Memory | 178,821.11, 174,919.88, 196,282.75, 177,243.49, 179,619.19, 189,938.12 |
+
+Both paths printed the same checksum in every trial: `55999139401216`
+for 360 ranges, `56000537939456` for 1,080 ranges, and `915456` for the image.
+
+Run the integrated benchmark from the repository root:
+
+```sh
+export TMPDIR=/home/adam/github.com/adamaho/bros/.blood/tmp BLOOD_JOBS=1
+blood run --release burger_sim.sensor_benchmark.main
+```
+
+The detached measurement run used the same runner at the pre-integration
+entry point `bros.local.benchmark.main`.
+
+This is a same-thread, single-reader comparison of complete local delivery
+paths. The typed path includes CDR encoding and decoding, endpoint matching
+and mutex-protected access to the in-memory transport. The timed queue has
+at most one unread sample; the depth-five overflow check is untimed. These
+results do not measure concurrent delivery, fan-out, DDS or network
+latency, or end-to-end sensor production.
