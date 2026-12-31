@@ -180,6 +180,70 @@ priv fn measure(bytes: u64, count: u64, qos: bros.QoS) -> Measurements
     fail .Backend { message: "could not bind UDP loopback peers" }
 }
 
+priv fn receive_wait(
+    domain: u32, qos: bros.QoS, count: u64, event_driven: bool,
+    warmed: std.sync.Atomic<bool>, finished: std.sync.Atomic<u64>, sent: std.sync.Mutex<Vec<u64>>,
+) -> Vec<u64> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll }
+    fails { bros.TransportError, bros.NameError, bros.RosArgumentError, bros.ContextError,
+        bros.WaitSetError, std.Malformed, std.Overflow } {
+    provide { bros.dds.Loopback(domain, 3, 2) } {
+        let context = bros.Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let node = context.create_node("reader", "/udp_latency")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("sample", qos)?
+        defer subscription.destroy()?
+        let clock = bros.time.Clock.new(.Steady)
+        let id = subscription.wait_id()
+        let latencies: Vec<u64> = Vec.with_capacity(count)
+        let warmup_count: u64 = 0
+        while latencies.len() < count {
+            let waited = if event_driven {
+                set.wait_loopback_subscription(id, [], clock, std.time.millis(1000))?
+            } else {
+                set.wait_with_subscriptions([id], [], clock, std.time.millis(1000))?
+            }
+            if waited is .TimedOut && drain_expired(finished.load(.Acquire), std.sys.Clock.now()) { break }
+            if !(waited is .Ready) { continue }
+            let ready_at = std.sys.Clock.now()
+            let .Some(message) = subscription.take()? else { continue }
+            let sequence = parse_sequence(message.data)?
+            if sequence == SEQUENCE_BASE {
+                warmup_count += 1
+                if warmup_count == WARMUP_SAMPLES { warmed.store(true, .Release) }
+                continue
+            }
+            if sequence != SEQUENCE_BASE + 1 + latencies.len() {
+                fail bros.TransportError.Backend { message: "unexpected sample sequence $sequence" }
+            }
+            let timestamp = sent.with { times => times[latencies.len()] }
+            latencies.push(ready_at - timestamp)
+        }
+        latencies
+    }
+}
+
+/// Compare WaitSet modes with the same publisher, payload, and task setup.
+priv fn compare_wait(count: u64, event_driven: bool) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.tasks.Tasks }
+    fails { bros.TransportError, bros.NameError, bros.RosArgumentError, bros.ContextError,
+        bros.WaitSetError, std.Malformed, std.Overflow, std.tasks.Cancelled, std.tasks.Timeout } {
+    let domain: u32 = 197
+    let qos = bros.QoS.sensor_data()
+    let warmed = std.sync.Atomic.new(false)
+    let finished = std.sync.Atomic.new(0u64)
+    let sent = std.sync.Mutex.new(Vec.filled(count, 0u64))
+    defer { let _ = std.sync.Mutex.into_inner(move sent) }
+    with_timeout(std.time.millis(20_000)) {
+        let (latency, _) = all {
+            receive_wait(domain, qos, count, event_driven, warmed, finished, sent)?,
+            send(domain, 2, 3, qos, count, "", warmed, finished, sent)?,
+        }
+        latency
+    }
+}
+
 priv fn percentiles(mut ns: Vec<u64>) -> str {
     if ns.is_empty() { return "n/a" }
     ns.sort()
@@ -193,16 +257,19 @@ priv fn percentiles(mut ns: Vec<u64>) -> str {
 pub fn main() -> u8 {
     provide {
         std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Net.Live,
-        std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live, std.tasks.PoolTasks,
     } {
         let smoke = false
         let reliable = false
+        let wait_mode: Option<bool> = .None
         for arg in std.os.args() {
             match arg {
                 "--smoke" if !smoke => smoke = true,
                 "--reliable" if !reliable => reliable = true,
+                "--wait-events" if wait_mode.is_none() => wait_mode = .Some(true),
+                "--wait-poll" if wait_mode.is_none() => wait_mode = .Some(false),
                 _ => {
-                    std.sys.Stdio.eprintln("Usage: udp_latency [--smoke] [--reliable]")
+                    std.sys.Stdio.eprintln("Usage: udp_latency [--smoke] [--reliable | --wait-events | --wait-poll]")
                     return 2
                 },
             }
@@ -212,6 +279,18 @@ pub fn main() -> u8 {
         let qos = bros.QoS { reliability, ..bros.QoS.sensor_data() }
         let mode = if reliable { "reliable" } else { "best-effort" }
         try {
+            if wait_mode is .Some(event_driven) {
+                if reliable {
+                    std.sys.Stdio.eprintln("The wait comparison uses best-effort QoS.")
+                    return 2
+                }
+                let samples = if smoke { count } else { 3000u64 }
+                let latencies = compare_wait(samples, event_driven)?
+                let received = latencies.len()
+                let timings = percentiles(mut latencies)
+                std.sys.Stdio.write_out("event-driven=$event_driven received=$received/$samples; publish-to-ready us: $timings\n")?
+                return if received == samples { 0 } else { 1 }
+            }
             std.sys.Stdio.write_out("Two typed String nodes, IPv4 UDP loopback, same process, $mode, KeepLast depth ${qos.depth}.\n")?
             std.sys.Stdio.write_out("Publish-to-take includes codec, DDS, polling and scheduling.\n")?
             std.sys.Stdio.write_out("$count sends per size, $SEND_US us sleep between sends, $POLL_US us requested sleep after empty take.\n")?

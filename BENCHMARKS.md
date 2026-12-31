@@ -322,6 +322,49 @@ measured 2.393–5.163 ms and had a lower p99 in four of six blocks. Faster
 polling used a larger average share of one CPU during the shorter trials.
 The defaults remain at 10 ms.
 
+## Single Loopback subscriber wakeups
+
+`WaitSet.wait_loopback_subscription` is an opt-in wait for a single
+subscription in the primary slot of `dds.Loopback`. It uses Blood's
+`std.sys.Poll` for early discovery and user socket wakeups, then runs the
+normal readiness scan. Other slots and unavailable pollers use the
+regular sleep path.
+
+The prototype keeps the 1 ms backstop. `Poll.wait` can be interrupted by
+its ambient Blood task scope, but the ROS context owns a separately
+cancellable `CancelSource` and `Poll.wait` has no argument for that
+source. Guard triggers also use a separate readiness flag. DDS needs
+progress without incoming traffic for discovery retransmissions and
+peer expiry; socket readiness alone cannot drive those operations.
+
+Three runs per mode on the same CPU (Intel i7-7700K, logical CPU 3),
+alternating mode order, received all 18,000 samples in order. Each run
+used one process with the same two tasks and best-effort UDP endpoints
+and sent 3,000 measured messages with a requested 2 ms interval.
+Latency runs from immediately before publish to WaitSet readiness.
+CPU time is process-wide user plus system time (both tasks, including
+warmup); elapsed time was 6.44–6.50 seconds per run.
+
+| Wait mode | p50 | p99 | CPU time per run |
+| --- | ---: | ---: | ---: |
+| 1 ms sleep polling | 559–575 µs | 1116–1265 µs | 0.612–0.653 s |
+| UDP readiness with 1 ms backstop | 130–152 µs | 232–258 µs | 0.748–0.875 s |
+
+Early socket wakeups lowered latency but increased CPU time in this
+workload. The prototype opens and registers a poller per wait and still
+does periodic transport scans.
+
+```sh
+export TMPDIR="$PWD/.blood/tmp" BLOOD_JOBS=1
+mkdir -p "$TMPDIR"
+blood build udp_latency.main -o "$TMPDIR/udp-latency-wait"
+docker run --pull never --network none --cpuset-cpus 3 --rm \
+  -v "$TMPDIR/udp-latency-wait:/wake:ro" ubuntu:26.04 bash -ec '
+    TIMEFORMAT="real=%R user=%U sys=%S"
+    for mode in poll events events poll poll events; do time /wake --wait-$mode; done
+  '
+```
+
 ## Streaming MCAP Zstd on a Burger recording
 
 Use the [stock Burger recording procedure](README.md#check-a-stock-recording-of-the-simulated-room)

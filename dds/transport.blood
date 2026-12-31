@@ -7,6 +7,16 @@ priv linear struct LoopbackSockets {
     user: std.os.Fd
 }
 
+pub service LoopbackReadiness {
+    /// Register the discovery and user sockets of the primary subscriber.
+    /// Returns false if the subscription doesn't occupy the primary slot.
+    /// Keep registrations within the layer's lifetime.
+    fn register_primary_reader(
+        id: bros.SubscriptionId,
+        register: |std.os.BorrowedFd, std.os.BorrowedFd| -> Result<(), std.sys.IoError>,
+    ) -> bool fails { std.sys.IoError }
+}
+
 priv linear struct LoopbackEndpoint {
     id: u64
     publisher: bool
@@ -256,7 +266,7 @@ priv fn take_loopback_matched(state: std.sync.Shared<std.sync.Mutex<Vec<Option<L
 /// explicit poll attempts every live endpoint and returns the first error.
 pub layer Loopback(domain: u32, slot: u64, peer_slot: u64):
     bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
-    bros.PublicationMatches, bros.SubscriptionMatches, bros.LivelinessEvents
+    bros.PublicationMatches, bros.SubscriptionMatches, bros.LivelinessEvents, LoopbackReadiness
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
     let primary: LoopbackSockets = bind_loopback_primary(ports)?
@@ -335,6 +345,21 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64):
                 session_ready(endpoint.session, std.time.wall_ns())
             }
         })?
+    }
+
+    fn register_primary_reader(
+        id: bros.SubscriptionId,
+        register: |std.os.BorrowedFd, std.os.BorrowedFd| -> Result<(), std.sys.IoError>,
+    ) -> bool fails { std.sys.IoError } {
+        let matches = std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+            let .Some(endpoint) = active[0] else { return false }
+            endpoint.id == id.value && !endpoint.publisher
+        })
+        if !matches { return false }
+        // Primary sockets outlive endpoint removal and need no endpoint lock
+        // while registering or waiting.
+        register(primary.meta.borrow(), primary.user.borrow())?
+        true
     }
 
     fn assert_liveliness(id: bros.PublisherId) fails { bros.TransportError } {

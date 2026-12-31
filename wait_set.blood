@@ -84,7 +84,7 @@ pub fn WaitSet.wait(
     clock: bros.time.Clock,
     timeout: std.time.Duration,
 ) -> WaitResult needs { std.sys.Clock } fails { WaitSetError, std.Overflow } {
-    wait_loop(set, timers, clock, .Relative(timeout), false, || [])?
+    wait_loop(set, timers, clock, .Relative(timeout), false, || [], sleep_wait)?
 }
 
 /// Return this subscription's ID for waiting with the transport that created
@@ -110,6 +110,76 @@ pub fn WaitSet.wait_with_subscriptions(
     wait_for_subscriptions(set, subscriptions, timers, clock, .Relative(timeout))?
 }
 
+/// Opt in to early socket wakeups for one subscription in the primary slot of
+/// the same `dds.Loopback` layer. Otherwise use the normal polling wait. This
+/// still scans at least as often as the default wait for guards, context
+/// cancellation, and protocol progress that doesn't come from incoming packets.
+pub fn WaitSet.wait_loopback_subscription(
+    mut set: WaitSet,
+    subscription: SubscriptionId,
+    timers: [bros.time.Timer],
+    clock: bros.time.Clock,
+    timeout: std.time.Duration,
+) -> WaitResult needs { std.sys.Clock, std.sys.Poll, Transport, SubscriptionReadiness, bros.dds.LoopbackReadiness }
+    fails { WaitSetError, std.Overflow, TransportError } {
+    let subscriptions = [subscription]
+    if set.cancellation.is_cancelled() { return .Cancelled }
+    if timeout.ns == 0 { return wait_for_subscriptions(set, subscriptions, timers, clock, .Relative(timeout))? }
+    let started = std.sys.Clock.now()
+    let setup = try {
+        let poller = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut poller) ?? () }
+        // Edges avoid spinning on unread packets under transport backpressure.
+        // The periodic progress scan also drains busy sockets.
+        let interest = std.sys.Interest.of(.Readable).with(.Edge)
+        if !bros.dds.LoopbackReadiness.register_primary_reader(subscription, |meta, user| try {
+            std.sys.Poll.register_fd(mut poller, meta, std.sys.Token { raw: 0 }, interest)?
+            std.sys.Poll.register_fd(mut poller, user, std.sys.Token { raw: 1 }, interest)?
+        })? {
+            std.sys.Poll.close(mut poller) ?? ()
+            Option<std.sys.Poller>.None
+        } else {
+            Option<std.sys.Poller>.Some(poller)
+        }
+    }
+    let .Ok(.Some(poller)) = move setup else {
+        let remaining = remaining_wait_timeout(timeout, started)
+        return wait_for_subscriptions(set, subscriptions, timers, clock, remaining)?
+    }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let events: Vec<std.sys.PollEvent> = []
+    wait_loop(set, timers, clock, remaining_wait_timeout(timeout, started), true,
+        || scan_wait_subscriptions(subscriptions)?,
+        |pause_ns| {
+            let before = std.sys.Clock.now()
+            if (std.sys.Poll.wait(mut poller, mut events, .Some(pause_ns)) ?? 0) == 0 {
+                let elapsed = std.sys.Clock.now().saturating_sub(before)
+                let remaining = pause_ns.saturating_sub(elapsed)
+                if remaining > 0 { sleep_wait(remaining) }
+            }
+        },
+    )?
+}
+
+priv fn remaining_wait_timeout(timeout: std.time.Duration, started: u64) -> WaitTimeout {
+    if timeout.ns < 0 { return .Relative(timeout) }
+    .Deadline(.Some(started.saturating_add(timeout.ns.to_u64())))
+}
+
+priv fn sleep_wait(ns: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+}
+
+priv fn scan_wait_subscriptions(subscriptions: [SubscriptionId]) -> Vec<u64>
+    needs { Transport, SubscriptionReadiness } fails { TransportError } {
+    Transport.poll()?
+    let ready: Vec<u64> = []
+    for index in 0..subscriptions.len() {
+        if SubscriptionReadiness.ready(subscriptions[index])? { ready.push(index) }
+    }
+    ready
+}
+
 priv fn wait_for_subscriptions(
     set: WaitSet,
     subscriptions: [SubscriptionId],
@@ -118,15 +188,8 @@ priv fn wait_for_subscriptions(
     timeout: WaitTimeout,
 ) -> WaitResult needs { std.sys.Clock, Transport, SubscriptionReadiness }
     fails { WaitSetError, std.Overflow, TransportError } {
-    if subscriptions.is_empty() { return wait_loop(set, timers, clock, timeout, false, || [])? }
-    wait_loop(set, timers, clock, timeout, true, || {
-        Transport.poll()?
-        let ready: Vec<u64> = []
-        for index in 0..subscriptions.len() {
-            if SubscriptionReadiness.ready(subscriptions[index])? { ready.push(index) }
-        }
-        ready
-    })?
+    if subscriptions.is_empty() { return wait_loop(set, timers, clock, timeout, false, || [], sleep_wait)? }
+    wait_loop(set, timers, clock, timeout, true, || scan_wait_subscriptions(subscriptions)?, sleep_wait)?
 }
 
 priv fn wait_loop(
@@ -136,6 +199,7 @@ priv fn wait_loop(
     timeout: WaitTimeout,
     has_subscriptions: bool,
     scan_subscriptions: || -> Vec<u64> fails E,
+    pause: |u64| -> (),
 ) -> WaitResult needs { std.sys.Clock } fails { WaitSetError, std.Overflow, E } {
     if set.cancellation.is_cancelled() { return .Cancelled }
     let guards = set.guards.view_linear()
@@ -200,7 +264,7 @@ priv fn wait_loop(
             }
             pause_ns = std.num.min(pause_ns, remaining_ns)
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: pause_ns.to_i64() })
+        pause(pause_ns)
     }
 }
 
