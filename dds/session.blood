@@ -246,7 +246,11 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
             }
             let sn = writer_record(mut writer.history, payload, related, destination)?
             for reader in writer.readers {
-                let _ = send_reliable_sample(writer.history, user, std.sys.SocketAddr.localhost(reader.port), reader.guid, sn)?
+                let addr = std.sys.SocketAddr.localhost(reader.port)
+                let _ = send_reliable_sample(writer.history, user, addr, reader.guid, sn)?
+                if payload.len() > MAX_SAMPLE_BYTES && writer.history.heartbeat_frag(reader.guid, sn)? is .Some(packet) {
+                    let _ = send_session_packet(user, addr, packet)?
+                }
             }
             sn
         } else {
@@ -590,16 +594,20 @@ priv fn announce_session_endpoints(mut session: Session, mut graph: Option<Graph
 
 priv fn progress_session_writer(mut writer: SessionWriter, user: std.os.Fd, now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    // Send one bounded repair batch per poll: a GAP, retained samples and a
-    // HEARTBEAT. Rotate between readers even when a send would block.
+    // Send one bounded repair batch per poll. Rotate between readers even
+    // when a send would block.
     let count = writer.readers.len()
     for offset in 0..count {
         let index = (writer.next_repair + offset) % count
         let reader = writer.readers[index]
-        let .Some(repair) = writer.history.repair(reader.guid)? else { continue }
+        let fragments = writer.history.has_fragment_repair(reader.guid)
+        let repair: Option<WriterRepair> = if fragments { .None } else { writer.history.repair(reader.guid)? }
+        if !fragments && repair.is_none() { continue }
         writer.next_repair = (index + 1) % count
         let addr = std.sys.SocketAddr.localhost(reader.port)
-        if send_reliable_repair(mut writer.history, user, addr, repair)? {
+        if fragments {
+            let _ = send_reliable_fragment_repair(mut writer.history, user, addr, reader.guid)?
+        } else if repair is .Some(repair) && send_reliable_repair(mut writer.history, user, addr, repair)? {
             writer.history.complete_repair(repair)
             if repair.heartbeat { writer.readers[index].next_heartbeat = now.saturating_add(USER_HEARTBEAT_NS) }
         }

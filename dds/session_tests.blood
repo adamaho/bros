@@ -274,6 +274,64 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
     }
 }
 
+test "DDS reliable session rotates between selective fragment and whole-sequence repairs" {
+    provide { std.sys.Net.Live } {
+        let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_user)
+        let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_user)
+        let sub_port = std.sys.Net.local_port(sub_user)?
+        let local: [u8; 12] = [1; 12]
+        let remote: [u8; 12] = [2; 12]
+        let first = packet_guid(remote, SAMPLE_READER_ID)
+        let second_id: [u8; 4] = [0, 0, 2, 4]
+        let second = packet_guid(remote, second_id)
+        let history = Writer.new(local, 2)?
+        assert history.match_reader(first) && history.match_reader(second)
+        let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
+        assert history.record(payload)? == 1
+        assert history.record([0, 1, 0, 0, 7])? == 2
+        let writer = SessionWriter {
+            history: move history,
+            readers: [
+                SessionReaderRoute { guid: first, port: sub_port, next_heartbeat: USER_HEARTBEAT_NS },
+                SessionReaderRoute { guid: second, port: sub_port, next_heartbeat: USER_HEARTBEAT_NS },
+            ],
+            next_repair: 0,
+        }
+        let nack = bros.rtps.NackFrag {
+            reader_id: SAMPLE_READER_ID, writer_id: SAMPLE_WRITER_ID, writer_sn: 1,
+            fragment_number_state: bros.rtps.FragmentNumberSet.new(2, [2])?, count: 1,
+        }
+        writer.history.receive(writer_test_nack_frag(remote, local, nack)?)?
+        let ack = writer_test_ack(second_id, 2, [2], 1, true)?
+        writer.history.receive(ack_packet(remote, local, ack))?
+        let scratch = std.bytes.Bytes.new()
+
+        progress_session_writer(mut writer, pub_user, 0)?
+        let packet = session_test_datagram(sub_user)?
+        let first_repair = bros.rtps.parse_data_frag(writer_test_sub(packet, first)?)?
+        assert first_repair.fragment_starting_num == 2 && first_repair.writer_sn == 1
+        assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+
+        // Renew the first reader's request before the next poll. The second
+        // reader still gets its turn before the first reader may send again.
+        nack.count += 1
+        writer.history.receive(writer_test_nack_frag(remote, local, nack)?)?
+        progress_session_writer(mut writer, pub_user, 0)?
+        let packet = session_test_datagram(sub_user)?
+        let second_repair = bros.rtps.parse_data(writer_test_sub(packet, second)?)?
+        assert second_repair.reader_id == second_id && second_repair.writer_sn == 2
+        assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+
+        progress_session_writer(mut writer, pub_user, 0)?
+        let packet = session_test_datagram(sub_user)?
+        let renewed = bros.rtps.parse_data_frag(writer_test_sub(packet, first)?)?
+        assert renewed.fragment_starting_num == 2 && renewed.writer_sn == 1
+        assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+    }
+}
+
 test "DDS reliable transient local session replays only retained changes to a late durable reader" {
     provide { std.sys.Net.Live, std.sys.Clock.Test } {
         let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
