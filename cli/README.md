@@ -1362,6 +1362,19 @@ in `--topics`; it can itself trigger a generated update if named in
 stream. Generated timestamps must fit the signed 32-bit seconds field of
 ROS Time.
 
+With the [indexed writer probe](../bag/README.md#check-stock-lyrical-interoperability),
+both Lyrical and Blood produced the following `/clock` sequences at
+`--delay 3 --rate 2 --playback-duration 1`. The recorded value was exactly
+42.123 s. Generated values are shown at their nominal positions; the
+observed running clocks were up to 2 ms ahead in this comparison.
+
+| Recorded topics selected | Clock triggers | Observed sequence (s) |
+| --- | --- | --- |
+| `/mcap_string` | Missing or filtered topic | No messages |
+| `/clock /mcap_string` | `/mcap_string` repeated | 42.123, 2.0, 2.5 |
+| `/clock /mcap_string` | `/clock` | 1.5, 42.123 |
+| `/clock /mcap_string` | `--clock-topics-all` | 1.5, 42.123, 2.0, 2.5 |
+
 `-r` (`--rate`) sets a positive finite playback rate. The default `1.0`
 preserves exact log-time spacing. `2` plays twice as fast; `0.5` plays half as
 fast. The offset is always measured in bag time. Playback divides each
