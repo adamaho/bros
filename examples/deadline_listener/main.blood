@@ -1,7 +1,7 @@
 namespace deadline_listener
 
 priv const TOPIC: str = "/deadline_chatter"
-priv const TIMEOUT_MS: u64 = 10_000
+priv const TIMEOUT_NS: u64 = 10_000_000_000
 
 priv fn listen()
     needs { bros.Transport, bros.DeadlineEvents, std.sys.Clock, std.sys.Stdio }
@@ -11,26 +11,43 @@ priv fn listen()
     let subscription = node.create_subscription<bros.std_msgs.msg.String>(TOPIC, qos)?
     defer subscription.destroy()?
 
+    let endpoints = [subscription.requested_deadline_endpoint()]
+    let order = bros.DeadlineSpinOrder.new()
+    let cancellation = std.tasks.CancelSource.new()
+    defer cancellation.close()
+
     let timer = std.time.Timer.start()
     let received = false
     let missed = false
-    while timer.elapsed_ms() < TIMEOUT_MS {
-        if subscription.take()? is .Some(message) {
-            if missed {
-                std.sys.Stdio.write_out("Received after deadline miss: ${message.data}\n")?
-                return
-            }
-            std.sys.Stdio.write_out("Received: ${message.data}\n")?
-            received = true
-        } else if received && !missed {
-            if subscription.take_requested_deadline_missed()? is .Some(status) {
-                std.sys.Stdio.write_out(
-                    "Requested deadline missed: total_count=${status.total_count}, total_count_change=${status.total_count_change}\n",
-                )?
-                missed = true
-            }
-        }
-        std.sys.Clock.sleep(std.time.millis(10))
+    loop {
+        let remaining = TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
+        if remaining == 0 { break }
+        let already_missed = missed
+        let waiting_for_miss = received && !missed
+        let recovered = false
+        let result = bros.spin_once_with_deadlines(
+            .Some(subscription), endpoints, mut order, std.time.nanos(remaining), cancellation,
+            { message =>
+                if already_missed {
+                    std.sys.Stdio.write_out("Received after deadline miss: ${message.data}\n")?
+                    recovered = true
+                } else {
+                    std.sys.Stdio.write_out("Received: ${message.data}\n")?
+                    received = true
+                }
+            },
+            { _, status =>
+                if waiting_for_miss {
+                    std.sys.Stdio.write_out(
+                        "Requested deadline missed: total_count=${status.total_count}, total_count_change=${status.total_count_change}\n",
+                    )?
+                    missed = true
+                }
+            },
+        )?
+        if recovered { return }
+        if result is .Destroyed { fail bros.TransportError.UnknownSubscription }
+        if !(result is .Dispatched) { break }
     }
     fail std.sys.IoError { kind: .TimedOut, path: TOPIC }
 }
