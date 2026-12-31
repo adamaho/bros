@@ -865,6 +865,19 @@ The explicit timeout accepts finite values from one nanosecond to 60 seconds.
 Invalid arguments exit 2; an input I/O error, timeout, transport failure,
 or invalid reply exits 1.
 
+For a server whose participant slot is unknown, use Linux loopback discovery:
+
+```sh
+.blood/bros service call /map nav_msgs/srv/GetMap --discover-peers
+```
+
+The client uses slot 9 and listens for up to eight participants. It looks for
+a request reader and a reply writer on the same participant for the requested
+service and type. It rejects ambiguous matches before dispatch. Discovery
+can only account for servers visible before the request is sent. Use a
+configured peer when the identity of the server matters. `--discover-peers`
+and `--blood-peer` are mutually exclusive.
+
 The client uses UDPv4 loopback in `ROS_DOMAIN_ID`. By default it uses
 slots 1 and 2 and expects a stock ROS peer on slot 0. With `--blood-peer`,
 the client uses slots 13 and 14, and the Blood server uses slots 1 and 2
