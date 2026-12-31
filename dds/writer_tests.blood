@@ -132,6 +132,34 @@ test "reliable writer validates related data before evicting retained history" {
     assert packet.len() == WRITER_MAX_DATAGRAM && writer.data(guid, 1)?.is_none()
 }
 
+test "reliable writer gaps a directed service response for other matched readers" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 2)?
+    let intended = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    let other_entity: [u8; 4] = [0, 0, 10, 7]
+    let other = packet_guid(WRITER_TEST_REMOTE, other_entity)
+    assert writer.match_reader(intended) && writer.match_reader(other)
+    let related = bros.rtps.SampleIdentity { writer_guid: intended, sequence_number: 17 }
+    assert writer_record(mut writer, WRITER_TEST_SAMPLE, .Some(related), .Some(intended))? == 1
+    assert writer.data(intended, 1)?.is_some() && writer.data(other, 1)?.is_none()
+
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1], 1, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    let .Some(repair) = writer.repair(intended)? else { fail std.Malformed { at: 0 } }
+    assert repair.samples().len() == 1 && repair.samples()[0] == 1
+    assert writer.gap_packet(repair).is_none()
+
+    let ack = writer_test_ack(other_entity, 1, [1], 1, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    let .Some(repair) = writer.repair(other)? else { fail std.Malformed { at: 0 } }
+    assert repair.samples().is_empty()
+    let .Some(packet) = writer.gap_packet(repair) else { fail std.Malformed { at: 0 } }
+    let gap = bros.rtps.parse_gap(writer_test_sub(packet, other)?)?
+    assert gap.reader_id == other_entity
+    let reader = bros.rtps.ReaderState.new()
+    reader.on_gap(gap)
+    assert reader.next_expected() == 2
+}
+
 test "reliable writer isolates reader serials and ignores stale duplicate and ambiguous counts" {
     let writer = Writer.new(WRITER_TEST_LOCAL, 2)?
     let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)

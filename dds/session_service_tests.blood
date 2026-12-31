@@ -83,6 +83,26 @@ test "DDS service sessions exchange correlated requests and replies through disc
         assert reply.related is .Some(id) && id.writer_guid == response_to.writer_guid && id.sequence_number == response_to.sequence_number
         assert std.bytes.eq(reply.payload, reply_payload)
 
+        let reply_replacement = Session.new_service([16; 12], domain, 23, 22, config, false, .Response)?
+        poll_service_pair(mut reply_out, reply_out_meta, reply_out_user, mut reply_replacement,
+            reply_in_meta, reply_in_user)?
+        assert reply_out.matched() && reply_replacement.matched()
+        let stale_response = try reply_out.publish_related(reply_out_meta, reply_out_user, reply_payload, response_to)
+        assert stale_response is .Err(bros.TransportError.Backend { .. })
+        assert reply_replacement.take_sample(reply_in_meta, reply_in_user)?.is_none()
+
+        // Stock peers may supply only the request writer identity for correlation.
+        let fallback = bros.rtps.SampleIdentity {
+            writer_guid: packet_guid([16; 12], SAMPLE_WRITER_ID), sequence_number: 1,
+        }
+        let sent = reply_out.publish_related(reply_out_meta, reply_out_user, reply_payload, fallback)?
+        assert sent.sequence_number == 2
+        let .Some(reply) = reply_replacement.take_sample(reply_in_meta, reply_in_user)? else {
+            fail std.Malformed { at: 0 }
+        }
+        assert reply.identity.sequence_number == sent.sequence_number
+        assert reply.related is .Some(id) && id.writer_guid == fallback.writer_guid && id.sequence_number == fallback.sequence_number
+
         let wrong_leg = Session.new_service([14; 12], domain, 21, 20, config, false, .Response)?
         wrong_leg.poll(request_in_meta, request_in_user)?
         assert request_out.matched()

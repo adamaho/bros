@@ -22,6 +22,7 @@ priv struct WriterReader {
 priv struct WriterSample {
     payload: Vec<u8>
     related: Option<bros.rtps.SampleIdentity>
+    destination: Option<[u8; 16]>
 }
 
 /// KeepLast history for one reliable user writer. Discovery owns the match
@@ -102,16 +103,17 @@ pub fn Writer.unmatch_reader(mut writer: Writer, guid: [u8; 16]) {
 /// Record serialized DATA and allocate its sequence number. Reserve i64.MAX
 /// for the cumulative ACK base after the last representable change.
 pub fn Writer.record(mut writer: Writer, payload: [u8]) -> i64 fails { std.Malformed, std.Overflow } {
-    writer_record(mut writer, payload, .None)?
+    writer_record(mut writer, payload, .None, .None)?
 }
 
 /// Record serialized service DATA with its related sample identity.
 pub fn Writer.record_related(mut writer: Writer, payload: [u8], related: bros.rtps.SampleIdentity)
     -> i64 fails { std.Malformed, std.Overflow } {
-    writer_record(mut writer, payload, .Some(related))?
+    writer_record(mut writer, payload, .Some(related), .None)?
 }
 
-priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>)
+priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
+    destination: Option<[u8; 16]>)
     -> i64 fails { std.Malformed, std.Overflow } {
     if payload.len() < 4 { fail std.Malformed { at: payload.len() } }
     let max_payload = MAX_SAMPLE_BYTES
@@ -122,7 +124,7 @@ priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rt
     }
     if payload.len() > max_payload || writer.last_sn == std.i64.MAX - 1 { fail std.Overflow {} }
     if writer.history.len() == writer.depth { let _ = writer.history.pop_front() }
-    writer.history.push_back(WriterSample { payload: payload.to_vec(), related })
+    writer.history.push_back(WriterSample { payload: payload.to_vec(), related, destination })
     writer.last_sn += 1
     writer.last_sn
 }
@@ -132,9 +134,7 @@ pub fn Writer.data(writer: Writer, guid: [u8; 16], sn: i64) -> Option<Vec<u8>>
     fails { std.Malformed, std.Overflow } {
     let .Some(index) = writer_reader_index(writer.readers, guid) else { return .None }
     let .Some(reader) = writer.readers[index] else { return .None }
-    let first = writer_first_sn(writer, reader)
-    if sn < first || sn > writer.last_sn { return .None }
-    let .Some(sample) = writer.history.get((sn - writer_history_first(writer)).to_u64()) else { return .None }
+    let .Some(sample) = writer_sample_for(writer, reader, sn) else { return .None }
     if sample.related is .Some(related) {
         return .Some(service_data_packet(writer.local, guid, writer.entity, sn, related, sample.payload.view_of())?)
     }
@@ -206,7 +206,6 @@ pub fn Writer.repair(writer: Writer, guid: [u8; 16]) -> Option<WriterRepair> fai
     let .Some(reader) = writer.readers[index] else { return .None }
     let .Some(request) = reader.pending else { return .None }
     let .Some(count) = reader.count else { return .None }
-    let available = writer_first_sn(writer, reader)
     let sequence_numbers: [i64; 100] = [0; 100]
     let missing: [i64; 256] = [0; 256]
     let len: u64 = 0
@@ -217,7 +216,7 @@ pub fn Writer.repair(writer: Writer, guid: [u8; 16]) -> Option<WriterRepair> fai
         let sn = base + offset.to_i64()
         if sn > request.last_sn { break }
         if sn < reader.ack_base || !request.state.requests(sn) { continue }
-        if sn < available {
+        if writer_sample_for(writer, reader, sn).is_none() {
             missing[gaps] = sn
             gaps += 1
         } else {
@@ -270,6 +269,13 @@ priv fn writer_history_first(writer: Writer) -> i64 { writer.last_sn - writer.hi
 
 priv fn writer_first_sn(writer: Writer, reader: WriterReader) -> i64 {
     std.num.max(writer_history_first(writer), reader.first_sn)
+}
+
+priv fn writer_sample_for(writer: Writer, reader: WriterReader, sn: i64) -> Option<view WriterSample> {
+    if sn < writer_first_sn(writer, reader) || sn > writer.last_sn { return .None }
+    let .Some(sample) = writer.history.get((sn - writer_history_first(writer)).to_u64()) else { return .None }
+    if sample.destination is .Some(guid) && guid != reader.guid { return .None }
+    .Some(sample)
 }
 
 @overflow(wrap)

@@ -147,7 +147,7 @@ pub fn Session.publish(mut session: Session, meta: std.os.Fd, user: std.os.Fd, p
 }
 
 /// Publish correlated service DATA and return the identity allocated by the writer.
-/// Fails without recording a sample if discovery leaves no matched reader.
+/// Fails without recording a sample if discovery leaves no eligible reader.
 pub fn Session.publish_related(mut session: Session, meta: std.os.Fd, user: std.os.Fd, payload: [u8],
     related: bros.rtps.SampleIdentity) -> bros.rtps.SampleIdentity
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
@@ -175,11 +175,20 @@ priv fn publish_session_sample(mut session: Session, meta: std.os.Fd, user: std.
         }
         let sn = if move std.mem.take(mut session.writer) is .Some(writer) {
             defer { session.writer = .Some(move writer) }
-            let sn = if related is .Some(identity) {
-                writer.history.record_related(payload, identity)?
-            } else {
-                writer.history.record(payload)?
+            let destination: Option<[u8; 16]> = .None
+            if session.service_direction is .Some(.Response) && related is .Some(identity) {
+                let guid = identity.writer_guid
+                // Writer GUIDs are correlation-only for stock peers without a response reader GUID.
+                if guid[15] == 0x04 || guid[15] == 0x07 {
+                    if (writer.readers.find_index { reader => reader.guid == guid }).is_none() {
+                        fail bros.TransportError.Backend {
+                            message: "DDS loopback service response requires the intended reader to be matched",
+                        }
+                    }
+                    destination = .Some(guid)
+                }
             }
+            let sn = writer_record(mut writer.history, payload, related, destination)?
             for reader in writer.readers {
                 if writer.history.data(reader.guid, sn)? is .Some(packet) {
                     let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reader.port), packet)?
