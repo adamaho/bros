@@ -19,7 +19,7 @@ test "ament index resolves resources and packages in overlay order" {
         std.sys.write_text("$underlay/packages/other_pkg", "")?
 
         let paths = get_search_paths()?
-        assert paths == ["/overlay/", "/underlay"]
+        assert paths == ["/file", "/overlay/", "/underlay"]
         let shared = get_resource("plugins", "shared")?
         assert shared.prefix == "/overlay/"
         assert shared.content == "overlay\nsecond line\n"
@@ -104,14 +104,7 @@ test "ament index distinguishes invalid names, missing environment, and missing 
         }
         for empty in [false, true] {
             if empty { std.sys.Env.Test.set("AMENT_PREFIX_PATH", "") }
-            let missing_env = try {
-                let _ = get_search_paths()?
-                false
-            } catch {
-                Error.MissingPrefixPath => true,
-                _ => ?,
-            }
-            assert missing_env
+            assert (try get_search_paths()) is .Err(Error.MissingPrefixPath)
         }
         std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/missing")
         assert get_search_paths()?.is_empty()
@@ -123,6 +116,55 @@ test "ament index distinguishes invalid names, missing environment, and missing 
             _ => ?,
         }
         assert missing
+    }
+}
+
+priv layer DeniedFs(probe_path: str, read_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.eq_bytes(probe_path) { fail std.sys.io(.Denied, probe_path) }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == read_path { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.read_text(path)?
+    }
+
+    ..
+}
+
+test "ament index skips denied metadata probes but preserves selected marker read errors" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay:/underlay")
+        let overlay = "/overlay/share/ament_index/resource_index/plugins"
+        let underlay = "/underlay/share/ament_index/resource_index/plugins"
+        let marker = "$overlay/resource"
+        std.sys.Fs.make_dir_all(overlay)?
+        std.sys.Fs.make_dir_all(underlay)?
+        std.sys.write_text(marker, "overlay")?
+        std.sys.write_text("$underlay/resource", "underlay")?
+
+        provide { DeniedFs("/overlay", "") } {
+            assert get_search_paths()? == ["/underlay"]
+        }
+        provide { DeniedFs(overlay, "") } {
+            assert get_resources("plugins")?.get("resource")? == "/underlay"
+        }
+        provide { DeniedFs(marker, "") } {
+            let found = get_resource("plugins", "resource")?
+            assert found.prefix == "/underlay"
+            assert found.content == "underlay"
+        }
+        provide { DeniedFs("", marker) } {
+            let denied = try {
+                let _ = get_resource("plugins", "resource")?
+                false
+            } catch {
+                std.sys.IoError { kind: .Denied, path } => path == marker,
+                _ => ?,
+            }
+            assert denied
+        }
     }
 }
 
