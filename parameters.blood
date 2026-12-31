@@ -1,0 +1,114 @@
+namespace bros.parameters
+
+/// ROS 2 parameter values. A statically typed parameter cannot be unset.
+pub enum Value {
+    NotSet,
+    Bool(bool),
+    Integer(i64),
+    Double(f64),
+    String(str),
+    ByteArray(Vec<u8>),
+    BoolArray(Vec<bool>),
+    IntegerArray(Vec<i64>),
+    DoubleArray(Vec<f64>),
+    StringArray(Vec<str>),
+}
+
+@derive(Copy)
+pub struct Descriptor {
+    pub read_only: bool = false
+}
+
+pub struct Parameter {
+    pub name: str
+    pub value: Value
+}
+
+pub enum Error {
+    EmptyName,
+    AlreadyDeclared { name: str },
+    NotDeclared { name: str },
+    NoUpdates,
+    ReadOnly { name: str },
+    WrongType { name: str },
+}
+
+@derive(Copy, Eq)
+priv enum Kind {
+    NotSet,
+    Bool,
+    Integer,
+    Double,
+    String,
+    ByteArray,
+    BoolArray,
+    IntegerArray,
+    DoubleArray,
+    StringArray,
+}
+
+priv fn Value.kind(value: Value) -> Kind {
+    match value {
+        .NotSet => .NotSet,
+        .Bool(_) => .Bool,
+        .Integer(_) => .Integer,
+        .Double(_) => .Double,
+        .String(_) => .String,
+        .ByteArray(_) => .ByteArray,
+        .BoolArray(_) => .BoolArray,
+        .IntegerArray(_) => .IntegerArray,
+        .DoubleArray(_) => .DoubleArray,
+        .StringArray(_) => .StringArray,
+    }
+}
+
+priv struct Entry {
+    value: Value
+    descriptor: Descriptor
+}
+
+/// Create one store per node. Each declaration has an initial value that fixes its type.
+pub struct Store {
+    priv entries: Map<str, Entry>
+}
+
+pub fn Store.new() -> Store {
+    Store { entries: Map.new() }
+}
+
+pub fn Store.declare_parameter(
+    mut store: Store, name: str, move value: Value, descriptor: Descriptor,
+) -> Value fails { Error } {
+    if name.is_empty() { fail .EmptyName }
+    if store.entries.contains_str(name) { fail .AlreadyDeclared { name: name.clone() } }
+    if value is .NotSet { fail .WrongType { name: name.clone() } }
+    store.entries.insert(name.clone(), Entry { value: value.clone(), descriptor })
+    value
+}
+
+pub fn Store.get_parameter(store: Store, name: str) -> Value fails { Error } {
+    let .Some(entry) = store.entries.get_view_str(name) else {
+        fail .NotDeclared { name: name.clone() }
+    }
+    entry.value.clone()
+}
+
+/// Validate the entire batch before writing. Each occurrence of a name is checked;
+/// if all updates are valid, the last value for a repeated name wins.
+pub fn Store.set_parameters_atomically(mut store: Store, updates: [Parameter]) fails { Error } {
+    if updates.is_empty() { fail .NoUpdates }
+    for update in updates {
+        let name = update.name
+        if name.is_empty() { fail .EmptyName }
+        let .Some(entry) = store.entries.get_view_str(name) else {
+            fail .NotDeclared { name: name.clone() }
+        }
+        if entry.descriptor.read_only { fail .ReadOnly { name: name.clone() } }
+        if entry.value.kind() != update.value.kind() { fail .WrongType { name: name.clone() } }
+    }
+    for update in updates {
+        let _ = store.entries.modify(update.name, |mut entry: Entry| {
+            entry.value = update.value.clone()
+        })
+    }
+}

@@ -1,0 +1,101 @@
+namespace bros.parameters
+
+test "parameter declarations belong to one node" {
+    let first = Store.new()
+    let second = Store.new()
+    let initial = first.declare_parameter("camera.rate", .Integer(20), Descriptor {})?
+    assert initial is .Integer(20)
+
+    let missing: Result<Value, Error> = try second.get_parameter("camera.rate")
+    assert missing is .Err(.NotDeclared { .. })
+    let _ = second.declare_parameter("camera.rate", .Double(0.5), Descriptor {})?
+
+    let duplicate: Result<Value, Error> = try first.declare_parameter("camera.rate", .Integer(40), Descriptor {})
+    assert duplicate is .Err(.AlreadyDeclared { .. })
+    let first_rate = first.get_parameter("camera.rate")?
+    let second_rate = second.get_parameter("camera.rate")?
+    assert first_rate is .Integer(20)
+    let .Double(rate) = second_rate else {
+        assert false
+        return
+    }
+    assert rate == 0.5
+}
+
+test "parameter batch sets all values and last duplicate wins" {
+    let store = Store.new()
+    let _ = store.declare_parameter("rate", .Integer(20), Descriptor {})?
+    let _ = store.declare_parameter("labels", .StringArray([]), Descriptor {})?
+    store.set_parameters_atomically([
+        Parameter { name: "rate", value: .Integer(30) },
+        Parameter { name: "labels", value: .StringArray(["front", "rear"]) },
+        Parameter { name: "rate", value: .Integer(40) },
+    ])?
+
+    let rate = store.get_parameter("rate")?
+    assert rate is .Integer(40)
+    let labels = store.get_parameter("labels")?
+    let .StringArray(names) = labels else {
+        assert false
+        return
+    }
+    assert names.len() == 2
+    assert names[0] == "front"
+    assert names[1] == "rear"
+}
+
+test "parameter batch rolls back when any duplicate has the wrong type" {
+    let store = Store.new()
+    let _ = store.declare_parameter("rate", .Integer(20), Descriptor {})?
+    let _ = store.declare_parameter("enabled", .Bool(false), Descriptor {})?
+    let result: Result<(), Error> = try store.set_parameters_atomically([
+        Parameter { name: "enabled", value: .Bool(true) },
+        Parameter { name: "rate", value: .Double(30.0) },
+        Parameter { name: "rate", value: .Integer(40) },
+    ])
+
+    assert result is .Err(.WrongType { .. })
+    let rate = store.get_parameter("rate")?
+    let enabled = store.get_parameter("enabled")?
+    assert rate is .Integer(20)
+    assert enabled is .Bool(false)
+}
+
+test "read-only parameter rejects even its existing value and rolls back the batch" {
+    let store = Store.new()
+    let _ = store.declare_parameter("rate", .Integer(20), Descriptor {})?
+    let _ = store.declare_parameter("enabled", .Bool(true), Descriptor { read_only: true })?
+    let result: Result<(), Error> = try store.set_parameters_atomically([
+        Parameter { name: "rate", value: .Integer(30) },
+        Parameter { name: "enabled", value: .Bool(true) },
+    ])
+
+    assert result is .Err(.ReadOnly { .. })
+    let rate = store.get_parameter("rate")?
+    let enabled = store.get_parameter("enabled")?
+    assert rate is .Integer(20)
+    assert enabled is .Bool(true)
+}
+
+test "parameter writes require declared names and cannot unset static values" {
+    let store = Store.new()
+    let _ = store.declare_parameter("rate", .Integer(20), Descriptor {})?
+
+    let empty: Result<(), Error> = try store.set_parameters_atomically([])
+    assert empty is .Err(.NoUpdates)
+    let unnamed: Result<Value, Error> = try store.declare_parameter("", .Bool(true), Descriptor {})
+    assert unnamed is .Err(.EmptyName)
+    let uninitialized: Result<Value, Error> = try store.declare_parameter("enabled", .NotSet, Descriptor {})
+    assert uninitialized is .Err(.WrongType { .. })
+    let unset: Result<(), Error> = try store.set_parameters_atomically([
+        Parameter { name: "rate", value: .NotSet },
+    ])
+    assert unset is .Err(.WrongType { .. })
+    let missing: Result<(), Error> = try store.set_parameters_atomically([
+        Parameter { name: "rate", value: .Integer(30) },
+        Parameter { name: "enabled", value: .Bool(true) },
+    ])
+    assert missing is .Err(.NotDeclared { .. })
+    let rate = store.get_parameter("rate")?
+    assert rate is .Integer(20)
+}
