@@ -1,6 +1,6 @@
 namespace rosidl_gen
 
-priv const USAGE: str = "Usage: rosidl_gen PACKAGE FILE.msg|FILE.srv|FILE.action [FILE ...]\n       rosidl_gen --type-hash PACKAGE FILE.msg [DEP_PACKAGE DEP.msg ...]\nGenerate Blood bindings for the listed interfaces and write one source file to stdout.\nWith --type-hash, write the RIHS01 hash of FILE.msg to stdout. List all transitive dependencies as package/file pairs.\n"
+priv const USAGE: str = "Usage: rosidl_gen PACKAGE FILE.msg|FILE.srv|FILE.action [FILE ...]\n       rosidl_gen --type-hash PACKAGE FILE.msg|FILE.srv [DEP_PACKAGE DEP.msg ...]\nGenerate Blood bindings for the listed interfaces and write one source file to stdout.\nWith --type-hash, write the root RIHS01 hash to stdout. List all transitive dependencies as package/file pairs, including ServiceEventInfo and Time for services.\n"
 
 pub fn main() -> u8 {
     provide { std.sys.Host } { run() }
@@ -18,7 +18,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
     let output = try {
         if type_hash {
-            hash_message(args[1], args[2], args.view_of()[3..args.len()])?
+            hash_interface(args[1], args[2], args.view_of()[3..args.len()])?
         } else {
             generate(args[0], args.view_of()[1..args.len()])?
         }
@@ -53,6 +53,11 @@ priv struct InterfaceFile {
     source: str,
 }
 
+priv enum HashInput {
+    Message { schema: bros.rosidl.Message },
+    Service { schema: bros.rosidl.Service },
+}
+
 priv fn generate(package_name: str, paths: [str]) -> str needs { std.sys.Fs } fails { InputError } {
     let result = ""
     let seen: Set<str> = Set.new()
@@ -65,11 +70,7 @@ priv fn generate(package_name: str, paths: [str]) -> str needs { std.sys.Fs } fa
         if !seen.insert(filename.clone()) {
             fail InputError { path: path.clone(), line: 1, detail: "duplicate interface '$filename'" }
         }
-        let file = InterfaceFile {
-            path: path.clone(),
-            name: filename[0..filename.len() - extension.len() - 1].clone(),
-            source: read_source(path)?,
-        }
+        let file = read_interface_file(path, filename, extension)?
         let generated = match extension {
             "msg" => generate_msg(package_name, file)?,
             "srv" => generate_srv(package_name, file)?,
@@ -81,14 +82,25 @@ priv fn generate(package_name: str, paths: [str]) -> str needs { std.sys.Fs } fa
     result
 }
 
-priv fn hash_message(package_name: str, path: str, pairs: [str]) -> str
+priv fn hash_interface(package_name: str, path: str, pairs: [str]) -> str
     needs { std.sys.Fs } fails { InputError } {
-    let message = read_message(package_name, path)?
+    let filename = interface_filename(path)?
+    let extension = std.path.extension_in(std.path.host_flavor(), filename) ?? ""
+    let input = match extension {
+        "msg" => HashInput.Message { schema: parse_msg(package_name, read_interface_file(path, filename, extension)?)? },
+        "srv" => HashInput.Service { schema: parse_srv(package_name, read_interface_file(path, filename, extension)?)? },
+        _ => fail InputError { path: path.clone(), line: 1, detail: "expected a .msg or .srv file" },
+    }
     let dependencies: Vec<bros.rosidl.Message> = []
     for index in 0..pairs.len() / 2 {
         dependencies.push(read_message(pairs[index * 2], pairs[index * 2 + 1])?)
     }
-    let hash = bros.rosidl.message_type_hash(message, dependencies) catch {
+    let hash = try {
+        match input {
+            .Message { schema } => bros.rosidl.message_type_hash(schema, dependencies)?,
+            .Service { schema } => bros.rosidl.service_type_hashes(schema, dependencies)?.service,
+        }
+    } catch {
         bros.rosidl.TypeDescriptionError.UnsupportedType { type_name } =>
             fail InputError { path: path.clone(), line: 1, detail: "unsupported type '$type_name'" },
         bros.rosidl.TypeDescriptionError.DuplicateType { type_name } =>
@@ -108,12 +120,16 @@ priv fn read_message(package_name: str, path: str) -> bros.rosidl.Message
     if extension != "msg" {
         fail InputError { path: path.clone(), line: 1, detail: "expected a .msg file" }
     }
-    let file = InterfaceFile {
+    parse_msg(package_name, read_interface_file(path, filename, extension)?)?
+}
+
+priv fn read_interface_file(path: str, filename: str, extension: str) -> InterfaceFile
+    needs { std.sys.Fs } fails { InputError } {
+    InterfaceFile {
         path: path.clone(),
         name: filename[0..filename.len() - extension.len() - 1].clone(),
         source: read_source(path)?,
     }
-    parse_msg(package_name, file)?
 }
 
 priv fn interface_filename(path: str) -> str fails { InputError } {
@@ -157,8 +173,8 @@ priv fn generate_msg(package_name: str, file: InterfaceFile) -> str fails { Inpu
     }
 }
 
-priv fn generate_srv(package_name: str, file: InterfaceFile) -> str fails { InputError } {
-    let service = bros.rosidl.parse_service(package_name, file.name, file.source) catch {
+priv fn parse_srv(package_name: str, file: InterfaceFile) -> bros.rosidl.Service fails { InputError } {
+    bros.rosidl.parse_service(package_name, file.name, file.source) catch {
         bros.rosidl.ServiceError.InvalidPackageName { name } =>
             fail InputError { path: file.path.clone(), line: 1, detail: "invalid ROS package name '$name'" },
         bros.rosidl.ServiceError.InvalidServiceName { name } =>
@@ -170,6 +186,10 @@ priv fn generate_srv(package_name: str, file: InterfaceFile) -> str fails { Inpu
         bros.rosidl.ServiceError.DuplicateSeparator { line } =>
             fail InputError { path: file.path.clone(), line, detail: "unexpected second '---' separator" },
     }
+}
+
+priv fn generate_srv(package_name: str, file: InterfaceFile) -> str fails { InputError } {
+    let service = parse_srv(package_name, file)?
     bros.rosidl.generate_service(service) catch {
         bros.rosidl.GenerateError.UnsupportedField { field, detail } => {
             let section: u64 = if (try bros.rosidl.generate_message(service.request())).is_err() { 0 } else { 1 }

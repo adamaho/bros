@@ -257,7 +257,7 @@ To generate bindings, pass a package name and the interface files. For
 example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes
 Blood source to stdout and reports input errors on stderr.
 
-To compute a REP-2011 type hash, supply the root `.msg` followed by
+To compute a REP-2011 type hash, supply the root `.msg` or `.srv` followed by
 one package/file pair for each transitive dependency. For example, with
 the Lyrical definitions installed:
 
@@ -268,7 +268,11 @@ msgs=/opt/ros/lyrical/share/geometry_msgs/msg
 ```
 
 Expected output: `RIHS01_9c45bf16fe0983d80e3cfe750d6835843d265a9a6c46bd2e609fcddde6fb8d2a`.
-This works for the `.msg` subset accepted by the parser. DDS discovery
+For a `.srv`, the command prints the service hash; include
+`service_msgs/msg/ServiceEventInfo` and `builtin_interfaces/msg/Time` among the
+dependency pairs. Blood callers can use `bros.rosidl.service_type_hashes` to
+also get the request, response and event hashes. This works for the interface
+subset accepted by the parsers. DDS discovery
 separately advertises [pinned standard hashes](type_hash.blood) by wire
 name. Use those names only for the corresponding Lyrical definitions.
 
