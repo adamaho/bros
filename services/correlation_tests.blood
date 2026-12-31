@@ -1,0 +1,105 @@
+namespace bros.services
+
+test "wire correlation isolates client GUIDs with the same DATA sequence" {
+    let a = Client { id: 1 }
+    let b = Client { id: 2 }
+    let server = Server { id: 3 }
+    let writer_a: [u8; 16] = [1; 16]
+    let writer_b: [u8; 16] = [2; 16]
+    let reader_a: [u8; 16] = [3; 16]
+    let reader_b: [u8; 16] = [4; 16]
+    let request_a = bros.rtps.SampleIdentity { writer_guid: writer_a, sequence_number: 7 }
+    let request_b = bros.rtps.SampleIdentity { writer_guid: writer_b, sequence_number: 7 }
+
+    let outgoing = ClientCorrelation.new(2)
+    let incoming = ServerCorrelation.new(2)
+    let .Some(a_id) = outgoing.track_request(a, request_a, reader_a)? else { assert false; return }
+    let .Some(b_id) = outgoing.track_request(b, request_b, reader_b)? else { assert false; return }
+    let request_qos = request_related_identity(reader_a)
+    assert request_qos.writer_guid == reader_a
+    assert request_qos.sequence_number == bros.rtps.UNKNOWN_SEQUENCE_NUMBER
+    let .Some(server_a) = incoming.track_request(server, request_a, .Some(request_qos))? else { assert false; return }
+    let .Some(server_b) = incoming.track_request(server, request_b, .None)? else { assert false; return }
+    assert server_a.sequence == server_b.sequence && server_a.client != server_b.client
+
+    let reply_b = incoming.response_identity(server, server_b)?
+    assert reply_b.writer_guid == writer_b && reply_b.sequence_number == 7
+    assert outgoing.match_response(a, .Some(reply_b)).is_none()
+    assert outgoing.match_response(b, .Some(reply_b)) is .Some(id) && id == b_id
+    let reply_a = incoming.response_identity(server, server_a)?
+    assert reply_a.writer_guid == reader_a && reply_a.sequence_number == 7
+    assert outgoing.match_response(b, .Some(reply_a)).is_none()
+    assert outgoing.match_response(a, .Some(reply_a)) is .Some(id) && id == a_id
+    assert outgoing.match_response(a, .Some(request_a)) is .Some(id) && id == a_id
+}
+
+test "wire correlation ignores missing or mismatched response identities" {
+    let client = Client { id: 1 }
+    let server = Server { id: 2 }
+    let writer: [u8; 16] = [1; 16]
+    let reader: [u8; 16] = [2; 16]
+    let request = bros.rtps.SampleIdentity { writer_guid: writer, sequence_number: 9 }
+    let outgoing = ClientCorrelation.new(1)
+    let incoming = ServerCorrelation.new(1)
+    let .Some(id) = outgoing.track_request(client, request, reader)? else { assert false; return }
+    let related = bros.rtps.SampleIdentity { writer_guid: reader, sequence_number: 22 }
+    let .Some(remote_id) = incoming.track_request(server, request, .Some(related))? else { assert false; return }
+    let wrong_guid = bros.rtps.SampleIdentity { writer_guid: [3; 16], sequence_number: 9 }
+    assert outgoing.match_response(client, .None).is_none()
+    assert outgoing.match_response(client, .Some(related)).is_none()
+    assert outgoing.match_response(client, .Some(wrong_guid)).is_none()
+    assert outgoing.match_response(client, .Some(request_related_identity(reader))).is_none()
+    let reply = incoming.response_identity(server, remote_id)?
+    assert reply.sequence_number == 9 && reply.writer_guid == reader
+    assert outgoing.match_response(client, .Some(reply)) is .Some(matched) && matched == id
+    assert outgoing.remove_request(client, id)
+    assert outgoing.match_response(client, .Some(reply)).is_none()
+}
+
+test "wire correlation bounds outstanding state and releases it on teardown" {
+    let a = Client { id: 1 }
+    let b = Client { id: 2 }
+    let server = Server { id: 3 }
+    let other_server = Server { id: 4 }
+    let request_a = bros.rtps.SampleIdentity { writer_guid: [1; 16], sequence_number: 1 }
+    let request_b = bros.rtps.SampleIdentity { writer_guid: [2; 16], sequence_number: 1 }
+    let reader_a: [u8; 16] = [3; 16]
+    let reader_b: [u8; 16] = [4; 16]
+    let outgoing = ClientCorrelation.new(1)
+    let incoming = ServerCorrelation.new(1)
+    let .Some(a_id) = outgoing.track_request(a, request_a, reader_a)? else { assert false; return }
+    let .Some(server_a) = incoming.track_request(server, request_a, .None)? else { assert false; return }
+    assert outgoing.track_request(a, request_a, reader_a)?.is_none()
+    assert incoming.track_request(server, request_a, .Some(request_related_identity(reader_b)))?.is_none()
+    let outbound_full = try {
+        let _ = outgoing.track_request(b, request_b, reader_b)?
+        false
+    } catch {
+        Error.PendingLimit => true
+        _ => ?
+    }
+    let inbound_full = try {
+        let _ = incoming.track_request(other_server, request_b, .None)?
+        false
+    } catch {
+        Error.PendingLimit => true
+        _ => ?
+    }
+    assert outbound_full && inbound_full
+    assert (try incoming.response_identity(other_server, server_a)) is .Err(.UnknownRequest)
+    assert !incoming.remove_request(other_server, server_a)
+    outgoing.remove_client(b)
+    incoming.remove_server(other_server)
+    assert !outgoing.remove_request(b, a_id)
+    assert outgoing.match_response(a, .Some(request_a)) is .Some(id) && id == a_id
+    assert incoming.response_identity(server, server_a)?.writer_guid == request_a.writer_guid
+
+    outgoing.remove_client(a)
+    incoming.remove_server(server)
+    assert !outgoing.remove_request(a, a_id)
+    assert (try incoming.response_identity(server, server_a)) is .Err(.UnknownRequest)
+    assert outgoing.track_request(b, request_b, reader_b)?.is_some()
+    let .Some(server_b) = incoming.track_request(other_server, request_b, .None)? else { assert false; return }
+    assert incoming.remove_request(other_server, server_b)
+    assert incoming.track_request(server, request_a, .None)?.is_some()
+}

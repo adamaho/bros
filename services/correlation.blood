@@ -1,0 +1,139 @@
+namespace bros.services
+
+/// Inline QoS on a Lyrical Fast DDS request identifies the client's response reader.
+/// The actual request writer GUID and sequence number come from DATA.
+pub fn request_related_identity(response_reader_guid: [u8; 16]) -> bros.rtps.SampleIdentity {
+    bros.rtps.SampleIdentity {
+        writer_guid: response_reader_guid,
+        sequence_number: bros.rtps.UNKNOWN_SEQUENCE_NUMBER,
+    }
+}
+
+@derive(Copy)
+priv struct PendingWireRequest {
+    id: RequestId
+    request_writer_guid: [u8; 16]
+    response_reader_guid: [u8; 16]
+}
+
+/// Outbound correlation shared by the local clients in a transport.
+pub struct ClientCorrelation {
+    priv max_pending: u64
+    priv requests: Vec<PendingWireRequest>
+}
+
+pub fn ClientCorrelation.new(max_pending: u64) -> ClientCorrelation {
+    ClientCorrelation { max_pending, requests: [] }
+}
+
+/// Register the identity that will be sent in DATA. None indicates a duplicate.
+pub fn ClientCorrelation.track_request(mut correlation: ClientCorrelation, client: Client,
+    request: bros.rtps.SampleIdentity, response_reader_guid: [u8; 16],
+) -> Option<RequestId> fails { Error, std.Malformed } {
+    if request.sequence_number <= 0 { fail std.Malformed { at: 12 } }
+    let id = RequestId { client, sequence: request.sequence_number.to_u64() }
+    for pending in correlation.requests {
+        if pending.id.sequence == id.sequence
+            && (pending.id.client == client || pending.request_writer_guid == request.writer_guid) {
+            return .None
+        }
+    }
+    if correlation.requests.len() == correlation.max_pending { fail .PendingLimit }
+    correlation.requests.push(PendingWireRequest { id, request_writer_guid: request.writer_guid, response_reader_guid })
+    .Some(id)
+}
+
+/// Match related inline QoS on a response received by this client. The
+/// transport validates addressing and writer matches before calling this.
+/// Keep the entry until the response is taken or the request is cancelled.
+pub fn ClientCorrelation.match_response(correlation: ClientCorrelation, client: Client,
+    related: Option<bros.rtps.SampleIdentity>,
+) -> Option<RequestId> {
+    let .Some(identity) = related else { return .None }
+    if identity.sequence_number <= 0 { return .None }
+    let sequence = identity.sequence_number.to_u64()
+    for pending in correlation.requests {
+        if pending.id.client == client && pending.id.sequence == sequence
+            && (pending.response_reader_guid == identity.writer_guid || pending.request_writer_guid == identity.writer_guid) {
+            return .Some(pending.id)
+        }
+    }
+    .None
+}
+
+pub fn ClientCorrelation.remove_request(mut correlation: ClientCorrelation, client: Client, id: RequestId) -> bool {
+    if id.client != client { return false }
+    let .Some(index) = correlation.requests.find_index { pending => pending.id == id } else { return false }
+    correlation.requests.try_remove(index).is_some()
+}
+
+pub fn ClientCorrelation.remove_client(mut correlation: ClientCorrelation, client: Client) {
+    correlation.requests.retain { pending => pending.id.client != client }
+}
+
+@derive(Copy)
+priv struct ReceivedWireRequest {
+    server: Server
+    id: RequestId
+    request_writer_guid: [u8; 16]
+    response_guid: [u8; 16]
+}
+
+/// Inbound correlation shared by the local servers in a transport.
+pub struct ServerCorrelation {
+    priv max_pending: u64
+    priv requests: Vec<ReceivedWireRequest>
+}
+
+pub fn ServerCorrelation.new(max_pending: u64) -> ServerCorrelation {
+    ServerCorrelation { max_pending, requests: [] }
+}
+
+/// Register a validated request DATA sample. None indicates a duplicate of an
+/// outstanding request. The RTPS reader handles retransmissions after completion.
+pub fn ServerCorrelation.track_request(mut correlation: ServerCorrelation, server: Server,
+    request: bros.rtps.SampleIdentity, related: Option<bros.rtps.SampleIdentity>,
+) -> Option<RequestId> fails { Error, std.Malformed } {
+    if request.sequence_number <= 0 { fail std.Malformed { at: 12 } }
+    let sequence = request.sequence_number.to_u64()
+    let client: Option<Client> = .None
+    for pending in correlation.requests {
+        if pending.server.id == server.id && pending.request_writer_guid == request.writer_guid {
+            if pending.id.sequence == sequence { return .None }
+            client = .Some(pending.id.client)
+        }
+    }
+    if correlation.requests.len() == correlation.max_pending { fail .PendingLimit }
+    // Keep a writer's local handle only while this server has requests from it.
+    let source = if client is .Some(existing) { existing } else { Client { id: std.sync.next_unique_id() } }
+    let id = RequestId { client: source, sequence }
+    let response_guid = if related is .Some(identity) { identity.writer_guid } else { request.writer_guid }
+    correlation.requests.push(ReceivedWireRequest { server, id, request_writer_guid: request.writer_guid, response_guid })
+    .Some(id)
+}
+
+/// Related inline QoS for a response: the request's related GUID when
+/// available, paired with the original request DATA sequence number.
+pub fn ServerCorrelation.response_identity(correlation: ServerCorrelation, server: Server,
+    id: RequestId,
+) -> bros.rtps.SampleIdentity fails { Error } {
+    for pending in correlation.requests {
+        if pending.server.id == server.id && pending.id == id {
+            return bros.rtps.SampleIdentity {
+                writer_guid: pending.response_guid, sequence_number: pending.id.sequence.to_i64(),
+            }
+        }
+    }
+    fail .UnknownRequest
+}
+
+/// Release an inbound entry after sending the response, or abandon the request.
+pub fn ServerCorrelation.remove_request(mut correlation: ServerCorrelation, server: Server, id: RequestId) -> bool {
+    let .Some(index) = correlation.requests.find_index { pending => pending.server.id == server.id && pending.id == id }
+        else { return false }
+    correlation.requests.try_remove(index).is_some()
+}
+
+pub fn ServerCorrelation.remove_server(mut correlation: ServerCorrelation, server: Server) {
+    correlation.requests.retain { pending => pending.server.id != server.id }
+}
