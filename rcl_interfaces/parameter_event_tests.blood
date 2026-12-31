@@ -1,0 +1,94 @@
+namespace bros.rcl_interfaces.msg
+
+// rclpy.serialization in ros:lyrical-ros-base with rmw_fastrtps_cpp
+// (Docker --network none). The serializer leaves alignment and reserve
+// bytes uninitialized; retain them here to exercise the stock reader path.
+priv fn lyrical_parameter_event() -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(std.text.join([
+        "00010000feffffff7b00000008000000",
+        "2f6e732fe6b8ac000200000008000000",
+        "656e61626c65640001015c0100000000",
+        "00000000000000000000000001000000",
+        "00006e01000000000000000000000000",
+        "00000000000000000400000069647300",
+        "07005004000000000000000000000000",
+        "000000000100000000001c0000000000",
+        "000000000200000034010000fcffffff",
+        "ffffffff090000000000000000000000",
+        "00000000020000000600000072617465",
+        "73000800000000000000000000000000",
+        "00000000010000000000000000000000",
+        "00000000000000000200000000000000",
+        "0000f43f00000000000004c000000000",
+        "070000006c6162656c73000900000000",
+        "00000000000000000000000000000000",
+        "00000000010000000000340100000000",
+        "00000000000000000000000002000000",
+        "010000000003000003000000c3a90010",
+        "0100000005000000676f6e6500000000",
+        "00000000000000000000000000000000",
+        "0000000001000000000a000000000000",
+        "00000000000000000000000000000000",
+        "0000670200001c0069021f001d001f00",
+        "1f001f004c2c3b031d00690100000000",
+        "00cdaf18c67f0000",
+    ], ""))?
+}
+
+test "ParameterEvent round-trips mixed stock Lyrical events with all three arrays" {
+    let fixture = lyrical_parameter_event()?
+    let event: ParameterEvent = bros.Message.decode(fixture)?
+    assert event.stamp.sec == -2 && event.stamp.nanosec == 123
+    assert event.node == "/ns/測"
+    assert event.new_parameters.len() == 2
+    assert event.new_parameters[0].name == "enabled"
+    assert event.new_parameters[0].value.to_value()? is .Bool(true)
+    assert event.new_parameters[1].name == "ids"
+    assert event.new_parameters[1].value.to_value()? is .IntegerArray(ids) && ids.view_of() == [-4, 9]
+    assert event.changed_parameters.len() == 2
+    assert event.changed_parameters[0].name == "rates"
+    assert event.changed_parameters[0].value.to_value()? is .DoubleArray(rates) && rates.view_of() == [1.25, -2.5]
+    assert event.changed_parameters[1].name == "labels"
+    assert event.changed_parameters[1].value.to_value()? is .StringArray(labels) && labels.view_of() == ["", "é"]
+    assert event.deleted_parameters.len() == 1
+    assert event.deleted_parameters[0].name == "gone"
+    assert event.deleted_parameters[0].value.to_value()? is .NotSet
+
+    // Canonical CDR omits the unused tail and zeroes internal alignment bytes.
+    let expected = fixture[..384].to_vec()
+    let padding: [u64; 14] = [42, 43, 66, 67, 98, 99, 122, 136, 137, 282, 283, 309, 319, 361]
+    for at in padding { expected.replace(at, 0)? }
+    assert event.encode()?.view_of() == expected.view_of()
+    let decoded: ParameterEvent = bros.Message.decode(expected)?
+    assert decoded.encode()?.view_of() == expected.view_of()
+}
+
+test "ParameterEvent matches stock Lyrical CDR for three empty arrays" {
+    // The three alignment bytes after the node's NUL are normalized to zero.
+    let fixture = std.enc.hex_decode_vec("0001000000000000000000000100000000000000000000000000000000000000")?
+    let event: ParameterEvent = bros.Message.decode(fixture)?
+    assert event.stamp.sec == 0 && event.stamp.nanosec == 0
+    assert event.node == "" && event.new_parameters.is_empty()
+    assert event.changed_parameters.is_empty() && event.deleted_parameters.is_empty()
+    assert event.encode()?.view_of() == fixture.view_of()
+}
+
+test "ParameterEvent rejects truncated arrays, oversized counts and invalid tails" {
+    let fixture = lyrical_parameter_event()?
+    for size in 0..384 {
+        let decoded: Result<ParameterEvent, std.Malformed> = try bros.Message.decode(fixture[..size])
+        assert decoded.is_err()
+    }
+    let size_mismatch: Result<ParameterEvent, std.Malformed> = try bros.Message.decode(fixture[..423])
+    assert size_mismatch is .Err(std.Malformed { at: 384 })
+
+    let count_offsets: [u64; 3] = [24, 164, 320]
+    for at in count_offsets {
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(fixture[..at])
+        bad.push_u32_le(std.u32.MAX)
+        bad.push_bytes(fixture[(at + 4)..])
+        let decoded: Result<ParameterEvent, std.Malformed> = try bros.Message.decode(bad)
+        assert decoded is .Err(std.Malformed { at: offset }) && offset == at + 4
+    }
+}
