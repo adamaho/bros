@@ -191,6 +191,15 @@ observed cumulative ACK bases 2 and 3. Separately, a Blood reader received
 live samples from stock reliable and best-effort writers advertising
 a 10-second lifespan. That stock check covered live delivery only.
 
+### Service type identifiers
+
+The Blood generator's `--type-hash` output matched the Lyrical service
+identifiers for `GetState`, `GetParameters` and `CancelGoal`. The
+[CancelGoal fixture](rosidl/service_type_hash_tests.blood) also checks
+the request, response and event identifiers. Its request and response
+both reference `GoalInfo`, so the service description must include that
+dependency only once.
+
 ### Installed package discovery
 
 In an isolated `ros:lyrical-ros-base` container, `bros pkg list` and
