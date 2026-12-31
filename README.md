@@ -56,7 +56,8 @@ on the transport that created them. `bros.dds.Loopback` connects the same
 typed `Node` API to a single local RTPS peer over UDP. For several remote
 processes, `bros.dds.MultiLoopback(0, 1, [0, 2])` shares one participant
 across local endpoints and talks to slots 0 and 2 in domain 0. Configure
-one to eight distinct remote slots. Discovery uses loopback unicast.
+one to eight distinct remote slots for loopback unicast, or pass `[]` and
+poll a [multicast listener](#live-discovery-probe) to discover peers as they arrive.
 
 `spin_once_with_timer` dispatches a single subscription or timer.
 `Context.create_guard_condition` creates a shared local wakeup flag.
@@ -1134,6 +1135,33 @@ Run the separate `--cancel-test` probe with a
 stock `tf2_ros` 0.45.12 aborts on the `EXECUTING` to `CANCELED` transition.
 
 ### Live discovery probe
+
+On Linux, `MultiLoopback(0, 9, [])` starts without any remote slots. Open
+`bros.rtps.LoopbackSpdpListener` for the same domain and local slot, and
+call `bros.dds.MultiDiscovery.poll_peers(mut listener)` regularly. Each call
+receives up to eight multicast datagrams and progresses unicast discovery
+and delivery. `Transport.poll()` alone handles only the unicast side.
+Close the listener when done. The [follow example](examples/discover_once/follow.blood)
+registers two reliable subscriptions before either publisher is known:
+
+```sh
+mkdir -p .blood
+blood build discover_once.main -o .blood/discover-once
+docker run --init --rm --network none \
+  -v "$PWD/.blood/discover-once:/discover:ro" ros:lyrical-ros-base bash -ec '
+    /discover --follow & listener=$!
+    ros2 topic pub /first std_msgs/msg/String "{data: alpha}" -w 0 -r 10 >/tmp/a &
+    sleep 3
+    ros2 topic pub /second std_msgs/msg/String "{data: beta}" -w 0 -r 10 >/tmp/b &
+    wait "$listener"'
+```
+
+The example waits up to 15 seconds for a sample on each topic. Peers must
+announce over loopback multicast and advertise standard loopback discovery
+ports. Up to eight peers can be active. After five seconds without a fresh
+announcement a slot becomes reusable. Pending endpoint removals are retained
+for a returning participant until replacement, subject to the bounded
+disposal history. Loopback announcements are unauthenticated.
 
 On Linux, a `bros.dds.SharedLoopback` participant can opt in to multicast
 SPDP by calling `bros.dds.enable_shared_spdp_multicast()` inside the layer

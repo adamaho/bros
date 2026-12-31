@@ -1,5 +1,44 @@
 namespace bros.dds
 
+test "dynamic unicast SPDP rejects another domain even with the admitted GUID and port" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let domain: u32 = 7
+        let state = new_dynamic_multi_participant([90; 12], domain, 0)?
+        let sockets = bind_loopback_primary(state.slots.local)?
+        defer close_loopback_sockets(move sockets)
+        let target = std.sys.SocketAddr.localhost(state.slots.local.discovery)
+        let prefix: [u8; 12] = [91; 12]
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(7, 1)?.discovery))?
+        defer std.sys.Net.close_quiet(move peer)
+        let initial = participant_packet_with_endpoints(prefix, domain, 1, 0x3f, 1)?
+        let start = std.sys.Clock.now()
+        assert admit_multi_peer(mut state, sockets.meta, 1, initial, start)? == .Some(0)
+        let refresh = bros.rtps.SpdpAnnouncement.udp_v4(
+            packet_guid(prefix, [0, 0, 1, 0xc1]), 0x3f, domain, 1, PACKET_LOOPBACK, PARTICIPANT_LEASE_MS,
+        )?
+        std.sys.Clock.sleep(std.time.millis(50))
+        refresh.domain_id = 8
+        let wrong = bros.rtps.encode_spdp_packet(refresh, 3)?
+        let mixed = std.bytes.Bytes.new()
+        mixed.push_bytes(initial)
+        match_destination(mut mixed, state.local)
+        mixed.push_bytes(wrong[20..])
+        assert bros.rtps.spdp_slot_claim(domain, 0, [0; 12], mixed)? == .Some((1, prefix))
+        observe_discovered_peer(mut state, sockets.meta, 1, prefix, mixed, std.sys.Clock.now())?
+        assert state.peers[0].last_spdp == .Some(start)
+        assert shared_remote_spdp_sn(state.peers[0].remote) == 1
+        bros.udp.send(peer, target, wrong)?
+        poll_multi_sockets(mut state, sockets)?
+        assert state.peers[0].last_spdp == .Some(start)
+        assert shared_remote_spdp_sn(state.peers[0].remote) == 1
+        refresh.domain_id = domain
+        bros.udp.send(peer, target, bros.rtps.encode_spdp_packet(refresh, 2)?)?
+        poll_multi_sockets(mut state, sockets)?
+        assert state.peers[0].last_spdp == .Some(std.sys.Clock.now())
+        assert shared_remote_spdp_sn(state.peers[0].remote) == 2
+    }
+}
+
 priv fn expect_admission_replay(state: MultiParticipant, socket: std.os.Fd, prefix: [u8; 12],
     expected_retired: [[u8; 16]] = [])
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
