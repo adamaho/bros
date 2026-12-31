@@ -137,6 +137,10 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
 
 ### Sensor data, mapping and recording
 
+- **Simulated time:** A configured Blood `topic hz /scan --use-sim-time`
+  subscriber measured 5.000 Hz from `burger_udp`. In isolated Ubuntu runs
+  replaying `/clock` and `/scan` at `--rate 0.5`, the final 15 intervals
+  averaged 5.000 Hz using `/clock` and 2.500 Hz with `--wall-time`.
 - **Local behavior:** In [offline exploration](examples/burger_explore/README.md),
   ideal wheel odometry reached one frontier in 316 motion ticks. Opposing
   1% wheel scale errors prevented completion in both directions. Integrating
