@@ -751,11 +751,12 @@ before creating output. Supported types, regardless of topic name:
 - `tf2_msgs/msg/TFMessage` and `geometry_msgs/msg/TwistStamped`
 
 Each MCAP schema includes its nested `.msg` definitions. There is no late type
-discovery. Subscriptions use volatile KeepLast depth 5, requesting reliable
-delivery unless a discovered publisher for the topic offers best effort.
-Queues may drop samples when the recorder cannot keep up. One-shot samples
-published before the recorder matches, such as Burger's `/map` and
-`/tf_static`, are not part of the live capture.
+discovery. Subscriptions use KeepLast depth 5, requesting reliable delivery
+unless a discovered publisher for the topic offers best effort. If every
+discovered publisher for a topic offers both reliable and transient-local
+QoS, the recorder requests transient-local durability and can receive
+retained samples. Otherwise it requests volatile durability. Queues may
+drop samples when the recorder cannot keep up.
 
 After discovery, the recorder waits up to five seconds for the first sample
 on every selected topic. It writes those first samples immediately, then
