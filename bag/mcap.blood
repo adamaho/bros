@@ -48,9 +48,10 @@ pub enum Error {
 /// Read a complete MCAP file with uncompressed or Zstandard chunks. Zstandard
 /// output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
 /// message bytes. Schema definitions and channel metadata are checked while
-/// reading and are not returned. Indexes and MCAP CRCs are skipped. Malformed
-/// offsets are relative to the start of the file; errors within decompressed
-/// records point to the start of the compressed payload.
+/// reading and are not returned. Nonzero chunk CRCs are checked; indexes and
+/// other CRCs are skipped. Malformed offsets are relative to the start of the
+/// file; chunk CRC mismatches point to the CRC field, and errors within
+/// decompressed records point to the start of the compressed payload.
 pub fn read(bytes: [u8]) -> Bag fails { Error } {
     read_with_decompression_budget(bytes, MAX_DECOMPRESSED_FILE_BYTES)?
 }
@@ -115,7 +116,8 @@ priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
     let _times = cursor.take(16)?
     let uncompressed_size_offset = cursor.pos()
     let uncompressed_size = cursor.u64_le()?
-    let _crc = cursor.take(4)?
+    let crc_offset = cursor.pos()
+    let crc = cursor.u32_le()?
     let compression = cursor.string()?
     if !compression.is_empty() && compression != "zstd" { fail .UnsupportedCompression { compression } }
     let size = cursor.u64_le()?
@@ -123,6 +125,7 @@ priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
     let records = cursor.take(size)?
     if compression.is_empty() {
         if size != uncompressed_size { fail .Malformed { at: offset - 8 } }
+        if crc != 0 && std.hash.crc32(records) != crc { fail .Malformed { at: crc_offset } }
         read_chunk_records(mut state, Cursor.new(records, offset), .Data)?
         return
     }
@@ -134,6 +137,7 @@ priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
         _ => fail .Malformed { at: offset },
     }
     if decoded.len() != uncompressed_size { fail .Malformed { at: uncompressed_size_offset } }
+    if crc != 0 && std.hash.crc32(decoded) != crc { fail .Malformed { at: crc_offset } }
     state.decompression_budget -= decoded.len()
     read_chunk_records(mut state, Cursor.new(decoded, 0), .Decompressed) catch {
         Error.Malformed { .. } => fail .Malformed { at: offset },

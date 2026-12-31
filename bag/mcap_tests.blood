@@ -66,11 +66,17 @@ priv fn append_message(mut bytes: std.bytes.Bytes, log_time: u64, payload: [u8])
 }
 
 priv fn append_chunk(mut bytes: std.bytes.Bytes, compression: str, uncompressed_size: u64, records: [u8]) {
+    append_chunk_with_crc(mut bytes, compression, uncompressed_size, records, 0)
+}
+
+priv fn append_chunk_with_crc(
+    mut bytes: std.bytes.Bytes, compression: str, uncompressed_size: u64, records: [u8], crc: u32,
+) {
     let chunk = std.bytes.Bytes.new()
     chunk.push_u64_le(0)
     chunk.push_u64_le(0)
     chunk.push_u64_le(uncompressed_size)
-    chunk.push_u32_le(0)
+    chunk.push_u32_le(crc)
     append_string(mut chunk, compression)
     chunk.push_u64_le(records.len())
     chunk.push_bytes(records)
@@ -240,6 +246,53 @@ test "MCAP rejects malformed Zstandard frames, sizes, and records" {
     append_chunk(mut invalid, "zstd", 1, malformed_record)
     finish_file(mut invalid)
     assert (try read(invalid)).is_err()
+}
+
+test "MCAP rejects altered uncompressed records with a nonzero chunk CRC" {
+    let records = std.bytes.Bytes.new()
+    append_channel(mut records, 0)
+    append_message(mut records, 100, [11, 22, 33])
+    let crc = std.hash.crc32(records)
+    assert crc != 0
+
+    // Keep the records parseable and the Zstandard frame valid after corruption.
+    let altered = records.view_of().to_vec()
+    altered[records.len() - 1] = 44
+    let compressed = std.compress.zstd.compress(altered)
+    for compression in ["", "zstd"] {
+        let bytes = file_header()
+        let crc_offset = bytes.len() + 9 + 24
+        let payload = if compression.is_empty() { altered.view_of() } else { compressed.view_of() }
+        append_chunk_with_crc(mut bytes, compression, records.len(), payload, crc)
+        finish_file(mut bytes)
+        let rejected_at_crc = try {
+            let _bag = read(bytes)?
+            false
+        } catch {
+            Error.Malformed { at } => at == crc_offset,
+            Error.UnsupportedCompression { .. } => false,
+        }
+        assert rejected_at_crc
+    }
+}
+
+test "MCAP reads checksummed chunks written by stock ROS 2" {
+    // Lyrical rosbag2_storage_mcap recorded one std_msgs/msg/String with
+    // noChunkCRC: false and forceCompression: true (compression: None or Zstd).
+    provide { std.sys.Host } {
+        for path in ["bag/fixtures/none_chunk_crc.mcap", "bag/fixtures/zstd_chunk_crc.mcap"] {
+            let bag = read(std.sys.Fs.read(path)?)?
+            assert bag.header.profile == "ros2"
+            assert bag.messages.len() == 1
+            let message = bag.messages[0]
+            let channel = bag.channels.get(message.channel_id)?
+            assert channel.topic == "/crc_fixture"
+            assert channel.message_encoding == "cdr"
+            assert bag.schemas.get(channel.schema_id)?.name == "std_msgs/msg/String"
+            // Preserve the serialized message byte-for-byte, including stock CDR padding.
+            assert message.data.view_of() == b"\x00\x01\x00\x00\x12\x00\x00\x00chunk crc fixture\x00\x00\x00"
+        }
+    }
 }
 
 test "MCAP limits decompressed bytes per Zstandard chunk and per file" {
