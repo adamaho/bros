@@ -706,22 +706,23 @@ sequentially because they share the client slots.
 .blood/bros service call /empty std_srvs/srv/Empty
 .blood/bros service call /trigger std_srvs/srv/Trigger '{}'
 .blood/bros service call /enabled std_srvs/srv/SetBool '{data: true}'
+printf 'data: true\n' | .blood/bros service call /enabled std_srvs/srv/SetBool --stdin
 .blood/bros service call /map nav_msgs/srv/GetMap
 .blood/bros service call /make_plan nav_msgs/srv/GetPlan \
   '{start: {header: {frame_id: odom}}, goal: {header: {frame_id: odom}, pose: {position: {x: 0.50}}}}'
 ```
 
-`NAME` can be absolute or relative to the root namespace. Pass `REQUEST`
-as one YAML mapping argument. `Empty`, `Trigger`, and `GetMap` take an empty
-mapping; omitting it is equivalent to `{}`. `SetBool` accepts a `data`
+`NAME` can be absolute or relative to the root namespace. Pass one YAML
+mapping as `REQUEST`, or use `--stdin` to read it through EOF. Requests
+are limited to 8 KiB. `Empty`, `Trigger`, and `GetMap` take an empty
+mapping; leaving out both input options is equivalent to `{}`. `SetBool` accepts a `data`
 boolean (for example, `true`, `false`, `on`, or `off`) and defaults to
 `false` when omitted. A quoted string is not a boolean.
 `GetPlan` takes `start` and `goal` pose mappings and a float32 `tolerance`
 in meters. Omitted fields use ROS message defaults: empty frame IDs,
 zero timestamps and positions, identity orientations, and zero tolerance.
-Use the planner's frame (for example, `odom`) in both headers. The request
-is limited to 8 KiB and accepts flow or block mappings with no duplicate
-or unknown fields.
+Use the planner's frame (for example, `odom`) in both headers. Requests
+accept flow or block mappings with no duplicate or unknown fields.
 Use `header: auto` on either pose to stamp a default header, or
 `header: {frame_id: odom, stamp: now}` to keep an explicit frame ID. All
 such stamps in a call share one wall-clock timestamp taken after discovery,
@@ -731,8 +732,9 @@ just before sending. `header: auto` leaves `frame_id` empty.
 used by `ros2 service call`, including the full occupancy grid for
 `GetMap` and all returned poses for `GetPlan`. A valid reply with
 `success=False` or an empty path is still a completed call.
-Discovery and the reply share a five-second deadline. Invalid arguments
-exit 2; a timeout, transport failure, or invalid reply exits 1.
+Input is validated before discovery. Discovery and the reply share a
+five-second deadline. Invalid arguments exit 2; an input I/O error,
+timeout, transport failure, or invalid reply exits 1.
 
 The client uses UDPv4 loopback in `ROS_DOMAIN_ID`. By default it uses
 slots 1 and 2 and expects a stock ROS peer on slot 0. With `--blood-peer`,

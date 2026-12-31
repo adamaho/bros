@@ -2,6 +2,15 @@ namespace bros_cli
 
 priv struct ServiceCallError { message: str }
 
+priv const SERVICE_REQUEST_MAX_BYTES: u64 = 8192
+priv const SERVICE_REQUEST_YAML_OPTIONS: yaml.Options = yaml.Options {
+    max_input_bytes: SERVICE_REQUEST_MAX_BYTES,
+    max_decoded_bytes: SERVICE_REQUEST_MAX_BYTES,
+    max_depth: 8,
+    max_nodes: 96,
+    allow_duplicate_keys: false,
+}
+
 priv enum ServiceRequest {
     Empty,
     Trigger,
@@ -10,41 +19,80 @@ priv enum ServiceRequest {
     GetPlan(GetPlanCall),
 }
 
-priv struct ServiceCommand {
+priv struct ServiceTarget {
     name: str,
     type_name: str,
-    request: ServiceRequest,
     peer_request_slot: u64,
 }
 
-priv fn parse_service_command(args: [str]) -> ServiceCommand fails { UsageError } {
-    let usage = UsageError { message: "expected service call NAME TYPE [REQUEST] [--blood-peer]" }
-    if args.len() < 4 || args[1] != "call" { fail usage }
-    let blood_peer = args[args.len() - 1] == "--blood-peer"
-    let end = args.len() - if blood_peer { 1 } else { 0 }
-    if end < 4 || end > 5 { fail usage }
+priv struct ServiceCommand {
+    target: ServiceTarget,
+    request: ServiceRequest,
+}
 
-    let operand = args[2]
+priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
+    let usage = UsageError { message: "expected service call NAME TYPE [REQUEST | --stdin] [--blood-peer]" }
+    if args.len() < 4 || args[1] != "call" { fail usage }
+    let blood_peer = false
+    let stdin = false
+    let operands: Vec<str> = []
+    for arg in args[2..] {
+        match arg {
+            "--blood-peer" if !blood_peer => blood_peer = true,
+            "--stdin" if !stdin => stdin = true,
+            _ => {
+                if (arg.starts_with("--") && !arg.starts_with("---")) || operands.len() == 3 { fail usage }
+                operands.push(arg.clone())
+            },
+        }
+    }
+    if operands.len() < 2 || (stdin && operands.len() == 3) { fail usage }
+
+    let operand = operands[0]
     let name = if operand.starts_with("/") { operand.clone() } else { "/$operand" }
     bros.validate_full_topic_name(name) catch {
         _ => fail UsageError { message: "invalid service name: ${std.json.encode(operand)}" },
     }
-    let type_name = args[3]
-    let input = if end == 5 { args[4] } else { "{}" }
-    let (request, peer_slot) = match type_name {
-        "std_srvs/srv/Empty" => (parse_service_request(.Empty, input)?, 1u64),
-        "std_srvs/srv/SetBool" => (parse_service_request(.SetBool(false), input)?, 3u64),
-        "std_srvs/srv/Trigger" => (parse_service_request(.Trigger, input)?, 5u64),
-        "nav_msgs/srv/GetMap" => (parse_service_request(.GetMap, input)?, 1u64),
-        "nav_msgs/srv/GetPlan" => (parse_get_plan_request(input)?, 1u64),
+    let type_name = operands[1]
+    let peer_slot: u64 = match type_name {
+        "std_srvs/srv/Empty" | "nav_msgs/srv/GetMap" | "nav_msgs/srv/GetPlan" => 1,
+        "std_srvs/srv/SetBool" => 3,
+        "std_srvs/srv/Trigger" => 5,
         _ => fail UsageError { message: "unsupported service type: ${std.json.encode(type_name)}" },
     }
-    ServiceCommand {
+    let target = ServiceTarget {
         name,
         type_name: type_name.clone(),
-        request: move request,
         peer_request_slot: if blood_peer { peer_slot } else { 0 },
     }
+    if stdin { return .ServiceStdin(move target) }
+    let input = if operands.len() == 3 { operands[2] } else { "{}" }
+    .Service(service_command_with_yaml(move target, input)?)
+}
+
+priv fn service_command_with_yaml(move target: ServiceTarget, input: str) -> ServiceCommand fails { UsageError } {
+    let request = match target.type_name {
+        "std_srvs/srv/Empty" => parse_service_request(.Empty, input)?,
+        "std_srvs/srv/SetBool" => parse_service_request(.SetBool(false), input)?,
+        "std_srvs/srv/Trigger" => parse_service_request(.Trigger, input)?,
+        "nav_msgs/srv/GetMap" => parse_service_request(.GetMap, input)?,
+        "nav_msgs/srv/GetPlan" => parse_get_plan_request(input)?,
+        _ => fail UsageError { message: "unsupported service type: ${std.json.encode(target.type_name)}" },
+    }
+    ServiceCommand { target: move target, request: move request }
+}
+
+priv fn read_service_stdin(move target: ServiceTarget) -> ServiceCommand
+    needs { std.sys.Stdio } fails { UsageError, std.sys.IoError } {
+    let bytes = std.sys.Stdio.read_all_bytes(SERVICE_REQUEST_MAX_BYTES) catch {
+        std.sys.IoError { kind: .Invalid, path: "<stdin>" } =>
+            fail UsageError { message: "service request on stdin exceeds $SERVICE_REQUEST_MAX_BYTES bytes" },
+        _ => ?,
+    }
+    let input = bytes.to_str() catch {
+        std.Malformed { .. } => fail UsageError { message: "service request on stdin is not valid UTF-8" },
+    }
+    service_command_with_yaml(move target, input)?
 }
 
 priv fn parse_service_request(move request: ServiceRequest, input: str) -> ServiceRequest fails { UsageError } {
@@ -53,7 +101,7 @@ priv fn parse_service_request(move request: ServiceRequest, input: str) -> Servi
     } else {
         "expected an empty YAML request mapping ({})"
     } }
-    let doc = yaml.Doc.parse_with(input, yaml.Options { allow_duplicate_keys: false }) catch {
+    let doc = yaml.Doc.parse_with(input, SERVICE_REQUEST_YAML_OPTIONS) catch {
         _ => fail error,
     }
     let .Some(root) = doc.root_id() else { fail error }
@@ -177,17 +225,25 @@ priv fn format_service_time(stamp: bros.builtin_interfaces.msg.Time) -> str {
     "builtin_interfaces.msg.Time(sec=${stamp.sec}, nanosec=${stamp.nanosec})"
 }
 
+priv fn call_service(command: ServiceCommand)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { UsageError, bros.TransportError, ServiceCallError, std.sys.IoError } {
+    let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
+    std.sys.Stdio.write_out(query_service(domain, command)?)?
+}
+
 priv fn query_service(domain: u32, command: ServiceCommand) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError, ServiceCallError } {
     let timer = std.time.Timer.start()
-    let peer = command.peer_request_slot
+    let target = command.target
+    let peer = target.peer_request_slot
     let (local, peer_reply) = if peer == 0 { (1u64, 0u64) } else { (13u64, peer + 1) }
-    let client = bros.services.SerializedClient.open(domain, local, peer, peer_reply, command.name, command.type_name, 1)?
+    let client = bros.services.SerializedClient.open(domain, local, peer, peer_reply, target.name, target.type_name, 1)?
     defer client.close()
 
-    let call_error = ServiceCallError { message: "service call failed (${command.name})" }
-    let timeout = ServiceCallError { message: "timed out waiting for service (${command.name})" }
-    let invalid = ServiceCallError { message: "invalid service request (${command.name})" }
+    let call_error = ServiceCallError { message: "service call failed (${target.name})" }
+    let timeout = ServiceCallError { message: "timed out waiting for service (${target.name})" }
+    let invalid = ServiceCallError { message: "invalid service request (${target.name})" }
     let ready = wait_service_discovery(timer, SERVICE_TIMEOUT_NS) { client.poll()? } catch { _ => fail call_error }
     if !ready { fail timeout }
     let request = prepare_service_request(command.request) catch { _ => fail invalid }
@@ -195,7 +251,7 @@ priv fn query_service(domain: u32, command: ServiceCommand) -> str
     let reply = dispatch_cli_service(mut client, timer, bytes) catch { _ => fail call_error }
     let .Some(payload) = reply else { fail timeout }
     let response = service_response_repr(request, payload) catch {
-        _ => fail ServiceCallError { message: "invalid service response (${command.name})" },
+        _ => fail ServiceCallError { message: "invalid service response (${target.name})" },
     }
     "requester: making request: ${service_request_repr(request)}\n\nresponse:\n$response\n\n"
 }
