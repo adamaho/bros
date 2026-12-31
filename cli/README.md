@@ -1186,6 +1186,70 @@ nanoseconds before checking the sign. A negative result disables the duration
 limit. A zero result (including `-0.0000000005` seconds) publishes nothing
 unless a positive absolute cutoff also applies.
 
+### Start paused
+
+Add `--start-paused` to advertise the selected topics without publishing any
+samples. Discovery and the `/rosbag2_player` services keep running while
+paused. Use `is_paused` to check the state, `play_next` to publish one sample
+and stay paused, or `resume` (with the default `{}` request) to run. The
+`pause` and `toggle_paused` services are also available. Allow the subscriber
+to discover the player before stepping or resuming. Without `--start-paused`,
+playback starts automatically after its usual discovery warmup and does not
+open control services.
+
+The five services use the lowest consecutive block of five DDS participant
+slots that excludes `--local-slot` and `--peer-slot` (slots 2–6 by default).
+Keep that block free of other local DDS participants. Topic data and service
+calls use the same configured loopback peer slot; run separate stock ROS
+subscriber and service processes one at a time so they can each use that slot.
+
+The duration and absolute timestamp options still limit samples in bag time,
+including samples published by `play_next`. Time spent paused does not count
+toward the playback timeline. With no eligible samples, or after the last
+eligible sample is sent, the player exits after its half-second drain even
+if still paused.
+
+For a stock Lyrical check, generate the indexed fixture with the
+[Blood writer probe](../bag/README.md#check-stock-lyrical-interoperability).
+Its `/mcap_string` samples have bag offsets of 0.5, 1.0, and 1.5 seconds.
+Use an explicit start offset and a slow rate to leave time for the stock
+subscriber to rediscover the player after the `resume` caller exits:
+
+```sh
+docker run --rm --init -i --pull never --network none \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -e PYTHONUNBUFFERED=1 \
+  -v "$PWD/.blood/bros:/bros:ro" \
+  -v "$PWD/.blood/writer-probe-indexed.mcap:/probe.mcap:ro" \
+  ros:lyrical-ros-base bash -seo pipefail <<'SH'
+timeout 40s /bros bag play /probe.mcap --topics /mcap_string --start-paused \
+  --start-offset 0 --rate 0.1 --playback-duration 1 &
+player=$!
+trap 'kill "$player" 2>/dev/null || true' EXIT
+
+echo_topic=(ros2 topic echo /mcap_string std_msgs/msg/String --no-daemon
+  --qos-reliability reliable --field data)
+call() {
+  timeout 8s ros2 service call --timeout 6 "/rosbag2_player/$1" "rosbag2_interfaces/srv/$2"
+}
+
+status=0
+timeout 8s "${echo_topic[@]}" >/tmp/quiet || status=$?
+test "$status" -eq 124
+test ! -s /tmp/quiet
+call is_paused IsPaused | grep -F 'paused=True'
+call resume Resume | grep -F "return_code=0, error_string=''"
+
+"${echo_topic[@]}" >/tmp/played &
+subscriber=$!
+trap 'kill "$player" "$subscriber" 2>/dev/null || true' EXIT
+wait "$player"
+kill "$subscriber"
+wait "$subscriber" || true
+diff -u <(printf 'early\nmiddle\n') <(grep -v '^---$' /tmp/played)
+SH
+```
+
 ## Message argument
 
 Pass a single-line flow mapping with exactly one unquoted `data` key:

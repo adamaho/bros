@@ -3,6 +3,15 @@ namespace bros_cli
 priv const PLAY_WARMUP_MS: u64 = 2_000
 priv const PLAY_DRAIN_MS: u64 = 500
 priv const PLAY_POLL_MS: u64 = 10
+priv const PLAYER_CONTROL_SLOTS: u64 = 5
+
+priv fn player_control_slot(local_slot: u64, peer_slot: u64) -> u64 {
+    // Find the first consecutive block that excludes both configured slots.
+    let low = std.num.min(local_slot, peer_slot)
+    let high = std.num.max(local_slot, peer_slot)
+    let first = if low < PLAYER_CONTROL_SLOTS { low + 1 } else { 0 }
+    if high < first + PLAYER_CONTROL_SLOTS { high + 1 } else { first }
+}
 
 priv fn plan_bag_playback(playback: BagPlayback) -> bros.bag.playback.Plan
     needs { std.sys.Fs, std.os.Libc } fails { BagError, std.sys.IoError } {
@@ -56,4 +65,33 @@ priv fn play_bag(move plan: bros.bag.playback.Plan)
         if cursor.wait_step(std.time.millis(1))? is .Finished { break }
     }
     poll_playback(mut cursor, PLAY_DRAIN_MS)?
+}
+
+priv fn play_bag_paused(move plan: bros.bag.playback.Plan, domain: u32, local_slot: u64, peer_slot: u64)
+    needs { bros.Transport, std.sys.Clock, std.sys.Net, std.sys.Random }
+    fails { bros.TransportError, bros.services.Error } {
+    let cursor = plan.open_recorded(bros.QoS.default())?
+    defer {
+        let _ = cursor.close()?
+    }
+    cursor.pause()
+    let owner = bros.EndpointOwner { name: "rosbag2_player", node_namespace: "/" }
+    let controls = bros.bag.playback.PlayerControls.open(owner, domain, player_control_slot(local_slot, peer_slot),
+        peer_slot, 10)?
+    defer controls.close()
+    let drain: Option<std.time.Timer> = .None
+    while true {
+        cursor.poll()?
+        let _ = controls.poll(mut cursor)?
+        if cursor.wait_step(std.time.millis(1))? is .Finished {
+            if drain is .Some(timer) {
+                if timer.elapsed_ms() >= PLAY_DRAIN_MS { break }
+            } else {
+                drain = .Some(std.time.Timer.start())
+            }
+        }
+        if cursor.is_paused() || drain.is_some() {
+            std.sys.Clock.sleep(std.time.millis(PLAY_POLL_MS.to_i64()))
+        }
+    }
 }
