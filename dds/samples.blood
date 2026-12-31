@@ -10,6 +10,8 @@ priv const MAX_SAMPLE_BYTES: u64 = 65_507 - (20 + 16 + 24)
 priv const FRAGMENT_BUFFER_BYTES: u64 = 16 * 1024 * 1024
 priv const FRAGMENT_BUFFER_SAMPLES: u64 = 32
 priv const INBOX_MAX_WRITERS: u64 = 32
+// Timestamp-only entries have their own budget and do not reserve writer slots.
+priv const EVICTED_SAMPLE_TIMES: u64 = 32
 
 pub fn data_packet(local: [u8; 12], reader: [u8; 16], sn: i64, payload: [u8])
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
@@ -258,7 +260,8 @@ priv fn can_admit_sample_writer(inbox: Inbox, guid: [u8; 16], index: u64) -> boo
     if index < complete || complete + inbox.pending.len() < INBOX_MAX_WRITERS { return true }
     let pending = inbox.pending.view_of()
     let used = complete
-    // Count incomplete writers once, including those that have never delivered a sample.
+    // Count writers with assemblies or replay state. Evicted timestamps alone
+    // do not keep a writer slot occupied.
     for i in 0..pending.len() {
         let candidate = pending[i].sequence.guid
         if candidate == guid { return true }
@@ -372,7 +375,7 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
             if evicted.source.is_some() {
                 // Keep a bounded record of stamped evictions without resolving their sequences.
                 inbox.evicted_times.retain { entry => entry.sequence.guid != retired.guid || entry.sequence.sn != retired.sn }
-                if inbox.evicted_times.len() == FRAGMENT_BUFFER_SAMPLES { inbox.evicted_times.drop_front(1) }
+                if inbox.evicted_times.len() == EVICTED_SAMPLE_TIMES { inbox.evicted_times.drop_front(1) }
                 inbox.evicted_times.push(EvictedSampleTime { sequence: retired, time: evicted })
             }
             inbox.pending.drop_front(1)
@@ -383,7 +386,7 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
     if move result is .Some(payload) {
         return .Some(TimedSample { sample: bros.SerializedSample { payload: move payload, info }, expires_at })
     }
-    inbox.pending.push(PendingSample { sequence, bytes, assembly: move assembly, time, expires_at, timed })
+    inbox.pending.push(PendingSample { sequence, bytes, assembly: move assembly, time: first, expires_at, timed })
     .None
 }
 

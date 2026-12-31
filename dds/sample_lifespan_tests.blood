@@ -262,6 +262,46 @@ test "DDS best-effort reader preserves the timestamp on an infinite-lifespan ret
     }
 }
 
+test "DDS best-effort reader bounds evicted timestamps without reserving writer slots" {
+    let inbox = Inbox.new(1, "example/msg/Sample")
+    let writers: Vec<bros.rtps.SedpEndpoint> = []
+    for key in 1..=EVICTED_SAMPLE_TIMES + 2 {
+        writers.push(rx_writer(key.to_u8()))
+    }
+    let pressure = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    for sn in 1..=FRAGMENT_BUFFER_SAMPLES {
+        lifespan_fragment(mut pressure, sn.to_i64(), 1, [0, 1, 0, 0])?
+    }
+    inbox.receive_peer_at(pressure, RX_LOCAL, RX_REMOTE, writers, 100)?
+
+    // The pressure writer fills the assembly queue, then refills it after
+    // each new writer joins, leaving only a timestamp for that new writer.
+    for index in 1..writers.len() {
+        let guid = writers[index].endpoint_guid
+        let stamped = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+        stamped.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
+        let piece = sample_test_piece(1, 1, [0, 1, 0, 0])
+        piece.writer_id = writer_entity(guid)
+        stamped.push_bytes(bros.rtps.encode_data_frag(piece, true)?)
+        inbox.receive_peer_at(stamped, RX_LOCAL, RX_REMOTE, writers, 101)?
+        assert inbox.pending.any { entry => entry.sequence.guid == guid }
+        inbox.receive_peer_at(pressure, RX_LOCAL, RX_REMOTE, writers, 101)?
+        assert !(inbox.pending.any { entry => entry.sequence.guid == guid })
+        assert inbox.evicted_times.len() == std.num.min(index, EVICTED_SAMPLE_TIMES)
+    }
+
+    // Dropping the oldest timestamp does not discard that writer's retry.
+    let retry = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    let payload = lifespan_payload(1)
+    retry.push_bytes(rx_data(SAMPLE_READER_ID, writer_entity(writers[1].endpoint_guid), 1, payload, .None)?)
+    inbox.receive_peer_at(retry, RX_LOCAL, RX_REMOTE, writers, 102)?
+    let sample = take_best_effort_sample(mut inbox, .Some(102)).get()?
+    assert sample.payload == payload && sample.info.source_timestamp_ns == 0
+
+    inbox.reconcile_peer(RX_REMOTE, [])
+    assert inbox.evicted_times.is_empty()
+}
+
 test "DDS best-effort reader accepts an infinite-lifespan retry after fragment budget rejection" {
     let inbox = Inbox.new(1, "example/msg/Sample")
     let writers = [rx_writer(1)]
