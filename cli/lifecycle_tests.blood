@@ -127,3 +127,63 @@ test "lifecycle times out without a peer at the shared deadline and releases the
         blood.close()
     }
 }
+
+test "lifecycle list selects the available-transitions service or the full graph with the same request type" {
+    let .Lifecycle(stock) = parse_command(["lifecycle", "list", "robot/camera"])? else {
+        assert false
+        return
+    }
+    assert stock.service == "/robot/camera/get_available_transitions"
+    assert stock.slots.local == 1
+    assert stock.slots.peer_request == 0
+    assert stock.slots.peer_reply == 0
+
+    let available = parse_lifecycle_command(["lifecycle", "list", "robot/camera", "--blood-peer"])?
+    assert available.service == stock.service
+    assert available.slots.local == 13
+    assert available.slots.peer_request == 7
+    assert available.slots.peer_reply == 8
+
+    let graph = parse_lifecycle_command(["lifecycle", "list", "-a", "/robot/camera", "--blood-peer"])?
+    assert graph.service == "/robot/camera/get_transition_graph"
+    assert graph.slots.local == 13
+    assert graph.slots.peer_request == 9
+    assert graph.slots.peer_reply == 10
+    assert parse_lifecycle_command(["lifecycle", "list", "robot/camera", "--all"])?.service == graph.service
+    for action in [available.action, graph.action] {
+        let (type_name, payload) = lifecycle_request(action)?
+        assert type_name == "lifecycle_msgs/srv/GetAvailableTransitions"
+        assert payload == [0, 1, 0, 0, 0]
+    }
+
+    assert (try parse_command(["lifecycle", "list", "--all"])).is_err()
+    assert (try parse_command(["lifecycle", "list", "node", "extra"])).is_err()
+    assert (try parse_command(["lifecycle", "list", "node", "--all", "-a"])).is_err()
+    assert (try parse_command(["lifecycle", "get", "node", "--all"])).is_err()
+}
+
+test "lifecycle list renders stock wire responses in peer order with Lyrical indentation" {
+    let wire = std.enc.hex_decode_vec(std.text.join([
+        "0001000002000000",
+        "010000000a000000636f6e66696775726500",
+        "01000d000000756e636f6e6669677572656400",
+        "0a00000c000000636f6e6669677572696e6700",
+        "050000000900000073687574646f776e00",
+        "0100000d000000756e636f6e6669677572656400",
+        "0c00000d0000007368757474696e67646f776e00",
+        "000000",
+    ], ""))?
+    let command = parse_lifecycle_command(["lifecycle", "list", "camera"])?
+    let formatted = "- configure [1]\n\tStart: unconfigured\n\tGoal: configuring\n"
+    formatted.push("- shutdown [5]\n\tStart: unconfigured\n\tGoal: shuttingdown\n")
+    assert lifecycle_response(command, wire)? == formatted
+    assert lifecycle_response(command, [0, 1, 0, 0, 0, 0, 0, 0])? == ""
+
+    let graph = parse_lifecycle_command(["lifecycle", "list", "camera", "--all"])?
+    assert lifecycle_response(graph, wire)? == formatted
+    let invalid = lifecycle_response(graph, wire[..wire.len() - 1]) catch {
+        LifecycleError.Service { message } => message,
+        _ => ?,
+    }
+    assert invalid == "invalid lifecycle service response (/camera/get_transition_graph)"
+}

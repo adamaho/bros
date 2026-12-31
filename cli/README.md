@@ -130,6 +130,8 @@ sequentially because they share the client slots.
 .blood/bros lifecycle get /robot/camera
 .blood/bros lifecycle set /robot/camera configure
 .blood/bros lifecycle set /robot/camera 3
+.blood/bros lifecycle list /robot/camera
+.blood/bros lifecycle list /robot/camera --all
 ```
 
 `NODE` can be absolute or relative to the root namespace. `get` prints the
@@ -140,12 +142,16 @@ whether it is available from the current state. An accepted change prints
 `Transitioning successful`. A rejected change prints `Transitioning failed`
 to stderr and exits 1.
 
+`list` prints available transitions in the peer's order, with each
+transition's label, ID, start state and goal state. `--all` (`-a`) lists
+the full transition graph. A reply with no transitions prints nothing.
+
 Discovery and the reply share a five-second timeout. Invalid arguments
 exit 2; a timeout or invalid response exits 1. Both commands use UDPv4
 loopback in `ROS_DOMAIN_ID`. By default, `bros` uses DDS slots 1 and 2
 and talks to a stock ROS peer on slot 0. With `--blood-peer`, `bros`
 uses slots 13 and 14 and talks to the Blood peer on slots 1 and 2 for
-`get` or 3 and 4 for `set`.
+`get`, 3 and 4 for `set`, 7 and 8 for `list`, or 9 and 10 for `list --all`.
 
 ## Run an installed executable
 

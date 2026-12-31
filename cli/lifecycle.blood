@@ -2,7 +2,7 @@ namespace bros_cli
 
 priv enum LifecycleError { Rejected, Service { message: str } }
 
-priv enum LifecycleAction { Get, Set(bros.lifecycle_msgs.msg.Transition) }
+priv enum LifecycleAction { Get, Set(bros.lifecycle_msgs.msg.Transition), List }
 
 @derive(Copy)
 priv struct LifecycleSlots {
@@ -18,23 +18,25 @@ priv struct LifecycleCommand {
 }
 
 priv fn parse_lifecycle_command(args: [str]) -> LifecycleCommand fails { UsageError } {
-    let usage = UsageError { message: "expected lifecycle get NODE or lifecycle set NODE TRANSITION [--blood-peer]" }
+    let usage = UsageError { message: "expected lifecycle get NODE, lifecycle set NODE TRANSITION, or lifecycle list NODE" }
     if args.len() < 3 { fail usage }
     let blood_peer = false
+    let all = false
     let operands: Vec<str> = []
     for arg in args[2..args.len()] {
-        if arg == "--blood-peer" && !blood_peer {
-            blood_peer = true
-        } else if arg.starts_with("-") {
-            fail UsageError { message: "unexpected or repeated option: $arg" }
-        } else {
-            operands.push(arg.clone())
+        match arg {
+            "--blood-peer" if !blood_peer => blood_peer = true,
+            "-a" | "--all" if args[1] == "list" && !all => all = true,
+            _ if arg.starts_with("-") => fail UsageError { message: "unexpected or repeated option: $arg" },
+            _ => operands.push(arg.clone()),
         }
     }
     let (action, suffix, peer_request) = match args[1] {
         "get" if operands.len() == 1 => (LifecycleAction.Get, "get_state", 1u64),
         "set" if operands.len() == 2 =>
             (LifecycleAction.Set(parse_lifecycle_transition(operands[1])?), "change_state", 3u64),
+        "list" if operands.len() == 1 && all => (LifecycleAction.List, "get_transition_graph", 9u64),
+        "list" if operands.len() == 1 => (LifecycleAction.List, "get_available_transitions", 7u64),
         _ => fail usage,
     }
     let node = operands[0]
@@ -70,6 +72,8 @@ priv fn lifecycle_request(action: LifecycleAction) -> (str, Vec<u8>) fails { std
         .Get => ("lifecycle_msgs/srv/GetState", bros.lifecycle_msgs.srv.GetStateRequest {}.encode()),
         .Set(transition) => ("lifecycle_msgs/srv/ChangeState",
             bros.lifecycle_msgs.srv.ChangeStateRequest { transition: transition.clone() }.encode()?),
+        .List => ("lifecycle_msgs/srv/GetAvailableTransitions",
+            bros.lifecycle_msgs.srv.GetAvailableTransitionsRequest {}.encode()),
     }
 }
 
@@ -84,6 +88,15 @@ priv fn lifecycle_response(command: LifecycleCommand, payload: [u8]) -> str fail
                 let response = bros.lifecycle_msgs.srv.ChangeStateResponse.decode(payload)?
                 if !response.success { fail LifecycleError.Rejected }
                 "Transitioning successful\n"
+            },
+            .List => {
+                let response = bros.lifecycle_msgs.srv.GetAvailableTransitionsResponse.decode(payload)?
+                let output = ""
+                for edge in response.available_transitions {
+                    output.push("- ${edge.transition.label} [${edge.transition.id}]\n")
+                    output.push("\tStart: ${edge.start_state.label}\n\tGoal: ${edge.goal_state.label}\n")
+                }
+                output
             },
         }
     } catch {
