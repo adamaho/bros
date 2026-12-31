@@ -21,9 +21,9 @@ center within that Euclidean distance (meters) of the requested position.
 Invalid poses, blocked starts, out-of-bounds endpoints, and unsuccessful
 planning return an empty `odom` Path. Malformed serialized requests are discarded.
 
-The server uses loopback slots 1 and 2 on domain 0. By default it expects
-stock Fast DDS on slot 0. With `--blood-peer`, it receives from slot 13
-and replies to slot 14. Open a Blood `SerializedClient` with domain 0,
+The default and `--blood-peer` modes use loopback slots 1 and 2 on domain 0.
+By default the server expects stock Fast DDS on slot 0. With `--blood-peer`,
+it receives from slot 13 and replies to slot 14. Open a Blood `SerializedClient` with domain 0,
 local slot 13, and peer slots 1 and 2. The [Blood client probe](../plan_client/README.md)
 checks an exact route, a blocked goal, and a goal reached within tolerance.
 
@@ -72,3 +72,56 @@ ros2 service call --timeout 10 /make_plan nav_msgs/srv/GetPlan \
 The path detours around the occupied cell and returns the start and goal
 cell centers as waypoints. The [Blood obstacle probe](../plan_client/README.md)
 also checks the short connectors from the exact poses to those centers.
+
+## Two concurrent stock ROS 2 callers
+
+`--multi-client` runs `/plan_server` on one DDS participant (slot 2, domain 0)
+and serves two single-participant Fast DDS callers on slots 0 and 1. Add
+`--obstacle` to use the demo obstacle with the same 0.10 m footprint.
+
+Run both stock Lyrical callers in one isolated container. Each repeats
+its request so both participants stay active while their replies are
+checked. One path reaches a goal near the wall within tolerance at `x ≈ 1.875`.
+The other detours around the obstacle to `x ≈ 0.525`, leaving the starting row.
+After the calls, `node info` uses a freed caller slot to check the service
+under `/plan_server`.
+
+```sh
+docker run --init --rm --network none -i \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp -e PYTHONUNBUFFERED=1 \
+  -v "$PWD/.blood/plan-server:/plan-server:ro" \
+  ros:lyrical-ros-base bash -se <<'SH'
+/plan-server --multi-client --obstacle &
+server=$!
+trap 'kill "$server" ${wall:-} ${detour:-} 2>/dev/null || true' EXIT
+call() {
+  exec ros2 service call --rate 2 --timeout 10 /make_plan nav_msgs/srv/GetPlan \
+    "{start: {header: {frame_id: odom}, pose: {position: {x: $1, y: 0.025}, orientation: {w: 1.0}}}, goal: {header: {frame_id: odom}, pose: {position: {x: $2, y: 0.025}, orientation: {w: 1.0}}}, tolerance: $3}"
+}
+call 1.825 1.975 0.11 > /tmp/get-plan-wall.txt 2>&1 &
+wall=$!
+call 0.025 0.525 0.0 > /tmp/get-plan-detour.txt 2>&1 &
+detour=$!
+wall_path="GetPlan_Response.*frame_id='odom'.*Point\(x=1\.875[0-9]*,"
+detour_path="GetPlan_Response.*frame_id='odom'.*y=-?0\.[1-9][0-9]*,.*Point\(x=0\.525[0-9]*,"
+for attempt in $(seq 1 120); do
+  kill -0 "$wall" "$detour"
+  wall_replies=$(grep -Ec "$wall_path" /tmp/get-plan-wall.txt || true)
+  detour_replies=$(grep -Ec "$detour_path" /tmp/get-plan-detour.txt || true)
+  if [[ $wall_replies -ge 3 && $detour_replies -ge 3 ]]; then
+    break
+  fi
+  sleep 0.1
+done
+printf 'Wall replies: %s; detour replies: %s\n' "$wall_replies" "$detour_replies"
+[[ $wall_replies -ge 3 && $detour_replies -ge 3 ]]
+kill -0 "$wall" "$detour"
+kill "$wall" "$detour"
+wait "$wall" "$detour" 2>/dev/null || true
+unset wall detour
+ros2 node info /plan_server --no-daemon --spin-time 3 > /tmp/plan-server-info.txt
+cat /tmp/plan-server-info.txt
+sed -n '/Service Servers:/,/Service Clients:/p' /tmp/plan-server-info.txt |
+  grep -E '^[[:space:]]+/make_plan: nav_msgs/srv/GetPlan$'
+SH
+```
