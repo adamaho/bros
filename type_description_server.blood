@@ -1,0 +1,150 @@
+namespace bros
+
+priv const GET_TYPE_DESCRIPTION_TYPE: str = "type_description_interfaces/srv/GetTypeDescription"
+pub const TYPE_DESCRIPTION_MAX_ENTRIES: u64 = 64
+
+@derive(Copy)
+pub enum TypeDescriptionRegistrationError {
+    InvalidHash
+    DuplicateHash
+    RegistryFull
+    PayloadTooLarge
+    Malformed { at: u64 }
+}
+
+/// A bounded set of explicitly supplied descriptions, keyed by RIHS01 hash.
+pub struct TypeDescriptionRegistry {
+    priv entries: Map<str, type_description_interfaces.srv.GetTypeDescriptionResponse>
+}
+
+pub fn TypeDescriptionRegistry.new() -> TypeDescriptionRegistry {
+    TypeDescriptionRegistry { entries: Map.new() }
+}
+
+/// Register a description and its optional original sources. A response with
+/// sources must fit the unfragmented DDS service payload limit.
+/// Failed registration leaves all existing entries intact.
+pub fn TypeDescriptionRegistry.register(mut registry: TypeDescriptionRegistry, type_hash: str,
+    move description: type_description_interfaces.msg.TypeDescription, move sources: Vec<type_description_interfaces.msg.TypeSource>,
+) fails { TypeDescriptionRegistrationError } {
+    let .Some(key) = type_description_hash_key(type_hash) else { fail .InvalidHash }
+    if registry.entries.contains_str(key) { fail .DuplicateHash }
+    if registry.entries.len() == TYPE_DESCRIPTION_MAX_ENTRIES { fail .RegistryFull }
+    check_type_description_min_size(description, sources) catch { std.Overflow { .. } => fail .PayloadTooLarge }
+    let response = type_description_interfaces.srv.GetTypeDescriptionResponse {
+        successful: true, type_description: move description, type_sources: move sources,
+    }
+    let encoded = response.encode() catch {
+        std.Overflow { .. } => fail .PayloadTooLarge,
+        std.Malformed { at } => fail .Malformed { at },
+    }
+    if encoded.len() > dds.SERVICE_MAX_PAYLOAD_BYTES { fail .PayloadTooLarge }
+    registry.entries.insert(move key, move response)
+}
+
+/// Match Lyrical's rcl type cache: only the parsed hash selects an entry.
+/// The request's `type_name` is informational, even when it differs from the
+/// name in the returned description.
+pub fn TypeDescriptionRegistry.lookup(registry: TypeDescriptionRegistry, request: type_description_interfaces.srv.GetTypeDescriptionRequest)
+    -> type_description_interfaces.srv.GetTypeDescriptionResponse {
+    let .Some(key) = type_description_hash_key(request.type_hash) else {
+        return type_description_interfaces.srv.GetTypeDescriptionResponse { failure_reason: "Failed to parse type hash" }
+    }
+    let .Some(entry) = registry.entries.get_view_str(key) else {
+        return type_description_interfaces.srv.GetTypeDescriptionResponse { failure_reason: "Type not currently in use by this node" }
+    }
+    if request.include_type_sources { return entry.to_owned() }
+    type_description_interfaces.srv.GetTypeDescriptionResponse { successful: true, type_description: entry.type_description.clone() }
+}
+
+priv fn type_description_hash_key(hash: str) -> Option<str> {
+    // Lyrical's parser skips the separator byte and accepts either hex case.
+    if hash.len() != 71 || !hash.starts_with("RIHS01") || !hash.is_char_boundary(7) || hash.byte(6) == 0 { return .None }
+    let value: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(hash[7..], mut value) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(std.enc.hex_32(value))
+}
+
+// Check a lower bound before allocating the encoded reply. This caps work
+// even for a local registration with very large strings or sequences. The
+// normal CDR encoder then accounts for alignment and validates string bounds.
+priv fn check_type_description_min_size(description: type_description_interfaces.msg.TypeDescription,
+    sources: [type_description_interfaces.msg.TypeSource])
+    fails { std.Overflow } {
+    let size = individual_description_min_size(description.type_description, 0)?
+    for reference in description.referenced_type_descriptions {
+        size = individual_description_min_size(reference, size)?
+    }
+    for source in sources {
+        size = (size + 15).saturating_add(source.type_name.len())
+            .saturating_add(source.encoding.len()).saturating_add(source.raw_file_contents.len())
+        if size > dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    }
+}
+
+priv fn individual_description_min_size(description: view type_description_interfaces.msg.IndividualTypeDescription, offset: u64)
+    -> u64 fails { std.Overflow } {
+    // Each description has a string and sequence prefix. Each field has
+    // three strings (five bytes minimum each), a byte and two u64s.
+    let size = (offset + 9).saturating_add(description.type_name.len())
+    if size > dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    for field in description.fields {
+        size = (size + 32).saturating_add(field.name.len())
+            .saturating_add(field.r#type.nested_type_name.len()).saturating_add(field.default_value.len())
+        if size > dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    }
+    size
+}
+
+/// An explicitly configured `~/get_type_description` service on loopback DDS.
+pub linear struct TypeDescriptionServer {
+    priv wire: services.SerializedServer
+    priv registry: TypeDescriptionRegistry
+    priv reply: services.ReplyBuffer
+}
+
+/// Advertise the service under `node` on one local participant slot. The
+/// client's request and response participants may share a remote slot.
+pub fn TypeDescriptionServer.open(node: Node, domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    depth: u64, move registry: TypeDescriptionRegistry,
+) -> TypeDescriptionServer from {} needs { std.sys.Net, std.sys.Random } fails { NameError, TransportError } {
+    let name = expand_topic_name("~/get_type_description", node.name, node.node_namespace)?
+    let owner = EndpointOwner { name: node.name.clone(), node_namespace: node.node_namespace.clone() }
+    let wire = services.SerializedServer.open_owned(domain, slot, peer_request_slot, peer_reply_slot,
+        name, GET_TYPE_DESCRIPTION_TYPE, depth, owner)?
+    TypeDescriptionServer { wire: move wire, registry: move registry, reply: services.ReplyBuffer.new() }
+}
+
+pub fn TypeDescriptionServer.close(move server: TypeDescriptionServer) needs { std.sys.Net } {
+    let TypeDescriptionServer { wire, .. } = move server
+    wire.close()
+}
+
+/// Advance discovery and handle at most one new request or retry one reply.
+/// Returns one on send and zero otherwise. Malformed or oversized requests
+/// are dropped, releasing their pending slot.
+pub fn TypeDescriptionServer.poll(mut server: TypeDescriptionServer) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
+    if server.reply.is_pending() { return server.reply.flush(mut server.wire)? }
+    let incoming = server.wire.take_request() catch {
+        std.Malformed { .. } => return 0,
+        error => fail error,
+    }
+    let .Some(call) = move incoming else { return 0 }
+    let payload = encode_type_description_reply(server.registry, call.payload) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let _ = server.wire.discard_request(call.id)
+            return 0
+        },
+    }
+    server.reply.send(mut server.wire, call.id, move payload)?
+}
+
+priv fn encode_type_description_reply(registry: TypeDescriptionRegistry, payload: [u8])
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if payload.len() > dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    let request = type_description_interfaces.srv.GetTypeDescriptionRequest.decode(payload)?
+    registry.lookup(request).encode()?
+}

@@ -1,0 +1,110 @@
+namespace bros
+
+priv const DESCRIPTION_TEST_HASH: str = "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18"
+priv const DESCRIPTION_TEST_UPPER: str = "RIHS01xDF668C740482BBD48FB39D76A70DFD4BD59DB1288021743503259E948F6B1A18"
+priv const DESCRIPTION_TEST_UNKNOWN: str = "RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a19"
+
+test "type description lookup follows Lyrical hash-only matching and source selection" {
+    let description = type_description_interfaces.msg.TypeDescription {
+        type_description: type_description_interfaces.msg.IndividualTypeDescription { type_name: "demo/msg/Root" },
+        referenced_type_descriptions: [type_description_interfaces.msg.IndividualTypeDescription { type_name: "demo/msg/Child" }],
+    }
+    let registry = TypeDescriptionRegistry.new()
+    registry.register(DESCRIPTION_TEST_HASH, move description, [
+        type_description_interfaces.msg.TypeSource { type_name: "demo/msg/Root", encoding: "msg", raw_file_contents: "Child child\n" },
+        type_description_interfaces.msg.TypeSource { type_name: "demo/msg/Child", encoding: "dynamic" },
+    ])?
+
+    let request = type_description_interfaces.srv.GetTypeDescriptionRequest {
+        type_name: "wrong/msg/Name", type_hash: DESCRIPTION_TEST_UPPER,
+    }
+    let found = registry.lookup(request)
+    assert found.successful && found.failure_reason.is_empty()
+    assert found.type_description.type_description.type_name == "demo/msg/Root"
+    assert found.type_description.referenced_type_descriptions[0].type_name == "demo/msg/Child"
+    assert found.type_sources.len() == 2 && found.type_sources[0].raw_file_contents == "Child child\n"
+    assert found.extra_information.is_empty()
+
+    request.type_name = ""
+    request.include_type_sources = false
+    let stripped = registry.lookup(request)
+    assert stripped.successful && stripped.type_sources.is_empty()
+    assert stripped.type_description.referenced_type_descriptions[0].type_name == "demo/msg/Child"
+
+    request.type_name = "demo/msg/Root"
+    request.type_hash = DESCRIPTION_TEST_UNKNOWN
+    let unknown = registry.lookup(request)
+    assert !unknown.successful && unknown.failure_reason == "Type not currently in use by this node"
+    assert unknown.type_description.type_description.type_name.is_empty()
+    assert unknown.type_sources.is_empty()
+    for invalid in ["", "RIHS01", "RIHS02_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18",
+        "RIHS01_dg668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18"] {
+        request.type_hash = invalid.clone()
+        let malformed = registry.lookup(request)
+        assert !malformed.successful && malformed.failure_reason == "Failed to parse type hash"
+    }
+}
+
+test "type description registration stays bounded and preserves entries after rejected registrations" {
+    let registry = TypeDescriptionRegistry.new()
+    // Three bytes put the following sequence count on a four-byte boundary.
+    let source = type_description_interfaces.msg.TypeSource { raw_file_contents: "xxx" }
+    let description = type_description_interfaces.msg.TypeDescription {}
+    let baseline = type_description_interfaces.srv.GetTypeDescriptionResponse {
+        successful: true, type_sources: [source.clone()],
+    }.encode()?.len()
+    let wire_limit = dds.SERVICE_MAX_PAYLOAD_BYTES / 4 * 4
+    source.raw_file_contents = std.text.repeat("x", wire_limit - baseline + 3)
+    let fits: Vec<type_description_interfaces.msg.TypeSource> = [source.clone()]
+    source.raw_file_contents.push("x")
+    let too_large = try registry.register(DESCRIPTION_TEST_HASH, description.clone(), [move source])
+    assert too_large is .Err(.PayloadTooLarge)
+    registry.register(DESCRIPTION_TEST_HASH, description.clone(), move fits)?
+    let duplicate = try registry.register(DESCRIPTION_TEST_UPPER, description.clone(), [])
+    assert duplicate is .Err(.DuplicateHash)
+    let request = type_description_interfaces.srv.GetTypeDescriptionRequest { type_hash: DESCRIPTION_TEST_HASH }
+    assert registry.lookup(request).encode()?.len() == wire_limit
+
+    for i in 0..(TYPE_DESCRIPTION_MAX_ENTRIES - 1) {
+        let value: [u8; 32] = [0; 32]
+        value[0] = i.to_u8()
+        let hash = std.enc.hex_32(value)
+        registry.register("RIHS01_$hash", description.clone(), [])?
+    }
+    assert (try registry.register(DESCRIPTION_TEST_UNKNOWN, move description, [])) is .Err(.RegistryFull)
+    assert registry.lookup(request).successful
+}
+
+test "type description server keeps serving after malformed CDR with a depth one Blood peer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 181
+        let slot: u64 = 112
+        let node = Node.new("type_description", "/demo")?
+        let registry = TypeDescriptionRegistry.new()
+        let description = type_description_interfaces.msg.TypeDescription {
+            type_description: type_description_interfaces.msg.IndividualTypeDescription { type_name: "std_msgs/msg/String" },
+        }
+        registry.register(DESCRIPTION_TEST_HASH, move description, [])?
+        let server = TypeDescriptionServer.open(node, domain, slot, slot + 1, slot + 1, 1, move registry)?
+        defer server.close()
+        let client = services.SerializedClient.open_owned(domain, slot + 1, slot, slot, "/demo/type_description/get_type_description",
+            GET_TYPE_DESCRIPTION_TYPE, 1, EndpointOwner { name: "type_client", node_namespace: "/" })?
+        defer client.close()
+        for _ in 0..16 {
+            assert server.poll()? == 0
+            if client.poll()? && server.wire.poll()? { break }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+        let malformed = client.send_request([0, 1, 0, 0])?
+        assert server.poll()? == 0
+        assert client.take_response(malformed)?.is_none()
+        assert client.remove_pending_request(malformed)
+
+        let request = type_description_interfaces.srv.GetTypeDescriptionRequest { type_hash: DESCRIPTION_TEST_HASH }
+        let id = client.send_request(request.encode()?)?
+        assert server.poll()? == 1
+        let .Some(payload) = client.take_response(id)? else { fail services.Error.UnknownRequest }
+        let response = type_description_interfaces.srv.GetTypeDescriptionResponse.decode(payload)?
+        assert response.successful && response.type_description.type_description.type_name == "std_msgs/msg/String"
+    }
+}
