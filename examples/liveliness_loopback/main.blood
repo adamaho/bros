@@ -11,7 +11,7 @@ priv const QOS: bros.QoS = bros.QoS {
     liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(LEASE_NS), ..bros.QoS.default()
 }
 
-priv fn write()
+priv fn write(expected_readers: u64)
     needs { bros.Transport, bros.MatchedEvents, bros.LivelinessEvents, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
     let node = bros.Node.new("liveliness_writer", "/")?
@@ -25,14 +25,15 @@ priv fn write()
         }
         bros.Transport.poll()?
         if publisher.take_publication_matched()? is .Some(status) {
-            if status != MATCH {
-                fail bros.TransportError.Backend { message: "writer expected exactly one reader match" }
+            if status.current_count != status.total_count || status.total_count > expected_readers
+                || status.current_count_change <= 0 || status.current_count_change.to_u64() != status.total_count_change {
+                fail bros.TransportError.Backend { message: "unexpected reader match change during discovery" }
             }
-            break
+            if status.current_count == expected_readers { break }
         }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    std.sys.Stdio.write_out("writer: matched one reader\n")?
+    std.sys.Stdio.write_out(if expected_readers == 1 { "writer: matched one reader\n" } else { "writer: matched two readers\n" })?
 
     // Give the peer time to process discovery before sending the one assertion.
     let quiet = std.time.Timer.start()
@@ -129,11 +130,13 @@ priv fn read()
             alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: -1,
         }),
     ]
+    let earliest_expiry: u64 = 0
     for (phase, expects_sample, expected) in phases {
         loop {
             if timer.elapsed_ms() >= TIMEOUT_MS {
                 fail std.sys.IoError { kind: .TimedOut, path: phase.clone() }
             }
+            let before_take = timer.elapsed_ns()
             let sample = subscription.take()?
             if subscription.take_subscription_matched()?.is_some() {
                 fail bros.TransportError.Backend { message: "reader match changed during $phase" }
@@ -145,6 +148,12 @@ priv fn read()
             if status is .Some(change) {
                 if change != expected {
                     fail bros.TransportError.Backend { message: "reader saw unexpected liveliness counts during $phase" }
+                }
+                if change.not_alive_count == 1 && timer.elapsed_ns() < earliest_expiry {
+                    fail bros.TransportError.Backend { message: "reader reported loss before the lease expired" }
+                }
+                if change.alive_count == 1 && !expects_sample {
+                    earliest_expiry = before_take.saturating_add(LEASE_NS)
                 }
                 if expects_sample {
                     let .Some(message) = sample else {
@@ -168,15 +177,22 @@ priv fn read()
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
-        if args.len() != 1 || (args[0] != "writer" && args[0] != "reader") {
-            std.sys.Stdio.eprintln("Usage: liveliness-loopback writer|reader")
+        let modes: Vec<str> = ["writer", "reader", "writer-many", "reader-two"]
+        if args.len() != 1 || !modes.contains(args[0]) {
+            std.sys.Stdio.eprintln("Usage: liveliness-loopback writer|reader|writer-many|reader-two")
             return 2
         }
         let writer = args[0] == "writer"
-        let slot: u64 = if writer { 0 } else { 1 }
         try {
-            provide { bros.dds.Loopback(0, slot, 1 - slot) } {
-                if writer { write()? } else { read()? }
+            if args[0] == "writer-many" {
+                provide { bros.dds.MultiLoopback(0, 0, [1, 2]) } { write(2)? }
+            } else if args[0] == "reader-two" {
+                provide { bros.dds.SharedLoopback(0, 2, 0) } { read()? }
+            } else {
+                let slot: u64 = if writer { 0 } else { 1 }
+                provide { bros.dds.Loopback(0, slot, 1 - slot) } {
+                    if writer { write(1)? } else { read()? }
+                }
             }
             0
         } catch {

@@ -43,3 +43,22 @@ reader: lease expiry (alive=0, not_alive=1, alive_change=-1, not_alive_change=1)
 reader: recovery by write (alive=1, not_alive=0, alive_change=1, not_alive_change=-1)
 reader: received "recovered by write" on the original match
 ```
+
+For two independent readers, use the same binary and run:
+
+```sh
+docker run --init --rm --network none -i \
+  -v "$PWD/.blood/liveliness-loopback:/live:ro" \
+  ubuntu:26.04 timeout -k 2s 15s sh -se <<'SH'
+/live reader & first=$!
+/live reader-two & second=$!
+/live writer-many
+wait "$first"
+wait "$second"
+SH
+```
+
+The `MultiLoopback` writer on slot 0 waits for both readers before asserting.
+The `Loopback` reader on slot 1 and `SharedLoopback` reader on slot 2 must
+each observe the same three transitions. The writer still counts one loss
+for its single lease.
