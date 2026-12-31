@@ -104,3 +104,48 @@ test "DDS topic liveliness assertions skip automatic writers and service writers
     let service = Session.new_service(local, 100, 0, 1, service_config, true, .Request)?
     assert session_liveliness_packets(mut service)?.is_empty()
 }
+
+priv layer BlockLivelinessRoute(port: u16): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if addr.port() == port { fail std.sys.io_of(std.os.EAGAIN, "blocked liveliness route") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+test "DDS manual topic liveliness reports a blocked send after trying the remaining routes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let receiver = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let port = std.sys.Net.local_port(receiver)?
+        let blocked_port: u16 = 8000
+        assert port != blocked_port
+
+        let config = session_config()
+        config.qos.liveliness = .ManualByTopic
+        let local: [u8; 12] = [1; 12]
+        let remote: [u8; 12] = [2; 12]
+        let blocked = packet_guid(remote, SAMPLE_READER_ID)
+        let reader = packet_guid(remote, [0, 0, 2, USER_READER_KIND])
+        let session = Session.new(local, 100, 0, 1, config, true)?
+        session_test_match(mut session, remote, [
+            session_test_endpoint(blocked, blocked_port, .BestEffort),
+            session_test_endpoint(reader, port, .BestEffort),
+        ])?
+        let reported = provide { BlockLivelinessRoute(blocked_port) } {
+            try {
+                assert_session_liveliness(mut session, user)?
+                false
+            } catch {
+                bros.TransportError.Backend { message } => message.contains("blocked liveliness route"),
+                err => fail err,
+            }
+        }
+        assert reported
+        let bytes = session_test_datagram(receiver)?
+        check_liveliness_packet(LivelinessPacket { port, bytes: move bytes }, port,
+            local, SAMPLE_WRITER_ID, reader, 1, 0, 2)?
+    }
+}
