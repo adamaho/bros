@@ -23,6 +23,46 @@ test "typed endpoints take independent deadline events without draining data" {
     }
 }
 
+test "typed endpoints count distinct incompatible QoS peers in both directions" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("events", "/")?
+        let writer = node.create_publisher<bros.std_msgs.msg.String>("data", QoS.sensor_data())?
+        assert writer.take_offered_incompatible_qos()?.is_none()
+
+        let strict = QoS { durability: .TransientLocal, deadline_ns: .Some(10), ..QoS.default() }
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("data", strict)?
+        let transient = QoS { durability: .TransientLocal, ..QoS.sensor_data() }
+        let other = node.create_subscription<bros.std_msgs.msg.String>("data", transient)?
+        other.destroy()?
+        Transport.poll()?
+        Transport.poll()?
+
+        let reliability = IncompatibleQoSStatus { total_count: 1, total_count_change: 1, last_policy_kind: .Reliability }
+        assert writer.take_offered_incompatible_qos()? == .Some(IncompatibleQoSStatus {
+            total_count: 2, total_count_change: 2, last_policy_kind: .Durability,
+        })
+        assert reader.take_requested_incompatible_qos()? == .Some(reliability)
+        assert writer.take_offered_incompatible_qos()?.is_none()
+        assert reader.take_requested_incompatible_qos()?.is_none()
+        assert (try other.take_requested_incompatible_qos()) is .Err(.UnknownSubscription)
+
+        writer.destroy()?
+        assert (try writer.take_offered_incompatible_qos()) is .Err(.UnknownPublisher)
+        assert reader.take_requested_incompatible_qos()?.is_none()
+        let replacement = node.create_publisher<bros.std_msgs.msg.String>("data", QoS.sensor_data())?
+        assert reader.take_requested_incompatible_qos()? == .Some(IncompatibleQoSStatus {
+            total_count: 2, total_count_change: 1, last_policy_kind: .Reliability,
+        })
+        assert replacement.take_offered_incompatible_qos()? == .Some(reliability)
+
+        replacement.publish(bros.std_msgs.msg.String { data: "incompatible" })?
+        Transport.poll()?
+        assert reader.take()?.is_none()
+        assert reader.take_requested_incompatible_qos()?.is_none()
+        assert replacement.take_offered_incompatible_qos()?.is_none()
+    }
+}
+
 test "two nodes exchange String on /chatter" {
     provide { Transport.Memory } {
         let talker = Node.new("talker", "/")?
@@ -199,6 +239,28 @@ impl Message for TestText {
 
     fn decode(payload: [u8]) -> TestText fails { std.Malformed } {
         TestText { data: decode_string(payload)? }
+    }
+}
+
+test "incompatible QoS events require a matching topic and type and preserve queued data" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("events", "/")?
+        let reader_qos = QoS { depth: 1, lifespan_ns: .Some(1), ..QoS.default() }
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("data", reader_qos)?
+        let wrong_type = node.create_publisher<TestText>("data", QoS.sensor_data())?
+        let wrong_topic = node.create_publisher<bros.std_msgs.msg.String>("other", QoS.sensor_data())?
+        let compatible = node.create_publisher<bros.std_msgs.msg.String>("data", QoS.default())?
+        compatible.publish(bros.std_msgs.msg.String { data: "queued" })?
+
+        assert reader.take_requested_incompatible_qos()?.is_none()
+        assert compatible.take_offered_incompatible_qos()?.is_none()
+        assert wrong_type.take_offered_incompatible_qos()?.is_none()
+        assert wrong_topic.take_offered_incompatible_qos()?.is_none()
+
+        let incompatible = node.create_publisher<bros.std_msgs.msg.String>("data", QoS.sensor_data())?
+        assert reader.take_requested_incompatible_qos()?.is_some()
+        assert incompatible.take_offered_incompatible_qos()?.is_some()
+        assert reader.take()? is .Some(message) && message.data == "queued"
     }
 }
 

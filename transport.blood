@@ -81,6 +81,24 @@ pub service DeadlineEvents {
     fn take_requested_deadline_missed(id: SubscriptionId) -> Option<DeadlineMissedStatus> fails { TransportError }
 }
 
+/// QoS incompatibilities for one endpoint, counted once per incompatible peer.
+@derive(Copy, std.Eq)
+pub struct IncompatibleQoSStatus {
+    pub total_count: i32
+    pub total_count_change: i32
+    pub last_policy_kind: QoSPolicyKind
+}
+
+/// Optional incompatible-QoS capability for the Transport in the same provider scope.
+pub service IncompatibleQoSEvents {
+    /// Take pending offered incompatibilities and clear the change, or return None.
+    /// Unknown or removed IDs fail with UnknownPublisher.
+    fn take_offered_incompatible_qos(id: PublisherId) -> Option<IncompatibleQoSStatus> fails { TransportError }
+    /// Take pending requested incompatibilities and clear the change, or return None.
+    /// Unknown or removed IDs fail with UnknownSubscription.
+    fn take_requested_incompatible_qos(id: SubscriptionId) -> Option<IncompatibleQoSStatus> fails { TransportError }
+}
+
 @derive(Copy)
 pub struct DeadlineCounter {
     priv period: u64 = 0
@@ -129,15 +147,41 @@ pub fn DeadlineCounter.take(mut deadline: DeadlineCounter, now: u64) -> Option<D
     .Some(status)
 }
 
+priv struct IncompatibleQoSCounter {
+    total_count: i32 = 0
+    total_count_change: i32 = 0
+    last_policy_kind: Option<QoSPolicyKind> = .None
+}
+
+priv fn IncompatibleQoSCounter.record(mut counter: IncompatibleQoSCounter, policy: QoSPolicyKind) {
+    counter.last_policy_kind = .Some(policy)
+    counter.total_count = std.i32.saturating_add(counter.total_count, 1)
+    counter.total_count_change = std.i32.saturating_add(counter.total_count_change, 1)
+}
+
+priv fn IncompatibleQoSCounter.take(mut counter: IncompatibleQoSCounter) -> Option<IncompatibleQoSStatus> {
+    let .Some(last_policy_kind) = counter.last_policy_kind else { return .None }
+    if counter.total_count_change == 0 { return .None }
+    let status = IncompatibleQoSStatus {
+        total_count: counter.total_count,
+        total_count_change: counter.total_count_change,
+        last_policy_kind,
+    }
+    counter.total_count_change = 0
+    .Some(status)
+}
+
 priv struct MemoryPublisher {
     config: EndpointConfig
     deadline: DeadlineCounter
+    incompatible_qos: IncompatibleQoSCounter
 }
 
 priv struct MemorySubscription {
     config: EndpointConfig
     queue: std.VecDeque<MemorySample>
     deadline: DeadlineCounter
+    incompatible_qos: IncompatibleQoSCounter
 }
 
 priv struct MemorySample {
@@ -161,9 +205,23 @@ priv struct MemoryHistoryCursor {
 }
 
 @inline(always)
+priv fn memory_same_topic_type(offered: EndpointConfig, requested: EndpointConfig) -> bool {
+    offered.topic == requested.topic && offered.type_name == requested.type_name
+}
+
+@inline(always)
 priv fn memory_matches(offered: EndpointConfig, requested: EndpointConfig) -> bool {
-    offered.topic == requested.topic && offered.type_name == requested.type_name &&
-        qos_check_compatible(offered.qos, requested.qos)
+    memory_same_topic_type(offered, requested) && qos_check_compatible(offered.qos, requested.qos)
+}
+
+// QoS is fixed at registration. The second endpoint registers each pair once,
+// so both endpoints get the event even if the peer is removed before a take.
+priv fn memory_record_incompatibility(offered: EndpointConfig, requested: EndpointConfig,
+    mut offered_status: IncompatibleQoSCounter, mut requested_status: IncompatibleQoSCounter) {
+    if !memory_same_topic_type(offered, requested) { return }
+    let .Some(policy) = qos_incompatible_policy(offered.qos, requested.qos) else { return }
+    offered_status.record(policy)
+    requested_status.record(policy)
 }
 
 priv fn MemorySample.expired(sample: MemorySample, now: u64) -> bool {
@@ -287,7 +345,14 @@ priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointC
         memory.histories.insert(id, std.VecDeque.new())
     }
     let deadline = DeadlineCounter.new(if timed { writer_config.qos.deadline_ns } else { .None })
-    memory.publishers.insert(id, MemoryPublisher { config: move writer_config, deadline })
+    let incompatible_qos = IncompatibleQoSCounter {}
+    if timed {
+        let subscriptions = memory.subscriptions.values_view_mut()
+        for sub in mut subscriptions {
+            memory_record_incompatibility(writer_config, sub.config, mut incompatible_qos, mut sub.incompatible_qos)
+        }
+    }
+    memory.publishers.insert(id, MemoryPublisher { config: move writer_config, deadline, incompatible_qos })
     PublisherId { value: id }
 }
 
@@ -309,11 +374,18 @@ priv fn MemoryTransport.subscribe(mut memory: MemoryTransport, config: EndpointC
         config: reader_config,
         queue: std.VecDeque.new(),
         deadline,
+        incompatible_qos: IncompatibleQoSCounter {},
     }
     if sub.config.qos.durability is .TransientLocal {
         if now is .Some(time) { memory_prune_histories(mut memory, time) }
         memory_replay(memory, mut sub)
         if now is .Some(time) && !sub.queue.is_empty() { sub.deadline.record_activity(time) }
+    }
+    if now.is_some() {
+        let publishers = memory.publishers.values_view_mut()
+        for publisher in mut publishers {
+            memory_record_incompatibility(publisher.config, sub.config, mut publisher.incompatible_qos, mut sub.incompatible_qos)
+        }
     }
     memory.subscriptions.insert(id, move sub)
     SubscriptionId { value: id }
@@ -400,8 +472,9 @@ pub layer Transport.Memory(): Transport, SubscriptionReadiness {
     }
 }
 
-/// Like Memory, with publisher lifespan and deadline events using the supplied monotonic clock.
-pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEvents needs { std.sys.Clock } {
+/// Like Memory, with clock-based publisher lifespan and deadline events, plus incompatible QoS events.
+pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEvents, IncompatibleQoSEvents
+    needs { std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
 
     fn advertise(config: EndpointConfig, _owner: Option<EndpointOwner>) -> PublisherId {
@@ -473,6 +546,26 @@ pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEve
                 let .Some(index) = memory.subscriptions.index_of_opt(id.value) else { fail TransportError.UnknownSubscription }
                 let subscriptions = memory.subscriptions.values_view_mut()
                 subscriptions[index].deadline.take(std.sys.Clock.now())
+            }
+        })?
+    }
+
+    fn take_offered_incompatible_qos(id: PublisherId) -> Option<IncompatibleQoSStatus> fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            try {
+                let .Some(index) = memory.publishers.index_of_opt(id.value) else { fail TransportError.UnknownPublisher }
+                let publishers = memory.publishers.values_view_mut()
+                publishers[index].incompatible_qos.take()
+            }
+        })?
+    }
+
+    fn take_requested_incompatible_qos(id: SubscriptionId) -> Option<IncompatibleQoSStatus> fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            try {
+                let .Some(index) = memory.subscriptions.index_of_opt(id.value) else { fail TransportError.UnknownSubscription }
+                let subscriptions = memory.subscriptions.values_view_mut()
+                subscriptions[index].incompatible_qos.take()
             }
         })?
     }
