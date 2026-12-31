@@ -1,0 +1,120 @@
+namespace bros.time
+
+priv fn clock_sample(nanosec: u32) -> bros.rosgraph_msgs.msg.Clock {
+    bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time { sec: 0, nanosec } }
+}
+
+test "typed /clock samples drive ROS time and only rebase timers on a rewind past their last call" {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let talker = bros.Node.new("simulator", "/")?
+        let listener = bros.Node.new("robot", "/simulation")?
+        let publisher = talker.create_publisher<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.sensor_data())?
+        defer publisher.destroy()?
+        let source = TimeSource.new(listener)?
+        defer source.destroy()?
+        let clock = Clock.new(.Ros)
+        let timers = [Timer.new(0, 10, true)?, Timer.new(0, 20, false)?]
+        let wall_ns = clock.now_ns()?
+        assert source.poll(mut clock, mut timers)?.is_none()
+        publisher.publish(clock_sample(90))?
+        publisher.publish(clock_sample(100))?
+        assert source.poll(mut clock, mut timers)? is .Some(100)
+        assert source.poll(mut clock, mut timers)?.is_none()
+        assert clock.now_ns()? == wall_ns
+        assert timers[0].next_call_ns() is .Some(10)
+
+        clock.enable_ros_time_override(true)?
+        assert clock.now_ns()? == 100
+        timers[0].reset(100)?
+        publisher.publish(clock_sample(114))?
+        assert source.poll(mut clock, mut timers)? is .Some(114)
+        assert timers[0].ready(clock.now_ns()?)
+        let tick = timers[0].call(clock.now_ns()?)?
+        assert tick.expected_call_ns == 110 && tick.actual_call_ns == 114
+
+        publisher.publish(clock_sample(118))?
+        let _ = source.poll(mut clock, mut timers)?
+        publisher.publish(clock_sample(114))?
+        let _ = source.poll(mut clock, mut timers)?
+        assert timers[0].next_call_ns() is .Some(120)
+
+        publisher.publish(clock_sample(113))?
+        let _ = source.poll(mut clock, mut timers)?
+        assert clock.now_ns()? == 113
+        assert timers[0].next_call_ns() is .Some(123)
+        assert timers[1].is_canceled()
+        let rewind_tick = timers[0].call(123)?
+        assert rewind_tick.since_last_call_ns == 10
+
+        publisher.publish(clock_sample(1_000_000_000))?
+        assert try {
+            let _ = source.poll(mut clock, mut timers)?
+            false
+        } catch {
+            bros.rosgraph_msgs.msg.TimestampError.InvalidNanosec => true
+            _ => ?
+        }
+        assert source.poll(mut clock, mut timers)?.is_none()
+        assert clock.now_ns()? == 113
+        assert timers[0].next_call_ns() is .Some(133)
+    }
+}
+
+test "the clock source accepts stock ROS Lyrical payloads through a remapped Node subscription" {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let listener = bros.Node.with_topic_remaps("robot", "/", ["/clock:=/sim/clock"])?
+        let source = TimeSource.new(listener)?
+        defer source.destroy()?
+        let publisher = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/sim/clock", type_name: "rosgraph_msgs/msg/Clock", qos: bros.QoS.sensor_data(),
+        })?
+        defer bros.Transport.unadvertise(publisher)?
+        let clock = Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        let timers: Vec<Timer> = []
+
+        // ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization.
+        let fixture: [u8; 12] = [0, 1, 0, 0, 2, 0, 0, 0, 0x35, 0xa4, 0x9a, 0x14]
+        bros.Transport.publish(publisher, fixture[..11])?
+        assert try {
+            let _ = source.poll(mut clock, mut timers)?
+            false
+        } catch {
+            std.Malformed { at } => at == 8
+            _ => ?
+        }
+        assert clock.now_ns()? == 0
+        bros.Transport.publish(publisher, fixture)?
+        assert source.poll(mut clock, mut timers)? is .Some(2_345_678_901)
+        assert clock.now_ns()? == 2_345_678_901
+    }
+}
+
+test "a clock jump that overflows a schedule leaves every timer and the clock intact" {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let node = bros.Node.new("robot", "/")?
+        let source = TimeSource.new(node)?
+        defer source.destroy()?
+        let publisher = node.create_publisher<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.default())?
+        defer publisher.destroy()?
+        let clock = Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        clock.set_ros_time_override(2)?
+        let long_timer = Timer.new(0, std.i64.MAX, true)?
+        long_timer.reset(-std.i64.MAX)?
+        let _ = long_timer.call(2)?
+        let timers = [Timer.new(2, 10, true)?, long_timer]
+
+        publisher.publish(clock_sample(1))?
+        assert try {
+            let _ = source.poll(mut clock, mut timers)?
+            false
+        } catch {
+            std.Overflow {} => true
+            _ => ?
+        }
+        assert clock.now_ns()? == 2
+        assert timers[0].next_call_ns() is .Some(12)
+        assert timers[1].next_call_ns() == .Some(std.i64.MAX)
+    }
+}

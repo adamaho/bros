@@ -1,0 +1,47 @@
+namespace bros.time
+
+/// A node's `/clock` subscription. The caller controls override activation
+/// on the ROS clock and supplies the timers scheduled against that clock.
+@derive(Copy)
+pub struct TimeSource {
+    priv subscription: bros.Subscription<bros.rosgraph_msgs.msg.Clock>
+}
+
+/// Subscribe with the ROS 2 ClockQoS defaults: KeepLast(1), best effort, volatile.
+pub fn TimeSource.new(node: bros.Node) -> TimeSource
+    needs { bros.Transport } fails { bros.NameError, bros.TransportError } {
+    let qos = bros.QoS { depth: 1, reliability: .BestEffort, durability: .Volatile }
+    let subscription = node.create_subscription<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?
+    TimeSource { subscription }
+}
+
+/// Consume at most one sample and return its timestamp, or `None` if idle.
+/// An inactive ROS clock caches the sample without changing its timers. While
+/// active, changed samples update the clock and all supplied timers together.
+/// An invalid sample is consumed but does not change the clock or timers.
+pub fn TimeSource.poll(source: TimeSource, mut clock: Clock, mut timers: [Timer]) -> Option<i64>
+    needs { bros.Transport }
+    fails { bros.TransportError, std.Malformed, bros.rosgraph_msgs.msg.TimestampError, ClockError, std.Overflow } {
+    if !(clock.kind is .Ros) {
+        fail .NotRosClock
+    }
+    let .Some(message) = source.subscription.take()? else { return .None }
+    let now_ns = message.to_ns()?
+    if clock.ros_time_override_enabled() && now_ns != clock.override_ns {
+        // Check every schedule before committing any changes.
+        for timer in timers {
+            let candidate: Timer = timer
+            candidate.on_ros_time_jump(now_ns)?
+        }
+        for timer in mut timers {
+            timer.on_ros_time_jump(now_ns)?
+        }
+    }
+    clock.set_ros_time_override(now_ns)?
+    .Some(now_ns)
+}
+
+/// Unsubscribe and discard queued samples.
+pub fn TimeSource.destroy(source: TimeSource) needs { bros.Transport } fails { bros.TransportError } {
+    source.subscription.destroy()?
+}
