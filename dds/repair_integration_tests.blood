@@ -91,6 +91,7 @@ test "reliable DDS repair exchanges DATA and ACKNACK datagrams after one dropped
     assert inbox.take().is_none()
     assert inbox.receive(resent, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
     assert inbox.take().is_none()
+    assert !writer_topic_all_acked(writer)
 
     let .Some(heartbeat) = writer.heartbeat(reader)? else { fail std.Malformed { at: 0 } }
     let replies = inbox.receive(heartbeat, REPAIR_READER, REPAIR_WRITER, writers)?
@@ -99,7 +100,13 @@ test "reliable DDS repair exchanges DATA and ACKNACK datagrams after one dropped
     let complete = bros.rtps.parse_acknack(repair_submessage(replies[0].packet, REPAIR_READER, REPAIR_WRITER)?)?
     assert complete.count == 2 && complete.final_flag
     assert complete.reader_sn_state.base() == 4 && complete.reader_sn_state.num_bits() == 0
-    writer.receive(replies[0].packet)?
+    // Drop this ACK. The next heartbeat must still request a cumulative reply.
+    assert !writer_topic_all_acked(writer)
+    let .Some(retry) = writer.heartbeat(reader)? else { fail std.Malformed { at: 0 } }
+    let retry_replies = inbox.receive(retry, REPAIR_READER, REPAIR_WRITER, writers)?
+    assert retry_replies.len() == 1
+    writer.receive(retry_replies[0].packet)?
+    assert writer_topic_all_acked(writer)
     assert writer.repair(reader)?.is_none()
     let .Some(final_heartbeat) = writer.heartbeat(reader)? else { fail std.Malformed { at: 0 } }
     assert bros.rtps.parse_heartbeat(repair_submessage(final_heartbeat, REPAIR_WRITER, REPAIR_READER)?)?.final_flag
@@ -124,4 +131,20 @@ test "reliable DDS repair GAP releases buffered DATA when the requested sample w
     assert inbox.receive(gap, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
     assert inbox.receive(dropped, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
     assert inbox.take().is_none()
+    // GAP is not an ACK, and retained sequences 3 and 4 still need one.
+    assert !writer_topic_all_acked(writer)
+}
+
+test "publisher acknowledgment wait ignores expired history and volatile late matches" {
+    let writer = Writer.new(REPAIR_WRITER, 2)?
+    let reader = packet_guid(REPAIR_READER, SAMPLE_READER_ID)
+    assert writer.record_at(REPAIR_ONE, 10, 20)? == 1
+    assert writer.match_reader(reader)
+    assert writer_topic_all_acked(writer)
+    assert writer.record_at(REPAIR_TWO, 20, 20)? == 2
+    assert !writer_topic_all_acked(writer)
+    writer.expire(39, 20)
+    assert !writer_topic_all_acked(writer)
+    writer.expire(40, 20)
+    assert writer_topic_all_acked(writer)
 }

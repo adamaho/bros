@@ -133,6 +133,13 @@ pub service PublicationMatches {
     fn subscription_count(id: PublisherId) -> u64 fails { TransportError }
 }
 
+/// Optional acknowledgment capability for topic publishers in the same transport scope.
+pub service PublicationAcknowledgments {
+    /// Check current reliable-reader obligations without polling or consuming samples.
+    /// Unknown or removed IDs fail with UnknownPublisher.
+    fn all_acked(id: PublisherId) -> bool fails { TransportError }
+}
+
 /// Optional subscription capability for the Transport in the same provider scope.
 pub service SubscriptionMatches {
     /// Count currently matched publishers, including those whose liveliness expired
@@ -773,12 +780,19 @@ priv fn MemoryTransport.publisher_count(memory: MemoryTransport, id: Subscriptio
     sub.matched.current_count
 }
 
+priv fn check_memory_acknowledgments(state: std.sync.Shared<std.sync.Mutex<MemoryTransport>>,
+    id: PublisherId) -> bool fails { TransportError } {
+    let exists = std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| memory.publishers.contains(id.value))
+    if !exists { fail .UnknownPublisher }
+    true
+}
+
 /// Fresh in-process state for each provide scope. Transient-local publishers
 /// retain KeepLast history while alive and replay it to matching late
 /// transient-local readers. Volatile readers only receive live samples.
 /// A KeepLast depth of zero uses the default depth for both writer and reader.
 /// Reliability affects matching only; publishing never waits for a reader.
-pub layer Transport.Memory(): Transport, SubscriptionReadiness, SubscriptionMatches {
+pub layer Transport.Memory(): Transport, SubscriptionReadiness, SubscriptionMatches, PublicationAcknowledgments {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
 
     fn advertise(config: EndpointConfig, _owner: Option<EndpointOwner>) -> PublisherId {
@@ -803,6 +817,10 @@ pub layer Transport.Memory(): Transport, SubscriptionReadiness, SubscriptionMatc
 
     fn poll() {}
 
+    fn all_acked(id: PublisherId) -> bool fails { TransportError } {
+        check_memory_acknowledgments(state, id)?
+    }
+
     fn take(id: SubscriptionId) -> Option<Vec<u8>> fails { TransportError } {
         std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| { try memory.take(id, .None) })?
     }
@@ -825,9 +843,13 @@ pub layer Transport.Memory(): Transport, SubscriptionReadiness, SubscriptionMatc
 
 /// Like Memory, with clock-based lifespan, deadline and liveliness, and QoS and match events.
 pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEvents, IncompatibleQoSEvents, MatchedEvents,
-    PublicationMatches, SubscriptionMatches, LivelinessEvents
+    PublicationMatches, SubscriptionMatches, LivelinessEvents, PublicationAcknowledgments
     needs { std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
+
+    fn all_acked(id: PublisherId) -> bool fails { TransportError } {
+        check_memory_acknowledgments(state, id)?
+    }
 
     fn advertise(config: EndpointConfig, _owner: Option<EndpointOwner>) -> PublisherId {
         std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {

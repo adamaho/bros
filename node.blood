@@ -285,6 +285,52 @@ pub fn Publisher.subscription_count<M: Message>(publisher: Publisher<M>)
     PublicationMatches.subscription_count(publisher.id)?
 }
 
+/// Wait for the currently matched reliable readers to acknowledge retained samples.
+/// Concurrent publishes and newly matched durable readers can add work while waiting.
+/// Disconnected readers and samples removed from history no longer hold up the wait.
+/// Best-effort publishers complete immediately. Zero checks without sleeping;
+/// a negative timeout waits indefinitely. Return false when the monotonic timeout expires.
+pub fn Publisher.wait_for_all_acked<M: Message>(publisher: Publisher<M>,
+    timeout: std.time.Duration = std.time.Duration { ns: -1 }) -> bool
+    needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError } {
+    wait_for_publication_acks(publisher.id, timeout) { }?
+}
+
+/// Like wait_for_all_acked, with cancellation checked before polling and after
+/// each poll or sleep. Cancellation fails with std.tasks.Cancelled.
+pub fn Publisher.wait_for_all_acked_cancelable<M: Message>(publisher: Publisher<M>,
+    timeout: std.time.Duration, cancellation: std.tasks.CancelSource) -> bool
+    needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, std.tasks.Cancelled } {
+    wait_for_publication_acks(publisher.id, timeout) {
+        if cancellation.is_cancelled() { fail std.tasks.Cancelled {} }
+    }?
+}
+
+priv fn wait_for_publication_acks(id: PublisherId, timeout: std.time.Duration, check_cancellation: () -> () fails E)
+    -> bool needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, E } {
+    check_cancellation()?
+    let start = std.sys.Clock.now()
+    if PublicationAcknowledgments.all_acked(id)? { return true }
+    loop {
+        Transport.poll()?
+        check_cancellation()?
+        let acked = PublicationAcknowledgments.all_acked(id)?
+        if timeout.ns == 0 { return acked }
+        let remaining = 1_000_000u64
+        if timeout.ns > 0 {
+            let limit = timeout.ns.to_u64()
+            let elapsed = std.sys.Clock.now().saturating_sub(start)
+            if elapsed > limit { return false }
+            if acked { return true }
+            if elapsed == limit { return false }
+            remaining = std.num.min(remaining, limit - elapsed)
+        } else if acked { return true }
+        std.sys.Clock.sleep(std.time.nanos(remaining))
+        check_cancellation()?
+        if timeout.ns > 0 && std.sys.Clock.now().saturating_sub(start) > timeout.ns.to_u64() { return false }
+    }
+}
+
 /// Remove this publisher from the transport. Its handle is no longer usable.
 pub fn Publisher.destroy<M: Message>(publisher: Publisher<M>) needs { Transport } fails { TransportError } {
     Transport.unadvertise(publisher.id)?

@@ -1,0 +1,105 @@
+namespace bros.dds
+
+priv layer CancelAckWaitOnSleep(source: std.tasks.CancelSource): std.sys.Clock
+    needs { std.sim.ClockCtrl } {
+    fn now() -> u64 { std.sim.ClockCtrl.now_ns() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        std.sim.ClockCtrl.advance(duration.ns.to_u64())
+        source.cancel()
+    }
+}
+
+test "publisher acknowledgment wait tracks each matched DDS peer independently" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, MultiLoopback(178, 0, [1, 2]) } {
+        let first_ports = loopback_ports(178, 1, 0)?
+        let second_ports = loopback_ports(178, 2, 0)?
+        let first_sockets = bind_loopback_primary(first_ports)?
+        defer close_loopback_sockets(move first_sockets)
+        let second_sockets = bind_loopback_primary(second_ports)?
+        defer close_loopback_sockets(move second_sockets)
+        let first = new_shared_participant([72; 12], 178, 1, 0, first_ports.user)?
+        let second = new_shared_participant([73; 12], 178, 2, 0, second_ports.user)?
+        let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(2) }
+        let config = shared_string_config("/acked", qos)
+        let node = bros.Node.new("ack_test", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("acked", qos)?
+        defer publisher.destroy()?
+        assert publisher.wait_for_all_acked(std.time.millis(0))?
+
+        let _ = add_shared_participant_endpoint(mut first, config, false, .None)?
+        for _ in 0..16 {
+            bros.Transport.poll()?
+            poll_shared_sockets(mut first, first_sockets)?
+            std.sim.Env.advance(std.time.millis(50))
+        }
+        assert publisher.subscription_count()? == 1
+        publisher.publish(bros.std_msgs.msg.String { data: "retained" })?
+        assert !publisher.wait_for_all_acked(std.time.millis(0))?
+        // Reliable middleware can ACK an unread sample.
+        for _ in 0..8 {
+            poll_shared_sockets(mut first, first_sockets)?
+            bros.Transport.poll()?
+            std.sim.Env.advance(std.time.millis(50))
+        }
+        assert publisher.wait_for_all_acked(std.time.millis(0))?
+
+        let second_id = add_shared_participant_endpoint(mut second, config, false, .None)?
+        for _ in 0..32 {
+            poll_shared_sockets(mut first, first_sockets)?
+            poll_shared_sockets(mut second, second_sockets)?
+            bros.Transport.poll()?
+            if publisher.subscription_count()? == 2 { break }
+            std.sim.Env.advance(std.time.millis(50))
+        }
+        assert publisher.subscription_count()? == 2
+        assert !publisher.wait_for_all_acked(std.time.millis(0))?
+        for _ in 0..8 {
+            poll_shared_sockets(mut second, second_sockets)?
+            bros.Transport.poll()?
+            std.sim.Env.advance(std.time.millis(50))
+        }
+        assert publisher.wait_for_all_acked(std.time.millis(0))?
+
+        publisher.publish(bros.std_msgs.msg.String { data: "both" })?
+        for _ in 0..8 {
+            poll_shared_sockets(mut first, first_sockets)?
+            bros.Transport.poll()?
+            std.sim.Env.advance(std.time.millis(50))
+        }
+        let start = std.sys.Clock.now()
+        assert !publisher.wait_for_all_acked(std.time.nanos(2_500_000))?
+        assert std.sys.Clock.now() - start == 2_500_000
+        for _ in 0..8 {
+            poll_shared_sockets(mut second, second_sockets)?
+            bros.Transport.poll()?
+            std.sim.Env.advance(std.time.millis(50))
+        }
+        assert publisher.wait_for_all_acked(std.time.millis(0))?
+
+        publisher.publish(bros.std_msgs.msg.String { data: "dispose before ACK" })?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        provide { CancelAckWaitOnSleep(cancellation) } {
+            let cancelled = try {
+                let _ = publisher.wait_for_all_acked_cancelable(std.time.millis(-1), cancellation)?
+                false
+            } catch {
+                std.tasks.Cancelled {} => true,
+                _ => ?,
+            }
+            assert cancelled
+        }
+        remove_shared_endpoint(mut second, second_sockets, second_id, false)?
+        for _ in 0..20 {
+            poll_shared_sockets(mut first, first_sockets)?
+            poll_shared_sockets(mut second, second_sockets)?
+            bros.Transport.poll()?
+            std.sim.Env.advance(std.time.millis(50))
+        }
+        assert publisher.subscription_count()? == 1
+        assert publisher.wait_for_all_acked(std.time.millis(0))?
+    }
+}
