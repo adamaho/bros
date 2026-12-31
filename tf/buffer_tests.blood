@@ -1,0 +1,76 @@
+namespace bros.tf
+
+test "TF static buffer composes map odom base_link sensor and inverts across branches" {
+    let half_sqrt_two: f64 = 0.7071067811865476
+    let map_from_odom = Transform.new([10.0, 0.0, 0.0], [0.0, 0.0, half_sqrt_two, half_sqrt_two])?
+    let odom_from_base = Transform.new([0.0, 2.0, 0.0], [half_sqrt_two, 0.0, 0.0, half_sqrt_two])?
+    let base_from_sensor = Transform.new([1.0, 0.0, 3.0], [0.0, half_sqrt_two, 0.0, half_sqrt_two])?
+    let odom_from_camera = Transform.new([1.0, 2.0, 3.0], [0.0, 0.0, half_sqrt_two, half_sqrt_two])?
+
+    let buffer = Buffer.new()
+    buffer.set_transform_static("base_link", "sensor", base_from_sensor)?
+    buffer.set_transform_static("map", "odom", map_from_odom)?
+    buffer.set_transform_static("odom", "camera", odom_from_camera)?
+    buffer.set_transform_static("odom", "base_link", odom_from_base)?
+
+    let sensor_point: [f64; 3] = [1.0, 2.0, 3.0]
+    let map_point: [f64; 3] = [10.0, 4.0, 2.0]
+    let camera_point: [f64; 3] = [-2.0, -3.0, -1.0]
+    let map_from_sensor = buffer.lookup_transform("map", "sensor")?
+    assert_transform_point(map_from_sensor.translation(), [11.0, 1.0, 0.0])
+    assert_transform_point(map_from_sensor.apply_point(sensor_point), map_point)
+    assert_transform_point(buffer.lookup_transform("sensor", "map")?.apply_point(map_point), sensor_point)
+    assert_transform_point(buffer.lookup_transform("camera", "sensor")?.apply_point(sensor_point), camera_point)
+    assert_transform_point(buffer.lookup_transform("sensor", "camera")?.apply_point(camera_point), sensor_point)
+}
+
+test "TF static buffer recognizes isolated roots and replaces a child's edge" {
+    let identity_rotation: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let buffer = Buffer.new()
+    buffer.register_frame("map")?
+    let identity = buffer.lookup_transform("map", "map")?
+    assert identity.translation() == [0.0; 3]
+    assert identity.rotation_xyzw() == identity_rotation
+
+    buffer.set_transform_static("/world", "/sensor", Transform.new([1.0, 2.0, 3.0], identity_rotation)?)?
+    buffer.register_frame("sensor")?
+    assert_transform_point(buffer.lookup_transform("world", "sensor")?.translation(), [1.0, 2.0, 3.0])
+    let disconnected = try buffer.lookup_transform("map", "sensor")
+    assert disconnected is .Err(.Disconnected { target_frame: "map", source_frame: "sensor" })
+
+    buffer.set_transform_static("map", "sensor", Transform.new([2.0, 3.0, 4.0], identity_rotation)?)?
+    buffer.set_transform_static("map", "sensor", Transform.new([3.0, 4.0, 5.0], identity_rotation)?)?
+    assert_transform_point(buffer.lookup_transform("map", "sensor")?.translation(), [3.0, 4.0, 5.0])
+    let former_parent = try buffer.lookup_transform("world", "sensor")
+    assert former_parent is .Err(.Disconnected { target_frame: "world", source_frame: "sensor" })
+}
+
+test "TF static buffer rejects invalid IDs and cycles without changing the forest" {
+    let pose = Transform.new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    let buffer = Buffer.new()
+    buffer.set_transform_static("map", "odom", pose)?
+    buffer.set_transform_static("odom", "base_link", pose)?
+
+    let cycle = try buffer.set_transform_static("base_link", "map", pose)
+    assert cycle is .Err(.Cycle { parent_frame: "base_link", child_frame: "map" })
+    assert_transform_point(buffer.lookup_transform("map", "base_link")?.translation(), [2.0, 0.0, 0.0])
+    let self_edge = try buffer.set_transform_static("/sensor", "sensor", pose)
+    assert self_edge is .Err(.Cycle { parent_frame: "sensor", child_frame: "sensor" })
+    let absent = try buffer.lookup_transform("sensor", "sensor")
+    assert absent is .Err(.UnknownFrame { frame_id: "sensor" })
+
+    let invalid_edge = try buffer.set_transform_static("new_root", "/", pose)
+    assert invalid_edge is .Err(.InvalidFrameId { frame_id: "/" })
+    let absent_root = try buffer.lookup_transform("new_root", "new_root")
+    assert absent_root is .Err(.UnknownFrame { frame_id: "new_root" })
+    let invalid_parent = try buffer.set_transform_static("//map", "", pose)
+    assert invalid_parent is .Err(.InvalidFrameId { frame_id: "//map" })
+    let invalid_target = try buffer.lookup_transform("/map", "")
+    assert invalid_target is .Err(.InvalidFrameId { frame_id: "/map" })
+    let invalid_source = try buffer.lookup_transform("missing", "")
+    assert invalid_source is .Err(.InvalidFrameId { frame_id: "" })
+    let unknown_target = try buffer.lookup_transform("missing_target", "missing_source")
+    assert unknown_target is .Err(.UnknownFrame { frame_id: "missing_target" })
+    let unknown_source = try buffer.lookup_transform("map", "missing_source")
+    assert unknown_source is .Err(.UnknownFrame { frame_id: "missing_source" })
+}

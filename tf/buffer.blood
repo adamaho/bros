@@ -1,0 +1,112 @@
+namespace bros.tf
+
+pub enum BufferError {
+    InvalidFrameId { frame_id: str },
+    UnknownFrame { frame_id: str },
+    Disconnected { target_frame: str, source_frame: str },
+    Cycle { parent_frame: str, child_frame: str },
+}
+
+priv enum StaticFrame {
+    Root,
+    Child { parent: str, parent_from_child: Transform },
+}
+
+/// An in-memory forest of static transforms. Each known frame has at most one
+/// parent. There are no timestamps, interpolation, timeouts, or ROS subscriptions.
+pub struct Buffer {
+    priv frames: Map<str, StaticFrame>,
+}
+
+pub fn Buffer.new() -> Buffer {
+    Buffer { frames: Map.new() }
+}
+
+/// Registers a standalone root. Registering a known frame leaves its edge intact.
+pub fn Buffer.register_frame(mut buffer: Buffer, frame_id: str) -> () fails { BufferError } {
+    validate_frame_id(frame_id)?
+    if !buffer.frames.contains(frame_id) {
+        buffer.frames.insert(frame_id.clone(), .Root)
+    }
+}
+
+/// Stores the pose of child_frame in parent_frame. A new edge replaces the
+/// child's previous edge, unless it would create a cycle. Insertion strips
+/// one leading slash from each ID for compatibility with TF2 publishers.
+pub fn Buffer.set_transform_static(
+    mut buffer: Buffer,
+    parent_frame: str,
+    child_frame: str,
+    parent_from_child: Transform,
+) -> () fails { BufferError } {
+    let parent = insertion_frame_id(parent_frame)?
+    let child = insertion_frame_id(child_frame)?
+    let ancestor = parent.clone()
+    while true {
+        if ancestor == child {
+            fail .Cycle { parent_frame: parent.clone(), child_frame: child.clone() }
+        }
+        let .Some(.Child { parent: next, .. }) = buffer.frames.get_view(ancestor) else { break }
+        ancestor = next.clone()
+    }
+    if !buffer.frames.contains(parent) {
+        buffer.frames.insert(parent.clone(), .Root)
+    }
+    buffer.frames.insert(move child, .Child { parent: move parent, parent_from_child: parent_from_child })
+}
+
+/// Maps coordinates from source_frame into target_frame. Both IDs must be
+/// known, including for an identity lookup. Validates IDs in target/source order,
+/// then checks existence in the same order before testing connectivity.
+pub fn Buffer.lookup_transform(buffer: Buffer, target_frame: str, source_frame: str) -> Transform
+    fails { BufferError } {
+    validate_frame_id(target_frame)?
+    validate_frame_id(source_frame)?
+    if !buffer.frames.contains(target_frame) {
+        fail .UnknownFrame { frame_id: target_frame.clone() }
+    }
+    if !buffer.frames.contains(source_frame) {
+        fail .UnknownFrame { frame_id: source_frame.clone() }
+    }
+
+    let identity = Transform { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0] }
+    if target_frame == source_frame {
+        return identity
+    }
+
+    let source_ancestors: Map<str, Transform> = Map.new()
+    let frame = source_frame.clone()
+    let ancestor_from_source = identity
+    while true {
+        source_ancestors.insert(frame.clone(), ancestor_from_source)
+        let .Some(.Child { parent, parent_from_child }) = buffer.frames.get_view(frame) else { break }
+        ancestor_from_source = parent_from_child.compose(ancestor_from_source)
+        frame = parent.clone()
+    }
+
+    frame = target_frame.clone()
+    let ancestor_from_target = identity
+    while true {
+        if source_ancestors.lookup(frame) is .Some(common_from_source) {
+            return ancestor_from_target.inverse().compose(common_from_source)
+        }
+        let .Some(.Child { parent, parent_from_child }) = buffer.frames.get_view(frame) else { break }
+        ancestor_from_target = parent_from_child.compose(ancestor_from_target)
+        frame = parent.clone()
+    }
+    fail .Disconnected { target_frame: target_frame.clone(), source_frame: source_frame.clone() }
+}
+
+priv fn validate_frame_id(frame_id: str) -> () fails { BufferError } {
+    if frame_id.is_empty() || frame_id.starts_with("/") {
+        fail .InvalidFrameId { frame_id: frame_id.clone() }
+    }
+}
+
+priv fn insertion_frame_id(frame_id: str) -> str fails { BufferError } {
+    let id = if frame_id.starts_with("/") { frame_id[1..frame_id.len()].clone() } else { frame_id.clone() }
+    if id.is_empty() || id.starts_with("/") {
+        fail .InvalidFrameId { frame_id: frame_id.clone() }
+    }
+    id
+}
