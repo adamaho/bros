@@ -33,30 +33,30 @@ priv fn observe_reader_liveliness(mut liveliness: ReaderLiveliness, writers: [br
     let .Some(lease) = liveliness.lease else { return }
     if !tracked_liveliness_writer(writers, guid, .ManualByTopic) { return }
     let count: Option<u32> = if activity is .BestEffortLiveliness(value) { .Some(value) } else { .None }
-    record_reader_assertion(mut liveliness, guid, .ManualByTopic, lease, count)
+    record_reader_assertion(mut liveliness, guid, .ManualByTopic, lease, count, std.sys.Clock.now())
 }
 
 priv fn apply_participant_assertions(mut session: Session, prefix: [u8; 12], automatic: bool, manual: bool)
     needs { std.sys.Clock } {
-    let kind = session.config.qos.liveliness
-    if kind == .ManualByTopic || !(manual || (automatic && kind == .Automatic)) { return }
-    renew_participant_writers(mut session.reader_liveliness, session.peer.endpoints(), prefix)
+    apply_reader_participant_assertions(mut session.reader_liveliness, session.peer.endpoints(),
+        prefix, session.config.qos.liveliness, automatic, manual, std.sys.Clock.now())
 }
 
-priv fn renew_participant_writers(mut liveliness: ReaderLiveliness, writers: [bros.rtps.SedpEndpoint],
-    prefix: [u8; 12]) needs { std.sys.Clock } {
+priv fn apply_reader_participant_assertions(mut liveliness: ReaderLiveliness, writers: [bros.rtps.SedpEndpoint],
+    prefix: [u8; 12], kind: bros.Liveliness, automatic: bool, manual: bool, now: u64) {
+    if kind == .ManualByTopic || !(manual || (automatic && kind == .Automatic)) { return }
     let .Some(lease) = liveliness.lease else { return }
     for writer in writers {
         // RTPS participant messages do not assert manual-by-topic writers.
         if writer.liveliness != .ManualByTopic && writer.liveliness_lease_duration_ns.is_some()
             && std.bytes.eq(writer.endpoint_guid[..12], prefix) {
-            record_reader_assertion(mut liveliness, writer.endpoint_guid, writer.liveliness, lease, .None)
+            record_reader_assertion(mut liveliness, writer.endpoint_guid, writer.liveliness, lease, .None, now)
         }
     }
 }
 
 priv fn record_reader_assertion(mut liveliness: ReaderLiveliness, guid: [u8; 16], kind: bros.Liveliness,
-    lease: u64, count: Option<u32>) needs { std.sys.Clock } {
+    lease: u64, count: Option<u32>, now: u64) {
     let i = liveliness.writers.find_index { writer => writer.guid == guid } ?? liveliness.writers.len()
     let writer = if i < liveliness.writers.len() { liveliness.writers[i] }
         else { ReaderWriterLiveliness { guid, kind, state: .Unasserted } }
@@ -68,7 +68,6 @@ priv fn record_reader_assertion(mut liveliness: ReaderLiveliness, guid: [u8; 16]
         writer.best_effort_count = count
     }
 
-    let now = std.sys.Clock.now()
     let previous = writer.state
     let current = previous.expire(lease, now) ?? previous
     let alive = bros.WriterLiveliness.Alive { asserted_at: now }

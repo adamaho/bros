@@ -1,0 +1,159 @@
+namespace bros.dds
+
+priv const MULTI_WLP_TOPIC_WRITER: [u8; 4] = [0, 0, 3, 3]
+
+priv fn multi_wlp_discovery(domain: u32, slot: u64, prefix: [u8; 12], config: bros.EndpointConfig,
+    mask: u32 = bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT) -> std.bytes.Bytes fails { std.Malformed, std.Overflow } {
+    let port = bros.addressing.unicast_ports(domain.to_u64(), slot)?.user
+    let sedp = SharedSedp.new(prefix, port)?
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(shared_sedp_participant_packet(sedp, domain, slot, 1, mask)?)
+    packet.push_bytes(sedp.announce([0, 0, 1, 3], config)?.wire)
+    let manual = config.clone()
+    manual.qos.liveliness = .ManualByParticipant
+    packet.push_bytes(sedp.announce([0, 0, 2, 3], manual)?.wire)
+    manual.qos.liveliness = .ManualByTopic
+    packet.push_bytes(sedp.announce(MULTI_WLP_TOPIC_WRITER, manual)?.wire)
+    move packet
+}
+
+priv fn send_multi_wlp(peer: std.os.Fd, target: std.sys.SocketAddr, prefix: [u8; 12], local: [u8; 12],
+    seq: i64, last: i64, count: i32, kind: bros.rtps.ParticipantLivelinessKind)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let packet = directed_discovery_packet(prefix, local)
+    packet.push_bytes(test_wlp_data(seq, prefix, kind)?)
+    packet.push_bytes(test_wlp_heartbeat(1, last, count)?)
+    bros.udp.send(peer, target, packet)?
+}
+
+priv fn take_multi_wlp_ack(peer: std.os.Fd, local: [u8; 12], prefix: [u8; 12]) -> Option<bros.rtps.AckNack>
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    while bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_some() {
+        let packet = bros.rtps.parse_message(bytes)?
+        while packet.next()? is .Some(sub) {
+            if sub.id != bros.rtps.ACKNACK { continue }
+            let ack = bros.rtps.parse_acknack(sub)?
+            if ack.writer_id != WLP_WRITER { continue }
+            assert ack.reader_id == WLP_READER
+            return .Some(session_test_ack(bytes, local, prefix)?)
+        }
+        bytes.clear()
+    }
+    .None
+}
+
+priv fn discover_multi_wlp_peer(mut state: MultiParticipant, sockets: LoopbackSockets, peer: std.os.Fd,
+    slot: u64, prefix: [u8; 12], packet: [u8]) needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if state.dynamic {
+        observe_discovered_peer(mut state, sockets.meta, slot, prefix, packet, std.sys.Clock.now())?
+    } else {
+        bros.udp.send(peer, std.sys.SocketAddr.localhost(state.slots.local.discovery), packet)?
+    }
+    poll_multi_sockets(mut state, sockets)?
+}
+
+test "MultiLoopback participant messages isolate reliable receipt and reader leases across fixed and dynamic peers" {
+    for dynamic in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+            let domain: u32 = 7
+            let local: [u8; 12] = [90; 12]
+            let first: [u8; 12] = [91; 12]
+            let second: [u8; 12] = [92; 12]
+            let slots = if dynamic { empty_peer_slots(domain, 0)? } else { new_peer_slots(domain, 0, [1, 2])? }
+            let sockets = bind_loopback_primary(slots.local)?
+            defer close_loopback_sockets(move sockets)
+            let meta = std.sys.SocketAddr.localhost(slots.local.discovery)
+            let user = std.sys.SocketAddr.localhost(slots.local.user)
+            let state = new_multi_participant(local, domain, 0, move slots)?
+            let first_ports = bros.addressing.unicast_ports(domain.to_u64(), 1)?
+            let a = bros.udp.bind(std.sys.SocketAddr.localhost(first_ports.discovery))?
+            defer std.sys.Net.close_quiet(move a)
+            let b = bros.udp.bind(std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(domain.to_u64(), 2)?.discovery))?
+            defer std.sys.Net.close_quiet(move b)
+            let config = shared_string_config("/multi_liveliness", bros.QoS.keep_last(4))
+            config.qos.liveliness_lease_duration_ns = .Some(10)
+            let _ = add_multi_endpoint(mut state, config, false, .None)?
+            let manual = config.clone()
+            manual.qos.liveliness = .ManualByParticipant
+            let _ = add_multi_endpoint(mut state, manual, false, .None)?
+
+            let no_writer = multi_wlp_discovery(domain, 1, first, config, 0)?
+            discover_multi_wlp_peer(mut state, sockets, a, 1, first, no_writer)?
+            let announcement = bros.rtps.decode_spdp_packet(session_test_datagram(a)?)?
+            assert announcement[0].participant_message_reader_reliability() is .Some(.Reliable)
+            assert !announcement[0].has_participant_message_writer()
+            send_multi_wlp(a, meta, first, local, 2, 2, 1, .Automatic)?
+            poll_multi_sockets(mut state, sockets)?
+            assert take_multi_wlp_ack(a, local, first)?.is_none()
+            assert state.endpoints[0].session.take_liveliness_changed()?.is_none()
+
+            let discovery = shared_sedp_participant_packet(SharedSedp.new(first, first_ports.user)?, domain, 1, 2,
+                bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT)?
+            discover_multi_wlp_peer(mut state, sockets, a, 1, first, discovery)?
+            let discover_second = multi_wlp_discovery(domain, 2, second, config)?
+            discover_multi_wlp_peer(mut state, sockets, b, 2, second, discover_second)?
+            send_multi_wlp(a, meta, first, local, 2, 2, 1, .Automatic)?
+            poll_multi_sockets(mut state, sockets)?
+            let hole = take_multi_wlp_ack(a, local, first)?.get()?
+            assert hole.count == 1 && hole.reader_sn_state.requests(1) && !hole.reader_sn_state.requests(2)
+            assert take_multi_wlp_ack(b, local, second)?.is_none()
+            assert state.endpoints[0].session.take_liveliness_changed()?.get()?.alive_count == 2
+            assert state.endpoints[1].session.take_liveliness_changed()?.is_none()
+
+            send_multi_wlp(b, meta, second, local, 1, 1, 1, .ManualByParticipant)?
+            bros.udp.send(a, user, test_liveliness_heartbeat(first, local, [0; 4], MULTI_WLP_TOPIC_WRITER, 1)?)?
+            poll_multi_sockets(mut state, sockets)?
+            let ack = take_multi_wlp_ack(b, local, second)?.get()?
+            assert ack.count == 1 && ack.reader_sn_state.base() == 2 && ack.final_flag
+            assert state.endpoints[0].session.take_liveliness_changed()?.get()?.alive_count == 5
+            assert state.endpoints[1].session.take_liveliness_changed()?.get()?.alive_count == 2
+
+            std.sim.ClockCtrl.advance(8)
+            send_multi_wlp(a, meta, first, local, 1, 2, 2, .ManualByParticipant)?
+            poll_multi_sockets(mut state, sockets)?
+            let repaired = take_multi_wlp_ack(a, local, first)?.get()?
+            assert repaired.count == 2 && repaired.reader_sn_state.base() == 3 && repaired.final_flag
+            assert state.endpoints[1].session.take_liveliness_changed()?.get()?.alive_count == 3
+            std.sim.ClockCtrl.advance(2)
+            // The assertion renewed A's participant writers only. B's writers and A's topic writer expire.
+            assert state.endpoints[0].session.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 2, not_alive_count: 3, alive_count_change: -3, not_alive_count_change: 3,
+            })
+            assert state.endpoints[1].session.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 1, not_alive_count: 2, alive_count_change: -2, not_alive_count_change: 2,
+            })
+
+            std.sim.ClockCtrl.advance(PEER_IDLE_NS - 11)
+            discover_multi_wlp_peer(mut state, sockets, b, 2, second, discover_second)?
+            send_multi_wlp(b, meta, second, local, 2, 2, 2, .ManualByParticipant)?
+            poll_multi_sockets(mut state, sockets)?
+            let surviving = take_multi_wlp_ack(b, local, second)?.get()?
+            assert surviving.count == 2 && surviving.reader_sn_state.base() == 3
+            std.sim.ClockCtrl.advance(1)
+            send_multi_wlp(a, meta, first, local, 3, 3, 3, .ManualByParticipant)?
+            poll_multi_sockets(mut state, sockets)?
+            assert take_multi_wlp_ack(a, local, first)?.is_none()
+            let returning = multi_wlp_discovery(domain, 1, first, config)?
+            returning.push_bytes(test_wlp_data(1, first, .Automatic)?)
+            returning.push_bytes(test_wlp_heartbeat(1, 1, 1)?)
+            discover_multi_wlp_peer(mut state, sockets, a, 1, first, returning)?
+            let resumed = take_multi_wlp_ack(a, local, first)?.get()?
+            assert resumed.count == 3 && resumed.reader_sn_state.base() == 2
+            assert state.endpoints[0].session.take_liveliness_changed()?.get()?.alive_count == 4
+            assert state.endpoints[1].session.take_liveliness_changed()?.get()?.alive_count == 1
+
+            std.sim.ClockCtrl.advance(PEER_IDLE_NS)
+            poll_multi_sockets(mut state, sockets)?
+            let replacement: [u8; 12] = [93; 12]
+            let replace = multi_wlp_discovery(domain, 1, replacement, config)?
+            replace.push_bytes(test_wlp_data(1, replacement, .ManualByParticipant)?)
+            replace.push_bytes(test_wlp_heartbeat(1, 1, 1)?)
+            discover_multi_wlp_peer(mut state, sockets, a, 1, replacement, replace)?
+            let fresh = take_multi_wlp_ack(a, local, replacement)?.get()?
+            assert fresh.count == 1 && fresh.reader_sn_state.base() == 2
+            assert state.endpoints[1].session.take_liveliness_changed()?.get()?.alive_count == 1
+        }
+    }
+}

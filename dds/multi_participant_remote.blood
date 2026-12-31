@@ -47,6 +47,25 @@ priv fn observe_multi_meta(mut state: MultiParticipant, meta: std.os.Fd, index: 
         apply_multi_meta(mut state, index, prefix, raw, now)?
     }
     let .Some((pub_ack, sub_ack, repairs)) = observation else { return }
+    if state.peers[index].remote.publications.participant_message_writer {
+        let (ack, automatic, manual) = observe_participant_messages(mut state.peers[index].remote.participant_messages,
+            raw, state.local, prefix) ?? (.None, false, false)
+        if automatic || manual {
+            for endpoint in mut state.endpoints {
+                if endpoint.session.publisher || (endpoint.service_peer.is_some() && endpoint.service_peer != .Some(index)) { continue }
+                let liveliness = std.mem.replace(mut endpoint.session.reader_liveliness, ReaderLiveliness {})
+                apply_reader_participant_assertions(mut liveliness, endpoint.matches[index].endpoints(),
+                    prefix, endpoint.session.config.qos.liveliness, automatic, manual, now)
+                endpoint.session.reader_liveliness = move liveliness
+            }
+        }
+        if ack is .Some(received) {
+            state.peers[index].participant_message_ack_count = next_sedp_count(state.peers[index].participant_message_ack_count)
+            let reply = received
+            reply.count = state.peers[index].participant_message_ack_count.to_i32()
+            let _ = send_session_packet(meta, state.peers[index].meta, ack_packet(state.local, prefix, reply))?
+        }
+    }
     let replies = [pub_ack, sub_ack]
     for i in 0..replies.len() {
         if replies[i] is .Some(ack) {
@@ -83,6 +102,7 @@ priv fn apply_multi_meta(mut state: MultiParticipant, index: u64, prefix: [u8; 1
         if state.peers[index].last_peer_prefix is .Some(retired) && retired != prefix {
             if previous.is_some() { reset_multi_peer(mut state, index) }
             remember_retired_prefix(mut state.peers[index].retired_prefixes, retired)
+            state.peers[index].participant_message_ack_count = 0
             clear_multi_disposals(mut state, index)
             discard_multi_peer_requests(mut state, retired)
         }
