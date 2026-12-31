@@ -25,6 +25,27 @@ in an isolated Linux container and run
 multicast discovery enabled. Choose only one of `--owned`, `--blood-peer`
 and `--discover-peers`.
 
+`--introspection` enables peer discovery and publishes metadata on
+`/map/_service_event`. It works with `--obstacle` and excludes `--owned`
+and `--blood-peer`. The server leaves the event publisher disabled by default.
+
+To observe events in the concurrent test below, add `--introspection` to
+the server command and start this observer before either client:
+
+```sh
+ros2 service echo /map nav_msgs/srv/GetMap &
+observer=$!
+ros2 topic info /map/_service_event --spin-time 2 --no-daemon
+```
+
+Check for one publisher and one subscription before sending requests.
+After both replies, stop the observer with `kill "$observer"`. Stock
+Lyrical reported `REQUEST_RECEIVED` and `RESPONSE_SENT` for each client.
+Both clients used sequence number 1, so pair the events using both the
+16-byte `client_gid` and `sequence_number`. The `request` and `response`
+arrays are empty in metadata-only mode. The service reply still contains
+the complete grid.
+
 Build from the repository root:
 
 ```sh
