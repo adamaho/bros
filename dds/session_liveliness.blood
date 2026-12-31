@@ -1,0 +1,79 @@
+namespace bros.dds
+
+priv struct LivelinessPacket {
+    port: u16
+    bytes: Vec<u8>
+}
+
+/// Assert this topic writer's liveliness over its established user routes.
+priv fn assert_session_liveliness(mut session: Session, user: std.os.Fd, peers: Option<[Peer]> = .None)
+    needs { std.sys.Net } fails { bros.TransportError } {
+    try {
+        let packets = session_liveliness_packets(mut session, peers)?
+        for packet in packets {
+            let _ = send_session_packet(user, std.sys.SocketAddr.localhost(packet.port), packet.bytes)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback assert liveliness: ${kind.message()} ($path)" },
+        std.Malformed { at } => fail .Backend { message: "DDS loopback assert liveliness: invalid packet at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback assert liveliness: packet out of range" },
+        err => fail err,
+    }
+}
+
+priv fn session_liveliness_packets(mut session: Session, peers: Option<[Peer]> = .None)
+    -> Vec<LivelinessPacket> fails { bros.TransportError, std.Malformed } {
+    if !session.publisher { fail .UnknownPublisher }
+    if session.service_direction.is_some() || session.config.qos.liveliness != .ManualByTopic { return [] }
+    let last_sn = session.user_sn
+    // Best-effort writers keep no samples. Saturate at the last representable SN.
+    let first_sn = last_sn.saturating_add(1)
+    let count = session.user_heartbeat_count
+    let packets: Vec<LivelinessPacket> = []
+    if session.writer is .Some(writer) {
+        last_sn = writer.history.last_sn
+        first_sn = writer_history_first(writer.history)
+        count = writer.history.heartbeat_count
+        for route in writer.readers {
+            if peers is .Some(active) && !multi_writer_has_peer(active, route.guid) { continue }
+            let .Some(index) = writer_reader_index(writer.history.readers, route.guid) else { continue }
+            let .Some(reader) = writer.history.readers[index] else { continue }
+            append_liveliness_packet(session, route.guid, route.port, writer_first_sn(writer.history, reader),
+                last_sn, mut count, mut packets)?
+        }
+    }
+    if peers is .Some(active) {
+        for peer in active {
+            append_best_effort_liveliness(session, peer, first_sn, last_sn, mut count, mut packets)?
+        }
+    } else {
+        append_best_effort_liveliness(session, session.peer, first_sn, last_sn, mut count, mut packets)?
+    }
+    if move std.mem.take(mut session.writer) is .Some(writer) {
+        writer.history.heartbeat_count = count
+        session.writer = .Some(move writer)
+    } else {
+        session.user_heartbeat_count = count
+    }
+    move packets
+}
+
+priv fn append_best_effort_liveliness(session: Session, peer: Peer, first_sn: i64, last_sn: i64,
+    mut count: u32, mut packets: Vec<LivelinessPacket>) fails { std.Malformed } {
+    if !peer.acked() { return }
+    for reader in peer.endpoints() {
+        if reader.reliability is .Reliable { continue }
+        for locator in reader.unicast {
+            if locator.address != SESSION_LOOPBACK || locator.port == 0 { continue }
+            append_liveliness_packet(session, reader.endpoint_guid, locator.port, first_sn, last_sn, mut count, mut packets)?
+            break
+        }
+    }
+}
+
+priv fn append_liveliness_packet(session: Session, reader: [u8; 16], port: u16, first_sn: i64, last_sn: i64,
+    mut count: u32, mut packets: Vec<LivelinessPacket>) fails { std.Malformed } {
+    count = if count == std.u32.MAX { 0 } else { count + 1 }
+    let bytes = liveliness_heartbeat_packet(session.local, reader, session.entity, first_sn, last_sn, count)?
+    packets.push(LivelinessPacket { port, bytes: move bytes })
+}

@@ -1,0 +1,106 @@
+namespace bros.dds
+
+priv fn check_liveliness_packet(packet: LivelinessPacket, port: u16, local: [u8; 12], writer: [u8; 4],
+    reader: [u8; 16], first_sn: i64, last_sn: i64, count: i32) fails { std.Malformed } {
+    assert packet.port == port
+    let message = bros.rtps.parse_message(packet.bytes)?
+    assert message.header.guid_prefix == local
+    let .Some(destination) = message.next()? else { fail std.Malformed { at: 20 } }
+    assert destination.id == SAMPLE_INFO_DST && std.bytes.eq(destination.body, reader[..12])
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    assert sub.id == bros.rtps.HEARTBEAT && sub.flags == 0x07
+    let beat = bros.rtps.parse_heartbeat(sub)?
+    assert beat.writer_id == writer && beat.reader_id == writer_entity(reader)
+    assert beat.first_sn == first_sn && beat.last_sn == last_sn && beat.count == count
+    assert message.next()?.is_none()
+}
+
+test "DDS reliable manual topic liveliness shares heartbeat count and preserves sample sequence" {
+    let config = session_config()
+    config.qos = bros.QoS.keep_last(1)
+    config.qos.liveliness = .ManualByTopic
+    let local: [u8; 12] = [1; 12]
+    let remote: [u8; 12] = [2; 12]
+    let reader = packet_guid(remote, SAMPLE_READER_ID)
+    let late_reader = packet_guid(remote, [0, 0, 2, USER_READER_KIND])
+    let best_effort_reader = packet_guid(remote, [0, 0, 3, USER_READER_KIND])
+    let writer_id: [u8; 4] = [0, 0, 3, USER_WRITER_KIND]
+    let session = new_shared_session(local, 100, 0, 1, config, writer_id)?
+    assert session_liveliness_packets(mut session)?.is_empty()
+    session_test_match(mut session, remote, [session_test_endpoint(reader, 8000, .Reliable)])?
+    let empty = session_liveliness_packets(mut session)?
+    assert empty.len() == 1
+    check_liveliness_packet(empty[0], 8000, local, writer_id, reader, 1, 0, 1)?
+
+    let data: [u8; 5] = [0, 1, 0, 0, 42]
+    let .Some(writer) = move std.mem.take(mut session.writer) else { fail std.Malformed { at: 0 } }
+    assert writer.history.record(data)? == 1
+    assert writer.history.record(data)? == 2
+    let .Some(ordinary) = writer.history.heartbeat(reader)? else { fail std.Malformed { at: 0 } }
+    let message = bros.rtps.parse_message(ordinary)?
+    let _ = message.next()?
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    let beat = bros.rtps.parse_heartbeat(sub)?
+    assert beat.count == 2 && !beat.liveliness
+    session.writer = .Some(move writer)
+    session_test_match(mut session, remote, [
+        session_test_endpoint(late_reader, 8001, .Reliable),
+        session_test_endpoint(best_effort_reader, 8002, .BestEffort),
+    ])?
+
+    assert session_liveliness_packets(mut session, .Some([]))?.is_empty()
+    let asserted = session_liveliness_packets(mut session)?
+    assert asserted.len() == 3
+    check_liveliness_packet(asserted[0], 8000, local, writer_id, reader, 2, 2, 3)?
+    check_liveliness_packet(asserted[1], 8001, local, writer_id, late_reader, 3, 2, 4)?
+    check_liveliness_packet(asserted[2], 8002, local, writer_id, best_effort_reader, 2, 2, 5)?
+    let .Some(writer) = move std.mem.take(mut session.writer) else { fail std.Malformed { at: 0 } }
+    assert writer.history.record(data)? == 3
+}
+
+test "DDS best-effort manual topic liveliness advertises empty history and wraps the count" {
+    let config = session_config()
+    config.qos.liveliness = .ManualByTopic
+    let local: [u8; 12] = [1; 12]
+    let remote: [u8; 12] = [2; 12]
+    let reader = packet_guid(remote, SAMPLE_READER_ID)
+    let session = Session.new(local, 100, 0, 1, config, true)?
+    session_test_match(mut session, remote, [session_test_endpoint(reader, 8000, .BestEffort)])?
+    let empty = session_liveliness_packets(mut session)?
+    assert empty.len() == 1
+    check_liveliness_packet(empty[0], 8000, local, SAMPLE_WRITER_ID, reader, 1, 0, 1)?
+
+    session.user_sn = 12
+    session.user_heartbeat_count = std.u32.MAX - 1
+    let before_wrap = session_liveliness_packets(mut session)?
+    check_liveliness_packet(before_wrap[0], 8000, local, SAMPLE_WRITER_ID, reader, 13, 12, -1)?
+    let after_wrap = session_liveliness_packets(mut session)?
+    check_liveliness_packet(after_wrap[0], 8000, local, SAMPLE_WRITER_ID, reader, 13, 12, 0)?
+    assert session.user_sn == 12
+}
+
+test "DDS topic liveliness assertions skip automatic writers and service writers" {
+    let config = session_config()
+    let local: [u8; 12] = [1; 12]
+    let remote: [u8; 12] = [2; 12]
+    let reader = packet_guid(remote, SAMPLE_READER_ID)
+    let automatic = Session.new(local, 100, 0, 1, config, true)?
+    session_test_match(mut automatic, remote, [session_test_endpoint(reader, 8000, .BestEffort)])?
+    assert session_liveliness_packets(mut automatic)?.is_empty()
+    let subscription = Session.new(local, 100, 0, 1, config, false)?
+    let rejected = try {
+        let _ = session_liveliness_packets(mut subscription)?
+        false
+    } catch {
+        bros.TransportError.UnknownPublisher => true,
+        err => fail err,
+    }
+    assert rejected
+
+    let service_config = bros.EndpointConfig {
+        topic: "/service", type_name: "std_srvs/srv/SetBool",
+        qos: bros.QoS { liveliness: .ManualByTopic, ..bros.QoS.default() },
+    }
+    let service = Session.new_service(local, 100, 0, 1, service_config, true, .Request)?
+    assert session_liveliness_packets(mut service)?.is_empty()
+}
