@@ -1,5 +1,27 @@
 # ROS 2 Lyrical baseline
 
+## GetParameters round trips to a stock C++ node
+
+In the [isolated parameter example](README.md#exchange-a-parameter-service-request),
+start the stock `static_transform_publisher` and run
+`/parameters --client stock_parameters --benchmark`. Each fresh container
+uses `rmw_fastrtps_cpp` and one outstanding `use_sim_time` request at a time.
+After discovery and ten warmups, the Blood client times 1,000 calls from
+request encoding through correlated response decoding. The client requests
+a 100 µs sleep after an empty poll. The executable reports nearest-rank
+percentiles in nanoseconds; the table converts them to microseconds.
+
+| Round | Completed | p50 (µs) | p95 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1,000 | 172.891 | 177.790 | 183.884 |
+| 2 | 1,000 | 169.733 | 171.517 | 175.546 |
+| 3 | 1,000 | 185.230 | 443.386 | 472.725 |
+
+These measurements include both endpoints, loopback DDS traffic, polling
+and scheduling. The third round shows substantial variation in the tail.
+A stock C++ client under the same workload is still needed to compare
+client implementations.
+
 ## Matched loopback QoS measurements
 
 Three paired rounds used the same [typed UDP procedure](#blood-typed-udp-loopback)

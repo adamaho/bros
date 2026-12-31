@@ -58,6 +58,23 @@ read `use_sim_time=true` from a stock transform publisher. The stock CLI
 received the same value from the Blood server in a separate run. These
 checks cover one request and response per process with Fast DDS.
 
+### Reliable Images and endpoint ownership
+
+In separate network-isolated Lyrical Fast DDS runs at `916c8ca`,
+the [typed example](examples/typed_loopback/main.blood) exchanged
+400 × 250 `mono8` Images over reliable UDP. Stock verified the metadata
+and all 100,000 pixels of 186 consecutive Blood samples (15–200).
+Blood verified all 120 stock samples in order, and the stock publisher
+reported acknowledgment of all 120. The outbound count includes startup
+before matching. The [loss test](dds/reliable_image_tests.blood) separately
+drops a fragment and checks whole-sample repair.
+
+With the explicit participant GUID in SEDP, stock `ros2 topic info
+--verbose` reported `typed_talker` and `typed_listener` for `/chatter`
+in namespace `/`. This check covered node ownership and reliability.
+The stock CLI still reported an invalid type hash and depth 1. The
+per-endpoint participant layout also causes duplicate `/burger` entries.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
