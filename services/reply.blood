@@ -27,9 +27,13 @@ pub fn ReplyBuffer.pending_id(buffer: ReplyBuffer) -> Option<RequestId> {
 /// reply before taking another request on this endpoint.
 pub fn ReplyBuffer.send(mut buffer: ReplyBuffer, mut wire: SerializedServer, id: RequestId, move payload: Vec<u8>)
     -> u64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    buffer.queue(id, move payload)
+    buffer.flush(mut wire)?
+}
+
+priv fn ReplyBuffer.queue(mut buffer: ReplyBuffer, id: RequestId, move payload: Vec<u8>) {
     assert !buffer.is_pending()
     buffer.pending = .Some(PendingReply { id, payload: move payload })
-    buffer.flush(mut wire)?
 }
 
 /// Returns one on send, or zero when no response was sent. Unavailable sends
@@ -49,4 +53,44 @@ pub fn ReplyBuffer.flush(mut buffer: ReplyBuffer, mut wire: SerializedServer) ->
         },
     }
     1
+}
+
+/// Best-effort metadata from a single poll. Create a fresh value for each
+/// poll; the caller can encode and publish its service-specific events.
+pub struct ReplyEvents {
+    pub enabled: bool = false
+    pub request: Option<bros.service_msgs.msg.ServiceEventInfo> = .None
+    pub response: Option<bros.service_msgs.msg.ServiceEventInfo> = .None
+}
+
+priv fn reply_event_info(wire: SerializedServer, id: RequestId, event_type: u8)
+    -> Option<bros.service_msgs.msg.ServiceEventInfo> needs { std.sys.Clock } {
+    let info: Option<bros.service_msgs.msg.ServiceEventInfo> = try {
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(std.time.wall_ns())?
+        wire.event_info(id, event_type, stamp)?
+    }
+    info
+}
+
+/// Record acceptance of a valid request, then queue and attempt its reply.
+pub fn ReplyEvents.send(mut events: ReplyEvents, mut buffer: ReplyBuffer, mut wire: SerializedServer,
+    id: RequestId, move payload: Vec<u8>) -> u64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if events.enabled {
+        events.request = reply_event_info(wire, id, bros.service_msgs.msg.REQUEST_RECEIVED)
+    }
+    buffer.queue(id, move payload)
+    events.flush(mut buffer, mut wire)?
+}
+
+/// Retry a queued response without recording another request event. Capture
+/// correlation before sending, since a delivered reply releases the request.
+/// An exhausted reply is discarded; it produces no response event.
+pub fn ReplyEvents.flush(mut events: ReplyEvents, mut buffer: ReplyBuffer, mut wire: SerializedServer)
+    -> u64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let .Some(id) = buffer.pending_id() else { return 0 }
+    let sent: Option<bros.service_msgs.msg.ServiceEventInfo> =
+        if events.enabled { reply_event_info(wire, id, bros.service_msgs.msg.RESPONSE_SENT) } else { .None }
+    let count = buffer.flush(mut wire) catch { Error.Unavailable => 0, _ => ? }
+    if count != 0 { events.response = sent }
+    count
 }

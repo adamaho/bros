@@ -85,14 +85,25 @@ test "GetPlan follower mode is standalone and uses the obstacle and follower foo
     assert parse_options(["--obstacle", "--blood-peer"]) is .Some((.BloodPeer, true))
     assert parse_options(["--follower"]) is .Some((.Follower, false))
 
-    provide { std.sys.Net.Live, std.sys.Random.Live, std.os.Libc } {
-        let server = Server.open(194, .Follower)?
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc } {
+        let domain: u32 = 194
+        let server = Server.open(domain, .Follower)?
         defer server.close()
         let request = bros.nav_msgs.srv.GetPlanRequest { start: pose(0.09, 0.025), goal: pose(0.50, 0.0) }
         assert !respond(server.grid, request, FOOTPRINT_RADIUS).plan.poses.is_empty()
         assert respond(server.grid, request, server.radius).plan.poses.is_empty()
         request.start = pose(0.0, 0.0)
-        assert !respond(server.grid, request, server.radius).plan.poses.is_empty()
+        let client = bros.services.SerializedClient.open(domain, CLIENT_SLOT, FOLLOWER_SERVER_SLOT, FOLLOWER_SERVER_SLOT + 1,
+            SERVICE, SERVICE_TYPE, 1)?
+        defer client.close()
+        match_client(mut server, mut client)?
+        let id = client.send_request(request.encode()?)?
+        assert server.poll()? == 1
+        let .Some(payload) = client.take_response(id)? else { fail bros.services.Error.Unavailable }
+        let plan = bros.nav_msgs.srv.GetPlanResponse.decode(payload)?.plan
+        assert !plan.poses.is_empty()
+        let last = plan.poses[plan.poses.len() - 1].pose.position
+        assert (last.x - 0.50).abs() <= 0.025 + 1e-6
     }
 }
 
@@ -116,6 +127,16 @@ test "GetPlan discovered mode accepts an optional obstacle and excludes other mo
     for flag in ["--blood-peer", "--multi-client", "--follower", "--discover-peers"] {
         assert parse_options(["--discover-peers", flag.clone()]).is_none()
         assert parse_options([flag.clone(), "--discover-peers"]).is_none()
+    }
+}
+
+test "GetPlan introspection opts into discovery and preserves configured modes" {
+    assert parse_options(["--introspection"]) is .Some((.Introspection, false))
+    assert parse_options(["--discover-peers", "--introspection", "--obstacle"]) is .Some((.Introspection, true))
+    assert parse_options(["--introspection", "--discover-peers"]) is .Some((.Introspection, false))
+    for flag in ["--blood-peer", "--multi-client", "--follower", "--introspection"] {
+        assert parse_options(["--introspection", flag.clone()]).is_none()
+        assert parse_options([flag.clone(), "--introspection"]).is_none()
     }
 }
 

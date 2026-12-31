@@ -7,50 +7,16 @@ priv const POLL_MS: i64 = 10
 priv const MAX_REQUESTS: u64 = 8
 priv const USAGE: str = "Usage: map-server [--blood-peer | --owned | --discover-peers] [--obstacle] [--introspection]\n       --introspection enables peer discovery and metadata-only service events"
 
-priv struct MapEvents {
-    enabled: bool = false
-    request: Option<bros.service_msgs.msg.ServiceEventInfo> = .None
-    response: Option<bros.service_msgs.msg.ServiceEventInfo> = .None
-}
-
-priv fn map_event_info(server: bros.services.SerializedServer, id: bros.services.RequestId, event_type: u8)
-    -> Option<bros.service_msgs.msg.ServiceEventInfo> needs { std.sys.Clock } {
-    // Metadata is optional; a timestamp or correlation failure cannot stop the RPC.
-    let result: Option<bros.service_msgs.msg.ServiceEventInfo> = try {
-        let stamp = bros.builtin_interfaces.msg.Time.from_ns(std.time.wall_ns())?
-        server.event_info(id, event_type, stamp)?
-    }
-    result
-}
-
 priv fn poll_serving(mut server: bros.services.SerializedServer, mut reply: bros.services.ReplyBuffer, response: [u8],
-    mut events: MapEvents) -> u64 needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
-    let pending = reply.pending_id()
-    let id = if pending is .Some(id) {
-        id
-    } else {
-        let incoming = server.take_request() catch { std.Malformed { .. } => .None, _ => ? }
-        let .Some(call) = move incoming else { return 0 }
-        if (try bros.nav_msgs.srv.GetMapRequest.decode(call.payload)).is_err() {
-            let _ = server.discard_request(call.id)
-            return 0
-        }
-        if events.enabled {
-            events.request = map_event_info(server, call.id, bros.service_msgs.msg.REQUEST_RECEIVED)
-        }
-        call.id
+    mut events: bros.services.ReplyEvents) -> u64 needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    if reply.is_pending() { return events.flush(mut reply, mut server)? }
+    let incoming = server.take_request() catch { std.Malformed { .. } => .None, _ => ? }
+    let .Some(call) = move incoming else { return 0 }
+    if (try bros.nav_msgs.srv.GetMapRequest.decode(call.payload)).is_err() {
+        let _ = server.discard_request(call.id)
+        return 0
     }
-    let sent: Option<bros.service_msgs.msg.ServiceEventInfo> =
-        if events.enabled { map_event_info(server, id, bros.service_msgs.msg.RESPONSE_SENT) } else { .None }
-    let delivery = if pending.is_some() {
-        try reply.flush(mut server)
-    } else {
-        try reply.send(mut server, id, response.to_vec())
-    }
-    if delivery is .Err(bros.services.Error.Unavailable) { return 0 }
-    let count = delivery?
-    if count != 0 { events.response = sent }
-    count
+    events.send(mut reply, mut server, call.id, response.to_vec())?
 }
 
 priv fn publish_map_event(mut server: bros.services.SerializedServer, event: Option<bros.service_msgs.msg.ServiceEventInfo>)
@@ -95,7 +61,7 @@ priv fn serve(blood_peer: bool, obstacle: bool, owned: bool, discover: bool, int
     std.sys.Stdio.write_out("Serving $SERVICE for ${RUN_MS / 1000}s\n")?
     let timer = std.time.Timer.start()
     while timer.elapsed_ms() < RUN_MS {
-        let events = MapEvents { enabled: introspection }
+        let events = bros.services.ReplyEvents { enabled: introspection }
         let result = try poll_serving(mut server, mut reply, response, mut events)
         publish_map_event(mut server, events.request)
         publish_map_event(mut server, events.response)

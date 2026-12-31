@@ -81,6 +81,18 @@ loopback clients, each with its request writer and reply reader on one
 participant. It accepts `--obstacle` and is a separate mode from
 `--blood-peer`, `--multi-client`, and `--follower`.
 
+Use `--introspection` to enable discovery and publish metadata-only events
+on `/make_plan/_service_event`. It can be combined with `--discover-peers`
+and `--obstacle`; the configured modes do not accept it. Discovery alone
+does not advertise the event topic.
+
+To observe events, add `--introspection` to the server command and start
+`ros2 service echo /make_plan nav_msgs/srv/GetPlan` in the same container
+before either client. For each successful call, match `REQUEST_RECEIVED`
+and `RESPONSE_SENT` by both `client_gid` and `sequence_number`. The event's
+`request` and `response` arrays are empty; the caller still receives its
+planned path.
+
 Build the Blood CLI with `blood build bros_cli.main -o .blood/bros`. Run
 both clients in the same isolated container. The stock caller makes a
 near-wall request while the Blood caller requests an obstacle detour.

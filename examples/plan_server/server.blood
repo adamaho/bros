@@ -18,6 +18,7 @@ pub enum Mode {
     Follower
     MultiClient
     DiscoverPeers
+    Introspection
 }
 
 priv fn room_grid() -> bros.nav_msgs.msg.OccupancyGrid {
@@ -41,19 +42,27 @@ pub linear struct Server {
     priv reply: bros.services.ReplyBuffer
     priv grid: bros.nav_msgs.msg.OccupancyGrid
     priv radius: f64
+    priv introspection: bool
 }
 
 pub fn Server.open(domain: u32, mode: Mode) -> Server from {}
     needs { std.sys.Net, std.sys.Random, std.os.Libc } fails { bros.TransportError, bros.sim.RoomObstacleError } {
     let follower = mode is .Follower
+    let introspection = mode is .Introspection
     let radius = if follower { FOLLOWER_RADIUS } else { FOOTPRINT_RADIUS }
     let grid = room_grid()
     if follower { let _ = bros.sim.add_demo_obstacle(mut grid)? }
     let owner = bros.EndpointOwner { name: "plan_server", node_namespace: "/" }
-    let wire = if mode is .DiscoverPeers {
+    let wire = if mode is .DiscoverPeers || introspection {
+        let event: Option<bros.EndpointConfig> = if introspection {
+            .Some(bros.EndpointConfig {
+                topic: "$SERVICE/_service_event", type_name: bros.nav_msgs.srv.GetPlan_Event.type_name(),
+                qos: bros.QoS.keep_last(10),
+            })
+        } else { .None }
         provide { bros.rtps.SpdpSocket.Live } {
             bros.services.SerializedServer.open_owned_discovered(domain, SERVER_SLOT,
-                SERVICE, SERVICE_TYPE, MAX_PENDING, owner)?
+                SERVICE, SERVICE_TYPE, MAX_PENDING, owner, event)?
         }
     } else if mode is .MultiClient {
         bros.services.SerializedServer.open_owned_many(domain, MULTI_CLIENT_SERVER_SLOT, [0, 1],
@@ -63,7 +72,7 @@ pub fn Server.open(domain: u32, mode: Mode) -> Server from {}
         let (request_slot, reply_slot): (u64, u64) = if mode is .Stock { (0, 0) } else { (CLIENT_SLOT, CLIENT_SLOT + 1) }
         bros.services.SerializedServer.open(domain, slot, request_slot, reply_slot, SERVICE, SERVICE_TYPE, MAX_PENDING)?
     }
-    Server { wire: move wire, reply: bros.services.ReplyBuffer.new(), grid: move grid, radius }
+    Server { wire: move wire, reply: bros.services.ReplyBuffer.new(), grid: move grid, radius, introspection }
 }
 
 priv fn enable_demo_obstacle(mut server: Server) fails { bros.sim.RoomObstacleError } {
@@ -71,18 +80,29 @@ priv fn enable_demo_obstacle(mut server: Server) fails { bros.sim.RoomObstacleEr
 }
 
 pub fn Server.close(move server: Server) needs { std.sys.Net } {
-    let Server { wire, reply: _, grid: _, radius: _ } = move server
+    let Server { wire, .. } = move server
     wire.close()
 }
 
 pub fn Server.poll(mut server: Server) -> u64
     needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
-    if server.reply.is_pending() {
-        // Unavailable here means the reply ran out of attempts and its request was discarded.
-        return server.reply.flush(mut server.wire) catch {
-            bros.services.Error.Unavailable => 0,
-            _ => ?,
+    let events = bros.services.ReplyEvents { enabled: server.introspection }
+    let result = try poll_serving(mut server, mut events)
+    // Event delivery is best effort and does not affect the RPC result.
+    for event in [events.request, events.response] {
+        let .Some(info) = event else { continue }
+        let _: Option<()> = try {
+            let payload = bros.nav_msgs.srv.GetPlan_Event { info }.encode()?
+            server.wire.publish_event(payload)?
         }
+    }
+    result?
+}
+
+priv fn poll_serving(mut server: Server, mut events: bros.services.ReplyEvents) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    if server.reply.is_pending() {
+        return events.flush(mut server.reply, mut server.wire)?
     }
     let incoming = server.wire.take_request() catch {
         std.Malformed { .. } => return 0,
@@ -98,5 +118,5 @@ pub fn Server.poll(mut server: Server) -> u64
             return 0
         },
     }
-    server.reply.send(mut server.wire, call.id, move payload)?
+    events.send(mut server.reply, mut server.wire, call.id, move payload)?
 }
