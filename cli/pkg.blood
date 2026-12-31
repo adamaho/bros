@@ -2,14 +2,17 @@ namespace bros_cli
 
 priv struct PkgError { message: str }
 
+priv const PKG_USAGE: str = "expected pkg list, pkg prefix [--share] PACKAGE, or pkg executables [--full-path] [PACKAGE]"
+
 priv enum PkgCommand {
     List,
     Prefix { name: str, share: bool },
+    Executables { name: Option<str>, full_path: bool },
 }
 
 priv fn parse_pkg_command(args: [str]) -> PkgCommand fails { UsageError } {
     if args.len() < 2 {
-        fail UsageError { message: "expected pkg list or pkg prefix [--share] PACKAGE" }
+        fail UsageError { message: PKG_USAGE }
     }
     match args[1] {
         "list" if args.len() == 2 => .List,
@@ -28,8 +31,57 @@ priv fn parse_pkg_command(args: [str]) -> PkgCommand fails { UsageError } {
             if name.is_empty() { fail error }
             .Prefix { name, share }
         },
-        _ => fail UsageError { message: "expected pkg list or pkg prefix [--share] PACKAGE" },
+        "executables" => {
+            let name: Option<str> = .None
+            let full_path = false
+            for arg in args[2..args.len()] {
+                if arg == "--full-path" {
+                    full_path = true
+                } else {
+                    if arg.is_empty() || arg.starts_with("-") || name.is_some() {
+                        fail UsageError { message: "expected pkg executables [--full-path] [PACKAGE]" }
+                    }
+                    name = .Some(arg.clone())
+                }
+            }
+            .Executables { name, full_path }
+        },
+        _ => fail UsageError { message: PKG_USAGE },
     }
+}
+
+priv fn sorted_package_names() -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs }
+    fails { bros.ament_index.Error, std.sys.IoError }
+{
+    let packages = bros.ament_index.get_packages_with_prefixes()?
+    let names = packages.keys_view().to_vec()
+    names.sort()
+    names
+}
+
+priv fn package_executable_paths(prefix: str, name: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let flavor = std.path.host_flavor()
+    let lib = std.path.join_in(flavor, prefix, "lib")
+    let pending: Vec<str> = [std.path.join_in(flavor, lib, name)]
+    let paths: Vec<str> = []
+    loop {
+        let directory = pending.pop() catch { std.NotFound { .. } => break }
+        // Stock os.walk skips directories it cannot list, including absent libexec roots.
+        let entries = std.sys.Fs.list(directory) catch { std.sys.IoError { .. } => continue }
+        for entry in entries {
+            let path = std.path.join_in(flavor, directory, entry.name)
+            if entry.kind == .Dir {
+                if !entry.name.starts_with(".") { pending.push(move path) }
+            } else if std.sys.which(path, .AllowScripts) is .Some(executable) && executable == path {
+                paths.push(move executable)
+            }
+        }
+    }
+    paths.sort()
+    paths
 }
 
 priv fn package_output(command: PkgCommand) -> str
@@ -39,11 +91,8 @@ priv fn package_output(command: PkgCommand) -> str
     try {
         match command {
             .List => {
-                let packages = bros.ament_index.get_packages_with_prefixes()?
-                let names = packages.keys_view().to_vec()
-                names.sort()
                 let output = ""
-                for name in names {
+                for name in sorted_package_names()? {
                     output.push(name)
                     output.push("\n")
                 }
@@ -56,6 +105,22 @@ priv fn package_output(command: PkgCommand) -> str
                     bros.ament_index.get_package_prefix(name)?
                 }
                 "$path\n"
+            },
+            .Executables { name, full_path } => {
+                let names: Vec<str> = if name is .Some(package) { [package.clone()] } else { sorted_package_names()? }
+                let output = ""
+                let flavor = std.path.host_flavor()
+                for package in names {
+                    let prefix = bros.ament_index.get_package_prefix(package)?
+                    for path in package_executable_paths(prefix, package) {
+                        if full_path {
+                            output.push("$path\n")
+                        } else if std.path.file_name_view_in(flavor, path) is .Some(leaf) {
+                            output.push("$package $leaf\n")
+                        }
+                    }
+                }
+                output
             },
         }
     } catch {

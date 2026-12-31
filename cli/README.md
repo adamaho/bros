@@ -189,6 +189,8 @@ itself, and 9 and 10 for `list --all`.
 .blood/bros pkg list
 .blood/bros pkg prefix std_msgs
 .blood/bros pkg prefix --share std_msgs
+.blood/bros pkg executables
+.blood/bros pkg executables --full-path tf2_ros
 ```
 
 These offline commands read package markers from `AMENT_PREFIX_PATH`, typically
@@ -196,6 +198,11 @@ set by sourcing the ROS installation or overlay. `pkg list` prints each package
 name once in alphabetical order, one per line. `pkg prefix` prints the first
 matching prefix in search-path order, so an overlay before its underlay wins.
 `--share` prints `PREFIX/share/PACKAGE` even if that directory is absent.
+`pkg executables` scans `lib/PACKAGE` in the first matching prefix for
+each package, or for just the named package. It prints `PACKAGE EXECUTABLE`
+in package-name then executable-path order. `--full-path` prints the
+executable paths instead. Executable file symlinks appear under their
+link names; hidden subdirectories and linked subdirectories are skipped.
 A missing package or an unset or empty `AMENT_PREFIX_PATH` exits 1.
 Invalid command arguments exit 2.
 
