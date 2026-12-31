@@ -1,0 +1,193 @@
+namespace bros.tf2_msgs.action
+
+impl bros.Message for LookupTransform_FeedbackMessage {
+    fn type_name() -> str { "tf2_msgs/action/LookupTransform_FeedbackMessage" }
+
+    fn encode(message: LookupTransform_FeedbackMessage) -> Vec<u8> fails { std.Overflow, std.Malformed } {
+        LookupTransform_FeedbackMessage.encode(message)?
+    }
+
+    fn decode(payload: [u8]) -> LookupTransform_FeedbackMessage fails { std.Malformed } {
+        LookupTransform_FeedbackMessage.decode(payload)?
+    }
+}
+
+namespace bros.tf
+
+/// A decoded action service request and the token used to reply to it.
+@derive(Copy)
+pub struct LookupTransformRequest<M> {
+    pub id: bros.services.RequestId
+    pub message: M
+}
+
+/// The wire endpoints for a ROS 2 LookupTransform action server.
+pub linear struct LookupTransformWire {
+    priv goal: bros.services.SerializedServer
+    priv result: bros.services.SerializedServer
+    priv cancel: bros.services.SerializedServer
+    priv feedback: bros.Publisher<bros.tf2_msgs.action.LookupTransform_FeedbackMessage>
+    priv status: bros.Publisher<bros.action_msgs.msg.GoalStatusArray>
+}
+
+/// Use a fully qualified action name. The three services occupy consecutive
+/// local UDP slot pairs, in send-goal, get-result and cancel-goal order.
+/// Both peer slots may be equal for a single Fast DDS participant. Use an
+/// injected topic transport whose sockets do not occupy the service slots.
+/// `max_pending` is the per-service limit on requests awaiting a response.
+pub fn LookupTransformWire.open(node: bros.Node, action_name: str, domain: u32, first_slot: u64,
+    peer_request_slot: u64, peer_reply_slot: u64, max_pending: u64,
+) -> LookupTransformWire from {}
+    needs { bros.Transport, std.sys.Net, std.sys.Random }
+    fails { bros.NameError, bros.TransportError } {
+    bros.validate_full_topic_name(action_name)?
+    let last_slot = std.u64.checked_add(first_slot, 5) catch {
+        std.Overflow { .. } => fail .Backend { message: "LookupTransform service slots out of range" },
+    }
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), last_slot) catch {
+        std.Overflow { .. } => fail .Backend { message: "LookupTransform service slots out of range" },
+    }
+    for peer_slot in [peer_request_slot, peer_reply_slot] {
+        if peer_slot >= first_slot && peer_slot <= last_slot {
+            fail .Backend { message: "LookupTransform requires distinct local and peer service slots" }
+        }
+    }
+
+    let prefix = "$action_name/_action"
+    let goal = bros.services.SerializedServer.open(domain, first_slot, peer_request_slot, peer_reply_slot,
+        "$prefix/send_goal", "tf2_msgs/action/LookupTransform_SendGoal", max_pending)?
+    errdefer goal.close()
+    let result = bros.services.SerializedServer.open(domain, first_slot + 2, peer_request_slot, peer_reply_slot,
+        "$prefix/get_result", "tf2_msgs/action/LookupTransform_GetResult", max_pending)?
+    errdefer result.close()
+    let cancel = bros.services.SerializedServer.open(domain, first_slot + 4, peer_request_slot, peer_reply_slot,
+        "$prefix/cancel_goal", "action_msgs/srv/CancelGoal", max_pending)?
+    errdefer cancel.close()
+
+    let feedback = node.create_publisher<bros.tf2_msgs.action.LookupTransform_FeedbackMessage>(
+        "$prefix/feedback", bros.QoS.default())?
+    errdefer { let _ = try feedback.destroy() }
+    let status = node.create_publisher<bros.action_msgs.msg.GoalStatusArray>(
+        "$prefix/status", bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) })?
+    LookupTransformWire { goal: move goal, result: move result, cancel: move cancel, feedback, status }
+}
+
+/// Release all endpoints. Use the same topic transport that opened the wire.
+pub fn LookupTransformWire.close(move wire: LookupTransformWire)
+    needs { bros.Transport, std.sys.Net } fails { bros.TransportError } {
+    let LookupTransformWire { goal, result, cancel, feedback, status } = move wire
+    cancel.close()
+    result.close()
+    goal.close()
+    let status_close = try status.destroy()
+    let feedback_close = try feedback.destroy()
+    status_close?
+    feedback_close?
+}
+
+/// Drive discovery and reliable traffic without waiting or taking requests.
+/// True means all three services have matched both of their endpoints.
+pub fn LookupTransformWire.poll(mut wire: LookupTransformWire) -> bool
+    needs { bros.Transport, std.sys.Net, std.sys.Clock } fails { bros.services.Error, bros.TransportError } {
+    let goal = try wire.goal.poll()
+    let result = try wire.result.poll()
+    let cancel = try wire.cancel.poll()
+    let topics = try bros.Transport.poll()
+    let goal_ready = goal?
+    let result_ready = result?
+    let cancel_ready = cancel?
+    topics?
+    goal_ready && result_ready && cancel_ready
+}
+
+priv fn decode_lookup_goal(payload: [u8]) -> bros.tf2_msgs.action.LookupTransform_SendGoal_Request fails { std.Malformed } {
+    let reader = bros.cdr.Reader.new(payload)?
+    let message = bros.tf2_msgs.action.LookupTransform_SendGoal_Request.read_cdr(mut reader)?
+    // Fast DDS can align DATA to four bytes without recording the tail in
+    // the CDR options. Only accept a zero-filled tail of exactly that size.
+    reader.finish() catch {
+        std.Malformed { at } => {
+            let tail = reader.remaining()
+            if payload.len() % 4 != 0 || tail > 3 || payload[2] != 0 || payload[3] != 0 {
+                fail std.Malformed { at }
+            }
+            for byte in payload[at..] {
+                if byte != 0 { fail std.Malformed { at } }
+            }
+        },
+    }
+    message
+}
+
+/// Take one request without waiting. A malformed request is discarded before
+/// reporting the error. Reply or explicitly discard each returned request.
+pub fn LookupTransformWire.take_goal_request(mut wire: LookupTransformWire)
+    -> Option<LookupTransformRequest<bros.tf2_msgs.action.LookupTransform_SendGoal_Request>> from {}
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, std.Malformed } {
+    let .Some(request) = wire.goal.take_request()? else { return .None }
+    errdefer { let _ = wire.goal.discard_request(request.id) }
+    let message = decode_lookup_goal(request.payload)?
+    .Some(LookupTransformRequest { id: request.id, message: move message })
+}
+
+/// A failed send leaves the request pending so it can be retried or discarded.
+pub fn LookupTransformWire.send_goal_response(mut wire: LookupTransformWire, id: bros.services.RequestId,
+    response: bros.tf2_msgs.action.LookupTransform_SendGoal_Response,
+) needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, std.Overflow, std.Malformed } {
+    wire.goal.send_response(id, response.encode()?)?
+}
+
+pub fn LookupTransformWire.discard_goal_request(mut wire: LookupTransformWire, id: bros.services.RequestId) -> bool {
+    wire.goal.discard_request(id)
+}
+
+/// Like `take_goal_request`, for get-result requests.
+pub fn LookupTransformWire.take_result_request(mut wire: LookupTransformWire)
+    -> Option<LookupTransformRequest<bros.tf2_msgs.action.LookupTransform_GetResult_Request>> from {}
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, std.Malformed } {
+    let .Some(request) = wire.result.take_request()? else { return .None }
+    errdefer { let _ = wire.result.discard_request(request.id) }
+    let message = bros.tf2_msgs.action.LookupTransform_GetResult_Request.decode(request.payload)?
+    .Some(LookupTransformRequest { id: request.id, message })
+}
+
+pub fn LookupTransformWire.send_result_response(mut wire: LookupTransformWire, id: bros.services.RequestId,
+    response: bros.tf2_msgs.action.LookupTransform_GetResult_Response,
+) needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, std.Overflow, std.Malformed } {
+    wire.result.send_response(id, response.encode()?)?
+}
+
+pub fn LookupTransformWire.discard_result_request(mut wire: LookupTransformWire, id: bros.services.RequestId) -> bool {
+    wire.result.discard_request(id)
+}
+
+/// Like `take_goal_request`, for cancel-goal requests.
+pub fn LookupTransformWire.take_cancel_request(mut wire: LookupTransformWire)
+    -> Option<LookupTransformRequest<bros.action_msgs.srv.CancelGoalRequest>> from {}
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, std.Malformed } {
+    let .Some(request) = wire.cancel.take_request()? else { return .None }
+    errdefer { let _ = wire.cancel.discard_request(request.id) }
+    let message = bros.action_msgs.srv.CancelGoalRequest.decode(request.payload)?
+    .Some(LookupTransformRequest { id: request.id, message })
+}
+
+pub fn LookupTransformWire.send_cancel_response(mut wire: LookupTransformWire, id: bros.services.RequestId,
+    response: bros.action_msgs.srv.CancelGoalResponse,
+) needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, std.Overflow } {
+    wire.cancel.send_response(id, response.encode()?)?
+}
+
+pub fn LookupTransformWire.discard_cancel_request(mut wire: LookupTransformWire, id: bros.services.RequestId) -> bool {
+    wire.cancel.discard_request(id)
+}
+
+pub fn LookupTransformWire.publish_feedback(wire: LookupTransformWire,
+    message: bros.tf2_msgs.action.LookupTransform_FeedbackMessage,
+) needs { bros.Transport } fails { bros.TransportError, std.Overflow, std.Malformed } {
+    wire.feedback.publish(message)?
+}
+
+pub fn LookupTransformWire.publish_status(wire: LookupTransformWire, message: bros.action_msgs.msg.GoalStatusArray)
+    needs { bros.Transport } fails { bros.TransportError, std.Overflow, std.Malformed } {
+    wire.status.publish(message)?
+}

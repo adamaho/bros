@@ -1,0 +1,101 @@
+namespace bros.tf
+
+test "LookupTransform send-goal wire accepts explicit and implicit Fast DDS tail padding" {
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let goal = bros.tf2_msgs.action.LookupTransform_SendGoal_Request {
+        goal_id: bros.unique_identifier_msgs.msg.UUID { uuid: [7; 16] },
+        goal: bros.tf2_msgs.action.LookupTransformGoal {
+            target_frame: "map",
+            source_frame: "laser",
+            source_time: zero,
+            timeout: bros.builtin_interfaces.msg.Duration { sec: 1, nanosec: 0 },
+            target_time: zero,
+            fixed_frame: "odom",
+            advanced: true,
+        },
+    }
+    let payload = goal.encode()?
+    let length = payload.len()
+    assert decode_lookup_goal(payload)?.goal.advanced
+    assert length % 4 == 2
+    payload.push(0)
+    assert (try decode_lookup_goal(payload)).is_err()
+    payload.push(0)
+    assert decode_lookup_goal(payload)?.goal_id.uuid == [7; 16]
+    payload[3] = 2
+    assert decode_lookup_goal(payload)?.goal.fixed_frame == "odom"
+    payload[3] = 1
+    assert (try decode_lookup_goal(payload)).is_err()
+    payload[3] = 0
+    payload[length] = 1
+    assert (try decode_lookup_goal(payload)).is_err()
+    assert (try decode_lookup_goal(payload[..(length - 1)])).is_err()
+}
+
+test "LookupTransform topics deliver typed feedback and replay only the last status" {
+    provide { bros.Transport.Memory, std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let node = bros.Node.new("lookup_wire", "/robot")?
+        let wire = LookupTransformWire.open(node, "/robot/lookup", 182, 120, 0, 0, 1)?
+        defer wire.close()?
+        assert !wire.poll()?
+        assert wire.take_goal_request()?.is_none()
+        assert wire.take_result_request()?.is_none()
+        assert wire.take_cancel_request()?.is_none()
+
+        let feedback = node.create_subscription<bros.tf2_msgs.action.LookupTransform_FeedbackMessage>(
+            "/robot/lookup/_action/feedback", bros.QoS.default())?
+        defer feedback.destroy()?
+        let id = bros.unique_identifier_msgs.msg.UUID { uuid: [7; 16] }
+        wire.publish_feedback(bros.tf2_msgs.action.LookupTransform_FeedbackMessage {
+            goal_id: id, feedback: bros.tf2_msgs.action.LookupTransformFeedback {},
+        })?
+        let .Some(received) = feedback.take()? else { fail std.NotFound {} }
+        assert received.goal_id.uuid == id.uuid
+
+        wire.publish_status(bros.action_msgs.msg.GoalStatusArray { status_list: [] })?
+        let entry = bros.action_msgs.msg.GoalStatus {
+            goal_info: bros.action_msgs.msg.GoalInfo {
+                goal_id: id, stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+            },
+            status: 2,
+        }
+        wire.publish_status(bros.action_msgs.msg.GoalStatusArray { status_list: [entry] })?
+        let status = node.create_subscription<bros.action_msgs.msg.GoalStatusArray>("/robot/lookup/_action/status",
+            bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(10) })?
+        defer status.destroy()?
+        let .Some(latest) = status.take()? else { fail std.NotFound {} }
+        assert latest.status_list.len() == 1
+        assert latest.status_list[0].goal_info.goal_id.uuid == id.uuid
+        assert latest.status_list[0].status == 2
+        assert status.take()?.is_none()
+    }
+}
+
+priv fn open_and_close_lookup_wire(node: bros.Node, domain: u32, first_slot: u64)
+    needs { bros.Transport, std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    let wire = LookupTransformWire.open(node, "/lookup", domain, first_slot, 0, 0, 1)?
+    wire.close()?
+}
+
+test "LookupTransform open rolls back earlier service slots if a later bind fails" {
+    provide { bros.Transport.Memory, std.sys.Net.Live, std.sys.Random.Live } {
+        let node = bros.Node.new("lookup_wire", "/")?
+        let domain: u32 = 183
+        let first_slot: u64 = 110
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), first_slot + 4)?
+        {
+            let occupied = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+            defer std.sys.Net.close_quiet(move occupied)
+            let rejected = try {
+                open_and_close_lookup_wire(node, domain, first_slot)?
+                false
+            } catch {
+                bros.TransportError.Backend { .. } => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+        open_and_close_lookup_wire(node, domain, first_slot)?
+        open_and_close_lookup_wire(node, domain, first_slot)?
+    }
+}
