@@ -17,6 +17,71 @@ test "node constructors create independent parameter stores" {
     assert second_rate is .Integer(30)
 }
 
+test "node declares parameters in input order with literal dot joining and per-entry descriptors" {
+    let node = Node.new("camera", "/robot")?
+    let root_values = node.declare_parameters("", [
+        parameters.Declaration { name: "global.rate", value: .Integer(10) },
+    ])?
+    assert root_values.len() == 1 && root_values[0] is .Integer(10)
+    assert node.get_parameter("global.rate")? is .Integer(10)
+    assert node.declare_parameters("unused", [])?.is_empty()
+
+    let values = node.declare_parameters("camera.", [
+        parameters.Declaration { name: "z_enabled", value: .Bool(true), descriptor: parameters.Descriptor { read_only: true } },
+        parameters.Declaration { name: "a_mode", value: .Integer(1), descriptor: parameters.Descriptor { dynamic_typing: true } },
+    ])?
+    assert values.len() == 2 && values[0] is .Bool(true) && values[1] is .Integer(1)
+    let matches = node.get_parameters_by_prefix("camera.")
+    assert matches.get("z_enabled")?.name == "camera..z_enabled"
+    assert matches.get("a_mode")?.name == "camera..a_mode"
+    let locked = node.set_parameter(parameters.Parameter { name: "camera..z_enabled", value: .Bool(false) })?
+    assert !locked.successful
+    assert node.get_parameter("camera..z_enabled")? is .Bool(true)
+    let changed = node.set_parameter(parameters.Parameter { name: "camera..a_mode", value: .String("fast") })?
+    assert changed.successful
+    assert node.get_parameter("camera..a_mode")? is .String("fast")
+}
+
+test "node declaration batches keep earlier entries and stop at the first failure" {
+    let node = Node.new("camera", "/")?
+    let duplicate = try node.declare_parameters("camera", [
+        parameters.Declaration { name: "z_rate", value: .Integer(10) },
+        parameters.Declaration { name: "z_rate", value: .Integer(20) },
+        parameters.Declaration { name: "a_later", value: .Bool(true) },
+    ])
+    assert duplicate is .Err(.AlreadyDeclared { name: "camera.z_rate" })
+    assert node.get_parameter("camera.z_rate")? is .Integer(10)
+    assert !node.has_parameter("camera.a_later")
+
+    let invalid = try node.declare_parameters("", [
+        parameters.Declaration { name: "", value: .Bool(true) },
+        parameters.Declaration { name: "later", value: .Bool(true) },
+    ])
+    assert invalid is .Err(.EmptyName)
+    assert !node.has_parameter("later")
+}
+
+test "node can ignore parameter overrides for one declaration or a batch without consuming them" {
+    let node = Node.with_ros_arguments("camera", "/", parse_ros_arguments([
+        "--ros-args", "-p", "camera.rate:=42", "-p", "camera.mode:=fast", "-p", "camera.limit:=high",
+    ])?)?
+    let dynamic = parameters.Descriptor { dynamic_typing: true }
+    assert node.declare_parameter("camera.rate", .Integer(10), dynamic, true)? is .Integer(10)
+    node.undeclare_parameter("camera.rate")?
+
+    let overridden = node.declare_parameters("camera", [
+        parameters.Declaration { name: "rate", value: .Integer(20) },
+        parameters.Declaration { name: "mode", value: .Integer(1), descriptor: dynamic },
+    ])?
+    assert overridden[0] is .Integer(42) && overridden[1] is .String("fast")
+
+    let ignored = node.declare_parameters("camera", [
+        parameters.Declaration { name: "limit", value: .Integer(2) },
+    ], true)?
+    assert ignored[0] is .Integer(2)
+    assert node.get_parameter("camera.limit")? is .Integer(2)
+}
+
 test "node parameter batches roll back when a later parameter is read-only" {
     let node = Node.with_topic_remaps("camera", "/robot", ["image:=preview"])?
     let _ = node.declare_parameter("rate", .Integer(20), parameters.Descriptor {})?

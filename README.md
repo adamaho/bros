@@ -33,6 +33,17 @@ order of first appearance across `--params-file` and `-p`, with the last
 assignment within each group winning. Relative and absolute spellings form
 separate groups. An unscoped `-p` assignment shares the `/**` group.
 
+`Node.declare_parameters(namespace, declarations)` takes a sequence of
+`parameters.Declaration` entries with a name, value and optional descriptor.
+It returns the effective initial values in input order. Lyrical `rclcpp`
+iterates its input map in key order; Blood uses the supplied sequence order.
+Both leave earlier declarations in place on failure and skip later entries.
+A nonempty namespace always adds a dot (`camera.` plus `rate` becomes
+`camera..rate`); an empty namespace leaves names unchanged.
+Pass `true` as the last argument to `Node.declare_parameter` or
+`Node.declare_parameters` to ignore configured overrides during that call.
+Those overrides remain available for later declarations.
+
 `Node.has_parameter` checks for an existing declaration on that node.
 `Node.undeclare_parameter` removes a writable, dynamically typed parameter.
 It returns `NotDeclared` for an absent name, `ReadOnly` for a read-only
