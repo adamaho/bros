@@ -1,5 +1,13 @@
 namespace bros.dds
 
+priv layer BlockSharedSpdp: std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if contains_spdp(bytes) ?? false { fail std.sys.IoError { kind: .WouldBlock, path: "blocked replacement SPDP" } }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
 priv struct SharedMessageTraffic {
     writer_announced: Vec<bool> = []
     assertions: Vec<i64> = []
@@ -161,9 +169,14 @@ test "SharedLoopback retries participant messages and isolates repair state acro
         assert state.participant_messages.assertion_pending
         bros.udp.send(peer, local, topic_participant_packet(WLP_OTHER, 0, 1, false, 1, reader_bit)?)?
         bros.udp.send(peer, local, nack)?
+        provide { BlockSharedSpdp } {
+            poll_shared_sockets(mut state, sockets)?
+        }
+        let waiting = shared_message_traffic(peer, WLP_OTHER)?
+        assert waiting.writer_announced.is_empty() && waiting.assertions.is_empty() && waiting.heartbeats.is_empty()
         poll_shared_sockets(mut state, sockets)?
         let replacement = shared_message_traffic(peer, WLP_OTHER)?
-        assert replacement.assertions == [4] && replacement.gaps.is_empty()
+        assert replacement.writer_announced == [true] && replacement.assertions == [4] && replacement.gaps.is_empty()
         assert replacement.heartbeats.len() == 1 && !replacement.heartbeats[0].final_flag
     }
 }
