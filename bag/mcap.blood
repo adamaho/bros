@@ -49,8 +49,8 @@ pub enum Error {
 /// Decompressed output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
 /// message bytes. Schema definitions, channel metadata, and attachments are
 /// checked while reading and are not returned. Nonzero chunk, attachment, data
-/// section, and summary CRCs are checked. Summary offsets are validated;
-/// other indexes are skipped. Malformed offsets are relative to the start of the file.
+/// section, and summary CRCs are checked. Message indexes and summary offsets
+/// are validated. Malformed offsets are relative to the start of the file.
 /// CRC mismatches point to the CRC field;
 /// errors within decompressed records point to the start of the compressed payload.
 pub fn read(bytes: [u8]) -> Bag fails { Error } {
@@ -92,9 +92,9 @@ priv fn read_with_decompression_budget(bytes: [u8], budget: u64) -> Bag fails { 
             break
         }
         match record.opcode {
-            0x06 => read_chunk(mut state, record.body)?,
+            0x06 => read_chunk(mut state, mut cursor, record.body)?,
             0x09 => validate_attachment(record.body)?,
-            0x01 | 0x02 | 0x08 | 0x0a | 0x0b | 0x0d | 0x0e => fail .Malformed { at: record.body.offset - 9 },
+            0x01 | 0x02 | 0x07 | 0x08 | 0x0a | 0x0b | 0x0d | 0x0e => fail .Malformed { at: record.body.offset - 9 },
             _ => read_data_record(mut state, record, .Data)?,
         }
     }
@@ -231,7 +231,7 @@ priv fn validate_attachment(body: Cursor) fails { Error } {
     }
 }
 
-priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
+priv fn read_chunk(mut state: ReadState, mut data: Cursor, body: Cursor) fails { Error } {
     let cursor = body
     let _times = cursor.take(16)?
     let uncompressed_size_offset = cursor.pos()
@@ -248,7 +248,7 @@ priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
     if compression.is_empty() {
         if size != uncompressed_size { fail .Malformed { at: offset - 8 } }
         if crc != 0 && std.hash.crc32(records) != crc { fail .Malformed { at: crc_offset } }
-        read_chunk_records(mut state, Cursor.new(records, offset), .Data)?
+        read_chunk_payload(mut state, mut data, records, offset, .Data)?
         return
     }
 
@@ -267,22 +267,84 @@ priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
     if decoded.len() != uncompressed_size { fail .Malformed { at: uncompressed_size_offset } }
     if crc != 0 && std.hash.crc32(decoded) != crc { fail .Malformed { at: crc_offset } }
     state.decompression_budget -= decoded.len()
-    read_chunk_records(mut state, Cursor.new(decoded, 0), .Decompressed) catch {
-        Error.Malformed { .. } => fail .Malformed { at: offset },
+    read_chunk_payload(mut state, mut data, decoded, offset, .Decompressed)?
+}
+
+@derive(Copy)
+priv struct ChunkMessageOffset {
+    offset: u64,
+    indexed: bool,
+}
+
+priv fn read_chunk_payload(
+    mut state: ReadState, mut data: Cursor, records: [u8], offset: u64, location: RecordLocation,
+) fails { Error } {
+    let indexed = data.bytes.peek_u8() == .Some(0x07)
+    let first_message = state.bag.messages.len()
+    let offsets: Vec<ChunkMessageOffset> = []
+    let chunk = Cursor.new(records, if location is .Decompressed { 0 } else { offset })
+    read_chunk_records(mut state, chunk, location, indexed, mut offsets) catch {
+        Error.Malformed { at } => fail .Malformed { at: if location is .Decompressed { offset } else { at } },
         err => fail err,
+    }
+    if indexed {
+        validate_message_indexes(mut data, state.bag.messages.view_of()[first_message..], mut offsets)?
     }
 }
 
-priv fn read_chunk_records(mut state: ReadState, records: Cursor, location: RecordLocation) fails { Error } {
+priv fn read_chunk_records(
+    mut state: ReadState, records: Cursor, location: RecordLocation, indexed: bool, mut offsets: Vec<ChunkMessageOffset>,
+) fails { Error } {
     let chunk = records
     while !chunk.bytes.is_empty() {
+        let offset = chunk.bytes.pos()
         let record = chunk.record()?
         // Only Schema, Channel and Message are allowed among known opcodes.
         if record.opcode <= 0x0f && (record.opcode < 0x03 || record.opcode > 0x05) {
             fail .Malformed { at: record.body.offset - 9 }
         }
         read_data_record(mut state, record, location)?
+        if indexed && record.opcode == 0x05 {
+            offsets.push(ChunkMessageOffset { offset, indexed: false })
+        }
     }
+}
+
+priv fn validate_message_indexes(
+    mut data: Cursor, messages: [Message], mut offsets: Vec<ChunkMessageOffset>,
+) fails { Error } {
+    let start = data.pos()
+    let seen_channels = std.BitSet.new()
+    let remaining = messages.len()
+    while data.bytes.peek_u8() == .Some(0x07) {
+        let record = data.record()?
+        let body = record.body
+        let channel_id = body.u16_le()?
+        if seen_channels.get(channel_id.to_u64()) { fail .Malformed { at: body.offset } }
+        let _marked = seen_channels.set(channel_id.to_u64())
+        let size_at = body.pos()
+        let size = body.u32_le()?.to_u64()
+        if size == 0 || size % 16 != 0 || size / 16 > remaining { fail .Malformed { at: size_at } }
+        let records_at = body.pos()
+        let records = Cursor.new(body.take(size)?, records_at)
+        while !records.bytes.is_empty() {
+            let time_at = records.pos()
+            let time = records.u64_le()?
+            let offset_at = records.pos()
+            let offset = records.u64_le()?
+            // The offsets come from actual Message record boundaries in chunk order.
+            // Binary search also supports indexes ordered differently from the chunk.
+            let index = offsets.view_of().binary_search_by { entry => entry.offset.cmp(offset) } catch {
+                NotFound {} => fail .Malformed { at: offset_at },
+            }
+            if offsets[index].indexed { fail .Malformed { at: offset_at } }
+            if messages[index].channel_id != channel_id { fail .Malformed { at: body.offset } }
+            if messages[index].log_time_ns != time { fail .Malformed { at: time_at } }
+            offsets[index].indexed = true
+            remaining -= 1
+        }
+    }
+    if remaining != 0 { fail .Malformed { at: start } }
 }
 
 priv struct ReadState {

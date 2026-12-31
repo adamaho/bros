@@ -53,12 +53,12 @@ priv fn append_schema(mut bytes: std.bytes.Bytes, definition: str) {
 }
 
 priv fn append_channel(mut bytes: std.bytes.Bytes, schema_id: u16) {
-    append_channel_with_metadata(mut bytes, schema_id, [])
+    append_channel_with_metadata(mut bytes, 7, schema_id, [])
 }
 
-priv fn append_channel_with_metadata(mut bytes: std.bytes.Bytes, schema_id: u16, metadata: [u8]) {
+priv fn append_channel_with_metadata(mut bytes: std.bytes.Bytes, id: u16, schema_id: u16, metadata: [u8]) {
     let channel = std.bytes.Bytes.new()
-    channel.push_u16_le(7)
+    channel.push_u16_le(id)
     channel.push_u16_le(schema_id)
     append_string(mut channel, "/example")
     append_string(mut channel, "cdr")
@@ -68,13 +68,28 @@ priv fn append_channel_with_metadata(mut bytes: std.bytes.Bytes, schema_id: u16,
 }
 
 priv fn append_message(mut bytes: std.bytes.Bytes, log_time: u64, payload: [u8]) {
+    append_message_on_channel(mut bytes, 7, log_time, payload)
+}
+
+priv fn append_message_on_channel(mut bytes: std.bytes.Bytes, id: u16, log_time: u64, payload: [u8]) {
     let message = std.bytes.Bytes.new()
-    message.push_u16_le(7)
+    message.push_u16_le(id)
     message.push_u32_le(3)
     message.push_u64_le(log_time)
     message.push_u64_le(log_time - 1)
     message.push_bytes(payload)
     append_record(mut bytes, 0x05, message)
+}
+
+priv fn append_message_index(mut bytes: std.bytes.Bytes, id: u16, entries: [(u64, u64)]) {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_le(id)
+    body.push_u32_le((16 * entries.len()).to_u32())
+    for (time, offset) in entries {
+        body.push_u64_le(time)
+        body.push_u64_le(offset)
+    }
+    append_record(mut bytes, 0x07, body)
 }
 
 priv fn append_chunk(mut bytes: std.bytes.Bytes, compression: str, uncompressed_size: u64, records: [u8]) {
@@ -303,6 +318,128 @@ priv fn malformed_at(bytes: [u8], offset: u64) -> bool {
         Error.Malformed { at } => at == offset,
         Error.UnsupportedCompression { .. } => false,
     }
+}
+
+test "MCAP validates reordered multi-channel Message Indexes with optional unindexed chunks" {
+    let chunk = std.bytes.Bytes.new()
+    append_channel(mut chunk, 0)
+    append_channel_with_metadata(mut chunk, 8, 0, [])
+    let first = chunk.len()
+    append_message(mut chunk, 300, [1])
+    let second = chunk.len()
+    append_message_on_channel(mut chunk, 8, 100, [2])
+    let third = chunk.len()
+    append_message(mut chunk, 200, [3])
+
+    for compression in ["", "zstd", "lz4"] {
+        let bytes = file_header()
+        let zstd = std.compress.zstd.compress(chunk)
+        let lz4_frame = lz4.compress_frame(chunk)
+        let payload = match compression {
+            "zstd" => zstd.view_of(),
+            "lz4" => lz4_frame.view_of(),
+            _ => chunk.view_of(),
+        }
+        append_chunk(mut bytes, compression, chunk.len(), payload)
+        append_message_index(mut bytes, 8, [(100, second)])
+        let index_start = bytes.len()
+        append_message_index(mut bytes, 7, [(200, third), (300, first)])
+        append_chunk(mut bytes, compression, chunk.len(), payload)
+        finish_file(mut bytes)
+
+        let bag = read(bytes)?
+        assert bag.messages.len() == 6
+        assert bag.messages[0].log_time_ns == 300
+        assert bag.messages[1].log_time_ns == 100
+        assert bag.messages[2].log_time_ns == 200
+        let wrong_time = bytes.view_of().to_vec()
+        wrong_time[index_start + 15] ^= 1
+        assert malformed_at(wrong_time, index_start + 15)
+    }
+}
+
+test "MCAP Message Indexes require real message boundaries and one complete index per channel" {
+    let bytes = file_header()
+    let chunk = std.bytes.Bytes.new()
+    append_channel(mut chunk, 0)
+    append_channel_with_metadata(mut chunk, 8, 0, [])
+    let fake_message = std.bytes.Bytes.new()
+    append_message(mut fake_message, 100, [])
+    let first = chunk.len()
+    append_message(mut chunk, 100, fake_message)
+    let second = chunk.len()
+    append_message(mut chunk, 100, [])
+    let third = chunk.len()
+    append_message_on_channel(mut chunk, 8, 100, [])
+    append_chunk(mut bytes, "", chunk.len(), chunk)
+    let index_start = bytes.len()
+
+    for offset in [0u64, first + 1, first + 31, chunk.len(), std.u64.MAX] {
+        let invalid = bytes.clone()
+        append_message_index(mut invalid, 7, [(100, offset)])
+        finish_file(mut invalid)
+        assert malformed_at(invalid, index_start + 23)
+    }
+    let wrong_channel = bytes.clone()
+    append_message_index(mut wrong_channel, 7, [(100, third)])
+    finish_file(mut wrong_channel)
+    assert malformed_at(wrong_channel, index_start + 9)
+
+    let repeated_entry = bytes.clone()
+    append_message_index(mut repeated_entry, 7, [(100, first), (100, first)])
+    finish_file(mut repeated_entry)
+    assert malformed_at(repeated_entry, index_start + 39)
+
+    let repeated_channel = bytes.clone()
+    append_message_index(mut repeated_channel, 7, [(100, first)])
+    let repeated_at = repeated_channel.len()
+    append_message_index(mut repeated_channel, 7, [(100, second)])
+    finish_file(mut repeated_channel)
+    assert malformed_at(repeated_channel, repeated_at + 9)
+
+    let missing_channel = bytes.clone()
+    append_message_index(mut missing_channel, 7, [(100, first), (100, second)])
+    finish_file(mut missing_channel)
+    assert malformed_at(missing_channel, index_start)
+
+    append_message_index(mut bytes, 7, [(100, first)])
+    append_message_index(mut bytes, 8, [(100, third)])
+    finish_file(mut bytes)
+    assert malformed_at(bytes, index_start)
+}
+
+test "MCAP bounds Message Index arrays to their record and requires adjacency" {
+    let bytes = file_header()
+    let chunk = std.bytes.Bytes.new()
+    append_channel(mut chunk, 0)
+    let message = chunk.len()
+    append_message(mut chunk, 100, [])
+    append_chunk(mut bytes, "", chunk.len(), chunk)
+    let index_start = bytes.len()
+
+    for size in [0u32, 15, 16, 0xfffffff0] {
+        let invalid = bytes.clone()
+        let index = std.bytes.Bytes.new()
+        index.push_u16_le(7)
+        index.push_u32_le(size)
+        index.push_u64_le(100) // Missing offset, despite another record following.
+        append_record(mut invalid, 0x07, index)
+        finish_file(mut invalid)
+        assert malformed_at(invalid, index_start + if size == 16 { 15 } else { 11 })
+    }
+
+    let misplaced = file_header()
+    append_channel(mut misplaced, 0)
+    append_message(mut misplaced, 100, [])
+    let direct_index = misplaced.len()
+    append_message_index(mut misplaced, 7, [(100, 0)])
+    finish_file(mut misplaced)
+    assert malformed_at(misplaced, direct_index)
+
+    append_record(mut bytes, 0x80, [])
+    append_message_index(mut bytes, 7, [(100, message)])
+    finish_file(mut bytes)
+    assert malformed_at(bytes, index_start + 9)
 }
 
 priv fn attachment_fields() -> std.bytes.Bytes {
@@ -611,7 +748,19 @@ test "MCAP reads checksummed chunks written by stock ROS 2" {
     // noChunkCRC: false and forceCompression: true (compression: None or Zstd).
     provide { std.sys.Host } {
         for path in ["bag/fixtures/none_chunk_crc.mcap", "bag/fixtures/zstd_chunk_crc.mcap"] {
-            let bag = read(std.sys.Fs.read(path)?)?
+            let bytes = std.sys.Fs.read(path)?
+            let at: u64 = 8
+            while bytes[at] != 0x06 {
+                at += 9 + std.bytes.load_u64_le(bytes, at + 1)
+            }
+            let index_start = at + 9 + std.bytes.load_u64_le(bytes, at + 1)
+            assert bytes[index_start] == 0x07
+            let time_at = index_start + 15
+            let wrong_time = bytes.view_of().to_vec()
+            wrong_time[time_at] ^= 1
+            assert malformed_at(wrong_time, time_at)
+
+            let bag = read(bytes)?
             assert bag.header.profile == "ros2"
             assert bag.messages.len() == 1
             let message = bag.messages[0]
@@ -711,15 +860,15 @@ test "MCAP compares repeated schema definitions and unordered channel metadata" 
 
     let bytes = file_header()
     append_schema(mut bytes, "string data\n")
-    append_channel_with_metadata(mut bytes, 2, metadata)
+    append_channel_with_metadata(mut bytes, 7, 2, metadata)
     let chunk = std.bytes.Bytes.new()
     append_schema(mut chunk, "string data\n")
-    append_channel_with_metadata(mut chunk, 2, reordered_metadata)
+    append_channel_with_metadata(mut chunk, 7, 2, reordered_metadata)
     append_chunk(mut bytes, "", chunk.len(), chunk)
     append_record(mut bytes, 0x0f, [0; 4])
     let summary = bytes.len()
     append_schema(mut bytes, "string data\n")
-    append_channel_with_metadata(mut bytes, 2, reordered_metadata)
+    append_channel_with_metadata(mut bytes, 7, 2, reordered_metadata)
     append_footer(mut bytes, summary, 0)
     let bag = read(bytes)?
     assert bag.schemas.len() == 1
@@ -734,16 +883,16 @@ test "MCAP compares repeated schema definitions and unordered channel metadata" 
     assert (try read(bytes)).is_err()
 
     let bytes = file_header()
-    append_channel_with_metadata(mut bytes, 0, metadata)
-    append_channel_with_metadata(mut bytes, 0, conflicting_metadata)
+    append_channel_with_metadata(mut bytes, 7, 0, metadata)
+    append_channel_with_metadata(mut bytes, 7, 0, conflicting_metadata)
     finish_file(mut bytes)
     assert (try read(bytes)).is_err()
 
     let bytes = file_header()
-    append_channel_with_metadata(mut bytes, 0, metadata)
+    append_channel_with_metadata(mut bytes, 7, 0, metadata)
     append_record(mut bytes, 0x0f, [0; 4])
     let summary = bytes.len()
-    append_channel_with_metadata(mut bytes, 0, conflicting_metadata)
+    append_channel_with_metadata(mut bytes, 7, 0, conflicting_metadata)
     append_footer(mut bytes, summary, 0)
     assert (try read(bytes)).is_err()
 }
@@ -759,15 +908,15 @@ test "MCAP rejects duplicate metadata keys even when their values match" {
     duplicate_keys.push_bytes(metadata)
 
     let bytes = file_header()
-    append_channel_with_metadata(mut bytes, 0, duplicate_keys)
+    append_channel_with_metadata(mut bytes, 7, 0, duplicate_keys)
     finish_file(mut bytes)
     assert (try read(bytes)).is_err()
 
     let bytes = file_header()
-    append_channel_with_metadata(mut bytes, 0, metadata)
+    append_channel_with_metadata(mut bytes, 7, 0, metadata)
     append_record(mut bytes, 0x0f, [0; 4])
     let summary = bytes.len()
-    append_channel_with_metadata(mut bytes, 0, duplicate_keys)
+    append_channel_with_metadata(mut bytes, 7, 0, duplicate_keys)
     append_footer(mut bytes, summary, 0)
     assert (try read(bytes)).is_err()
 }
