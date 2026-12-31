@@ -1,6 +1,7 @@
 namespace tf2_echo
 
-priv const USAGE: str = "Usage: tf2_echo SOURCE TARGET [-t TIME] [-r RATE] [-p PRECISION] [--once]\nPrint the pose of TARGET in SOURCE.\n  -t TIME  Fixed lookup time in seconds; nonpositive values use the latest transform.\n  -r RATE  Echo rate in Hz (default: 1).\n  -p PRECISION  Decimal places from 0 to 18 (default: 3).\n  --once   Print one transform and exit; time out after 5 seconds.\n"
+priv const USAGE: str = "Usage: tf2_echo SOURCE TARGET [-t TIME] [-r RATE] [-p PRECISION] [--once] [--discover-peers]\nPrint the pose of TARGET in SOURCE.\n  -t TIME  Fixed lookup time in seconds; nonpositive values use the latest transform.\n  -r RATE  Echo rate in Hz (default: 1).\n  -p PRECISION  Decimal places from 0 to 18 (default: 3).\n  --once   Print one transform and exit; time out after 5 seconds.\n  --discover-peers  Discover publishers over Linux loopback.\n"
+priv const DISCOVERY_SLOT: u64 = 9
 priv const ONCE_TIMEOUT_MS: u64 = 5_000
 priv const NS_PER_SECOND: u64 = 1_000_000_000
 priv const POLL_NS: u64 = 10_000_000
@@ -9,6 +10,7 @@ priv struct Options {
     source: str,
     target: str,
     once: bool,
+    discover_peers: bool,
     time_ns: Option<i64>,
     period_ns: u64,
     precision: u64,
@@ -23,6 +25,7 @@ priv enum EchoError {
 priv fn parse_options(args: [str]) -> Options fails { EchoError } {
     let frames: Vec<str> = []
     let once = false
+    let discover_peers = false
     let time_ns: Option<i64> = .None
     let period_ns = NS_PER_SECOND
     let precision: u64 = 3
@@ -31,6 +34,8 @@ priv fn parse_options(args: [str]) -> Options fails { EchoError } {
         let arg = args[index]
         if arg == "--once" && !once {
             once = true
+        } else if arg == "--discover-peers" && !discover_peers {
+            discover_peers = true
         } else if arg == "-p" {
             index += 1
             if index == args.len() { fail .Usage }
@@ -61,7 +66,7 @@ priv fn parse_options(args: [str]) -> Options fails { EchoError } {
         index += 1
     }
     if frames.len() != 2 { fail .Usage }
-    Options { source: frames[0].clone(), target: frames[1].clone(), once, time_ns, period_ns, precision }
+    Options { source: frames[0].clone(), target: frames[1].clone(), once, discover_peers, time_ns, period_ns, precision }
 }
 
 priv fn lookup(buffer: bros.tf.Buffer, options: Options) -> bros.tf.TimedTransform
@@ -160,7 +165,8 @@ priv fn poll_transforms(listener: bros.tf.TransformListener, mut buffer: bros.tf
     result?
 }
 
-priv fn echo(options: Options) needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+priv fn echo(options: Options, poll_discovery: () -> Result<(), bros.TransportError>)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { EchoError, bros.NameError, bros.TransportError, std.sys.IoError } {
     let node = bros.Node.new("tf2_echo", "/")?
     let listener = bros.tf.TransformListener.new(node)?
@@ -171,6 +177,7 @@ priv fn echo(options: Options) needs { bros.Transport, std.sys.Clock, std.sys.St
     let next_echo_ns: u64 = 0
     while true {
         if options.once && timer.elapsed_ns() >= deadline_ns { fail .Timeout }
+        poll_discovery()?
         poll_transforms(listener, mut buffer)?
         let elapsed = timer.elapsed_ns()
         if options.once && elapsed >= deadline_ns { fail .Timeout }
@@ -202,8 +209,17 @@ pub fn main() -> u8 {
             }
             let options = parse_options(args)?
             provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
-                provide { bros.dds.SharedLoopback(0, 1, 0) } {
-                    echo(options)?
+                if options.discover_peers {
+                    provide { std.os.Libc, bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(0, DISCOVERY_SLOT, []) } {
+                        let listener = bros.rtps.LoopbackSpdpListener.open(0, DISCOVERY_SLOT)?
+                        defer bros.rtps.LoopbackSpdpListener.close(move listener)
+                        bros.dds.enable_shared_spdp_multicast()?
+                        echo(options) { try bros.dds.MultiDiscovery.poll_peers(mut listener) }?
+                    }
+                } else {
+                    provide { bros.dds.SharedLoopback(0, 1, 0) } {
+                        echo(options) { .Ok(()) }?
+                    }
                 }
             }
             0
