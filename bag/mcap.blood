@@ -1,6 +1,8 @@
 namespace bros.bag.mcap
 
 priv const MAGIC: [u8; 8] = b"\x89MCAP0\r\n"
+priv const MAX_DECOMPRESSED_CHUNK_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_DECOMPRESSED_FILE_BYTES: u64 = 256 * 1024 * 1024
 
 pub struct Header {
     pub profile: str,
@@ -43,11 +45,17 @@ pub enum Error {
     UnsupportedCompression { compression: str },
 }
 
-/// Read a complete MCAP file with no chunk compression. The bag owns its
+/// Read a complete MCAP file with uncompressed or Zstandard chunks. Zstandard
+/// output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
 /// message bytes. Schema definitions and channel metadata are checked while
-/// reading and are not returned. Indexes and CRCs are skipped. Malformed
-/// offsets are relative to the start of the file.
+/// reading and are not returned. Indexes and MCAP CRCs are skipped. Malformed
+/// offsets are relative to the start of the file; errors within decompressed
+/// records point to the start of the compressed payload.
 pub fn read(bytes: [u8]) -> Bag fails { Error } {
+    read_with_decompression_budget(bytes, MAX_DECOMPRESSED_FILE_BYTES)?
+}
+
+priv fn read_with_decompression_budget(bytes: [u8], budget: u64) -> Bag fails { Error } {
     if bytes.len() < 16 || bytes[..8] != MAGIC {
         fail .Malformed { at: 0 }
     }
@@ -65,6 +73,7 @@ pub fn read(bytes: [u8]) -> Bag fails { Error } {
             messages: [],
         },
         bytes,
+        decompression_budget: budget,
         schema_records: Map.new(),
         channel_metadata: Map.new(),
     }
@@ -77,7 +86,7 @@ pub fn read(bytes: [u8]) -> Bag fails { Error } {
         match record.opcode {
             0x06 => read_chunk(mut state, record.body)?,
             0x01 | 0x02 | 0x08 | 0x0a | 0x0b | 0x0d | 0x0e => fail .Malformed { at: record.body.offset - 9 },
-            _ => read_data_record(mut state, record, false)?,
+            _ => read_data_record(mut state, record, .Data)?,
         }
     }
     let in_summary_offsets = false
@@ -92,7 +101,7 @@ pub fn read(bytes: [u8]) -> Bag fails { Error } {
             },
             0x03 | 0x04 | 0x08 | 0x0a | 0x0b | 0x0d => {
                 if in_summary_offsets { fail .Malformed { at: record.body.offset - 9 } }
-                read_data_record(mut state, record, true)?
+                read_data_record(mut state, record, .Summary)?
             },
             0x0e => in_summary_offsets = true,
             0x01 | 0x05 | 0x06 | 0x07 | 0x09 | 0x0c | 0x0f => fail .Malformed { at: record.body.offset - 9 },
@@ -104,53 +113,89 @@ pub fn read(bytes: [u8]) -> Bag fails { Error } {
 priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
     let cursor = body
     let _times = cursor.take(16)?
+    let uncompressed_size_offset = cursor.pos()
     let uncompressed_size = cursor.u64_le()?
     let _crc = cursor.take(4)?
     let compression = cursor.string()?
-    if !compression.is_empty() { fail .UnsupportedCompression { compression } }
+    if !compression.is_empty() && compression != "zstd" { fail .UnsupportedCompression { compression } }
     let size = cursor.u64_le()?
     let offset = cursor.pos()
-    if size != uncompressed_size { fail .Malformed { at: offset - 8 } }
-    let chunk = Cursor.new(cursor.take(size)?, offset)
+    let records = cursor.take(size)?
+    if compression.is_empty() {
+        if size != uncompressed_size { fail .Malformed { at: offset - 8 } }
+        read_chunk_records(mut state, Cursor.new(records, offset), .Data)?
+        return
+    }
+
+    if uncompressed_size > MAX_DECOMPRESSED_CHUNK_BYTES || uncompressed_size > state.decompression_budget {
+        fail .Malformed { at: uncompressed_size_offset }
+    }
+    let decoded = std.compress.zstd.decompress(records, uncompressed_size) catch {
+        _ => fail .Malformed { at: offset },
+    }
+    if decoded.len() != uncompressed_size { fail .Malformed { at: uncompressed_size_offset } }
+    state.decompression_budget -= decoded.len()
+    read_chunk_records(mut state, Cursor.new(decoded, 0), .Decompressed) catch {
+        Error.Malformed { .. } => fail .Malformed { at: offset },
+        err => fail err,
+    }
+}
+
+priv fn read_chunk_records(mut state: ReadState, records: Cursor, location: RecordLocation) fails { Error } {
+    let chunk = records
     while !chunk.bytes.is_empty() {
         let record = chunk.record()?
         // Only Schema, Channel and Message are allowed among known opcodes.
         if record.opcode <= 0x0f && (record.opcode < 0x03 || record.opcode > 0x05) {
             fail .Malformed { at: record.body.offset - 9 }
         }
-        read_data_record(mut state, record, false)?
+        read_data_record(mut state, record, location)?
     }
 }
 
 priv struct ReadState {
     bag: Bag,
     bytes: [u8],
-    schema_records: Map<u16, RecordSpan>,
+    decompression_budget: u64,
+    schema_records: Map<u16, SchemaRecord>,
     channel_metadata: Map<u16, Vec<MetadataEntry>>,
 }
 
-@derive(Copy)
-priv struct RecordSpan {
-    start: u64,
-    end: u64,
+priv enum SchemaRecord {
+    FileSpan { start: u64, end: u64 },
+    Decoded(Vec<u8>),
 }
 
-/// Compare schema fields, including the definition bytes, without copying
-/// them or comparing fields added by later MCAP versions.
-priv fn new_schema(mut definitions: Map<u16, RecordSpan>, bytes: [u8], id: u16, body: Cursor, in_summary: bool)
-    -> bool fails { Error } {
+@derive(Copy)
+priv enum RecordLocation {
+    Data,
+    Decompressed,
+    Summary,
+}
+
+/// Compare known schema fields, retaining a copy only for decompressed records.
+priv fn new_schema(mut state: ReadState, id: u16, body: Cursor, location: RecordLocation) -> bool fails { Error } {
     let start = body.offset
-    let end = body.pos()
-    if definitions.lookup(id) is .Some(previous) {
-        if bytes[previous.start..previous.end] != bytes[start..end] { fail .Malformed { at: start } }
+    let fields = body.bytes.view_of()[..body.bytes.pos()]
+    if state.schema_records.get_view(id) is .Some(previous) {
+        let matches = match previous {
+            .FileSpan { start, end } => state.bytes[start..end] == fields,
+            .Decoded(saved) => saved.view_of() == fields,
+        }
+        if !matches { fail .Malformed { at: start } }
         return false
     }
-    if in_summary { fail .Malformed { at: start } }
-    definitions.insert(id, RecordSpan { start, end })
+    if location is .Summary { fail .Malformed { at: start } }
+    let record = if location is .Decompressed {
+        SchemaRecord.Decoded(fields.to_vec())
+    } else {
+        SchemaRecord.FileSpan { start, end: body.pos() }
+    }
+    state.schema_records.insert(id, move record)
     true
 }
 
-priv fn read_data_record(mut state: ReadState, record: Record, in_summary: bool) fails { Error } {
+priv fn read_data_record(mut state: ReadState, record: Record, location: RecordLocation) fails { Error } {
     let body = record.body
     match record.opcode {
         0x03 => {
@@ -158,7 +203,7 @@ priv fn read_data_record(mut state: ReadState, record: Record, in_summary: bool)
             let schema = Schema { name: body.string()?, encoding: body.string()? }
             body.skip_field()?
             if id == 0 { return }
-            if new_schema(mut state.schema_records, state.bytes, id, body, in_summary)? {
+            if new_schema(mut state, id, body, location)? {
                 state.bag.schemas.insert(id, move schema)
             }
         },
@@ -179,7 +224,7 @@ priv fn read_data_record(mut state: ReadState, record: Record, in_summary: bool)
                 }
                 return
             }
-            if in_summary { fail .Malformed { at: body.offset } }
+            if location is .Summary { fail .Malformed { at: body.offset } }
             state.bag.channels.insert(id, move channel)
             state.channel_metadata.insert(id, move metadata)
         },

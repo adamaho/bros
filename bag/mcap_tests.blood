@@ -157,15 +157,15 @@ test "MCAP rejects unknown channel and schema references" {
     assert (try read(missing_schema)).is_err()
 }
 
-test "MCAP rejects compressed, nested, and malformed chunks" {
+test "MCAP rejects unsupported compression, nested chunks, and malformed chunks" {
     let compressed = file_header()
-    append_chunk(mut compressed, "zstd", 0, [])
+    append_chunk(mut compressed, "lz4", 0, [])
     finish_file(mut compressed)
     let rejected = try {
         let _bag = read(compressed)?
         false
     } catch {
-        Error.UnsupportedCompression { compression } => compression == "zstd",
+        Error.UnsupportedCompression { compression } => compression == "lz4",
         Error.Malformed { .. } => false,
     }
     assert rejected
@@ -186,6 +186,85 @@ test "MCAP rejects compressed, nested, and malformed chunks" {
     append_chunk(mut truncated, "", 9, [0x80, 1, 0, 0, 0, 0, 0, 0, 0])
     finish_file(mut truncated)
     assert (try read(truncated)).is_err()
+}
+
+test "MCAP reads Zstandard chunk records and compares them with file records" {
+    let bytes = file_header()
+    let chunk = std.bytes.Bytes.new()
+    append_schema(mut chunk, "string data\n")
+    append_channel(mut chunk, 2)
+    append_message(mut chunk, 100, [11, 22, 33])
+    let compressed = std.compress.zstd.compress(chunk)
+    append_chunk(mut bytes, "zstd", chunk.len(), compressed)
+    append_message(mut bytes, 200, [44])
+    append_record(mut bytes, 0x0f, [0; 4])
+    append_schema(mut bytes, "string data\n")
+    append_channel(mut bytes, 2)
+    append_footer(mut bytes)
+
+    let bag = read(bytes)?
+    assert bag.schemas.len() == 1
+    assert bag.channels.len() == 1
+    assert bag.messages.len() == 2
+    assert bag.messages[0].log_time_ns == 100
+    assert bag.messages[0].data == [11, 22, 33]
+    assert bag.messages[1].log_time_ns == 200
+    assert bag.messages[1].data == [44]
+
+    let conflicting = file_header()
+    append_chunk(mut conflicting, "zstd", chunk.len(), compressed)
+    append_record(mut conflicting, 0x0f, [0; 4])
+    append_schema(mut conflicting, "string text\n")
+    append_footer(mut conflicting)
+    assert (try read(conflicting)).is_err()
+}
+
+test "MCAP rejects malformed Zstandard frames, sizes, and records" {
+    let records = std.bytes.Bytes.new()
+    append_record(mut records, 0x80, [])
+    let compressed = std.compress.zstd.compress(records)
+    for size in [records.len() - 1, records.len() + 1] {
+        let bytes = file_header()
+        append_chunk(mut bytes, "zstd", size, compressed)
+        finish_file(mut bytes)
+        assert (try read(bytes)).is_err()
+    }
+
+    let truncated = file_header()
+    append_chunk(mut truncated, "zstd", records.len(), compressed.view_of()[..compressed.len() - 1])
+    finish_file(mut truncated)
+    assert (try read(truncated)).is_err()
+
+    let invalid = file_header()
+    let malformed_record = std.compress.zstd.compress([0x05])
+    append_chunk(mut invalid, "zstd", 1, malformed_record)
+    finish_file(mut invalid)
+    assert (try read(invalid)).is_err()
+}
+
+test "MCAP limits decompressed bytes per Zstandard chunk and per file" {
+    let records = std.bytes.Bytes.new()
+    append_record(mut records, 0x80, [])
+    let compressed = std.compress.zstd.compress(records)
+    let bytes = file_header()
+    append_chunk(mut bytes, "zstd", records.len(), compressed)
+    append_chunk(mut bytes, "zstd", records.len(), compressed)
+    finish_file(mut bytes)
+    assert read_with_decompression_budget(bytes, 2 * records.len())?.messages.is_empty()
+    assert (try read_with_decompression_budget(bytes, 2 * records.len() - 1)).is_err()
+
+    let oversized = file_header()
+    let size_offset = oversized.len() + 9 + 16
+    append_chunk(mut oversized, "zstd", MAX_DECOMPRESSED_CHUNK_BYTES + 1, [0])
+    finish_file(mut oversized)
+    let rejected_at_size = try {
+        let _bag = read(oversized)?
+        false
+    } catch {
+        Error.Malformed { at } => at == size_offset,
+        Error.UnsupportedCompression { .. } => false,
+    }
+    assert rejected_at_size
 }
 
 test "MCAP rejects known opcodes outside their sections and skips future and private opcodes" {
