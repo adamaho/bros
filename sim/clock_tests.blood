@@ -1,0 +1,77 @@
+namespace bros.sim
+
+test "simulation clock steps and pauses a ROS timer through /clock" {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let talker = bros.Node.new("simulator", "/simulation")?
+        let listener = bros.Node.new("robot", "/")?
+        let sim = move SimulationClock.new(talker)?
+        defer SimulationClock.destroy(move sim)?
+        let source = bros.time.TimeSource.new(listener)?
+        defer source.destroy()?
+        let clock = bros.time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        let timers = [bros.time.Timer.new(clock.now_ns()?, 1_000_000_000, true)?]
+        assert source.poll(mut clock, mut timers)?.is_none()
+
+        let initial = sim.step(0)?
+        assert initial.sec == 0 && initial.nanosec == 0
+        assert source.poll(mut clock, mut timers)? is .Some(0)
+
+        let before_deadline = sim.step(999_999_999)?
+        assert before_deadline.sec == 0 && before_deadline.nanosec == 999_999_999
+        assert source.poll(mut clock, mut timers)? is .Some(999_999_999)
+        assert !timers[0].ready(clock.now_ns()?)
+
+        sim.pause()
+        let paused = sim.step(500_000_000)?
+        assert paused.sec == 0 && paused.nanosec == 999_999_999
+        assert source.poll(mut clock, mut timers)?.is_none()
+        assert clock.now_ns()? == 999_999_999
+        assert !timers[0].ready(clock.now_ns()?)
+
+        sim.resume()
+        assert source.poll(mut clock, mut timers)?.is_none()
+        let resumed = sim.step(2)?
+        assert resumed.sec == 1 && resumed.nanosec == 1
+        assert source.poll(mut clock, mut timers)? is .Some(1_000_000_001)
+        assert timers[0].ready(clock.now_ns()?)
+        let tick = timers[0].call(clock.now_ns()?)?
+        assert tick.expected_call_ns == 1_000_000_000
+        assert tick.actual_call_ns == 1_000_000_001
+        assert !timers[0].ready(clock.now_ns()?)
+    }
+}
+
+test "simulation clock overflow leaves /clock and its current time unchanged" {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let node = bros.Node.new("simulator", "/")?
+        let sim = move SimulationClock.new(node)?
+        defer SimulationClock.destroy(move sim)?
+        let source = bros.time.TimeSource.new(node)?
+        defer source.destroy()?
+        let clock = bros.time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        let timers = [bros.time.Timer.new(0, 1, true)?]
+
+        let near_limit = sim.step(2_147_483_647_999_999_998)?
+        assert near_limit.sec == std.i32.MAX && near_limit.nanosec == 999_999_998
+        assert source.poll(mut clock, mut timers)? is .Some(2_147_483_647_999_999_998)
+
+        let overflowing_deltas: [u64; 2] = [2, std.u64.MAX]
+        for delta in overflowing_deltas {
+            assert try {
+                let _ = sim.step(delta)?
+                false
+            } catch {
+                std.Overflow {} => true,
+                _ => ?,
+            }
+            assert source.poll(mut clock, mut timers)?.is_none()
+            assert clock.now_ns()? == 2_147_483_647_999_999_998
+        }
+
+        let limit = sim.step(1)?
+        assert limit.sec == std.i32.MAX && limit.nanosec == 999_999_999
+        assert source.poll(mut clock, mut timers)? is .Some(2_147_483_647_999_999_999)
+    }
+}

@@ -1,0 +1,57 @@
+namespace bros.sim
+
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000
+
+/// A manually stepped ROS clock publisher. Time starts at zero and advances
+/// only through `step`.
+pub linear struct SimulationClock {
+    priv publisher: bros.Publisher<bros.rosgraph_msgs.msg.Clock>,
+    priv now_ns: u64,
+    priv paused: bool,
+}
+
+/// Advertise `/clock` with ClockQoS. No sample is sent until the first step.
+pub fn SimulationClock.new(node: bros.Node) -> SimulationClock
+    needs { bros.Transport } fails { bros.NameError, bros.TransportError } {
+    let qos = bros.QoS { depth: 1, reliability: .BestEffort, durability: .Volatile }
+    let publisher = node.create_publisher<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?
+    SimulationClock { publisher, now_ns: 0, paused: false }
+}
+
+/// Freeze the clock and suppress publication until resumed.
+pub fn SimulationClock.pause(mut clock: SimulationClock) {
+    clock.paused = true
+}
+
+/// Resume stepping from the last published time.
+pub fn SimulationClock.resume(mut clock: SimulationClock) {
+    clock.paused = false
+}
+
+/// Publish and return the time after advancing by `dt_ns`. While paused, return
+/// the unchanged time without publishing. An unrepresentable step publishes
+/// nothing and leaves the current time unchanged.
+pub fn SimulationClock.step(mut clock: SimulationClock, dt_ns: u64) -> bros.builtin_interfaces.msg.Time
+    needs { bros.Transport } fails { bros.TransportError, std.Overflow, std.Malformed } {
+    let advance_ns = if clock.paused { 0 } else { dt_ns }
+    let now_ns = std.u64.checked_add(clock.now_ns, advance_ns)?
+    let seconds = now_ns / NANOS_PER_SECOND
+    if seconds > std.i32.MAX.to_u64() {
+        fail std.Overflow {}
+    }
+    let stamp = bros.builtin_interfaces.msg.Time {
+        sec: seconds.to_i32(),
+        nanosec: (now_ns % NANOS_PER_SECOND).to_u32(),
+    }
+    if !clock.paused {
+        clock.publisher.publish(bros.rosgraph_msgs.msg.Clock { clock: stamp })?
+        clock.now_ns = now_ns
+    }
+    stamp
+}
+
+/// Remove the `/clock` publisher from its transport.
+pub fn SimulationClock.destroy(move clock: SimulationClock) needs { bros.Transport } fails { bros.TransportError } {
+    let SimulationClock { publisher, .. } = move clock
+    publisher.destroy()?
+}
