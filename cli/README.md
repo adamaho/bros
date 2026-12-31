@@ -1221,8 +1221,15 @@ to discover the player before stepping or resuming. Without `--start-paused`,
 playback starts automatically after its usual discovery warmup and does not
 open control services.
 
-The five services use the lowest consecutive block of five DDS participant
-slots that excludes `--local-slot` and `--peer-slot` (slots 2–6 by default).
+Use `get_rate` and `set_rate` while paused or running. For example:
+
+```sh
+ros2 service call /rosbag2_player/get_rate rosbag2_interfaces/srv/GetRate '{}'
+ros2 service call /rosbag2_player/set_rate rosbag2_interfaces/srv/SetRate '{rate: 2.0}'
+```
+
+The seven services use the lowest consecutive block of seven DDS participant
+slots that excludes `--local-slot` and `--peer-slot` (slots 2–8 by default).
 Keep that block free of other local DDS participants. Topic data and service
 calls use the same configured loopback peer slot; run separate stock ROS
 subscriber and service processes one at a time so they can each use that slot.
