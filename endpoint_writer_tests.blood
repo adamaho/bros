@@ -41,11 +41,40 @@ test "SEDP encoder matches a hand-packed ROS 2 chatter publication" {
     assert decoded.type_name == endpoint.type_name
     assert decoded.reliability is .Reliable
     assert decoded.durability is .TransientLocal
+    assert decoded.lifespan_ns.is_none()
     assert decoded.unicast.len() == 2
     for i in 0..2 {
         assert decoded.unicast[i].address == endpoint.unicast[i].address
         assert decoded.unicast[i].port == endpoint.unicast[i].port
     }
+}
+
+test "SEDP encodes lifespan with history and uses a DDSI binary fraction" {
+    let endpoint = sedp_writer_chatter(0x03)
+    endpoint.lifespan_ns = .Some(2_500_000_000)
+    let encoded = encode_sedp_with_history(endpoint, .Publication, 5)?
+    assert encoded.view_of()[108..120] == b"\x2b\x00\x08\x00\x02\x00\x00\x00\x00\x00\x00\x80"
+    assert std.bytes.load_u16_le(encoded, 120) == 0x0040
+    assert decode_sedp(encoded, .Publication)?.lifespan_ns == .Some(2_500_000_000)
+
+    // Encode 1 ns as 5 fraction units so a peer that truncates gets 1 ns.
+    endpoint.lifespan_ns = .Some(1)
+    let encoded = encode_sedp(endpoint, .Publication)?
+    assert encoded.view_of()[108..120] == b"\x2b\x00\x08\x00\x00\x00\x00\x00\x05\x00\x00\x00"
+    assert decode_sedp(encoded, .Publication)?.lifespan_ns == .Some(1)
+}
+
+test "SEDP lifespan enforces positive nanoseconds and signed wire seconds" {
+    let endpoint = sedp_writer_chatter(0x03)
+    endpoint.lifespan_ns = .Some(0)
+    assert sedp_writer_rejects_at(endpoint, .Publication, 112)
+
+    let max_lifespan = (std.i32.MAX.to_u64() + 1) * 1_000_000_000 - 1
+    endpoint.lifespan_ns = .Some(max_lifespan)
+    let encoded = encode_sedp(endpoint, .Publication)?
+    assert decode_sedp(encoded, .Publication)?.lifespan_ns == .Some(max_lifespan)
+    endpoint.lifespan_ns = .Some(max_lifespan + 1)
+    assert sedp_writer_overflows(endpoint)
 }
 
 test "SEDP encoder round-trips QoS overrides and keyed and unkeyed endpoints" {

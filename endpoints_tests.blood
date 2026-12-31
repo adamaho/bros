@@ -43,6 +43,7 @@ test "SEDP QoS defaults can be overridden and locators may be absent" {
     assert reader.type_name == "std_msgs::msg::dds_::String_"
     assert reader.reliability is .BestEffort
     assert reader.durability is .Volatile
+    assert reader.lifespan_ns.is_none()
     assert reader.unicast.is_empty()
     assert (try decode_sedp(subscription, .Publication)).is_err()
 
@@ -63,6 +64,34 @@ test "SEDP QoS defaults can be overridden and locators may be absent" {
     best_effort_publication.push_bytes(b"\x1a\x00\x0c\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
     best_effort_publication.push_bytes(b"\x01\x00\x00\x00")
     assert decode_sedp(best_effort_publication, .Publication)?.reliability is .BestEffort
+}
+
+test "SEDP decodes the stock infinite lifespan and rounds finite wire fractions" {
+    let payload = sedp_chatter_fixture(0x03)
+    payload.push_bytes(b"\x2b\x00\x08\x00\xff\xff\xff\x7f\xff\xff\xff\xff\x01\x00\x00\x00")
+    assert decode_sedp(payload, .Publication)?.lifespan_ns.is_none()
+
+    let payload = sedp_chatter_fixture(0x04)
+    // Fraction 0x1999999a is approximately 100 ms.
+    payload.push_bytes(b"\x2b\x00\x08\x00\x02\x00\x00\x00\x9a\x99\x99\x19\x01\x00\x00\x00")
+    assert decode_sedp(payload, .Subscription)?.lifespan_ns == .Some(2_100_000_000)
+}
+
+test "SEDP rejects invalid lifespan size, duration and duplicate infinity" {
+    let invalid_parameters: Vec<[u8]> = [
+        b"\x2b\x00\x04\x00\x01\x00\x00\x00", // Wrong size.
+        b"\x2b\x00\x08\x00\xff\xff\xff\xff\x00\x00\x00\x00", // Negative seconds.
+        b"\x2b\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00", // Zero.
+        b"\x2b\x00\x08\x00\x00\x00\x00\x00\x02\x00\x00\x00", // Rounds to zero.
+        b"\x2b\x00\x08\x00\xff\xff\xff\x7f\xfe\xff\xff\xff", // Rounds past the signed seconds limit.
+        b"\x2b\x00\x08\x00\xff\xff\xff\x7f\xff\xff\xff\xff\x2b\x00\x08\x00\x01\x00\x00\x00\x00\x00\x00\x00",
+    ]
+    for parameters in invalid_parameters {
+        let payload = sedp_chatter_fixture(0x03)
+        payload.push_bytes(parameters)
+        payload.push_bytes(b"\x01\x00\x00\x00")
+        assert (try decode_sedp(payload, .Publication)).is_err()
+    }
 }
 
 test "SEDP accepts keyed user endpoints and rejects non-user entity sources" {

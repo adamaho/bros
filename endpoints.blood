@@ -1,5 +1,8 @@
 namespace bros.rtps
 
+priv const PID_LIFESPAN: u16 = 0x002b
+priv const SEDP_NS_PER_SECOND: u64 = 1_000_000_000
+
 @derive(Copy)
 pub enum SedpKind {
     Publication,
@@ -14,6 +17,8 @@ pub struct SedpEndpoint {
     pub durability: bros.Durability
     /// Advertised endpoint UDPv4 unicast locators in wire order. May be empty.
     pub unicast: Vec<Udpv4Locator>
+    /// Finite positive lifespan in nanoseconds. None represents the DDS infinite default.
+    pub lifespan_ns: Option<u64> = .None
 }
 
 /// Decode an alive user-endpoint SEDP publication or subscription PL_CDR_LE payload, including
@@ -32,6 +37,8 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
     let type_name: Option<str> = .None
     let reliability: Option<bros.Reliability> = .None
     let durability: Option<bros.Durability> = .None
+    let lifespan_ns: Option<u64> = .None
+    let saw_lifespan = false
     let unicast: Vec<Udpv4Locator> = []
     let at: u64 = 4
     while raw.len() - at >= 4 {
@@ -49,6 +56,7 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
                 reliability: reliability ?? default_reliability,
                 durability: durability ?? .Volatile,
                 unicast: move unicast,
+                lifespan_ns,
             }
         }
 
@@ -99,6 +107,24 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
                     0 => .Some(.Volatile),
                     1 => .Some(.TransientLocal),
                     _ => fail std.Malformed { at: value },
+                }
+            },
+            PID_LIFESPAN => {
+                if size != 8 || saw_lifespan { fail std.Malformed { at } }
+                saw_lifespan = true
+                let seconds = std.bytes.load_u32_le(raw, value).to_u64()
+                let fraction = std.bytes.load_u32_le(raw, value + 4).to_u64()
+                let max_seconds = std.i32.MAX.to_u64()
+                if seconds > max_seconds { fail std.Malformed { at: value } }
+                if seconds != max_seconds || fraction != std.u32.MAX.to_u64() {
+                    // Duration_t uses binary fractions; round to the nearest nanosecond.
+                    let nanos = (fraction * SEDP_NS_PER_SECOND + (1 << 31)) >> 32
+                    if seconds == max_seconds && nanos == SEDP_NS_PER_SECOND {
+                        fail std.Malformed { at: value + 4 }
+                    }
+                    let duration = seconds * SEDP_NS_PER_SECOND + nanos
+                    if duration == 0 { fail std.Malformed { at: value } }
+                    lifespan_ns = .Some(duration)
                 }
             },
             0x002f => { // PID_UNICAST_LOCATOR
