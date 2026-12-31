@@ -1,0 +1,170 @@
+namespace bros
+
+priv fn twist_bench_input() -> geometry_msgs.msg.Twist {
+    geometry_msgs.msg.Twist {
+        linear: geometry_msgs.msg.Vector3 { x: 0.75, y: 0.0, z: 0.0 },
+        angular: geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: -0.4 },
+    }
+}
+
+priv fn twist_bench_wire() -> [u8; 52] {
+    [
+        0, 1, 0, 0,
+        0, 0, 0, 0, 0, 0, 0xe8, 0x3f,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0x9a, 0x99, 0x99, 0x99, 0x99, 0x99, 0xd9, 0xbf,
+    ]
+}
+
+priv fn laser_scan_bench_input() -> sensor_msgs.msg.LaserScan {
+    let ranges = Vec.with_capacity<f32>(1080)
+    for beam in 0..1080 {
+        // Vary distance along nearby surfaces with occasional no-return beams.
+        let range = if beam % 59 == 0 {
+            std.f32.from_bits(0x7f80_0000)
+        } else {
+            0.75 + (beam / 180).to_f32() * 1.5 + (beam % 180).to_f32() * 0.0125
+        }
+        ranges.push(range)
+    }
+    sensor_msgs.msg.LaserScan {
+        header: std_msgs.msg.Header {
+            stamp: builtin_interfaces.msg.Time { sec: 1760000000, nanosec: 123456789 },
+            frame_id: "front_lidar",
+        },
+        angle_min: -2.3561945,
+        angle_max: 2.3518312,
+        angle_increment: 0.004363323,
+        time_increment: 0.00002314815,
+        scan_time: 0.025,
+        range_min: 0.05,
+        range_max: 30.0,
+        ranges,
+        intensities: [],
+    }
+}
+
+priv fn laser_scan_bench_wire(scan: sensor_msgs.msg.LaserScan) -> Vec<u8> {
+    // Build the independent little-endian CDR1 fixture. The frame ID plus
+    // its terminator is 12 bytes, so the first angle needs no padding.
+    let raw = std.bytes.Bytes.with_capacity(4384)
+    raw.push_u32_le(256)
+    raw.push_u32_le(scan.header.stamp.sec.to_u32())
+    raw.push_u32_le(scan.header.stamp.nanosec)
+    raw.push_u32_le(12)
+    raw.push_str(scan.header.frame_id)
+    raw.push_byte(0)
+    raw.push_u32_le(scan.angle_min.to_bits())
+    raw.push_u32_le(scan.angle_max.to_bits())
+    raw.push_u32_le(scan.angle_increment.to_bits())
+    raw.push_u32_le(scan.time_increment.to_bits())
+    raw.push_u32_le(scan.scan_time.to_bits())
+    raw.push_u32_le(scan.range_min.to_bits())
+    raw.push_u32_le(scan.range_max.to_bits())
+    raw.push_u32_le(1080)
+    for range in scan.ranges {
+        raw.push_u32_le(range.to_bits())
+    }
+    raw.push_u32_le(0)
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn measure_message_encode<M: Message>(mut b: std.perf.Bencher, move input: M, expected: [u8]) -> u64 {
+    try {
+        assert input.encode()?.view_of() == expected
+        b.set_bytes_per_iter(expected.len())
+
+        let inputs: Vec<M> = [move input]
+        let sample_byte = expected.len() - 6
+        let checksum: u64 = 0
+        while b.step() {
+            let raw = inputs[(0u64).black_box()].encode()?
+            checksum = checksum.wrapping_add(raw[sample_byte.black_box()].to_u64())
+        }
+        checksum
+    } catch {
+        std.Overflow { .. } => {
+            assert false
+            0
+        }
+        std.Malformed { .. } => {
+            assert false
+            0
+        }
+    }
+}
+
+pub fn bench_encode_twist(mut b: std.perf.Bencher) -> u64 {
+    measure_message_encode(mut b, twist_bench_input(), twist_bench_wire())
+}
+
+pub fn bench_decode_twist(mut b: std.perf.Bencher) -> u64 {
+    let raw = twist_bench_wire()
+    let expected = twist_bench_input()
+    try {
+        let actual: geometry_msgs.msg.Twist = Message.decode(raw)?
+        assert actual.linear.x == expected.linear.x
+        assert actual.linear.y == expected.linear.y
+        assert actual.linear.z == expected.linear.z
+        assert actual.angular.x == expected.angular.x
+        assert actual.angular.y == expected.angular.y
+        assert actual.angular.z == expected.angular.z
+        b.set_bytes_per_iter(raw.len())
+
+        let checksum: u64 = 0
+        while b.step() {
+            let twist: geometry_msgs.msg.Twist = Message.decode(raw[(0u64).black_box()..])?
+            let sample = twist.linear.x.to_bits() ^ twist.linear.y.to_bits() ^ twist.linear.z.to_bits() ^
+                twist.angular.x.to_bits() ^ twist.angular.y.to_bits() ^ twist.angular.z.to_bits()
+            checksum = checksum.wrapping_add(sample)
+        }
+        checksum
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            0
+        }
+    }
+}
+
+pub fn bench_encode_laser_scan_1080(mut b: std.perf.Bencher) -> u64 {
+    let scan = laser_scan_bench_input()
+    let raw = laser_scan_bench_wire(scan)
+    measure_message_encode(mut b, move scan, raw)
+}
+
+pub fn bench_decode_laser_scan_1080(mut b: std.perf.Bencher) -> u64 {
+    let expected = laser_scan_bench_input()
+    let raw = laser_scan_bench_wire(expected)
+    try {
+        let actual: sensor_msgs.msg.LaserScan = Message.decode(raw)?
+        assert actual.header.stamp.sec == expected.header.stamp.sec
+        assert actual.header.stamp.nanosec == expected.header.stamp.nanosec
+        assert actual.header.frame_id == expected.header.frame_id
+        assert actual.angle_min == expected.angle_min
+        assert actual.angle_max == expected.angle_max
+        assert actual.angle_increment == expected.angle_increment
+        assert actual.time_increment == expected.time_increment
+        assert actual.scan_time == expected.scan_time
+        assert actual.range_min == expected.range_min
+        assert actual.range_max == expected.range_max
+        assert actual.ranges.view_of() == expected.ranges.view_of()
+        assert actual.intensities.is_empty()
+        b.set_bytes_per_iter(raw.len())
+
+        let checksum: u64 = 0
+        while b.step() {
+            let scan: sensor_msgs.msg.LaserScan = Message.decode(raw.view_of()[(0u64).black_box()..])?
+            checksum = checksum.wrapping_add(scan.ranges[(540u64).black_box()].to_bits().to_u64())
+        }
+        checksum
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            0
+        }
+    }
+}
