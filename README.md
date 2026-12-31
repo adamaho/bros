@@ -106,7 +106,9 @@ and starts at rest. Use an isolated container for each test. The simulator
 targets a single stock participant at slot 0, so run the observer and
 command publisher in separate tests. `bros.dds.SharedLoopback` gives
 the simulator one DDS participant and one socket pair for up to 16
-local topic endpoints.
+local topic endpoints. Each 20 ms step checks a 0.10 m circular footprint
+against the room walls. If a command would cross a wall, the simulator
+blocks translation for that tick and still allows rotation.
 
 ```sh
 mkdir -p .blood
