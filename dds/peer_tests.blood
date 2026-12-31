@@ -30,6 +30,14 @@ priv fn match_spdp(source: [u8; 12], mask: u32, address: [u8; 4], port: u16)
     move packet
 }
 
+priv fn match_spdp_defaults(source: [u8; 12], defaults: [bros.rtps.Udpv4Locator])
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let guid = match_guid(source, [0, 0, 1, 0xc1])
+    let spdp = bros.rtps.SpdpAnnouncement.udp_v4(guid, 0x18, 0, 0, MATCH_LOOPBACK, 5000)?
+    spdp.default_unicast = defaults.to_vec()
+    bros.rtps.encode_spdp_packet(spdp, 1)?
+}
+
 priv fn match_packet(source: [u8; 12]) -> std.bytes.Bytes {
     let packet = std.bytes.Bytes.new()
     packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header { minor: 3, vendor_id: [0; 2], guid_prefix: source }))
@@ -187,6 +195,85 @@ test "peer publisher rejects stricter reader QoS and requires matching names and
     assert peer.endpoints().len() == 1 && peer.endpoints()[0].unicast.len() == 1
     assert peer.endpoints()[0].unicast[0].address == MATCH_LOOPBACK
     assert peer.endpoints()[0].unicast[0].port == 7411
+}
+
+test "peer inherits loopback SPDP defaults only when a subscription omits endpoint locators" {
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), true)?
+    let off_loopback = bros.rtps.Udpv4Locator { address: [192, 0, 2, 1], port: 7411 }
+    peer.observe(match_spdp_defaults(MATCH_REMOTE, [off_loopback])?)?
+    let packet = match_packet(MATCH_REMOTE)
+    let implicit = match_endpoint([0, 0, 1, 4])
+    packet.push_bytes(match_sedp(implicit, false, [0; 4], 1)?)
+    peer.observe(packet)?
+    assert peer.endpoints().is_empty()
+
+    let first = bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7413 }
+    let last = bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7415 }
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(match_spdp_defaults(MATCH_REMOTE, [first, off_loopback, last])?)
+    combined.push_bytes(match_sedp(implicit, false, [0; 4], 2)?)
+    peer.observe(combined)?
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].unicast.len() == 2
+    assert peer.endpoints()[0].unicast[0].address == MATCH_LOOPBACK && peer.endpoints()[0].unicast[0].port == 7413
+    assert peer.endpoints()[0].unicast[1].address == MATCH_LOOPBACK && peer.endpoints()[0].unicast[1].port == 7415
+
+    let explicit = match_endpoint([0, 0, 2, 4])
+    explicit.unicast = [off_loopback]
+    let packet = match_packet(MATCH_REMOTE)
+    packet.push_bytes(match_sedp(explicit, false, [0; 4], 3)?)
+    explicit.endpoint_guid = match_guid(MATCH_REMOTE, [0, 0, 3, 4])
+    let ipv6 = match_sedp(explicit, false, [0; 4], 4)?
+    ipv6[ipv6.len() - 28] = 2 // Set the kind to UDPv6.
+    packet.push_bytes(ipv6)
+    explicit.endpoint_guid = match_guid(MATCH_REMOTE, [0, 0, 4, 4])
+    let multicast = match_sedp(explicit, false, [0; 4], 5)?
+    multicast[multicast.len() - 32] = 0x30 // PID_MULTICAST_LOCATOR
+    multicast[multicast.len() - 8] = 239
+    packet.push_bytes(multicast)
+    peer.observe(packet)?
+    assert peer.endpoints().len() == 1
+
+    let packet = match_packet(MATCH_REMOTE)
+    explicit.unicast.push(bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7421 })
+    packet.push_bytes(match_sedp(explicit, false, [0; 4], 6)?)
+    peer.observe(packet)?
+    assert peer.endpoints().len() == 2 && peer.endpoints()[1].unicast.len() == 1
+    assert peer.endpoints()[1].unicast[0].address == MATCH_LOOPBACK && peer.endpoints()[1].unicast[0].port == 7421
+}
+
+test "peer stages SPDP default locators with source and destination validation" {
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), true)?
+    peer.observe(match_spdp(MATCH_REMOTE, 0x18, MATCH_LOOPBACK, MATCH_PORT)?)?
+    let defaults = [bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7423 }]
+    let updated = match_spdp_defaults(MATCH_REMOTE, defaults)?
+    let packet = match_packet(MATCH_REMOTE)
+    match_destination(mut packet, MATCH_OTHER)
+    packet.push_bytes(updated.view_of()[20..])
+    match_destination(mut packet, MATCH_LOCAL)
+    match_source(mut packet, MATCH_OTHER)
+    packet.push_bytes(updated.view_of()[20..])
+    match_source(mut packet, MATCH_REMOTE)
+    let mismatched = match_spdp_defaults(MATCH_OTHER, defaults)?
+    packet.push_bytes(mismatched.view_of()[20..])
+    peer.observe(packet)?
+
+    let endpoint = match_endpoint([0, 0, 1, 4])
+    let broken = std.bytes.Bytes.new()
+    broken.push_bytes(updated)
+    broken.push_bytes(match_sedp(endpoint, false, [0; 4], 1)?)
+    broken.push_byte(1)
+    assert (try peer.observe(broken)) is .Err(std.Malformed { .. }) && peer.endpoints().is_empty()
+
+    let packet = match_packet(MATCH_REMOTE)
+    packet.push_bytes(match_sedp(endpoint, false, [0; 4], 1)?)
+    peer.observe(packet)?
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].unicast[0].port == 7411
+
+    peer.observe(updated)?
+    let packet = match_packet(MATCH_REMOTE)
+    packet.push_bytes(match_sedp(endpoint, false, [0; 4], 2)?)
+    peer.observe(packet)?
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].unicast[0].port == 7423
 }
 
 test "peer best-effort volatile subscriber accepts stronger writer QoS" {

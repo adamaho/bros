@@ -17,13 +17,20 @@ pub struct SpdpParticipant {
 /// UDPv4 metatraffic unicast locators are returned in wire order; other kinds
 /// are skipped. Malformed offsets are relative to the payload.
 pub fn decode_spdp(raw: [u8]) -> SpdpParticipant fails { std.Malformed } {
+    let (participant, _) = decode_spdp_with_defaults(raw)?
+    move participant
+}
+
+/// Decode SPDP and return its UDPv4 default unicast locators in wire order.
+pub fn decode_spdp_with_defaults(raw: [u8]) -> (SpdpParticipant, Vec<Udpv4Locator>) fails { std.Malformed } {
     if raw.len() < 4 { fail std.Malformed { at: raw.len() } }
     // DDSI-RTPS §10.3: receivers ignore the two representation options bytes.
     if std.bytes.load_u16_be(raw, 0) != 0x0003 { fail std.Malformed { at: 0 } }
 
     let guid: Option<[u8; 16]> = .None
     let endpoints: Option<u32> = .None
-    let locators: Vec<Udpv4Locator> = []
+    let metatraffic_unicast: Vec<Udpv4Locator> = []
+    let default_unicast: Vec<Udpv4Locator> = []
     let at: u64 = 4
     while raw.len() - at >= 4 {
         let pid = std.bytes.load_u16_le(raw, at)
@@ -31,11 +38,11 @@ pub fn decode_spdp(raw: [u8]) -> SpdpParticipant fails { std.Malformed } {
             if raw.len() - at != 4 { fail std.Malformed { at: at + 4 } }
             let .Some(participant_guid) = guid else { fail std.Malformed { at: at } }
             let .Some(builtin_endpoint_set) = endpoints else { fail std.Malformed { at: at } }
-            return SpdpParticipant {
+            return (SpdpParticipant {
                 participant_guid,
                 builtin_endpoint_set,
-                metatraffic_unicast: move locators,
-            }
+                metatraffic_unicast: move metatraffic_unicast,
+            }, move default_unicast)
         }
 
         let size = std.bytes.load_u16_le(raw, at + 2).to_u64()
@@ -59,7 +66,7 @@ pub fn decode_spdp(raw: [u8]) -> SpdpParticipant fails { std.Malformed } {
                 if size != 4 || endpoints.is_some() { fail std.Malformed { at: at } }
                 endpoints = .Some(std.bytes.load_u32_le(raw, value))
             },
-            0x0032 => { // PID_METATRAFFIC_UNICAST_LOCATOR
+            0x0031 | 0x0032 => { // PID_DEFAULT_UNICAST_LOCATOR or PID_METATRAFFIC_UNICAST_LOCATOR
                 if size != 24 { fail std.Malformed { at: at } }
                 if std.bytes.load_u32_le(raw, value) == 1 { // LOCATOR_KIND_UDPv4
                     let port = std.bytes.load_u32_le(raw, value + 4)
@@ -69,10 +76,15 @@ pub fn decode_spdp(raw: [u8]) -> SpdpParticipant fails { std.Malformed } {
                     for i in 8..20 {
                         if raw[value + i] != 0 { fail std.Malformed { at: value + i } }
                     }
-                    locators.push(Udpv4Locator {
+                    let locator = Udpv4Locator {
                         address: [raw[value + 20], raw[value + 21], raw[value + 22], raw[value + 23]],
                         port: port.to_u16(),
-                    })
+                    }
+                    if pid == 0x0031 {
+                        default_unicast.push(locator)
+                    } else {
+                        metatraffic_unicast.push(locator)
+                    }
                 }
             },
             _ => {

@@ -34,6 +34,7 @@ pub struct Peer {
     priv type_name: str
     priv publisher: bool
     priv remote_prefix: Option<[u8; 12]>
+    priv default_unicast: Vec<bros.rtps.Udpv4Locator>
     priv reader: bros.rtps.ReaderState
     priv announcement: PeerAnnouncement
     priv matches: PeerMatches
@@ -51,6 +52,7 @@ pub fn Peer.new(local: [u8; 12], peer_port: u16, config: bros.EndpointConfig, pu
         type_name: move type_name,
         publisher,
         remote_prefix: .None,
+        default_unicast: [],
         reader: bros.rtps.ReaderState.new(),
         announcement: .Pending,
         matches: PeerMatches { endpoints: [], out_of_order: [] },
@@ -91,6 +93,7 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
     let required_endpoints: u32 = if peer.publisher { 0x18 } else { 0x24 }
 
     let remote = peer.remote_prefix
+    let default_unicast: Option<Vec<bros.rtps.Udpv4Locator>> = .None
     let reader = peer.reader
     let announcement = peer.announcement
     let matches: Option<PeerMatches> = .None
@@ -119,13 +122,23 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
             let data_writer = sub.body[8..12]
             if (sub.flags & 4) != 0 && std.bytes.eq(data_writer, PEER_SPDP_WRITER)
                 && (std.bytes.eq(data_reader, PEER_SPDP_READER) || std.bytes.eq(data_reader, [0; 4])) {
-                if matches_participant(sub, source, peer.peer_port, required_endpoints)? { remote = .Some(source) }
+                if participant_defaults(sub, source, peer.peer_port, required_endpoints)? is .Some(locators) {
+                    remote = .Some(source)
+                    default_unicast = .Some(move locators)
+                }
             } else if remote.is_some() && std.bytes.eq(data_writer, writer_id)
                 && (std.bytes.eq(data_reader, reader_id) || std.bytes.eq(data_reader, [0; 4])) {
                 let .Some(sample) = bros.rtps.decode_sedp_change(sub, source)? else { continue }
                 if !reader.deliver(sample.writer_sn) { continue }
                 let (guid, endpoint) = match move sample.endpoint {
-                    .Alive { endpoint } => (endpoint.endpoint_guid, matching_endpoint(peer, move endpoint)),
+                    .Alive { endpoint } => {
+                        let defaults = if default_unicast is .Some(staged) {
+                            staged.view_of()
+                        } else {
+                            peer.default_unicast.view_of()
+                        }
+                        (endpoint.endpoint_guid, matching_endpoint(peer, sub, defaults, move endpoint)?)
+                    },
                     .Retired { guid } => {
                         let missing: Option<bros.rtps.SedpEndpoint> = .None
                         (guid, move missing)
@@ -168,25 +181,34 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
     let reply: Option<bros.rtps.AckNack> =
         if reply_allowed { reader.heartbeat_reply(reader_id, writer_id, reply_required)? } else { .None }
     peer.remote_prefix = remote
+    if default_unicast is .Some(locators) { peer.default_unicast = move locators }
     peer.reader = reader
     peer.announcement = announcement
     if matches is .Some(updated) { peer.matches = move updated }
     (reply, move retired)
 }
 
-priv fn matches_participant(sub: bros.rtps.Submessage, source: [u8; 12], peer_port: u16, required: u32)
-    -> bool fails { std.Malformed } {
-    let .Some(data) = bros.rtps.parse_live_data(sub)? else { return false }
-    let spdp = bros.rtps.decode_spdp(data.payload)?
+priv fn participant_defaults(sub: bros.rtps.Submessage, source: [u8; 12], peer_port: u16, required: u32)
+    -> Option<Vec<bros.rtps.Udpv4Locator>> fails { std.Malformed } {
+    let .Some(data) = bros.rtps.parse_live_data(sub)? else { return .None }
+    let (spdp, defaults) = bros.rtps.decode_spdp_with_defaults(data.payload)?
     let guid = spdp.participant_guid
-    if !std.bytes.eq(guid[..12], source) || (spdp.builtin_endpoint_set & required) != required { return false }
+    if !std.bytes.eq(guid[..12], source) || (spdp.builtin_endpoint_set & required) != required { return .None }
     for locator in spdp.metatraffic_unicast {
-        if locator.address == PEER_LOOPBACK && locator.port == peer_port { return true }
+        if locator.address == PEER_LOOPBACK && locator.port == peer_port {
+            defaults.retain { locator => locator.address == PEER_LOOPBACK }
+            return .Some(move defaults)
+        }
     }
-    false
+    .None
 }
 
-priv fn matching_endpoint(peer: Peer, move endpoint: bros.rtps.SedpEndpoint) -> Option<bros.rtps.SedpEndpoint> {
+priv fn matching_endpoint(
+    peer: Peer,
+    sub: bros.rtps.Submessage,
+    defaults: [bros.rtps.Udpv4Locator],
+    move endpoint: bros.rtps.SedpEndpoint,
+) -> Option<bros.rtps.SedpEndpoint> fails { std.Malformed } {
     if endpoint.topic_name != peer.topic || endpoint.type_name != peer.type_name { return .None }
     // Loopback endpoints offer or request best-effort, volatile QoS.
     // KeepLast depth does not participate in DDS matching.
@@ -199,14 +221,28 @@ priv fn matching_endpoint(peer: Peer, move endpoint: bros.rtps.SedpEndpoint) -> 
     }
     if !compatible { return .None }
     if peer.publisher {
-        let loopback: Vec<bros.rtps.Udpv4Locator> = []
-        for locator in endpoint.unicast {
-            if locator.address == PEER_LOOPBACK { loopback.push(locator) }
+        if endpoint.unicast.is_empty() && !defaults.is_empty() && !has_endpoint_locators(sub)? {
+            endpoint.unicast = defaults.to_vec()
         }
-        if loopback.is_empty() { return .None }
-        endpoint.unicast = move loopback
+        endpoint.unicast.retain { locator => locator.address == PEER_LOOPBACK }
+        if endpoint.unicast.is_empty() { return .None }
     }
     .Some(move endpoint)
+}
+
+priv fn has_endpoint_locators(sub: bros.rtps.Submessage) -> bool fails { std.Malformed } {
+    // The decoded endpoint omits multicast and non-UDPv4 unicast locators.
+    // Inspect the already validated parameter list to distinguish these from absence.
+    let data = bros.rtps.parse_data(sub)?
+    let raw = data.payload
+    let at: u64 = 4
+    while raw.len() - at >= 4 {
+        let pid = std.bytes.load_u16_le(raw, at)
+        if pid == 1 { return false }
+        if pid == 0x002f || pid == 0x0030 { return true }
+        at += 4 + std.bytes.load_u16_le(raw, at + 2).to_u64()
+    }
+    false
 }
 
 priv fn apply_endpoint_change(
