@@ -1,0 +1,52 @@
+namespace burger_explore
+
+test "Burger reaches a frontier and measures more free and occupied cells after moving" {
+    let report = run(MAX_TICKS)?
+    assert report.outcome.is_ok()
+    assert report.frontiers_reached > 0 && report.frontiers_reached <= MAX_ROUTES
+    assert report.ticks > 0 && report.ticks <= MAX_TICKS
+    assert report.scans > 2
+    assert std.f64.hypot(report.position.x, report.position.y) >= RESOLUTION.to_f64() * 0.99
+    assert report.before.free > 0 && report.after.free > report.before.free
+    assert report.before.occupied > 0 && report.after.occupied > report.before.occupied
+    assert report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+}
+
+test "Burger stops at its tick bound before reaching the frontier" {
+    let report = run(1)?
+    assert report.outcome is .Err(.TickLimit)
+    assert report.ticks == 1
+    assert report.frontiers_reached == 0
+    assert report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+}
+
+test "motion guard needs observed clearance outside the surveyed spawn pad" {
+    let mapper = bros.mapping.Mapper.new(bros.mapping.GridConfig {
+        frame_id: "odom", resolution: RESOLUTION, width: SIZE, height: SIZE, origin_x: ORIGIN, origin_y: ORIGIN,
+    }, stamp_at(0))?
+    let origin = bros.geometry_msgs.msg.Point { x: 0.0, y: 0.0, z: 0.0 }
+    let travel = MAX_LINEAR * DT
+    let width = SIZE.to_u64()
+    assert !motion_clear(mapper.snapshot(), origin, travel)
+    let grid = planning_grid(mapper)
+    assert grid.data[41 * width + 41] == 0
+    let ahead = bros.geometry_msgs.msg.Point { x: 0.08, y: 0.0, z: 0.0 }
+    assert !motion_clear(grid, ahead, travel)
+    assert coverage(mapper.snapshot()).free == 0
+
+    let scan = bros.sim.room_scan_with_obstacles(0.0, 0.0, 0.0, stamp_at(0), [OBSTACLE])?
+    mapper.integrate(scan, bros.mapping.SensorPose { x: 0.0, y: 0.0, yaw: 0.0 })?
+    assert !motion_clear(mapper.snapshot(), origin, travel)
+    grid = planning_grid(mapper)
+    assert motion_clear(grid, origin, travel)
+
+    // Just extending the footprint through this unknown cell is unsafe;
+    // the current stationary footprint alone would pass the guard.
+    grid.data = Vec.filled(width * width, 0i8)
+    let cell = 41 * width + 44
+    grid.data[cell] = -1
+    assert motion_clear(grid, origin, 0.0)
+    assert !motion_clear(grid, origin, travel)
+    grid.data[cell] = 100
+    assert !motion_clear(grid, origin, travel)
+}

@@ -1,0 +1,244 @@
+namespace burger_explore
+
+priv const STEP_NS: u64 = 20_000_000
+priv const DT: f64 = STEP_NS.to_f64() / 1_000_000_000.0
+priv const MAX_TICKS: u64 = 1200
+priv const MAX_ROUTES: u64 = 3
+priv const MAX_LINEAR: f64 = 0.22
+priv const MAX_ANGULAR: f64 = 2.84
+priv const TOLERANCE: f64 = 1e-8
+priv const RESOLUTION: f32 = 0.05
+priv const SIZE: u32 = 83
+priv const ORIGIN: f64 = -41.5 * RESOLUTION.to_f64()
+priv const SPAWN_CLEARANCE: f64 = 0.17
+// Guard the lidar's 12 cm blind zone, which is larger than the 10 cm base.
+priv const PLAN_RADIUS: f64 = 0.13
+priv const MOTION_RADIUS: f64 = 0.121
+priv const OBSTACLE: bros.sim.RoomObstacle = bros.sim.RoomObstacle {
+    left: 0.19, right: 0.22, bottom: -0.02, top: 0.02,
+}
+
+@derive(Copy, Show)
+priv enum ExploreError {
+    NoFrontier
+    NoGrowth
+    TickLimit
+    UnsafeMotion
+    CollisionVeto
+    Plan(bros.navigation.PlanError)
+    Mapping(bros.mapping.MappingError)
+    Odometry
+    Scan
+    Drive
+}
+
+@derive(Copy)
+priv struct Coverage {
+    free: u64,
+    occupied: u64,
+}
+
+priv struct Explorer {
+    mapper: bros.mapping.Mapper,
+    wheels: bros.sim.WheelOdometry,
+    odom: bros.geometry_msgs.msg.PoseStamped,
+    ticks: u64,
+    scans: u64,
+    frontiers_reached: u64,
+}
+
+priv fn stamp_at(ticks: u64) -> bros.builtin_interfaces.msg.Time {
+    let ns = ticks * STEP_NS
+    bros.builtin_interfaces.msg.Time { sec: (ns / 1_000_000_000).to_i32(), nanosec: (ns % 1_000_000_000).to_u32() }
+}
+
+priv fn coverage(grid: bros.nav_msgs.msg.OccupancyGrid) -> Coverage {
+    let free: u64 = 0
+    let occupied: u64 = 0
+    for cell in grid.data {
+        if cell == 0 { free += 1 }
+        if cell == 100 { occupied += 1 }
+    }
+    Coverage { free, occupied }
+}
+
+priv fn planning_grid(mapper: bros.mapping.Mapper) -> bros.nav_msgs.msg.OccupancyGrid {
+    let grid = mapper.snapshot()
+    let size = grid.info.resolution.to_f64()
+    let width = grid.info.width.to_u64()
+    // The fixed spawn pad is surveyed clear. Seed only whole unknown cells
+    // within that pad, never over a lidar hit or at subsequent robot poses.
+    for cell in 0..grid.data.len() {
+        if grid.data[cell] != -1 { continue }
+        let left = ORIGIN + (cell % width).to_f64() * size
+        let bottom = ORIGIN + (cell / width).to_f64() * size
+        let far_x = std.f64.max(left.abs(), (left + size).abs())
+        let far_y = std.f64.max(bottom.abs(), (bottom + size).abs())
+        if std.f64.hypot(far_x, far_y) <= SPAWN_CLEARANCE { grid.data[cell] = 0 }
+    }
+    grid
+}
+
+priv fn motion_clear(grid: bros.nav_msgs.msg.OccupancyGrid, position: bros.geometry_msgs.msg.Point,
+    travel: f64) -> bool {
+    // Every point swept in this tick is inside the start disk enlarged by the
+    // tick's travel distance. This also covers the exact-to-snapped segment.
+    let radius = MOTION_RADIUS + travel
+    let size = grid.info.resolution.to_f64()
+    let width = grid.info.width.to_u64()
+    let height = grid.info.height.to_u64()
+    if position.x - radius <= ORIGIN || position.y - radius <= ORIGIN ||
+        position.x + radius >= ORIGIN + width.to_f64() * size ||
+        position.y + radius >= ORIGIN + height.to_f64() * size {
+        return false
+    }
+    for cell in 0..grid.data.len() {
+        if grid.data[cell] == 0 { continue }
+        let left = ORIGIN + (cell % width).to_f64() * size
+        let bottom = ORIGIN + (cell / width).to_f64() * size
+        let dx = position.x - std.f64.clamp(position.x, left, left + size)
+        let dy = position.y - std.f64.clamp(position.y, bottom, bottom + size)
+        if std.f64.hypot(dx, dy) <= radius { return false }
+    }
+    true
+}
+
+priv fn Explorer.scan(mut explorer: Explorer, drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle])
+    fails { ExploreError } {
+    // base_scan shares base_footprint's planar pose. Only the sensor and
+    // known-pose mapper see the simulator pose.
+    let truth = bros.mapping.SensorPose { x: drive.x, y: drive.y, yaw: drive.yaw }
+    let stamp = stamp_at(explorer.ticks)
+    let scan = bros.sim.room_scan_with_obstacles(truth.x, truth.y, truth.yaw, stamp, obstacles) catch { _ => fail .Scan }
+    explorer.mapper.integrate(scan, truth) catch { error => fail .Mapping(error) }
+    explorer.scans += 1
+}
+
+priv fn heading(q: bros.geometry_msgs.msg.Quaternion) -> f64 {
+    2.0 * std.f64.atan2(q.z, q.w)
+}
+
+priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle],
+    grid: bros.nav_msgs.msg.OccupancyGrid, target: bros.geometry_msgs.msg.Pose, face: bool, limit: u64)
+    fails { ExploreError } {
+    while true {
+        let pose = explorer.odom.pose
+        let dx = target.position.x - pose.position.x
+        let dy = target.position.y - pose.position.y
+        let distance = std.f64.hypot(dx, dy)
+        if distance <= TOLERANCE && !face { return }
+        let target_yaw = if distance > TOLERANCE { std.f64.atan2(dy, dx) } else { heading(target.orientation) }
+        let (sine, cosine) = std.f64.sin_cos(target_yaw - heading(pose.orientation))
+        let turn = std.f64.atan2(sine, cosine)
+        if distance <= TOLERANCE && turn.abs() <= TOLERANCE { return }
+        if explorer.ticks >= limit { fail .TickLimit }
+
+        let velocity: (f64, f64) = if turn.abs() > TOLERANCE {
+            (0.0, std.f64.clamp(turn / DT, -MAX_ANGULAR, MAX_ANGULAR))
+        } else {
+            (std.f64.min(distance / DT, MAX_LINEAR), 0.0)
+        }
+        let (linear, angular) = velocity
+        if !motion_clear(grid, pose.position, linear * DT) { fail .UnsafeMotion }
+        drive.step_with_obstacles(linear, angular, obstacles) catch { _ => fail .Drive }
+        explorer.ticks += 1
+        let stamp = stamp_at(explorer.ticks)
+        let sample = explorer.wheels.update(drive.joint_state(stamp)) catch { _ => fail .Odometry }
+        let .Some(odom) = move sample else { fail .Odometry }
+        explorer.odom = bros.geometry_msgs.msg.PoseStamped { header: odom.header.clone(), pose: odom.pose.pose }
+        if linear > 0.0 && odom.twist.twist.linear.x <= 0.0 { fail .CollisionVeto }
+    }
+}
+
+priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle],
+    before: Coverage, limit: u64) fails { ExploreError } {
+    for _route in 0..MAX_ROUTES {
+        let grid = planning_grid(explorer.mapper)
+        let result = bros.navigation.plan_frontier(grid, explorer.odom, PLAN_RADIUS) catch { error => fail .Plan(error) }
+        let .Route(path) = move result else { fail .NoFrontier }
+        for index in 0..path.poses.len() {
+            let previous_tick = explorer.ticks
+            let final_waypoint = index + 1 == path.poses.len()
+            follow_waypoint(mut explorer, mut drive, obstacles, grid, path.poses[index].pose, final_waypoint, limit)?
+            if explorer.ticks != previous_tick {
+                explorer.scan(drive, obstacles)?
+                grid = planning_grid(explorer.mapper)
+            }
+        }
+        explorer.frontiers_reached += 1
+        let after = coverage(explorer.mapper.snapshot())
+        let position = explorer.odom.pose.position
+        if std.f64.hypot(position.x, position.y) > TOLERANCE &&
+            after.free > before.free && after.occupied > before.occupied {
+            return
+        }
+    }
+    fail .NoGrowth
+}
+
+priv struct Run {
+    outcome: Result<(), ExploreError>,
+    before: Coverage,
+    after: Coverage,
+    position: bros.geometry_msgs.msg.Point,
+    ticks: u64,
+    scans: u64,
+    frontiers_reached: u64,
+    stopped: bros.geometry_msgs.msg.Twist,
+}
+
+priv fn run(limit: u64) -> Run fails { bros.mapping.MappingError, bros.sim.WheelOdometryError, ExploreError,
+    bros.sim.DriveError } {
+    let drive = bros.sim.Drive.new()
+    let stamp = stamp_at(0)
+    let config = bros.sim.WheelOdometryConfig.burger()
+    let wheels = bros.sim.WheelOdometry.new(move config)?
+    let _ = wheels.update(drive.joint_state(stamp))?
+    let mapper = bros.mapping.Mapper.new(bros.mapping.GridConfig {
+        frame_id: "odom", resolution: RESOLUTION, width: SIZE, height: SIZE, origin_x: ORIGIN, origin_y: ORIGIN,
+    }, stamp)?
+    let odom = bros.geometry_msgs.msg.PoseStamped {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: "odom" },
+        pose: bros.geometry_msgs.msg.Pose {
+            position: bros.geometry_msgs.msg.Point { x: 0.0, y: 0.0, z: 0.0 },
+            orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+    let explorer = Explorer { mapper: move mapper, wheels: move wheels, odom: move odom, ticks: 0,
+        scans: 0, frontiers_reached: 0 }
+    let obstacles: [bros.sim.RoomObstacle; 1] = [OBSTACLE]
+    explorer.scan(drive, obstacles[..])?
+    let before = coverage(explorer.mapper.snapshot())
+    let outcome = try explore(mut explorer, mut drive, obstacles[..], before, std.num.min(limit, MAX_TICKS))
+
+    // Send one stationary tick on completion or failure, even if the
+    // physical room guard rejected the preceding motion.
+    drive.step(0.0, 0.0, STEP_NS)?
+    let stopped = drive.odometry(stamp_at(explorer.ticks + 1)).twist.twist
+    Run {
+        outcome: move outcome, before, after: coverage(explorer.mapper.snapshot()), position: explorer.odom.pose.position,
+        ticks: explorer.ticks, scans: explorer.scans, frontiers_reached: explorer.frontiers_reached, stopped,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try {
+            let report = run(MAX_TICKS)?
+            let twist = report.stopped
+            let stopped = twist.linear.x == 0.0 && twist.angular.z == 0.0
+            let cell_area = RESOLUTION.to_f64() * RESOLUTION.to_f64()
+            std.sys.Stdio.write_out("Burger exploration: ${report.frontiers_reached} frontiers reached, ${report.scans} scans, ${report.ticks} motion ticks\n")?
+            std.sys.Stdio.write_out("Observed free: ${report.before.free} -> ${report.after.free} cells (${report.before.free.to_f64() * cell_area} -> ${report.after.free.to_f64() * cell_area} m²)\n")?
+            std.sys.Stdio.write_out("Observed occupied: ${report.before.occupied} -> ${report.after.occupied} cells (${report.before.occupied.to_f64() * cell_area} -> ${report.after.occupied.to_f64() * cell_area} m²)\n")?
+            std.sys.Stdio.write_out("Wheel odometry: x=${report.position.x} m, y=${report.position.y} m; zero twist: $stopped\n")?
+            if report.outcome is .Err(error) { std.sys.Stdio.eprintln("Exploration stopped: $error") }
+            if report.outcome.is_ok() && stopped { 0 } else { 1 }
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Burger exploration: setup, stop, or output error")
+                1
+            },
+        }
+    }
+}
