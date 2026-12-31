@@ -39,7 +39,45 @@ priv fn installed_service_hashes_match(name: str, endpoints: bros.dds.ServiceNam
     installed_endpoint_matches(endpoints.response.topic_name, endpoints.response.type_name, response, .Some(service))?
 }
 
-test "stock Lyrical interface inventory matches DDS endpoint identifiers" {
+priv fn installed_service_schema_matches(name: str, actual: bros.rosidl.ServiceTypeHashes, hashes: Map<str, str>)
+    -> bool fails { std.NotFound } {
+    actual.service == hashes.get(name)? && actual.request == hashes.get("${name}_Request")? &&
+        actual.response == hashes.get("${name}_Response")? && actual.event == hashes.get("${name}_Event")?
+}
+
+// Use the stock dependency list to locate sources. Only original ROS source
+// text goes into the Blood parser; JSON hashes are the independent reference.
+priv fn installed_schema_matches(share: str, name: str, parts: [str], hashes: Map<str, str>)
+    -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound,
+        bros.rosidl.MsgError, bros.rosidl.ServiceError, bros.rosidl.ActionError, bros.rosidl.TypeDescriptionError } {
+    let dependencies: Vec<bros.rosidl.Message> = []
+    for dependency in hashes.keys_view() {
+        if dependency == name || !dependency.contains("/msg/") { continue }
+        let path = dependency.split("/")
+        if path.len() != 3 { return false }
+        let source = std.sys.Fs.read_text("$share/$dependency.msg")?
+        dependencies.push(bros.rosidl.parse_message(path[0], path[2], source)?)
+    }
+    let source = std.sys.Fs.read_text("$share/$name.${parts[1]}")?
+    let root = hashes.get(name)?
+    if parts[1] == "msg" {
+        let message = bros.rosidl.parse_message(parts[0], parts[2], source)?
+        return bros.rosidl.message_type_hash(message, dependencies)? == root
+    }
+    if parts[1] == "srv" {
+        let service = bros.rosidl.parse_service(parts[0], parts[2], source)?
+        return installed_service_schema_matches(name, bros.rosidl.service_type_hashes(service, dependencies)?, hashes)?
+    }
+    let action = bros.rosidl.parse_action(parts[0], parts[2], source)?
+    let actual = bros.rosidl.action_type_hashes(action, dependencies)?
+    actual.action == root && actual.goal == hashes.get("${name}_Goal")? &&
+        actual.result == hashes.get("${name}_Result")? && actual.feedback == hashes.get("${name}_Feedback")? &&
+        actual.feedback_message == hashes.get("${name}_FeedbackMessage")? &&
+        installed_service_schema_matches("${name}_SendGoal", actual.send_goal, hashes)? &&
+        installed_service_schema_matches("${name}_GetResult", actual.get_result, hashes)?
+}
+
+test "stock Lyrical interface inventory matches ROSIDL hashes and DDS endpoint identifiers" {
     provide { std.sys.Host } {
         let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
             std.r#test.skip("BROS_LYRICAL_SHARE is not set")
@@ -48,6 +86,7 @@ test "stock Lyrical interface inventory matches DDS endpoint identifiers" {
         let index = "$share/ament_index/resource_index/rosidl_interfaces"
         let counts: [u64; 3] = [0; 3]
         let failures: Vec<str> = []
+        let schema_failures: Vec<str> = []
         let names: Set<str> = Set.new()
         for entry in std.sys.Fs.list(index)? {
             let marker = std.sys.Fs.read_text("$index/${entry.name}")?
@@ -67,6 +106,7 @@ test "stock Lyrical interface inventory matches DDS endpoint identifiers" {
                 let parts = name.split("/")
                 assert parts.len() == 3
                 let wire = "${parts[0]}::${parts[1]}::dds_::${parts[2]}"
+                if !(installed_schema_matches(share, name, parts, hashes) ?? false) { schema_failures.push(name.clone()) }
                 let correct = if line.starts_with("msg/") {
                     counts[0] += 1
                     assert bros.dds.type_to_dds(name)? == "${wire}_"
@@ -93,7 +133,9 @@ test "stock Lyrical interface inventory matches DDS endpoint identifiers" {
             }
         }
         for name in failures { std.sys.Stdio.eprintln("Missing or mismatched DDS identifiers: $name") }
+        for name in schema_failures { std.sys.Stdio.eprintln("Unsupported or mismatched source schema: $name") }
         assert counts == [172, 46, 1]
+        assert schema_failures.is_empty()
         assert failures.is_empty()
     }
 }
