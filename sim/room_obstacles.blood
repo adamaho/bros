@@ -1,0 +1,79 @@
+namespace bros.sim
+
+priv const ROOM_OBSTACLE_LIMIT: u64 = 64
+
+/// An axis-aligned rectangle in room world coordinates, in meters.
+@derive(Copy)
+pub struct RoomObstacle {
+    pub left: f64
+    pub right: f64
+    pub bottom: f64
+    pub top: f64
+}
+
+@derive(Copy)
+pub enum RoomObstacleError {
+    InvalidMap,
+    InvalidCell,
+    InvalidObstacle,
+    TooManyObstacles,
+}
+
+/// Whether the rectangle has positive area and lies within the room walls.
+pub fn RoomObstacle.valid(obstacle: RoomObstacle) -> bool {
+    // The ordered comparisons also exclude NaN and infinity.
+    obstacle.left >= -2.0 && obstacle.left < obstacle.right && obstacle.right <= 2.0 &&
+        obstacle.bottom >= -2.0 && obstacle.bottom < obstacle.top && obstacle.top <= 2.0
+}
+
+/// Marks one free interior cell of a `room_map` grid as occupied and returns
+/// its bounds in meters. An invalid grid or cell leaves the grid unchanged.
+pub fn RoomObstacle.add_cell(mut grid: bros.nav_msgs.msg.OccupancyGrid, column: u64, row: u64)
+    -> RoomObstacle fails { RoomObstacleError } {
+    let origin = grid.info.origin.position
+    let orientation = grid.info.origin.orientation
+    if grid.header.frame_id != ODOM_FRAME ||
+        grid.info.width != ROOM_MAP_SIZE || grid.info.height != ROOM_MAP_SIZE ||
+        grid.info.resolution != ROOM_MAP_RESOLUTION.to_f32() || !grid.has_consistent_dimensions() ||
+        origin.x != ROOM_MAP_ORIGIN || origin.y != ROOM_MAP_ORIGIN || origin.z != 0.0 ||
+        orientation.x != 0.0 || orientation.y != 0.0 || orientation.z != 0.0 || orientation.w != 1.0 {
+        fail .InvalidMap
+    }
+
+    let width = ROOM_MAP_SIZE.to_u64()
+    let last = width - 1
+    if column == 0 || column >= last || row == 0 || row >= last { fail .InvalidCell }
+    let index = row * width + column
+    if grid.data[index] != 0 { fail .InvalidCell }
+    grid.data[index] = 100
+
+    let size = grid.info.resolution.to_f64()
+    // The stored f32 resolution slightly overstates the width of a cell.
+    // Keep the outer edges of wall-adjacent cells on the room walls.
+    RoomObstacle {
+        left: if column == 1 { -2.0 } else { origin.x + column.to_f64() * size },
+        right: std.f64.min(2.0, origin.x + (column + 1).to_f64() * size),
+        bottom: if row == 1 { -2.0 } else { origin.y + row.to_f64() * size },
+        top: std.f64.min(2.0, origin.y + (row + 1).to_f64() * size),
+    }
+}
+
+/// Scan the room walls and up to 64 valid rectangles using Burger lidar geometry.
+pub fn room_scan_with_obstacles(x: f64, y: f64, yaw: f64, stamp: bros.builtin_interfaces.msg.Time,
+    obstacles: [RoomObstacle]) -> bros.sensor_msgs.msg.LaserScan fails { RoomObstacleError } {
+    if obstacles.len() > ROOM_OBSTACLE_LIMIT { fail .TooManyObstacles }
+    let walls = room_walls()
+    let segments = Vec.with_capacity<Segment>(4 + obstacles.len() * 4)
+    for wall in walls {
+        segments.push(wall)
+    }
+    for obstacle in obstacles {
+        if !obstacle.valid() { fail .InvalidObstacle }
+        let RoomObstacle { left, right, bottom, top } = obstacle
+        segments.push(Segment { start: [left, bottom], end: [right, bottom] })
+        segments.push(Segment { start: [right, bottom], end: [right, top] })
+        segments.push(Segment { start: [right, top], end: [left, top] })
+        segments.push(Segment { start: [left, top], end: [left, bottom] })
+    }
+    lidar_scan(x, y, yaw, stamp, segments.view_of())
+}

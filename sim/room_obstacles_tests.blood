@@ -1,0 +1,95 @@
+namespace bros.sim
+
+test "room obstacles occlude farther hits and preserve Burger scan geometry" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 17, nanosec: 23 }
+    let obstacles: [RoomObstacle; 3] = [
+        RoomObstacle { left: 1.0, right: 1.1, bottom: -0.1, top: 0.1 },
+        RoomObstacle { left: 0.5, right: 0.6, bottom: -0.1, top: 0.1 },
+        RoomObstacle { left: 0.1, right: 0.2, bottom: -0.1, top: 0.1 },
+    ]
+    let plain = room_scan(0.0, 0.0, 0.0, stamp)
+    let empty = room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, obstacles[..0])?
+    assert empty.encode()?.view_of() == plain.encode()?.view_of()
+
+    let scan = room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, obstacles[..2])?
+    assert scan.ranges[0] == 0.5 && scan.ranges[180] == plain.ranges[180]
+    assert scan.header.frame_id == "base_scan"
+    assert scan.header.stamp.sec == 17 && scan.header.stamp.nanosec == 23
+    assert scan.ranges.len() == 360 && scan.intensities.is_empty()
+    assert scan.angle_min == plain.angle_min && scan.angle_max == plain.angle_max
+    assert scan.angle_increment == plain.angle_increment
+    assert scan.range_min == plain.range_min && scan.range_max == plain.range_max
+    assert scan.time_increment == plain.time_increment && scan.scan_time == plain.scan_time
+
+    let blinded = room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, obstacles[..])?
+    assert blinded.ranges[0] == std.f32.INFINITY
+    let reversed = room_scan_with_obstacles(1.5, 0.0, std.f64.PI, stamp, obstacles[..2])?
+    assert (reversed.ranges[0] - 0.4).abs() < 0.000_001
+    let north = room_scan_with_obstacles(0.55, -0.5, std.f64.HALF_PI, stamp, obstacles[..2])?
+    assert (north.ranges[0] - 0.4).abs() < 0.000_001
+    let south = room_scan_with_obstacles(0.55, 0.5, -std.f64.HALF_PI, stamp, obstacles[..2])?
+    assert (south.ranges[0] - 0.4).abs() < 0.000_001
+}
+
+test "room obstacle scan validates rectangles and caps the list" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let obstacle = RoomObstacle { left: 0.5, right: 0.6, bottom: -0.1, top: 0.1 }
+    let obstacles = Vec.filled(64, obstacle)
+    let scan = room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, obstacles.view_of())?
+    assert scan.ranges[0] == 0.5
+    obstacles.push(obstacle)
+    assert (try room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, obstacles.view_of())) is .Err(.TooManyObstacles)
+    let invalid: [RoomObstacle; 5] = [
+        RoomObstacle { left: 0.5, right: 0.5, bottom: -0.1, top: 0.1 },
+        RoomObstacle { left: 0.5, right: 0.6, bottom: 0.1, top: -0.1 },
+        RoomObstacle { left: 0.5, right: 2.1, bottom: -0.1, top: 0.1 },
+        RoomObstacle { left: 0.5, right: 0.6, bottom: std.f64.NAN, top: 0.1 },
+        RoomObstacle { left: -std.f64.INFINITY, right: 0.6, bottom: -0.1, top: 0.1 },
+    ]
+    for rectangle in invalid {
+        assert !rectangle.valid()
+    }
+    assert (try room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, invalid[..])) is .Err(.InvalidObstacle)
+}
+
+test "adding the Burger route cell aligns the lidar hit and occupancy grid" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let grid = room_map(stamp)
+    let before = room_map(stamp)
+    let obstacle = RoomObstacle.add_cell(mut grid, 45, 41)?
+    let index: u64 = 41 * 82 + 45
+    for cell in 0..grid.data.len() {
+        let expected: i8 = if cell == index { 100 } else { before.data[cell] }
+        assert grid.data[cell] == expected
+    }
+    let size = grid.info.resolution.to_f64()
+    let origin = grid.info.origin.position
+    assert obstacle.left == origin.x + 45.0 * size && obstacle.right == origin.x + 46.0 * size
+    assert obstacle.bottom == origin.y + 41.0 * size && obstacle.top == origin.y + 42.0 * size
+    let y = (obstacle.bottom + obstacle.top) * 0.5
+    let obstacles: [RoomObstacle; 1] = [obstacle]
+    let scan = room_scan_with_obstacles(0.0, y, 0.0, stamp, obstacles[..])?
+    assert scan.ranges[0] == obstacle.left.to_f32()
+
+    let southwest = RoomObstacle.add_cell(mut grid, 1, 1)?
+    let northeast = RoomObstacle.add_cell(mut grid, 80, 80)?
+    assert southwest.left == -2.0 && southwest.bottom == -2.0 && southwest.valid()
+    assert northeast.right == 2.0 && northeast.top == 2.0 && northeast.valid()
+}
+
+test "adding a room obstacle rejects incompatible grids and invalid cells without mutation" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let grid = room_map(stamp)
+    let before = grid.data.clone()
+    assert (try RoomObstacle.add_cell(mut grid, 0, 41)) is .Err(.InvalidCell)
+    assert (try RoomObstacle.add_cell(mut grid, 45, 81)) is .Err(.InvalidCell)
+    assert (try RoomObstacle.add_cell(mut grid, std.u64.MAX, 41)) is .Err(.InvalidCell)
+    assert grid.data.view_of() == before.view_of()
+    grid.info.origin.orientation.z = 0.1
+    assert (try RoomObstacle.add_cell(mut grid, 45, 41)) is .Err(.InvalidMap)
+    assert grid.data.view_of() == before.view_of()
+    grid.info.origin.orientation.z = 0.0
+    let _ = grid.data.pop()?
+    assert (try RoomObstacle.add_cell(mut grid, 45, 41)) is .Err(.InvalidMap)
+    assert grid.data.view_of() == before[..before.len() - 1]
+}
