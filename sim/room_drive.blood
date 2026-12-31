@@ -1,0 +1,77 @@
+namespace bros.sim
+
+priv const ROOM_STEP_NS: u64 = 20_000_000
+priv const BURGER_MAX_LINEAR: f64 = 0.22
+priv const BURGER_MAX_ANGULAR: f64 = 2.84
+
+// Both the URDF's chassis corners (70 × 65 mm from center) and the
+// outside of the wheels (33 × 89 mm) are within 96 mm of the center.
+priv const BURGER_FOOTPRINT_RADIUS: f64 = 0.10
+priv const ROOM_CENTER_LIMIT: f64 = 2.0 - BURGER_FOOTPRINT_RADIUS
+
+@derive(Copy)
+pub enum RoomDriveError {
+    NonFiniteCommand,
+    CommandOutOfRange,
+    NonFiniteState,
+    OutsideRoom,
+}
+
+/// Applies one 20 ms Burger command in the square defined by `room_scan`.
+/// The center's entire arc must fit inside the walls inset by the circular
+/// footprint (0.10 m radius). If it doesn't, the robot turns at the requested yaw rate
+/// with zero forward velocity for this tick. Contact is allowed.
+/// Commands are in m/s and rad/s, limited to ±0.22 and ±2.84 respectively.
+/// Invalid commands and invalid starting states leave the drive unchanged.
+pub fn Drive.step_in_room(mut drive: Drive, linear: f64, angular: f64) fails { RoomDriveError } {
+    if !linear.is_finite() || !angular.is_finite() { fail .NonFiniteCommand }
+    if linear.abs() > BURGER_MAX_LINEAR || angular.abs() > BURGER_MAX_ANGULAR {
+        fail .CommandOutOfRange
+    }
+    if !drive.x.is_finite() || !drive.y.is_finite() || !drive.yaw.is_finite() ||
+        !drive.left_angle.is_finite() || !drive.right_angle.is_finite() ||
+        !drive.linear.is_finite() || !drive.angular.is_finite() {
+        fail .NonFiniteState
+    }
+    if drive.x.abs() > ROOM_CENTER_LIMIT || drive.y.abs() > ROOM_CENTER_LIMIT {
+        fail .OutsideRoom
+    }
+
+    let next = drive
+    next.step(linear, angular, ROOM_STEP_NS) catch { _ => fail .NonFiniteState }
+    if next.x.abs() <= ROOM_CENTER_LIMIT && next.y.abs() <= ROOM_CENTER_LIMIT {
+        if linear == 0.0 || angular == 0.0 {
+            drive = next
+            return
+        }
+        let dt = ROOM_STEP_NS.to_f64() / 1_000_000_000.0
+        let half_turn = angular * dt * 0.5
+        let travel = linear * dt
+        let (sin_heading, cos_heading) = std.f64.sin_cos(drive.yaw + half_turn)
+        if room_axis_fits(drive.x, next.x, cos_heading, -sin_heading, half_turn, travel) &&
+            room_axis_fits(drive.y, next.y, sin_heading, cos_heading, half_turn, travel) {
+            drive = next
+            return
+        }
+    }
+
+    drive.step(0.0, angular, ROOM_STEP_NS) catch { _ => fail .NonFiniteState }
+}
+
+priv fn room_axis_fits(start: f64, end: f64, direction: f64, slope: f64, half_turn: f64, travel: f64) -> bool {
+    // Along either axis, the arc is monotone unless its tangent component
+    // crosses zero. At Burger speeds there can be at most one such extremum.
+    let phase = std.f64.atan2(direction.abs(), slope.abs())
+    if phase >= half_turn.abs() { return true }
+
+    // Use the nearer endpoint to measure the excursion. The half-angle
+    // identity keeps 1 - cos(angle) accurate even for a very shallow arc.
+    let sin_half_gap = ((half_turn.abs() - phase) * 0.5).sin()
+    let bulge = travel.abs() * (sin_half_gap / half_turn.abs()) * sin_half_gap
+    let is_minimum = (travel > 0.0) == ((slope > 0.0) == (half_turn > 0.0))
+    if is_minimum {
+        std.f64.min(start, end) - bulge >= -ROOM_CENTER_LIMIT
+    } else {
+        std.f64.max(start, end) + bulge <= ROOM_CENTER_LIMIT
+    }
+}

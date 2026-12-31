@@ -1,0 +1,133 @@
+namespace bros.sim
+
+test "room drive matches a single 20 ms drive step in free space" {
+    let drive = Drive.new()
+    let expected = Drive.new()
+    let commands: [(f64, f64); 4] = [(0.22, 2.84), (-0.22, -2.84), (0.10, -0.5), (0.0, 0.0)]
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 20_000_000 }
+    for (linear, angular) in commands {
+        drive.step_in_room(linear, angular)?
+        expected.step(linear, angular, 20_000_000)?
+        assert drive.x == expected.x && drive.y == expected.y && drive.yaw == expected.yaw
+        assert drive.left_angle == expected.left_angle && drive.right_angle == expected.right_angle
+        assert drive.odometry(stamp).twist.twist.linear.x == linear
+        assert drive.imu(stamp).angular_velocity.z == angular
+        assert drive.imu(stamp).linear_acceleration.y == linear * angular
+    }
+}
+
+test "room drive blocks at all four walls and reverses away" {
+    let walls: [(f64, f64, f64); 4] = [
+        (1.89, 0.0, 0.0),
+        (0.0, 1.89, std.f64.HALF_PI),
+        (-1.89, 0.0, std.f64.PI),
+        (0.0, -1.89, -std.f64.HALF_PI),
+    ]
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 60_000_000 }
+    for (x, y, yaw) in walls {
+        let drive = Drive.new()
+        drive.x = x
+        drive.y = y
+        drive.yaw = yaw
+        drive.step_in_room(0.22, 0.0)?
+        drive.step_in_room(0.22, 0.0)?
+        assert (std.f64.max(drive.x.abs(), drive.y.abs()) - 1.8988).abs() < 1e-12
+
+        let contact = drive
+        drive.step_in_room(0.22, 0.0)?
+        assert drive.x == contact.x && drive.y == contact.y && drive.yaw == contact.yaw
+        assert drive.left_angle == contact.left_angle && drive.right_angle == contact.right_angle
+        assert drive.joint_state(stamp).velocity.view_of() == [0.0, 0.0]
+        assert drive.odometry(stamp).twist.twist.linear.x == 0.0
+
+        drive.step_in_room(-0.22, 0.0)?
+        assert (std.f64.max(drive.x.abs(), drive.y.abs()) - 1.8944).abs() < 1e-12
+        assert drive.odometry(stamp).twist.twist.linear.x == -0.22
+    }
+}
+
+test "room drive blocks arcs that leave and reenter through any wall" {
+    let tangents: [(f64, f64, f64); 4] = [
+        (1.9, 0.0, std.f64.HALF_PI),
+        (0.0, 1.9, std.f64.PI),
+        (-1.9, 0.0, -std.f64.HALF_PI),
+        (0.0, -1.9, 0.0),
+    ]
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 20_000_000 }
+    let turns: [f64; 2] = [2.84, -2.84]
+    for (x, y, tangent) in tangents {
+        for turn in turns {
+            let drive = Drive.new()
+            drive.x = x
+            drive.y = y
+            let heading = if turn > 0.0 { tangent } else { tangent + std.f64.PI }
+            drive.yaw = heading - turn * 0.010
+            let free = drive
+            let reverse = drive
+            free.step(0.22, turn, 20_000_000)?
+            assert free.x.abs() <= 1.9 && free.y.abs() <= 1.9
+
+            drive.step_in_room(0.22, turn)?
+            assert drive.x == x && drive.y == y
+            assert drive.yaw == free.yaw
+            let odom = drive.odometry(stamp)
+            let imu = drive.imu(stamp)
+            let joints = drive.joint_state(stamp)
+            let turn_speed = turn * 0.080 / 0.033
+            assert odom.twist.twist.linear.x == 0.0 && odom.twist.twist.angular.z == turn
+            assert imu.angular_velocity.z == turn && imu.linear_acceleration.y == 0.0
+            assert imu.orientation.z == odom.pose.pose.orientation.z
+            assert imu.orientation.w == odom.pose.pose.orientation.w
+            assert joints.velocity.view_of() == [-turn_speed, turn_speed]
+            assert joints.position.view_of() == [-turn_speed * 0.020, turn_speed * 0.020]
+
+            reverse.step_in_room(-0.22, turn)?
+            assert reverse.x != x || reverse.y != y
+            assert reverse.odometry(stamp).twist.twist.linear.x == -0.22
+        }
+    }
+}
+
+test "room drive can turn in a corner and translate back into the room" {
+    let drive = Drive.new()
+    drive.x = 1.9
+    drive.y = 1.9
+    drive.yaw = std.f64.PI / 4.0
+    let yaw = drive.yaw
+    drive.step_in_room(0.0, -2.84)?
+    assert drive.x == 1.9 && drive.y == 1.9
+    assert drive.yaw < yaw
+
+    drive.step_in_room(-0.22, 2.84)?
+    assert drive.x < 1.9 && drive.y < 1.9
+    assert drive.yaw == yaw
+}
+
+test "room drive rejects invalid commands and starting states without mutation" {
+    let drive = Drive.new()
+    drive.step_in_room(0.1, 0.5)?
+    let before = drive
+    assert (try drive.step_in_room(std.f64.NAN, 0.0)) is .Err(.NonFiniteCommand)
+    assert (try drive.step_in_room(0.0, -std.f64.INFINITY)) is .Err(.NonFiniteCommand)
+    assert (try drive.step_in_room(0.221, 0.0)) is .Err(.CommandOutOfRange)
+    assert (try drive.step_in_room(-0.221, 0.0)) is .Err(.CommandOutOfRange)
+    assert (try drive.step_in_room(0.0, 2.841)) is .Err(.CommandOutOfRange)
+    assert (try drive.step_in_room(0.0, -2.841)) is .Err(.CommandOutOfRange)
+    assert drive.x == before.x && drive.y == before.y && drive.yaw == before.yaw
+    assert drive.left_angle == before.left_angle && drive.right_angle == before.right_angle
+    assert drive.linear == before.linear && drive.angular == before.angular
+
+    drive.x = -1.901
+    assert (try drive.step_in_room(0.22, 0.0)) is .Err(.OutsideRoom)
+    assert drive.x == -1.901 && drive.y == before.y && drive.yaw == before.yaw
+    assert drive.left_angle == before.left_angle && drive.right_angle == before.right_angle
+    assert drive.linear == before.linear && drive.angular == before.angular
+
+    drive.x = before.x
+    drive.left_angle = std.f64.NAN
+    assert (try drive.step_in_room(0.0, 0.0)) is .Err(.NonFiniteState)
+    assert drive.left_angle.is_nan()
+    assert drive.x == before.x && drive.y == before.y && drive.yaw == before.yaw
+    assert drive.right_angle == before.right_angle
+    assert drive.linear == before.linear && drive.angular == before.angular
+}
