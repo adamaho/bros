@@ -28,11 +28,13 @@ priv fn parse_service_query(args: [str], verb_at: u64 = 1) -> ServiceQuery fails
     ServiceQuery { operand, kind, options }
 }
 
-priv fn format_service_query(endpoints: [bros.rtps.SedpEndpoint], query: ServiceQuery) -> Option<str> {
+priv fn format_service_query(endpoints: [bros.rtps.SedpEndpoint], query: ServiceQuery,
+    cache: bros.graph.Cache = bros.graph.Cache.new()) -> Option<str> {
     let matches: Vec<str> = []
     let clients: u64 = 0
     let servers: u64 = 0
-    for service in sorted_services(endpoints, query.options.include_hidden) {
+    let services = sorted_services(endpoints, query.options.include_hidden)
+    for service in services {
         let value = if query.kind == .Find {
             if service.service_type != query.operand { continue }
             service.service_name
@@ -60,9 +62,22 @@ priv fn format_service_query(endpoints: [bros.rtps.SedpEndpoint], query: Service
         // Demangled service types contain only identifiers and slashes.
         let service_type = if matches.len() == 1 { matches[0].clone() }
             else { "['${std.text.join(matches, "', '")}']" }
-        return .Some("Type: $service_type\nClients count: $clients\nServices count: $servers\n")
+        let (client_details, server_details) = if query.options.verbose {
+            format_service_details(endpoints, services, query.operand, cache)
+        } else { ("", "") }
+        return .Some("Type: $service_type\nClients count: $clients\n${client_details}Services count: $servers\n$server_details")
     }
     .Some("${std.text.join(matches, "\n")}\n")
+}
+
+priv fn discover_verbose_service(domain: u32, query: ServiceQuery, options: GraphListOptions) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    if options.peer_slots.is_empty() { return .None }
+    let cache = bros.graph.Cache.new()
+    let reader = bros.dds.GraphReader.open_node_services(domain, options.local_slot, options.peer_slots)?
+    defer reader.close(mut cache)
+    poll_graph_list(mut reader, mut cache, options.spin_ns)?
+    format_service_query(reader.topic_endpoints(), query, cache)
 }
 
 priv fn service_query(query: ServiceQuery) -> u8
@@ -70,8 +85,12 @@ priv fn service_query(query: ServiceQuery) -> u8
     fails { UsageError, bros.TransportError, std.sys.IoError, std.Overflow } {
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), query.options)?
     let options = prepare_graph_list(domain, query.options.clone())?
-    let endpoints = discover_graph_endpoints(domain, options, true)?
-    let .Some(output) = format_service_query(endpoints, query) else {
+    let result = if query.options.verbose {
+        discover_verbose_service(domain, query, options)?
+    } else {
+        format_service_query(discover_graph_endpoints(domain, options, true)?, query)
+    }
+    let .Some(output) = move result else {
         if query.kind == .Info { std.sys.Stdio.eprintln("Unknown service '${query.operand}'") }
         return 1
     }

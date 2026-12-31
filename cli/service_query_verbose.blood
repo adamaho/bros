@@ -1,0 +1,67 @@
+namespace bros_cli
+
+priv struct ServiceDetail {
+    endpoint_index: u64,
+    service_type: str,
+    direction: bros.dds.ServiceDirection,
+    reader: bool,
+    node_name: str,
+    node_namespace: str,
+}
+
+priv fn format_service_details(endpoints: [bros.rtps.SedpEndpoint], services: [DiscoveredServiceEndpoint],
+    name: str, cache: bros.graph.Cache) -> (str, str) {
+    let details: Vec<ServiceDetail> = []
+    for service in services {
+        if service.service_name != name { continue }
+        let guid = endpoints[service.endpoint_index].endpoint_guid
+        let kind: bros.rtps.SedpKind = if service.reader { .Subscription } else { .Publication }
+        let (node_name, node_namespace) = if cache.endpoint_owner(guid, kind) is .Some(owner) {
+            (owner.name.clone(), owner.node_namespace.clone())
+        } else { ("_NODE_NAME_UNKNOWN_", "_NODE_NAMESPACE_UNKNOWN_") }
+        details.push(ServiceDetail {
+            endpoint_index: service.endpoint_index, service_type: service.service_type.clone(),
+            direction: service.direction, reader: service.reader, node_name, node_namespace,
+        })
+    }
+    details.sort_by { left, right =>
+        std.bytes.cmp(endpoints[left.endpoint_index].endpoint_guid, endpoints[right.endpoint_index].endpoint_guid)
+    }
+    let clients = ""
+    let servers = ""
+    for reader in details {
+        if !reader.reader { continue }
+        // Fast DDS takes the first writer by GID with the same node, type and opposite service direction.
+        let writer_index = details.find_index { writer =>
+            !writer.reader && writer.direction != reader.direction && writer.service_type == reader.service_type
+                && writer.node_name == reader.node_name && writer.node_namespace == reader.node_namespace
+        }
+        let writer: Option<u64> = if writer_index is .Some(index) { .Some(details[index].endpoint_index) } else { .None }
+        let output = format_service_detail(reader, endpoints, writer)
+        if reader.direction is .Response { clients.push(output) }
+        else { servers.push(output) }
+    }
+    (clients, servers)
+}
+
+priv fn format_service_detail(detail: ServiceDetail, endpoints: [bros.rtps.SedpEndpoint],
+    writer: Option<u64>) -> str {
+    let (first, second, endpoint_type) = if detail.direction is .Response {
+        ("Request Writer", "Response Reader", "CLIENT")
+    } else { ("Request Reader", "Response Writer", "SERVER") }
+    let reader = endpoints[detail.endpoint_index]
+    let reader_gid = format_endpoint_gid(reader.endpoint_guid)
+    let reader_qos = format_endpoint_qos(reader, "      ", true)
+    // Fast DDS returns a zero-initialized second endpoint if the writer has not been discovered.
+    let (writer_gid, writer_qos) = if writer is .Some(index) {
+        let endpoint = endpoints[index]
+        (format_endpoint_gid(endpoint.endpoint_guid), format_endpoint_qos(endpoint, "      ", true))
+    } else {
+        (format_endpoint_gid([0; 16]), "      Reliability: SYSTEM_DEFAULT\n      History (Depth): SYSTEM_DEFAULT (0)\n      Durability: SYSTEM_DEFAULT\n      Lifespan: 0 nanoseconds\n      Deadline: 0 nanoseconds\n      Liveliness: SYSTEM_DEFAULT\n      Liveliness lease duration: 0 nanoseconds")
+    }
+    let (first_gid, first_qos, second_gid, second_qos) = if detail.direction is .Response {
+        (writer_gid, writer_qos, reader_gid, reader_qos)
+    } else { (reader_gid, reader_qos, writer_gid, writer_qos) }
+    let hash = reader.service_type_hash ?? "INVALID"
+    "Node name: ${detail.node_name}\nNode namespace: ${detail.node_namespace}\nService type: ${detail.service_type}\nService type hash: $hash\nEndpoint type: $endpoint_type\nEndpoint count: 2\nGIDs:\n - $first : $first_gid\n - $second : $second_gid\nQoS profiles:\n - $first :\n$first_qos\n - $second :\n$second_qos\n\n"
+}

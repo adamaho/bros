@@ -448,7 +448,7 @@ source timestamp is not used.
 ```sh
 .blood/bros service list
 .blood/bros service list -t --include-hidden-services --peer-slot 1 --peer-slot 2
-.blood/bros service info /map
+.blood/bros service info /map --verbose
 .blood/bros service type /map
 .blood/bros service find nav_msgs/srv/GetMap
 .blood/bros service find nav_msgs/srv/GetMap --count-services
@@ -464,7 +464,9 @@ If the name has multiple types, `Type:` shows a sorted, quoted list and the
 counts cover all types. As in Lyrical Fast DDS, a reply reader counts as a
 client and a request reader counts as a server, even when its paired writer
 has not been discovered. An unknown name prints `Unknown service 'NAME'` to
-stderr and exits 1. Only nonverbose output is supported.
+stderr and exits 1. `-v` (`--verbose`) also shows each client and server's node
+name and namespace, service type hash, and the GUIDs and QoS of the request and
+response endpoints.
 
 `service type NAME` matches a fully qualified service name and prints its
 distinct types in lexical order, one per line. It exits silently with status 1
@@ -645,8 +647,8 @@ first. There is no daemon or discovery across hosts. A short window or an
 incompatible peer can yield an empty list.
 
 `node` and `action` accept `--discover-peers` for `list` and `info`.
-`topic` and `service` also accept it for `type` and `find`, and `topic info`
-supports it with `--verbose`. Use it as an alternative to `--peer-slot`.
+`topic` and `service` also accept it for `type` and `find`. Both `info` commands
+accept it with `--verbose`. Use it as an alternative to `--peer-slot`.
 The command spends up to half of `--spin-time` listening for DDS SPDP multicast
 announcements on IPv4 loopback, then uses the remaining time to query up to eight
 announced slots over unicast. The default local slot in this mode is `9`;

@@ -104,9 +104,16 @@ test "service info accepts graph options around the name and the hidden flag bef
     assert info.options.spin_ns == 500_000_000
     assert (try parse_command(["service", "info"])).is_err()
     assert (try parse_command(["service", "info", "/reset", "/extra"])).is_err()
-    for option in ["--include-hidden-services", "-t", "-c", "--count-services", "-v", "--verbose"] {
+    for option in ["--include-hidden-services", "-t", "-c", "--count-services"] {
         assert (try parse_command(["service", "info", option.clone(), "/reset"])).is_err()
         assert (try parse_command(["service", "info", "/reset", option.clone()])).is_err()
+    }
+    for option in ["-v", "--verbose"] {
+        let .ServiceQuery(before) = parse_command(["service", "info", option.clone(), "/reset"])? else { assert false; return }
+        let .ServiceQuery(after) = parse_command(["service", "info", "/reset", option.clone()])? else { assert false; return }
+        assert before.options.verbose && after.options.verbose
+        assert (try parse_command(["service", "type", "/reset", option.clone()])).is_err()
+        assert (try parse_command(["service", "find", "std_srvs/srv/Trigger", option.clone()])).is_err()
     }
 }
 
@@ -138,4 +145,99 @@ test "service info counts readers across types and keeps partially discovered se
     for name in ["/missing", "ambi", "/bad//name", "/_hidden/reset"] {
         assert format_service_query(endpoints, parse_service_query(["service", "info", name.clone()])?).is_none()
     }
+}
+
+test "verbose service info uses reader service hashes and pairs opposite endpoints by node and type" {
+    let request = "std_srvs::srv::dds_::Trigger_Request_"
+    let reply = "std_srvs::srv::dds_::Trigger_Response_"
+    let request_reader = test_service_endpoint("rq/resetRequest", request, 4, 4)
+    request_reader.service_type_hash = .Some("RIHS01_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    request_reader.history = .KeepLast { depth: 10 }
+    let reply_writer = test_service_endpoint("rr/resetReply", reply, 3, 5)
+    reply_writer.history = .KeepAll { depth: 6 }
+    reply_writer.reliability = .Reliable
+    reply_writer.durability = .TransientLocal
+    reply_writer.lifespan_ns = .Some(15)
+    reply_writer.deadline_ns = .Some(23)
+    reply_writer.liveliness = .ManualByTopic
+    reply_writer.liveliness_lease_duration_ns = .Some(45)
+    let reply_reader = test_service_endpoint("rr/resetReply", reply, 7, 2)
+    reply_reader.type_description_hash = .Some("RIHS01_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let wrong_owner = test_service_endpoint("rr/resetReply", reply, 3, 1)
+    let wrong_type = test_service_endpoint("rr/resetReply", "std_srvs::srv::dds_::SetBool_Response_", 3, 3)
+    let node = bros.rmw_dds_common.msg.NodeEntitiesInfo {
+        node_name: "listener", node_namespace: "/robot",
+        reader_gid_seq: [bros.rmw_dds_common.msg.Gid { data: request_reader.endpoint_guid }],
+        writer_gid_seq: [
+            bros.rmw_dds_common.msg.Gid { data: reply_writer.endpoint_guid },
+            bros.rmw_dds_common.msg.Gid { data: wrong_type.endpoint_guid },
+        ],
+    }
+    let cache = bros.graph.Cache.new()
+    cache.update_participant(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: bros.rmw_dds_common.msg.Gid { data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xc1] },
+        node_entities_info_seq: [node],
+    })?
+    let endpoints = [reply_writer, wrong_type, request_reader, wrong_owner, reply_reader]
+    let query = parse_service_query(["service", "info", "/reset", "-v"])?
+    let .Some(output) = format_service_query(endpoints, query, cache) else { assert false; return }
+    let expected = """
+Type: ['std_srvs/srv/SetBool', 'std_srvs/srv/Trigger']
+Clients count: 1
+Node name: _NODE_NAME_UNKNOWN_
+Node namespace: _NODE_NAMESPACE_UNKNOWN_
+Service type: std_srvs/srv/Trigger
+Service type hash: INVALID
+Endpoint type: CLIENT
+Endpoint count: 2
+GIDs:
+ - Request Writer : 00.00.00.00.00.00.00.00.00.00.00.00.00.00.00.00
+ - Response Reader : 00.00.00.00.00.00.00.00.00.00.00.00.00.00.02.07
+QoS profiles:
+ - Request Writer :
+      Reliability: SYSTEM_DEFAULT
+      History (Depth): SYSTEM_DEFAULT (0)
+      Durability: SYSTEM_DEFAULT
+      Lifespan: 0 nanoseconds
+      Deadline: 0 nanoseconds
+      Liveliness: SYSTEM_DEFAULT
+      Liveliness lease duration: 0 nanoseconds
+ - Response Reader :
+      Reliability: BEST_EFFORT
+      History (Depth): UNKNOWN (0)
+      Durability: VOLATILE
+      Lifespan: Infinite
+      Deadline: Infinite
+      Liveliness: AUTOMATIC
+      Liveliness lease duration: Infinite
+
+Services count: 1
+Node name: listener
+Node namespace: /robot
+Service type: std_srvs/srv/Trigger
+Service type hash: RIHS01_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Endpoint type: SERVER
+Endpoint count: 2
+GIDs:
+ - Request Reader : 00.00.00.00.00.00.00.00.00.00.00.00.00.00.04.04
+ - Response Writer : 00.00.00.00.00.00.00.00.00.00.00.00.00.00.05.03
+QoS profiles:
+ - Request Reader :
+      Reliability: BEST_EFFORT
+      History (Depth): KEEP_LAST (10)
+      Durability: VOLATILE
+      Lifespan: Infinite
+      Deadline: Infinite
+      Liveliness: AUTOMATIC
+      Liveliness lease duration: Infinite
+ - Response Writer :
+      Reliability: RELIABLE
+      History (Depth): KEEP_ALL (6)
+      Durability: TRANSIENT_LOCAL
+      Lifespan: 15 nanoseconds
+      Deadline: 23 nanoseconds
+      Liveliness: MANUAL_BY_TOPIC
+      Liveliness lease duration: 45 nanoseconds
+"""
+    assert output == "$expected\n\n"
 }

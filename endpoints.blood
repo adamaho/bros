@@ -37,6 +37,8 @@ pub struct SedpEndpoint {
     pub liveliness_lease_duration_ns: Option<u64> = .None
     /// A ROS RIHS01 type hash from DDS user data, if available.
     pub type_description_hash: Option<str> = .None
+    /// The enclosing ROS service's RIHS01 hash, independent of the payload hash.
+    pub service_type_hash: Option<str> = .None
 }
 
 /// Decode an alive user-endpoint SEDP publication or subscription PL_CDR_LE payload, including
@@ -65,6 +67,7 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
     let liveliness: Option<bros.Liveliness> = .None
     let liveliness_lease_duration_ns: Option<u64> = .None
     let type_description_hash: Option<str> = .None
+    let service_type_hash: Option<str> = .None
     let saw_user_data = false
     let unicast: Vec<Udpv4Locator> = []
     let at: u64 = 4
@@ -89,6 +92,7 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
                 liveliness: liveliness ?? .Automatic,
                 liveliness_lease_duration_ns,
                 type_description_hash: move type_description_hash,
+                service_type_hash: move service_type_hash,
             }
         }
 
@@ -157,7 +161,11 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
                 saw_user_data = true
                 let length = std.bytes.load_u32_le(raw, value).to_u64()
                 if length <= size - 4 && size - 4 - length <= 3 {
-                    type_description_hash = sedp_type_hash(raw[value + 4..value + 4 + length])
+                    if (try std.text.from_utf8_slice(raw[value + 4..value + 4 + length])) is .Ok(text) {
+                        let fields = text.split(";")
+                        type_description_hash = sedp_type_hash(fields, "typehash=")
+                        service_type_hash = sedp_type_hash(fields, "sertypehash=")
+                    }
                 }
             },
             PID_LIVELINESS => {
@@ -209,17 +217,16 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
     fail std.Malformed { at }
 }
 
-priv fn sedp_type_hash(data: [u8]) -> Option<str> {
-    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return .None }
+priv fn sedp_type_hash(fields: [str], key: str) -> Option<str> {
     let hash: Option<str> = .None
-    for field in text.split(";") {
-        if !field.starts_with("typehash=") { continue }
-        if field.len() != 80 || !field.starts_with("typehash=RIHS01_") || !std.enc.is_lower_hex(field[16..80]) {
+    for field in fields {
+        if !field.starts_with(key) { continue }
+        let candidate = field[key.len()..]
+        if candidate.len() != 71 || !candidate.starts_with("RIHS01_") || !std.enc.is_lower_hex(candidate[7..]) {
             return .None
         }
-        let candidate = field[9..80].clone()
         if hash is .Some(previous) && previous != candidate { return .None }
-        hash = .Some(move candidate)
+        hash = .Some(candidate.clone())
     }
     hash
 }
