@@ -645,6 +645,38 @@ To repeat either direction with reliable QoS, change the stock CLI option
 to `--qos-reliability reliable` and append `--reliable` to the `/typed`
 command. A best-effort publisher cannot satisfy a reliable subscription.
 
+For the Lyrical `NavSatFix` and `BatteryState` codecs, use the same isolated
+container setup. In separate runs, send stock messages to the Blood peer:
+
+```sh
+timeout 13s ros2 topic pub -r 10 --qos-reliability best_effort \
+  /probe/fix sensor_msgs/msg/NavSatFix \
+  '{header: {stamp: {sec: 2, nanosec: 42}, frame_id: probe},
+    status: {status: -1, service: 9}, latitude: 51.5, longitude: -0.125,
+    altitude: .nan, position_covariance: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+    position_covariance_type: 3}' >/dev/null &
+/typed --receive-fix
+```
+
+```sh
+timeout 13s ros2 topic pub -r 10 --qos-reliability best_effort \
+  /probe/battery sensor_msgs/msg/BatteryState \
+  '{header: {stamp: {sec: 2, nanosec: 42}, frame_id: probe},
+    voltage: 12.5, temperature: .nan, current: -1.5, charge: 2.0,
+    capacity: 4.0, design_capacity: 5.0, percentage: 0.5,
+    power_supply_status: 2, power_supply_health: 1, power_supply_technology: 2,
+    present: true, cell_voltage: [3.25, .nan], cell_temperature: [.nan],
+    location: slot, serial_number: SN-1}' >/dev/null &
+/typed --receive-battery
+```
+
+Expect `verified NavSatFix` or `verified BatteryState`. To reverse either
+exchange, run `ros2 topic echo --once --no-daemon --qos-reliability best_effort`
+in the background with the same topic and message type. Then run
+`/typed --send-fix` or `/typed --send-battery`. Stock echo prints the same
+field values, including the NaN altitude, scalar temperature and individual
+cell readings.
+
 ### AddTwoInts over UDP
 
 `bros.services.AddTwoIntsTransport.Loopback` provides one client or

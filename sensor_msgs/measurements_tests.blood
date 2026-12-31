@@ -1,0 +1,171 @@
+namespace bros.sensor_msgs.msg
+
+priv fn measurement_header() -> bros.std_msgs.msg.Header {
+    bros.std_msgs.msg.Header {
+        stamp: bros.builtin_interfaces.msg.Time { sec: -2, nanosec: 42 },
+        frame_id: "probe",
+    }
+}
+
+test "Range writes Lyrical variance after range and preserves REP 117 infinities" {
+    let sample = Range {
+        header: measurement_header(), radiation_type: Range.INFRARED,
+        field_of_view: 0.5, min_range: 2.0, max_range: 2.0,
+        range: std.f32.from_bits(0xff80_0000), variance: 0.125,
+    }
+    // Captured with stock Lyrical rmw_fastrtps_cpp via ros2 topic echo --raw.
+    let wire = b"\0\x01\0\0\xfe\xff\xff\xff\x2a\0\0\0\x06\0\0\0probe\0\x01\0\0\0\0\x3f\0\0\0\x40\0\0\0\x40\0\0\x80\xff\0\0\0\x3e"
+    assert sample.encode()?.view_of() == wire
+    let decoded: Range = bros.Message.decode(wire)?
+    assert decoded.range.to_bits() == 0xff80_0000
+    assert decoded.variance == 0.125
+    sample.range = std.f32.from_bits(0x7f80_0000)
+    let decoded: Range = bros.Message.decode(sample.encode()?)?
+    assert decoded.range.to_bits() == 0x7f80_0000
+}
+
+test "scalar environmental sensors preserve header, reading and variance" {
+    let temperature: Temperature = bros.Message.decode(Temperature {
+        header: measurement_header(), temperature: -12.5, variance: 0.125,
+    }.encode()?)?
+    assert temperature.header.stamp.sec == -2 && temperature.header.stamp.nanosec == 42
+    assert temperature.header.frame_id == "probe"
+    assert temperature.temperature == -12.5 && temperature.variance == 0.125
+
+    let humidity: RelativeHumidity = bros.Message.decode(RelativeHumidity {
+        header: measurement_header(), relative_humidity: 0.375, variance: 0.0625,
+    }.encode()?)?
+    assert humidity.header.frame_id == "probe"
+    assert humidity.relative_humidity == 0.375 && humidity.variance == 0.0625
+
+    let pressure: FluidPressure = bros.Message.decode(FluidPressure {
+        header: measurement_header(), fluid_pressure: 101325.5, variance: 4.25,
+    }.encode()?)?
+    assert pressure.header.frame_id == "probe"
+    assert pressure.fluid_pressure == 101325.5 && pressure.variance == 4.25
+
+    let light: Illuminance = bros.Message.decode(Illuminance {
+        header: measurement_header(), illuminance: 504.25, variance: 1.75,
+    }.encode()?)?
+    assert light.header.frame_id == "probe"
+    assert light.illuminance == 504.25 && light.variance == 1.75
+}
+
+test "MagneticField preserves unreported axes and the fixed row-major covariance" {
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0042)
+    let sample = MagneticField {
+        header: measurement_header(),
+        magnetic_field: bros.geometry_msgs.msg.Vector3 { x: -0.00001, y: nan, z: 0.00002 },
+        magnetic_field_covariance: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+    }
+    let payload = sample.encode()?
+    assert payload.len() == 124
+    let decoded: MagneticField = bros.Message.decode(payload)?
+    assert decoded.header.frame_id == "probe"
+    assert decoded.magnetic_field.x == sample.magnetic_field.x
+    assert decoded.magnetic_field.y.to_bits() == nan.to_bits()
+    assert decoded.magnetic_field.z == sample.magnetic_field.z
+    assert decoded.magnetic_field_covariance[..] == sample.magnetic_field_covariance[..]
+    let truncated: Result<MagneticField, std.Malformed> = try bros.Message.decode(payload[..123])
+    assert truncated.is_err()
+}
+
+test "NavSatStatus uses its Lyrical default and signed status with aligned service bits" {
+    let default_status = NavSatStatus { service: NavSatStatus.SERVICE_UNKNOWN }
+    assert default_status.status == NavSatStatus.STATUS_UNKNOWN && default_status.service == 0
+    let sample = NavSatStatus {
+        status: NavSatStatus.STATUS_NO_FIX,
+        service: NavSatStatus.SERVICE_GPS | NavSatStatus.SERVICE_GALILEO,
+    }
+    let fixture = b"\0\x01\0\0\xff\0\x09\0"
+    assert sample.encode()?.view_of() == fixture
+    let status: NavSatStatus = bros.Message.decode(fixture)?
+    assert status.status == -1 && status.service == 9
+}
+
+test "NavSatFix preserves the nested status, NaN altitude and covariance" {
+    let sample = NavSatFix {
+        header: measurement_header(),
+        status: NavSatStatus { status: NavSatStatus.STATUS_SBAS_FIX, service: NavSatStatus.SERVICE_GLONASS },
+        latitude: 51.5, longitude: -0.125, altitude: std.f64.NAN,
+        position_covariance: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+        position_covariance_type: NavSatFix.COVARIANCE_TYPE_KNOWN,
+    }
+    let payload = sample.encode()?
+    let decoded: NavSatFix = bros.Message.decode(payload)?
+    assert decoded.header.frame_id == "probe"
+    assert decoded.status.status == 1 && decoded.status.service == 2
+    assert decoded.latitude == 51.5 && decoded.longitude == -0.125
+    assert decoded.altitude.is_nan()
+    assert decoded.position_covariance[..] == sample.position_covariance[..]
+    assert decoded.position_covariance_type == 3
+
+    payload.push(0)
+    let truncated_padding: Result<NavSatFix, std.Malformed> = try bros.Message.decode(payload)
+    assert truncated_padding.is_err()
+    payload.push(0)
+    payload.push(0)
+    // Stock Fast DDS rounds DATA to a four-byte boundary without setting CDR options.
+    let padded: NavSatFix = bros.Message.decode(payload)?
+    assert padded.position_covariance_type == 3 && padded.altitude.is_nan()
+    payload[payload.len() - 1] = 1
+    let nonzero_padding: Result<NavSatFix, std.Malformed> = try bros.Message.decode(payload)
+    assert nonzero_padding.is_err()
+}
+
+test "BatteryState preserves scalar and per-cell NaNs and rejects malformed lengths" {
+    let nan = std.f32.from_bits(0x7fc0_0042)
+    let sample = BatteryState {
+        header: measurement_header(), voltage: 12.5, temperature: nan, current: -1.5,
+        charge: 2.0, capacity: 4.0, design_capacity: 5.0, percentage: 0.5,
+        power_supply_status: BatteryState.POWER_SUPPLY_STATUS_DISCHARGING,
+        power_supply_health: BatteryState.POWER_SUPPLY_HEALTH_GOOD,
+        power_supply_technology: BatteryState.POWER_SUPPLY_TECHNOLOGY_LION,
+        present: true, cell_voltage: [3.25, nan], cell_temperature: [nan],
+        location: "slot", serial_number: "SN-1",
+    }
+    let payload = sample.encode()?
+    let decoded: BatteryState = bros.Message.decode(payload)?
+    assert decoded.header.frame_id == "probe"
+    assert decoded.voltage == 12.5 && decoded.temperature.to_bits() == nan.to_bits()
+    assert decoded.current == -1.5 && decoded.charge == 2.0
+    assert decoded.capacity == 4.0 && decoded.design_capacity == 5.0 && decoded.percentage == 0.5
+    assert decoded.power_supply_status == 2 && decoded.power_supply_health == 1
+    assert decoded.power_supply_technology == 2 && decoded.present
+    assert decoded.cell_voltage.len() == 2 && decoded.cell_voltage[0] == 3.25
+    assert decoded.cell_voltage[1].to_bits() == nan.to_bits()
+    assert decoded.cell_temperature.len() == 1 && decoded.cell_temperature[0].to_bits() == nan.to_bits()
+    assert decoded.location == "slot" && decoded.serial_number == "SN-1"
+
+    for length in 0..payload.len() {
+        let truncated: Result<BatteryState, std.Malformed> = try bros.Message.decode(payload[..length])
+        assert truncated.is_err()
+    }
+    payload[55] = 2
+    let invalid_bool: Result<BatteryState, std.Malformed> = try bros.Message.decode(payload)
+    assert invalid_bool is .Err(std.Malformed { at: 55 })
+    payload[55] = 1
+    payload[59] = 0xff
+    let forged_length: Result<BatteryState, std.Malformed> = try bros.Message.decode(payload)
+    assert forged_length.is_err()
+}
+
+test "BatteryState accepts only the unmarked zero padding that aligns Fast DDS DATA" {
+    let sample = BatteryState {
+        header: measurement_header(), voltage: 12.5, temperature: 0.0, current: 0.0,
+        charge: 0.0, capacity: 0.0, design_capacity: 0.0, percentage: 0.0,
+        power_supply_status: 0, power_supply_health: 0, power_supply_technology: 0,
+        present: false, cell_voltage: [], cell_temperature: [], location: "", serial_number: "",
+    }
+    let cases: [(str, u64); 4] = [("", 3), ("A", 2), ("AB", 1), ("ABC", 0)]
+    for (serial, padding) in cases {
+        sample.serial_number = serial.clone()
+        let data = sample.encode()?
+        for _ in 0..padding { data.push(0) }
+        let decoded: BatteryState = bros.Message.decode(data)?
+        assert decoded.serial_number == serial
+        data.push(0)
+        let excess: Result<BatteryState, std.Malformed> = try bros.Message.decode(data)
+        assert excess.is_err()
+    }
+}
