@@ -789,6 +789,14 @@ the publisher lease even with no readers. If a send fails, the transport
 tries the remaining routes and reports the first error without renewing the
 local lease. Some readers may already have received the assertion.
 
+In `dds.Loopback`, an explicit `.ManualByParticipant` assertion renews
+the local publisher lease and sends a manual participant message to a
+discovered peer's built-in participant-message reader. It sends no topic
+DATA and is never scheduled periodically. Each Loopback endpoint has its
+own DDS participant and GUID prefix, so the assertion does not renew other
+Loopback publishers. Stock Lyrical Fast DDS supports this DDS policy via
+XML QoS profiles; the ROS 2 RMW QoS enum does not expose it directly.
+
 Call `Transport.poll()` to process incoming assertions and discovery changes.
 Taking a status checks elapsed time without reading sockets. A subscription
 with a finite lease tracks each matched `.ManualByTopic` writer from its

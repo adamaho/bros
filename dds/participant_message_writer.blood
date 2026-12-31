@@ -42,14 +42,15 @@ priv fn participant_message_endpoint_bits(writer_enabled: bool) -> u32 {
     bros.rtps.PARTICIPANT_MESSAGE_READER_BIT | writer_bit
 }
 
-priv fn record_participant_message(mut history: Writer) fails { std.Malformed, std.Overflow } {
-    let payload = bros.rtps.participant_liveliness_payload(history.local, .Automatic)?
+priv fn record_participant_message(mut history: Writer, kind: bros.rtps.ParticipantLivelinessKind = .Automatic)
+    fails { std.Malformed, std.Overflow } {
+    let payload = bros.rtps.participant_liveliness_payload(history.local, kind)?
     let _ = history.record(payload)?
 }
 
 priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWriter, remote: Option<[u8; 12]>,
-    reliability: Option<bros.Reliability>, port: u16) {
-    let reader: Option<[u8; 16]> = if messages.interval.is_some() && remote is .Some(prefix) && reliability.is_some() {
+    reliability: Option<bros.Reliability>, port: u16, enabled: bool = true) {
+    let reader: Option<[u8; 16]> = if enabled && remote is .Some(prefix) && reliability.is_some() {
         .Some(packet_guid(prefix, bros.rtps.PARTICIPANT_MESSAGE_READER_ID))
     } else { .None }
     let reliable = reader.is_some() && reliability is .Some(.Reliable)
@@ -71,12 +72,12 @@ priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWri
 
 priv fn progress_participant_message_writer(mut messages: ParticipantMessageWriter, meta: std.os.Fd, now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let .Some(interval) = messages.interval else { return }
     let .Some(reader) = messages.writer.readers.get_cloned(0) else { return }
-    let due = messages.last_assertion.is_none() || now.saturating_sub(messages.last_assertion ?? now) >= interval
-    if !messages.assertion_pending && due {
-        record_participant_message(mut messages.writer.history)?
-        messages.assertion_pending = true
+    if !messages.assertion_pending && messages.interval is .Some(interval) {
+        if messages.last_assertion.is_none() || now.saturating_sub(messages.last_assertion ?? now) >= interval {
+            record_participant_message(mut messages.writer.history)?
+            messages.assertion_pending = true
+        }
     }
     if messages.assertion_pending {
         // Retry the retained change after socket backpressure without consuming
@@ -87,5 +88,7 @@ priv fn progress_participant_message_writer(mut messages: ParticipantMessageWrit
         messages.last_assertion = .Some(now)
         messages.writer.readers[0].next_heartbeat = 0
     }
-    if messages.reliable { progress_session_writer(mut messages.writer, meta, now)? }
+    if messages.reliable && messages.last_assertion.is_some() {
+        progress_session_writer(mut messages.writer, meta, now)?
+    }
 }

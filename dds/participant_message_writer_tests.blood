@@ -1,12 +1,13 @@
 namespace bros.dds
 
-priv fn test_assertion_packet(packet: [u8], sn: i64) fails { std.Malformed, NotFound } {
+priv fn test_assertion_packet(packet: [u8], sn: i64, local: [u8; 12] = WLP_LOCAL,
+    kind: bros.rtps.ParticipantLivelinessKind = .Automatic) fails { std.Malformed, NotFound } {
     let message = bros.rtps.parse_message(packet)?
-    assert message.header.guid_prefix == WLP_LOCAL
+    assert message.header.guid_prefix == local
     let destination = message.next()?.get()?
     assert destination.id == PEER_INFO_DST && std.bytes.eq(destination.body, WLP_REMOTE)
-    let assertion = bros.rtps.parse_participant_liveliness(message.next()?.get()?, WLP_LOCAL)?.get()?
-    assert assertion.kind is .Automatic && assertion.writer_sn == sn
+    let assertion = bros.rtps.parse_participant_liveliness(message.next()?.get()?, local)?.get()?
+    assert assertion.kind == kind && assertion.writer_sn == sn
 }
 
 priv fn test_assertion_heartbeat(packet: [u8], sn: i64, final_flag: bool) fails { std.Malformed, NotFound } {
@@ -26,6 +27,78 @@ priv fn best_effort_participant_reader(sn: i64) -> Vec<u8> fails { std.Malformed
     )?
     announcement.participant.builtin_endpoint_qos = bros.rtps.BEST_EFFORT_PARTICIPANT_MESSAGE_READER_BIT
     bros.rtps.encode_spdp_packet(announcement, sn)?
+}
+
+test "Loopback publisher asserts manual participant liveliness without user DATA and repairs the assertion" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(7412))?
+        defer std.sys.Net.close_quiet(move peer)
+        let peer_user = bros.udp.bind(std.sys.SocketAddr.localhost(7413))?
+        defer std.sys.Net.close_quiet(move peer_user)
+        let target = std.sys.SocketAddr.localhost(7410)
+        let node = bros.Node.new("participant_writer", "/")?
+        let qos = bros.QoS {
+            liveliness: .ManualByParticipant, liveliness_lease_duration_ns: .Some(100), ..bros.QoS.default()
+        }
+        provide { Loopback(0, 0, 1) } {
+            let writer = node.create_publisher<bros.std_msgs.msg.String>("/lease", qos)?
+            assert writer.take_liveliness_lost()?.is_none()
+            writer.assert_liveliness()? // A local assertion needs no remote reader.
+            let announcement = bros.rtps.decode_spdp_packet(session_test_datagram(peer)?)?
+            assert announcement[0].has_participant_message_writer()
+            let guid = announcement[0].participant_guid
+            let local = [guid[0], guid[1], guid[2], guid[3], guid[4], guid[5],
+                guid[6], guid[7], guid[8], guid[9], guid[10], guid[11]]
+            std.sim.ClockCtrl.advance(100)
+            assert writer.take_liveliness_lost()? == .Some(bros.LivelinessLostStatus {
+                total_count: 1, total_count_change: 1,
+            })
+
+            let spdp = topic_participant_packet(WLP_REMOTE, 0, 1, false, 1, bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?
+            bros.udp.send(peer, target, spdp)?
+            bros.Transport.poll()?
+            let reader = session_test_endpoint(packet_guid(WLP_REMOTE, SAMPLE_READER_ID), 7413, .BestEffort)
+            reader.topic_name = "rt/lease"
+            reader.type_name = "std_msgs::msg::dds_::String_"
+            let sedp = directed_discovery_packet(WLP_REMOTE, local)
+            sedp.push_bytes(match_sedp(reader, false, [0; 4], 1)?)
+            sedp.push_bytes(match_ack(PEER_PUBLICATIONS_READER, PEER_PUBLICATIONS_WRITER, 2, [])?)
+            bros.udp.send(peer, target, sedp)?
+            bros.Transport.poll()?
+            assert writer.subscription_count()? == 1
+            let bytes = std.bytes.Bytes.new()
+            while bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)? is .Some(_) {
+                let packet = bros.rtps.parse_message(bytes)?
+                while packet.next()? is .Some(sub) {
+                    assert bros.rtps.parse_participant_liveliness(sub, local)?.is_none()
+                }
+                bytes.clear()
+            }
+            writer.assert_liveliness()?
+            test_assertion_packet(session_test_datagram(peer)?, 1, local, .ManualByParticipant)?
+            test_assertion_heartbeat(session_test_datagram(peer)?, 1, false)?
+            std.sim.ClockCtrl.advance(99)
+            let nack = directed_discovery_packet(WLP_REMOTE, local)
+            nack.push_bytes(match_ack(WLP_READER, WLP_WRITER, 1, [1])?)
+            bros.udp.send(peer, target, nack)?
+            bros.Transport.poll()?
+            test_assertion_packet(session_test_datagram(peer)?, 1, local, .ManualByParticipant)?
+            test_assertion_heartbeat(session_test_datagram(peer)?, 1, false)?
+            assert writer.take_liveliness_lost()?.is_none()
+            assert bros.udp.receive(peer_user, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+            std.sim.ClockCtrl.advance(1)
+            assert writer.take_liveliness_lost()? == .Some(bros.LivelinessLostStatus {
+                total_count: 2, total_count_change: 1,
+            })
+            bros.Transport.poll()?
+            assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+            writer.assert_liveliness()?
+            test_assertion_packet(session_test_datagram(peer)?, 2, local, .ManualByParticipant)?
+            test_assertion_heartbeat(session_test_datagram(peer)?, 2, false)?
+            assert writer.take_liveliness_lost()?.is_none()
+            assert bros.udp.receive(peer_user, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        }
+    }
 }
 
 test "Configured automatic DDS writer asserts on metatraffic and repairs one retained participant message" {
