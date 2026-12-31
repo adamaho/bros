@@ -105,6 +105,69 @@ test "framing SEDP advertises reliable publications and subscriptions with their
     }
 }
 
+test "framing SEDP advertises ROS service request and reply names for either DDS role" {
+    let config = bros.EndpointConfig {
+        topic: "/add_two_ints",
+        type_name: "example_interfaces/srv/AddTwoInts",
+        qos: bros.QoS { durability: .TransientLocal, ..bros.QoS.default() },
+    }
+    for request in [true, false] {
+        let topic_name = if request { "rq/add_two_intsRequest" } else { "rr/add_two_intsReply" }
+        let type_name = if request {
+            "example_interfaces::srv::dds_::AddTwoInts_Request_"
+        } else {
+            "example_interfaces::srv::dds_::AddTwoInts_Response_"
+        }
+        for publisher in [true, false] {
+            let raw = service_endpoint_packet(FRAMING_LOCAL, FRAMING_REMOTE, 9167, config, publisher, 19, request)?
+            let message = bros.rtps.parse_message(raw)?
+            assert message.header.guid_prefix == FRAMING_LOCAL
+            let .Some(dst) = message.next()? else { fail std.Malformed { at: 20 } }
+            assert dst.id == 0x0e && std.bytes.eq(dst.body, FRAMING_REMOTE)
+            let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+            let .Some(discovery) = bros.rtps.decode_sedp_data(sub, FRAMING_LOCAL)?
+                else { fail std.Malformed { at: 36 } }
+            assert (discovery.kind is .Publication) == publisher && discovery.writer_sn == 1
+            let endpoint = discovery.endpoint
+            assert endpoint.topic_name == topic_name && endpoint.type_name == type_name
+            assert endpoint.reliability is .Reliable && endpoint.durability is .TransientLocal
+            assert endpoint.unicast.len() == 1
+            assert endpoint.unicast[0].address == [127, 0, 0, 1] && endpoint.unicast[0].port == 9167
+            let .Some(control) = message.next()? else { fail std.Malformed { at: raw.len() } }
+            let beat = bros.rtps.parse_heartbeat(control)?
+            let key: u8 = if publisher { 3 } else { 4 }
+            assert beat.reader_id == [0, 0, key, 0xc7] && beat.writer_id == [0, 0, key, 0xc2]
+            assert beat.first_sn == 1 && beat.last_sn == 1 && beat.count == 19
+            assert message.next()?.is_none()
+        }
+    }
+}
+
+priv fn malformed_service_packet(config: bros.EndpointConfig, publisher: bool, request: bool) -> bool {
+    let _ = service_endpoint_packet(FRAMING_LOCAL, FRAMING_REMOTE, 9167, config, publisher, 1, request) catch {
+        std.Malformed { .. } => return true,
+        std.Overflow {} => return false,
+    }
+    false
+}
+
+test "framing SEDP rejects malformed service identities and unsupported service QoS" {
+    let config = bros.EndpointConfig {
+        topic: "add_two_ints",
+        type_name: "example_interfaces/srv/AddTwoInts",
+        qos: bros.QoS.default(),
+    }
+    assert malformed_service_packet(config, true, true)
+    config.topic = "/add_two_ints"
+    config.type_name = "example_interfaces/msg/AddTwoInts"
+    assert malformed_service_packet(config, false, false)
+    config.type_name = "example_interfaces/srv/AddTwoInts"
+    config.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.sensor_data() }
+    for publisher in [true, false] {
+        assert malformed_service_packet(config, publisher, true)
+    }
+}
+
 test "framing ACKNACK preserves the supplied sequence number set and direction" {
     let ack = bros.rtps.AckNack {
         reader_id: [0, 0, 4, 0xc7],

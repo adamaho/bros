@@ -26,11 +26,38 @@ pub fn participant_packet(local: [u8; 12], domain: u32, slot: u64, publisher: bo
 /// Announce the single local endpoint with SEDP DATA and request a discovery ACK.
 pub fn endpoint_packet(local: [u8; 12], remote: [u8; 12], user_port: u16, config: bros.EndpointConfig,
     publisher: bool, count: i32) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    validate_endpoint_announcement(local, remote, config.qos)?
+    let topic_name = topic_to_dds(config.topic)?
+    let type_name = type_to_dds(config.type_name)?
+    named_endpoint_packet(local, remote, user_port, config.qos, publisher, count, move topic_name, move type_name)?
+}
+
+/// Announce a DDS request or reply endpoint from a fully qualified ROS service
+/// name and canonical `package/srv/Type`. The publisher flag selects the local DDS role.
+pub fn service_endpoint_packet(local: [u8; 12], remote: [u8; 12], user_port: u16, config: bros.EndpointConfig,
+    publisher: bool, count: i32, request: bool) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    validate_endpoint_announcement(local, remote, config.qos)?
+    let names = service_endpoint_names(config, request)?
+    named_endpoint_packet(local, remote, user_port, config.qos, publisher, count,
+        move names.topic_name, move names.type_name)?
+}
+
+priv fn service_endpoint_names(config: bros.EndpointConfig, request: bool) -> ServiceEndpointNames
+    fails { std.Malformed, std.Overflow } {
+    let names = service_to_dds(config.topic, config.type_name)?
+    if request { move names.request } else { move names.response }
+}
+
+priv fn validate_endpoint_announcement(local: [u8; 12], remote: [u8; 12], qos: bros.QoS) fails { std.Malformed } {
     if local == [0; 12] || remote == [0; 12] { fail std.Malformed { at: 0 } }
-    if config.qos.reliability is .BestEffort && config.qos.durability is .TransientLocal {
+    if qos.reliability is .BestEffort && qos.durability is .TransientLocal {
         fail std.Malformed { at: 0 }
     }
+}
 
+priv fn named_endpoint_packet(local: [u8; 12], remote: [u8; 12], user_port: u16, qos: bros.QoS,
+    publisher: bool, count: i32, move topic_name: str, move type_name: str)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
     let kind: bros.rtps.SedpKind = if publisher { .Publication } else { .Subscription }
     let entity_kind: u8 = if publisher { 3 } else { 4 }
     let builtin_key: u8 = if publisher { 3 } else { 4 }
@@ -38,10 +65,10 @@ pub fn endpoint_packet(local: [u8; 12], remote: [u8; 12], user_port: u16, config
     let writer_id: [u8; 4] = [0, 0, builtin_key, 0xc2]
     let payload = bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
         endpoint_guid: packet_guid(local, [0, 0, 1, entity_kind]),
-        topic_name: topic_to_dds(config.topic)?,
-        type_name: type_to_dds(config.type_name)?,
-        reliability: config.qos.reliability,
-        durability: config.qos.durability,
+        topic_name: move topic_name,
+        type_name: move type_name,
+        reliability: qos.reliability,
+        durability: qos.durability,
         unicast: [bros.rtps.Udpv4Locator { address: PACKET_LOOPBACK, port: user_port }],
     }, kind)?
     let packet = directed_discovery_packet(local, remote)

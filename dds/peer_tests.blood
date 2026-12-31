@@ -164,6 +164,51 @@ test "peer routes direct SPDP and SEDP and pins a single participant until reset
     assert fresh.remote() == .Some(MATCH_OTHER)
 }
 
+test "peer matches service request and reply endpoints only in the selected direction" {
+    let config = bros.EndpointConfig {
+        topic: "/add_two_ints",
+        type_name: "example_interfaces/srv/AddTwoInts",
+        qos: bros.QoS.default(),
+    }
+    for publisher in [true, false] {
+        let spdp = participant_packet(MATCH_REMOTE, 0, 0, !publisher, 1)?
+        for request in [true, false] {
+            let peer = Peer.new_service(MATCH_LOCAL, MATCH_PORT, config, publisher, request)?
+            peer.observe(spdp)?
+            let raw = service_endpoint_packet(MATCH_REMOTE, MATCH_LOCAL, MATCH_PORT + 1, config, !publisher, 1, request)?
+            let .Some(ack) = peer.observe(raw)? else { fail std.Malformed { at: 0 } }
+            assert ack.reader_sn_state.base() == 2
+            assert peer.endpoints().len() == 1
+            assert peer.endpoints()[0].unicast[0].port == MATCH_PORT + 1
+
+            let opposite = Peer.new_service(MATCH_LOCAL, MATCH_PORT, config, publisher, !request)?
+            opposite.observe(spdp)?
+            opposite.observe(raw)?
+            assert opposite.endpoints().is_empty()
+        }
+    }
+}
+
+priv fn malformed_service_peer(config: bros.EndpointConfig, request: bool) -> bool {
+    let _ = Peer.new_service(MATCH_LOCAL, MATCH_PORT, config, false, request) catch {
+        std.Malformed { .. } => return true,
+        std.Overflow {} => return false,
+    }
+    false
+}
+
+test "peer rejects malformed ROS service names and types" {
+    let config = bros.EndpointConfig {
+        topic: "add_two_ints",
+        type_name: "example_interfaces/srv/AddTwoInts",
+        qos: bros.QoS.default(),
+    }
+    assert malformed_service_peer(config, true)
+    config.topic = "/add_two_ints"
+    config.type_name = "example_interfaces/msg/AddTwoInts"
+    assert malformed_service_peer(config, false)
+}
+
 test "peer publisher rejects stricter reader QoS and requires matching names and loopback locators" {
     let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), true)?
     peer.observe(match_spdp(MATCH_REMOTE, 0x18, MATCH_LOOPBACK, MATCH_PORT)?)?
