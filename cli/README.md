@@ -141,9 +141,9 @@ geometry_msgs/msg/TwistStamped
 .blood/bros service list -t --include-hidden-services --peer-slot 1 --peer-slot 2
 ```
 
-`service list` prints discovered service names in lexical order. A service
-appears when its request reader or reply writer is discovered. Client
-endpoints alone do not add names or types to the list. `-t` (`--show-types`)
+`service list` prints discovered service names in lexical order. It includes
+request and reply endpoints from both clients and servers, so a client can
+make a service visible before a server is available. `-t` (`--show-types`)
 appends the sorted distinct ROS types, for example `/map [nav_msgs/srv/GetMap]`.
 Use `--include-hidden-services` to include names with a component starting
 with `_`.
