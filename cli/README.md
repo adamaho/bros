@@ -811,12 +811,25 @@ ros2 bag info burger_capture
 ```
 
 Omit `/points` if the simulator was started without `--points`.
+To include all three retained topics, start `burger_udp` with
+`--multi-peer --points --map --obstacle` and use:
+
+```sh
+bros bag record -o room_capture --topics /clock /odom /scan /imu /joint_states \
+  /tf /points /map /tf_static /robot_description \
+  --duration 3 --peer-slot 1 --local-slot 0 --spin-time 2
+```
+
+The simulator publishes the map, static transforms and robot description
+once at startup. It must still be running when the recorder subscribes so
+its reliable writers can deliver those samples.
+
 Use a separate DDS domain for playback so subscribers receive only recorded
 data. For example, run the first line in a separate terminal, then start
 playback in the same container:
 
 ```sh
-ROS_DOMAIN_ID=42 ros2 topic echo /imu sensor_msgs/msg/Imu --no-daemon --once --timeout 15
+ROS_DOMAIN_ID=42 ros2 topic echo /imu sensor_msgs/msg/Imu --no-daemon --once --timeout 15 --qos-reliability best_effort
 ROS_DOMAIN_ID=42 ros2 bag play burger_capture --message-order received --delay 3
 ```
 
