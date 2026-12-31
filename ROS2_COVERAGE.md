@@ -23,7 +23,14 @@ Gazebo comparison and navigation scenarios remain open.
 Separate loopback tests cover [lost DATA and repair](dds/repair_integration_tests.blood),
 [fragmented Images](dds/image_loopback_tests.blood) and
 [late static TF delivery](dds/static_tf_loopback_tests.blood).
-Stock Lyrical exchanged reliable String and Twist messages in both directions.
+Stock Lyrical exchanged reliable String and Twist messages in both directions
+using the [typed loopback procedure](README.md#typed-nodes-over-udp-loopback).
+In four isolated runs of `ba37e24` with `rmw_fastrtps_cpp`, the stock
+subscriber received 172 numbered Strings and 170 Twists. The Blood subscriber
+received 86 copies of `Reliable-🤖` and 86 Twists with linear x = 1.25 and
+angular z = −0.5. A best-effort publisher paired with the reliable Blood
+subscriber reported incompatible reliability and delivered zero messages.
+The counts include discovery time and do not measure loss after matching.
 Multiple local endpoints still target a single remote participant. The
 [topic CLI](cli/README.md), [interface generator](tools/rosidl_gen/),
 [ament index](ament_index/) and [uncompressed MCAP reader](bag/mcap.blood)

@@ -85,6 +85,45 @@ separation, and a centered scanner in a 4 m square room. The motion is
 ideal and the sensors are noiseless. This run uses no network, Gazebo,
 stock ROS installation or physical robot.
 
+### Observe the simulator from stock ROS 2
+
+The [UDP example](examples/burger_udp/main.blood) runs for ten seconds
+and starts at rest. Use an isolated container for each test. The simulator
+targets a single stock participant at slot 0, so run the observer and
+command publisher in separate tests.
+
+```sh
+mkdir -p .blood
+blood build burger_udp.main -o .blood/burger_udp
+docker run --rm -it --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/burger_udp:/burger:ro" ros:lyrical-ros-base bash
+```
+
+Inside the container, receive one odometry sample:
+
+```sh
+/burger &
+sim=$!
+ros2 topic echo --once --no-daemon /odom nav_msgs/msg/Odometry
+wait "$sim"
+```
+
+In a fresh container **with networking disabled and no robot attached**,
+send a short sequence of stamped velocity commands:
+
+```sh
+timeout 9s ros2 topic pub --qos-reliability reliable -r 10 -t 20 -w 1 \
+  /cmd_vel geometry_msgs/msg/TwistStamped \
+  '{twist: {linear: {x: 0.1}}}' >/dev/null &
+/burger
+```
+
+Check the simulator's final report for positive x and zero velocity. The
+simulator stops 500 ms after the last valid command arrives. This run uses
+wall time for pacing and command expiry. Use the in-memory example above
+for exact trajectory checks.
+
 ### Updating a custom transport
 
 Custom `bros.Transport` layers must implement `poll()` to advance pending
