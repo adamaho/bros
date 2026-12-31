@@ -20,7 +20,9 @@ pub fn main() fails { std.os.Errno, std.sys.IoError } {
             let n = std.os.Libc.read(fd, mut buffer.items.slice_mut(0, capacity))?.to_u64()
             let packet = ipv4_udp_payload(buffer[0..n])
             if packet.len() < 20 || !std.bytes.eq(packet[0..4], b"RTPS") { continue }
-            inspect_rtps(packet) catch {
+            let ip = buffer[0..n]
+            let udp = (ip[0] & 0x0f).to_u64() * 4
+            inspect_rtps(packet, std.bytes.load_u16_be(ip, udp), std.bytes.load_u16_be(ip, udp + 2)) catch {
                 std.Malformed { at } => std.sys.Stdio.eprintln("ignoring malformed RTPS at byte $at"),
                 _ => ?,
             }
@@ -39,7 +41,7 @@ priv fn ipv4_udp_payload(ip: [u8]) -> [u8] from { ip } {
     ip[header + 8..total]
 }
 
-priv fn inspect_rtps(packet: [u8]) needs { std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
+priv fn inspect_rtps(packet: [u8], src: u16, dst: u16) needs { std.sys.Stdio } fails { std.Malformed, std.sys.IoError } {
     let message = bros.rtps.parse_message(packet)?
     while message.next()? is .Some(sub) {
         if sub.id == bros.rtps.ACKNACK && sub.body.len() >= 8
@@ -48,8 +50,12 @@ priv fn inspect_rtps(packet: [u8]) needs { std.sys.Stdio } fails { std.Malformed
             let ack = bros.rtps.parse_acknack(sub)?
             std.sys.Stdio.write_out("WLP_ACK ${ack.reader_sn_state.base()} ${std.enc.hex_str(packet)}\n")?
         }
-        if sub.id != bros.rtps.DATA || sub.body.len() < 20 || (sub.flags & 4) == 0 { continue }
+        if sub.id != bros.rtps.DATA || sub.body.len() < 20 { continue }
         let writer = std.bytes.load_u32_be(sub.body, 8)
+        if writer == 0x000100c2 {
+            std.sys.Stdio.write_out("SPDP_WIRE $src $dst ${sub.flags} ${std.enc.hex_str(packet)}\n")?
+        }
+        if (sub.flags & 4) == 0 { continue }
         if std.bytes.eq(sub.body[8..12], bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID) {
             std.sys.Stdio.write_out("WLP ${std.enc.hex_str(packet)}\n")?
             continue

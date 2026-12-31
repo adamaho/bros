@@ -12,7 +12,14 @@ priv fn poll_multi_discovery_fds(mut state: MultiParticipant, meta: std.os.Fd, u
     let now = std.sys.Clock.now()
     expire_multi_peers(mut state, now)
     let admitted = false
-    let _ = listener.poll(SESSION_POLL_BUDGET) { slot, prefix, raw =>
+    let _ = listener.poll_datagrams(SESSION_POLL_BUDGET) { source, raw =>
+        if source.ip() != std.sys.SocketAddr.localhost(0).ip() { return }
+        if state.dynamic && depart_multi_peer(mut state, source.port(), raw) { return }
+        let claim = bros.rtps.spdp_slot_claim(state.domain, state.slot, [0; 12], raw) catch {
+            std.Malformed { .. } => return,
+            _ => ?,
+        }
+        let .Some((slot, prefix)) = claim else { return }
         if require_all_peers {
             if (state.slots.peers.find_index { peer => peer.slot == slot }) is .Some(index) {
                 let peer = state.peers[index]
@@ -23,7 +30,7 @@ priv fn poll_multi_discovery_fds(mut state: MultiParticipant, meta: std.os.Fd, u
                 fail bros.TransportError.Backend { message: "service peer discovery capacity exhausted" }
             }
         }
-        let joined = observe_discovered_peer(mut state, meta, slot, prefix, raw, now) catch {
+        let joined = observe_discovered_peer(mut state, meta, slot, prefix, raw, now, .Some(source.port())) catch {
             std.Malformed { .. } => return,
             _ => ?,
         }
@@ -39,7 +46,7 @@ priv fn poll_multi_discovery_fds(mut state: MultiParticipant, meta: std.os.Fd, u
 }
 
 priv fn observe_discovered_peer(mut state: MultiParticipant, meta: std.os.Fd, slot: u64,
-    prefix: [u8; 12], raw: [u8], now: u64) -> bool
+    prefix: [u8; 12], raw: [u8], now: u64, source_port: Option<u16> = .None) -> bool
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     // The passive listener sees undirected claims. The DDS peer also processes
     // locally directed submessages, so validate those before forwarding the packet.
@@ -51,7 +58,24 @@ priv fn observe_discovered_peer(mut state: MultiParticipant, meta: std.os.Fd, sl
             return false
         }
     }
-    admit_multi_peer(mut state, meta, slot, raw, now)?.is_some()
+    let .Some(index) = admit_multi_peer(mut state, meta, slot, raw, now)? else { return false }
+    state.peers[index].multicast_source_port = source_port
+    true
+}
+
+priv fn depart_multi_peer(mut state: MultiParticipant, source_port: u16, raw: [u8]) -> bool {
+    if source_port == 0 { return false }
+    let .Some((prefix, sn)) = bros.rtps.fast_dds_spdp_disposal(raw) ?? .None else { return false }
+    let .Some(index) = state.peers.find_index { peer =>
+        peer.last_spdp.is_some() && peer.last_peer_prefix == .Some(prefix)
+            && peer.multicast_source_port == .Some(source_port)
+    } else { return false }
+    if sn <= shared_remote_spdp_sn(state.peers[index].remote) { return false }
+    reset_multi_peer(mut state, index)
+    // Block delayed live announcements now. Keep the existing retirement
+    // history intact until a replacement commits and records this prefix.
+    state.peers[index].departed = true
+    true
 }
 
 priv fn announce_multi_spdp(mut state: MultiParticipant, meta: std.os.Fd, now: u64)

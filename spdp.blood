@@ -24,3 +24,34 @@ priv fn is_spdp_data(sub: Submessage) -> bool fails { std.Malformed } {
     if sub.body.len() < DATA_WRITER_OFFSET + 4 { fail std.Malformed { at: sub.body.len() } }
     std.bytes.load_u32_be(sub.body, DATA_WRITER_OFFSET) == SPDP_WRITER
 }
+
+/// Recognize the inline-QoS-only participant disposal sent by Fast DDS 3.6.
+/// This identifies the wire change; the caller must check source and freshness
+/// against a live participant on the domain's multicast listener.
+pub fn fast_dds_spdp_disposal(raw: [u8]) -> Option<([u8; 12], i64)> fails { std.Malformed } {
+    let message = parse_message(raw)?
+    let prefix = message.header.guid_prefix
+    if message.header.vendor_id != [1, 15] || prefix == [0; 12] { return .None }
+    let sequence: Option<i64> = .None
+    while message.next()? is .Some(sub) {
+        if sub.id == INFO_TS {
+            let _ = decode_info_timestamp(sub)?
+            continue
+        }
+        if sub.id == 0x80 { continue } // Fast DDS vendor metadata
+        if sub.id != DATA || sub.flags != 0x03 || sequence.is_some() { return .None }
+        let data = parse_data_fields(sub, false)?
+        if std.bytes.load_u32_be(data.writer_id, 0) != SPDP_WRITER
+            || std.bytes.load_u32_be(data.reader_id, 0) != SPDP_READER { return .None }
+        let .Some(qos) = data.inline_qos else { return .None }
+        // PID_KEY_HASH with the exact participant GUID, followed by
+        // PID_STATUS_INFO (disposed + unregistered) and PID_SENTINEL.
+        if qos.len() != 32 || !std.bytes.eq(qos[..4], b"\x70\x00\x10\x00")
+            || !std.bytes.eq(qos[4..16], prefix)
+            || !std.bytes.eq(qos[16..], b"\x00\x00\x01\xc1\x71\x00\x04\x00\x00\x00\x00\x03\x01\x00\x00\x00") {
+            return .None
+        }
+        sequence = .Some(data.writer_sn)
+    }
+    if sequence is .Some(sn) { .Some((prefix, sn)) } else { .None }
+}

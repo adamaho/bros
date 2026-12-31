@@ -1244,8 +1244,12 @@ docker run --init --rm --network none \
 The example waits up to 15 seconds for a sample on each topic. Peers must
 announce over loopback multicast and advertise standard loopback discovery
 ports. Up to eight peers can be active. After five seconds without a fresh
-announcement a slot becomes reusable. Pending endpoint removals are retained
-for a returning participant until replacement. New endpoints require room
+announcement a slot becomes reusable. A fresh Fast DDS 3.6 participant
+disposal from the admitted peer's multicast source port also releases the
+slot immediately and retires that prefix. See the
+[stock departure capture](tools/participant_message_capture/README.md#graceful-participant-departure).
+Pending endpoint removals are retained for a returning participant until
+replacement. New endpoints require room
 in a 32-entry window counting endpoints and removals owed to active peers.
 The aggregate limit including expired peers is 256 entries. A returning
 peer can delay new registrations until it acknowledges pending removals.

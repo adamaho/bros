@@ -89,6 +89,76 @@ test "dynamic unicast SPDP rejects another domain even with the admitted GUID an
     }
 }
 
+test "dynamic multi reuses a slot after fresh Fast DDS multicast disposal without reviving its prefix" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let domain: u32 = 7
+        let state = new_dynamic_multi_participant([90; 12], domain, 1)?
+        let sockets = bind_loopback_primary(state.slots.local)?
+        defer close_loopback_sockets(move sockets)
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+        let reader = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+        defer std.sys.Net.close_quiet(move reader)
+        let source_port: u16 = 57159
+        let source = bros.udp.bind(std.sys.SocketAddr.localhost(source_port))?
+        defer std.sys.Net.close_quiet(move source)
+        let config = shared_string_config("/dynamic", bros.QoS.default())
+        let _ = add_multi_endpoint(mut state, config, true, .None)?
+        let first: [u8; 12] = [1, 15, 127, 1, 17, 0, 156, 162, 0, 0, 0, 0]
+        let next: [u8; 12] = [93; 12]
+        let alive = participant_packet_with_endpoints(first, domain, 0, 0x3f, 1)?
+        let replacement = participant_packet_with_endpoints(next, domain, 0, 0x3f, 1)?
+        assert observe_discovered_peer(mut state, sockets.meta, 0, first, alive, 10, .Some(source_port))?
+        expect_admission_replay(state, reader, first)?
+        let subscription = endpoint_packet(first, state.local, ports.user, config, false, 1)?
+        observe_multi_meta(mut state, sockets.meta, 0, first, subscription, 10)?
+        assert state.endpoints[0].matches[0].endpoints().len() == 1
+        let raw = std.bytes.Bytes.new()
+        assert bros.udp.receive(reader, mut raw, SESSION_MAX_DATAGRAM)?.is_some()
+        let other = participant_packet([94; 12], domain, 2, false, 1)?
+        assert admit_multi_peer(mut state, sockets.meta, 2, other, 10)? == .Some(1)
+
+        // Full multicast datagram from a stock /scan echo's graceful shutdown:
+        // INFO_TS, SPDP DATA with inline QoS and no payload, Fast DDS metadata.
+        let disposal = std.enc.hex_decode_vec(std.text.join([
+            "525450530203010f010f7f0111009ca20000000009010800d67f366ba0327389",
+            "1503340000001000000100c7000100c20000000002000000",
+            "70001000010f7f0111009ca200000000000001c1710004000000000301000000",
+            "8001380001000000e81c0000000000000000000000000000efff0001",
+            "d67f366bba6774890700000000000000c40c0000000000000000000000000000",
+        ], ""))?
+        assert bros.rtps.fast_dds_spdp_disposal(disposal)? == .Some((first, 2))
+        let spoof = disposal.clone()
+        spoof[60] = 0
+        assert !depart_multi_peer(mut state, source_port, spoof)
+        spoof[60] = first[0]
+        spoof[52] = 1
+        assert !depart_multi_peer(mut state, source_port, spoof)
+        assert !depart_multi_peer(mut state, source_port + 1, disposal)
+        assert !depart_multi_peer(mut state, source_port, disposal[..disposal.len() - 1])
+        let directed = directed_discovery_packet(first, [99; 12])
+        directed.push_bytes(disposal[20..])
+        assert !depart_multi_peer(mut state, source_port, directed)
+        bros.udp.send(source, std.sys.SocketAddr.localhost(state.slots.local.discovery), disposal)?
+        poll_multi_sockets(mut state, sockets)?
+        assert !observe_discovered_peer(mut state, sockets.meta, 0, next, replacement, 11, .Some(38334))?
+        assert state.peers[0].last_spdp == .Some(10)
+
+        assert depart_multi_peer(mut state, source_port, disposal)
+        assert state.peers[0].last_spdp.is_none()
+        assert state.peers[0].graph.remote().is_none()
+        assert state.endpoints[0].matches[0].endpoints().is_empty()
+        assert state.peers[1].last_spdp == .Some(10)
+        assert !observe_discovered_peer(mut state, sockets.meta, 0, first, alive, 11, .Some(source_port))?
+        let moved = participant_packet(first, domain, 3, false, 3)?
+        assert admit_multi_peer(mut state, sockets.meta, 3, moved, 11)?.is_none()
+        assert observe_discovered_peer(mut state, sockets.meta, 0, next, replacement, 11, .Some(38334))?
+        expect_admission_replay(state, reader, next)?
+        assert state.peers[0].retired_prefixes.contains(first)
+        assert !depart_multi_peer(mut state, source_port, disposal)
+        assert state.peers[0].last_spdp == .Some(11)
+    }
+}
+
 priv fn expect_admission_replay(state: MultiParticipant, socket: std.os.Fd, prefix: [u8; 12],
     expected_retired: [[u8; 16]] = [])
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {

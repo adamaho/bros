@@ -68,17 +68,28 @@ pub fn LoopbackSpdpListener.open(domain_id: u32, local_slot: u64) -> LoopbackSpd
 pub fn LoopbackSpdpListener.poll(mut listener: LoopbackSpdpListener, max_datagrams: u64,
     on_peer: (u64, [u8; 12], [u8]) -> () fails E,
 ) -> u64 needs { std.sys.Net } fails { std.sys.IoError, std.Overflow, E } {
+    let domain = listener.domain_id
+    let local_slot = listener.local_slot
+    listener.poll_datagrams(max_datagrams) { source, raw =>
+        let peer = loopback_spdp_peer(domain, local_slot, source, raw) catch {
+            std.Malformed { .. } => return,
+            err => fail err,
+        }
+        if peer is .Some((slot, prefix)) { on_peer(slot, prefix, raw)? }
+    }?
+}
+
+/// Receive raw datagrams from the multicast socket, including their UDP source.
+/// The callback must validate the source and packet before acting on them.
+pub fn LoopbackSpdpListener.poll_datagrams(mut listener: LoopbackSpdpListener, max_datagrams: u64,
+    on_datagram: (std.sys.SocketAddr, [u8]) -> () fails E,
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError, E } {
     let received: u64 = 0
     while received < max_datagrams {
         listener.bytes.clear()
         let .Some(datagram) = bros.udp.receive(listener.fd, mut listener.bytes, MAX_UDPV4_PAYLOAD)? else { break }
         received += 1
-        let raw = listener.bytes.view_of()
-        let peer = loopback_spdp_peer(listener.domain_id, listener.local_slot, datagram.addr, raw) catch {
-            std.Malformed { .. } => continue,
-            err => fail err,
-        }
-        if peer is .Some((slot, prefix)) { on_peer(slot, prefix, raw)? }
+        on_datagram(datagram.addr, listener.bytes.view_of())?
     }
     received
 }
