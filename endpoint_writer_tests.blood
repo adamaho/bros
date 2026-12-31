@@ -1,0 +1,137 @@
+namespace bros.rtps
+
+priv fn sedp_writer_chatter(entity_kind: u8) -> SedpEndpoint {
+    SedpEndpoint {
+        endpoint_guid: [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 18, entity_kind],
+        topic_name: "rt/chatter",
+        type_name: "std_msgs::msg::dds_::String_",
+        reliability: .Reliable,
+        durability: .Volatile,
+        unicast: [],
+    }
+}
+
+test "SEDP encoder matches a hand-packed ROS 2 chatter publication" {
+    let endpoint = sedp_writer_chatter(0x03)
+    endpoint.durability = .TransientLocal
+    endpoint.unicast = [
+        Udpv4Locator { address: [192, 0, 2, 1], port: 7411 },
+        Udpv4Locator { address: [198, 51, 100, 4], port: 65535 },
+    ]
+
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(b"\x00\x03\x00\x00")
+    expected.push_bytes(b"\x5a\x00\x10\x00\x01\x0f\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x12\x03")
+    expected.push_bytes(b"\x05\x00\x10\x00\x0b\x00\x00\x00rt/chatter\0\0")
+    expected.push_bytes(b"\x07\x00\x24\x00\x1d\x00\x00\x00std_msgs::msg::dds_::String_\0\0\0\0")
+    expected.push_bytes(b"\x1a\x00\x0c\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    expected.push_bytes(b"\x1d\x00\x04\x00\x01\x00\x00\x00")
+    expected.push_bytes(b"\x2f\x00\x18\x00\x01\x00\x00\x00\xf3\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01")
+    expected.push_bytes(b"\x2f\x00\x18\x00\x01\x00\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc6\x33\x64\x04")
+    expected.push_bytes(b"\x01\x00\x00\x00")
+
+    let encoded = encode_sedp(endpoint, .Publication)?
+    assert encoded.view_of() == expected.view_of()
+    let decoded = decode_sedp(encoded, .Publication)?
+    assert decoded.endpoint_guid == endpoint.endpoint_guid
+    assert decoded.topic_name == endpoint.topic_name
+    assert decoded.type_name == endpoint.type_name
+    assert decoded.reliability is .Reliable
+    assert decoded.durability is .TransientLocal
+    assert decoded.unicast.len() == 2
+    for i in 0..2 {
+        assert decoded.unicast[i].address == endpoint.unicast[i].address
+        assert decoded.unicast[i].port == endpoint.unicast[i].port
+    }
+}
+
+test "SEDP encoder round-trips QoS overrides and keyed and unkeyed endpoints" {
+    let writer = sedp_writer_chatter(0x02)
+    writer.reliability = .BestEffort
+    writer.topic_name = "rt/é"
+    let decoded_writer = decode_sedp(encode_sedp(writer, .Publication)?, .Publication)?
+    assert decoded_writer.endpoint_guid == writer.endpoint_guid
+    assert decoded_writer.topic_name == writer.topic_name
+    assert decoded_writer.reliability is .BestEffort
+
+    let reader_kinds: [u8; 2] = [0x04, 0x07]
+    for entity_kind in reader_kinds {
+        let reader = sedp_writer_chatter(entity_kind)
+        let decoded = decode_sedp(encode_sedp(reader, .Subscription)?, .Subscription)?
+        assert decoded.endpoint_guid == reader.endpoint_guid
+        assert decoded.topic_name == reader.topic_name
+        assert decoded.type_name == reader.type_name
+        assert decoded.reliability is .Reliable
+        assert decoded.durability is .Volatile
+        assert decoded.unicast.is_empty()
+    }
+}
+
+test "SEDP encoder enforces the 256-octet topic and type name limit" {
+    let endpoint = sedp_writer_chatter(0x03)
+    let name: Vec<u8> = Vec.filled(256, 97)
+    endpoint.topic_name = std.text.from_utf8_slice(name)?
+    endpoint.type_name = std.text.from_utf8_slice(name)?
+    let payload = encode_sedp(endpoint, .Publication)?
+    assert std.bytes.load_u16_le(payload, 26) == 264
+    assert std.bytes.load_u32_le(payload, 28) == 257
+    assert payload.view_of()[288..292] == b"\0\0\0\0"
+    assert std.bytes.load_u16_le(payload, 294) == 264
+    assert std.bytes.load_u32_le(payload, 296) == 257
+    assert payload.view_of()[556..560] == b"\0\0\0\0"
+    let decoded = decode_sedp(payload, .Publication)?
+    assert decoded.topic_name == endpoint.topic_name
+    assert decoded.type_name == endpoint.type_name
+
+    // 255 ASCII characters plus one two-octet character exceed the wire limit.
+    let base = std.text.from_utf8_slice(name.view_of()[0..255])?
+    let overlong = "${base}é"
+    endpoint.topic_name = overlong.clone()
+    assert sedp_writer_overflows(endpoint)
+    endpoint.topic_name = "rt/chatter"
+    endpoint.type_name = move overlong
+    assert sedp_writer_overflows(endpoint)
+}
+
+priv fn sedp_writer_overflows(endpoint: SedpEndpoint) -> bool {
+    try {
+        encode_sedp(endpoint, .Publication)?
+        false
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow {} => true,
+    }
+}
+
+priv fn sedp_writer_rejects_at(endpoint: SedpEndpoint, kind: SedpKind, offset: u64) -> bool {
+    try {
+        encode_sedp(endpoint, kind)?
+        false
+    } catch {
+        std.Malformed { at } => at == offset,
+        std.Overflow {} => false,
+    }
+}
+
+test "SEDP encoder rejects mismatched GUIDs, invalid names and invalid unicast locators" {
+    let writer = sedp_writer_chatter(0x03)
+    assert sedp_writer_rejects_at(writer, .Subscription, 23)
+    let builtin = sedp_writer_chatter(0xc2)
+    assert sedp_writer_rejects_at(builtin, .Publication, 23)
+
+    writer.topic_name = ""
+    assert sedp_writer_rejects_at(writer, .Publication, 28)
+    writer.topic_name = "rt/chatter"
+    writer.type_name = std.text.from_utf8_slice([97, 0, 98])?
+    assert sedp_writer_rejects_at(writer, .Publication, 53)
+
+    writer.type_name = "std_msgs::msg::dds_::String_"
+    writer.unicast = [Udpv4Locator { address: [192, 0, 2, 1], port: 0 }]
+    assert sedp_writer_rejects_at(writer, .Publication, 116)
+
+    let invalid_addresses: [[u8; 4]; 4] = [[0; 4], [255; 4], [224, 0, 0, 1], [239, 255, 255, 255]]
+    for address in invalid_addresses {
+        writer.unicast = [Udpv4Locator { address, port: 7411 }]
+        assert sedp_writer_rejects_at(writer, .Publication, 132)
+    }
+}

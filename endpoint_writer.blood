@@ -1,0 +1,77 @@
+namespace bros.rtps
+
+/// Encode an alive SEDP endpoint payload, including the PL_CDR_LE encapsulation.
+/// Supply DDS wire names (e.g. rt/chatter and std_msgs::msg::dds_::String_).
+/// Malformed offsets are relative to the payload. Overflow indicates a name
+/// longer than the DDSI-RTPS limit of 256 octets excluding the terminator.
+pub fn encode_sedp(endpoint: SedpEndpoint, kind: SedpKind) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let entity_kind = endpoint.endpoint_guid[15]
+    let matches = match kind {
+        .Publication => entity_kind == 0x02 || entity_kind == 0x03,
+        .Subscription => entity_kind == 0x04 || entity_kind == 0x07,
+    }
+    if !matches { fail std.Malformed { at: 23 } }
+
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(b"\x00\x03\x00\x00") // PL_CDR_LE, zero representation options.
+    sedp_write_parameter(mut payload, 0x005a, 16) // PID_ENDPOINT_GUID
+    payload.push_bytes(endpoint.endpoint_guid)
+    sedp_write_name(mut payload, 0x0005, endpoint.topic_name)? // PID_TOPIC_NAME
+    sedp_write_name(mut payload, 0x0007, endpoint.type_name)? // PID_TYPE_NAME
+
+    sedp_write_parameter(mut payload, 0x001a, 12) // PID_RELIABILITY
+    let reliability: u32 = match endpoint.reliability {
+        .BestEffort => 1,
+        .Reliable => 2,
+    }
+    payload.push_u32_le(reliability)
+    payload.push_u64_le(0) // Zero max_blocking_time (seconds and fraction).
+
+    sedp_write_parameter(mut payload, 0x001d, 4) // PID_DURABILITY
+    let durability: u32 = match endpoint.durability {
+        .Volatile => 0,
+        .TransientLocal => 1,
+    }
+    payload.push_u32_le(durability)
+
+    for locator in endpoint.unicast {
+        let value = payload.len() + 4
+        if locator.port == 0 { fail std.Malformed { at: value + 4 } }
+        let address = locator.address
+        let is_multicast = address[0] >= 224 && address[0] <= 239
+        if address == [0; 4] || address == [255; 4] || is_multicast {
+            fail std.Malformed { at: value + 20 }
+        }
+        sedp_write_parameter(mut payload, 0x002f, 24) // PID_UNICAST_LOCATOR
+        payload.push_u32_le(1) // LOCATOR_KIND_UDPv4
+        payload.push_u32_le(locator.port.to_u32())
+        payload.push_bytes([0; 12])
+        payload.push_bytes(address)
+    }
+    sedp_write_parameter(mut payload, 0x0001, 0) // PID_SENTINEL
+    std.bytes.Bytes.into_vec(move payload)
+}
+
+priv fn sedp_write_parameter(mut payload: std.bytes.Bytes, pid: u16, size: u16) {
+    payload.push_u16_le(pid)
+    payload.push_u16_le(size)
+}
+
+priv fn sedp_write_name(mut payload: std.bytes.Bytes, pid: u16, name: str) fails { std.Malformed, std.Overflow } {
+    let length = name.len()
+    let value = payload.len() + 4
+    if length == 0 { fail std.Malformed { at: value } }
+    // DDSI-RTPS 2.5 Table 9.18 bounds both topic and type as string<256>.
+    if length > 256 { fail std.Overflow {} }
+    let nul = std.bytes.find_byte(name, 0, length, 0)
+    if nul != length { fail std.Malformed { at: value + 4 + nul } }
+
+    let count = length + 1
+    let padding = (4 - count % 4) % 4
+    sedp_write_parameter(mut payload, pid, (4 + count + padding).to_u16())
+    payload.push_u32_le(count.to_u32())
+    payload.push_str(name)
+    for _ in 0..(1 + padding) {
+        payload.push_byte(0)
+    }
+}
