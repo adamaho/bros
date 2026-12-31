@@ -12,6 +12,23 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
 
 ## Progress since the baseline
 
+### Loopback discovery and publisher QoS
+
+- **Stock wire:** Two concurrent Blood [SPDP listeners](README.md#live-discovery-probe)
+  each reported slots 0 and 1 exactly once while two Lyrical publishers ran
+  in domain 0. In a separate run with only a domain 1 publisher, the domain
+  0 listener returned no slots. These probes ran on Linux in isolated
+  containers. Passive discovery requires a multicast announcement during
+  the listening window and does not establish a subscription.
+- **Stock wire:** A stock `ros2 topic echo` requesting reliable delivery
+  received `data: checking` from `bros topic pub` without QoS overrides.
+  Stock verbose inspection of a default Lyrical publisher reported reliable,
+  volatile KeepLast(10), now the Blood CLI publisher default.
+- **Local behavior:** The [liveliness example](examples/liveliness_loopback/README.md)
+  checked a one-second manual-by-topic lease with one and two readers.
+  Each reader observed an assertion without data, expiry, and recovery
+  on the original match. The writer reported one loss in each run.
+
 ### Sensor data, mapping and recording
 
 - **Stock wire:** Blood exchanged `NavSatFix` and `BatteryState` in both
