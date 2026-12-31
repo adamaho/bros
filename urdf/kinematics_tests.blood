@@ -1,0 +1,117 @@
+namespace bros.urdf
+
+priv fn assert_kinematic_point(actual: [f64; 3], expected: [f64; 3]) {
+    for i in 0..3 {
+        assert (actual[i] - expected[i]).abs() < 1e-12
+    }
+}
+
+test "Burger forward kinematics match simulator fixed frames and moving wheel state" {
+    let tree = parse(bros.sim.robot_description().data)?
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let fixed = tree.fixed_transforms(zero)?
+    let expected = bros.sim.fixed_transforms()
+    assert fixed.len() == expected.len()
+    for i in 0..expected.len() {
+        assert bros.Message.encode(fixed[i])? == bros.Message.encode(expected[i])?
+    }
+
+    let drive = bros.sim.Drive.new()
+    drive.step(0.03, 1.0, 300_000_000)?
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 987 }
+    let state = drive.joint_state(stamp)
+    let wheels = tree.moving_transforms(state)?
+    assert wheels.len() == 2
+    assert wheels[0].child_frame_id == "wheel_left_link"
+    assert wheels[1].child_frame_id == "wheel_right_link"
+    let wheel_y: [f64; 2] = [0.08, -0.08]
+    for i in 0..wheels.len() {
+        let wheel = wheels[i]
+        assert wheel.header.frame_id == "base_link"
+        assert wheel.header.stamp.sec == stamp.sec && wheel.header.stamp.nanosec == stamp.nanosec
+        let t = wheel.transform.translation
+        let q = wheel.transform.rotation
+        assert_kinematic_point([t.x, t.y, t.z], [0.0, wheel_y[i], 0.0])
+        assert q.x == 0.0 && q.z == 0.0
+        assert (q.y - (state.position[i] * 0.5).sin()).abs() < 1e-12
+        assert (q.w - (state.position[i] * 0.5).cos()).abs() < 1e-12
+    }
+}
+
+test "URDF forward kinematics compose fixed-axis RPY and motion about an oblique joint axis" {
+    let half_pi = std.f64.HALF_PI
+    let tree = parse("""
+<robot name="kinematics">
+  <link name="base"/><link name="fixed"/><link name="hinged"/><link name="sliding"/>
+  <joint name="mount" type="fixed">
+    <parent link="base"/><child link="fixed"/>
+    <origin xyz="1 2 3" rpy="$half_pi $half_pi $half_pi"/>
+  </joint>
+  <joint name="z_hinge" type="revolute">
+    <parent link="fixed"/><child link="hinged"/>
+    <origin xyz="1 2 3" rpy="$half_pi $half_pi $half_pi"/>
+    <axis xyz="0 3 -4"/>
+    <limit lower="-2" upper="2" effort="1" velocity="1"/>
+  </joint>
+  <joint name="a_slide" type="prismatic">
+    <parent link="fixed"/><child link="sliding"/>
+    <origin xyz="1 2 3" rpy="$half_pi $half_pi $half_pi"/>
+    <axis xyz="0 3 -4"/>
+    <limit lower="-10" upper="10" effort="1" velocity="1"/>
+  </joint>
+</robot>
+""")?
+    // Rz * Ry * Rx maps X -> -Z, Y -> Y, and Z -> X.
+    let fixed = tree.joints[0].transform(9.0)?
+    assert_kinematic_point(fixed.apply_point([1.0, 0.0, 0.0]), [1.0, 2.0, 2.0])
+    assert_kinematic_point(fixed.apply_point([0.0, 1.0, 0.0]), [1.0, 3.0, 3.0])
+    assert_kinematic_point(fixed.apply_point([0.0, 0.0, 1.0]), [2.0, 2.0, 3.0])
+
+    // A quarter turn about (0, .6, -.8) first maps X to (0, -.8, -.6).
+    let hinge = tree.joints[1].transform(half_pi)?
+    assert_kinematic_point(hinge.translation(), [1.0, 2.0, 3.0])
+    assert_kinematic_point(hinge.apply_point([1.0, 0.0, 0.0]), [0.4, 1.2, 3.0])
+    // -5 m gives local travel (0, -3, 4), or (4, -3, 0) in the parent.
+    let slide = tree.joints[2].transform(-5.0)?
+    assert_kinematic_point(slide.translation(), [5.0, -1.0, 3.0])
+    assert_kinematic_point(slide.apply_point([0.0, 0.0, 1.0]), [6.0, -1.0, 3.0])
+
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 7, nanosec: 32 }
+    let state = bros.sensor_msgs.msg.JointState {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: "ignored" },
+        name: ["z_hinge", "mount", "unknown", "a_slide", "a_slide"],
+        position: [half_pi, 1.0, 2.0, -5.0, 8.0],
+        velocity: [],
+        effort: [],
+    }
+    let moving = tree.moving_transforms(state)?
+    assert moving.len() == 2
+    assert moving[0].child_frame_id == "sliding" && moving[1].child_frame_id == "hinged"
+    assert moving[0].header.frame_id == "fixed"
+    let translation = moving[0].transform.translation
+    assert_kinematic_point([translation.x, translation.y, translation.z], slide.translation())
+    assert tree.moving_transforms(bros.sensor_msgs.msg.JointState {
+        name: ["unknown"], position: [0.0], ..state.clone()
+    })?.is_empty()
+    let bad: Option<Vec<bros.geometry_msgs.msg.TransformStamped>> = try tree.moving_transforms(bros.sensor_msgs.msg.JointState {
+        position: [], ..state.clone()
+    })
+    assert bad.is_none()
+}
+
+test "URDF forward kinematics normalize joint axes at both floating point extremes" {
+    let magnitudes: [f64; 2] = [1e308, 1e-310]
+    for magnitude in magnitudes {
+        let joint = Joint {
+            name: "slide",
+            kind: .Prismatic,
+            parent: "base",
+            child: "tip",
+            xyz: [0.0, 0.0, 0.0],
+            rpy: [0.0, 0.0, 0.0],
+            axis: .Some([magnitude, -magnitude, 0.0]),
+        }
+        let pose = joint.transform(std.f64.sqrt(2.0))?
+        assert_kinematic_point(pose.translation(), [1.0, -1.0, 0.0])
+    }
+}

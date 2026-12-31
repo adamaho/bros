@@ -1,0 +1,111 @@
+namespace bros.urdf
+
+@derive(Copy)
+pub enum KinematicsError {
+    PositionCount,
+    InvalidPosition,
+    InvalidAxis,
+}
+
+/// Pose of the child link in its parent. Position is in radians for rotary
+/// joints and metres for prismatic joints; fixed joints ignore it.
+pub fn Joint.transform(joint: Joint, position: f64) -> bros.tf.Transform
+    fails { KinematicsError, bros.tf.TransformError } {
+    // URDF uses fixed-axis roll, pitch, yaw: Rz(yaw) * Ry(pitch) * Rx(roll).
+    let (sr, cr) = std.f64.sin_cos(joint.rpy[0] * 0.5)
+    let (sp, cp) = std.f64.sin_cos(joint.rpy[1] * 0.5)
+    let (sy, cy) = std.f64.sin_cos(joint.rpy[2] * 0.5)
+    let origin = bros.tf.Transform.new(joint.xyz, [
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    ])?
+    if joint.kind is .Fixed { return origin }
+    if !position.is_finite() { fail .InvalidPosition }
+
+    let axis = unit_joint_axis(joint)?
+    let motion = if joint.kind is .Prismatic {
+        bros.tf.Transform.new(
+            [axis[0] * position, axis[1] * position, axis[2] * position],
+            [0.0, 0.0, 0.0, 1.0],
+        )?
+    } else {
+        let (sin_half, cos_half) = std.f64.sin_cos(position * 0.5)
+        bros.tf.Transform.new(
+            [0.0, 0.0, 0.0],
+            [axis[0] * sin_half, axis[1] * sin_half, axis[2] * sin_half, cos_half],
+        )?
+    }
+    origin.compose(motion)
+}
+
+priv fn unit_joint_axis(joint: Joint) -> [f64; 3] fails { KinematicsError } {
+    let .Some(axis) = joint.axis else { fail .InvalidAxis }
+    let x = axis[0]
+    let y = axis[1]
+    let z = axis[2]
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() { fail .InvalidAxis }
+    // Scale before squaring so both huge and subnormal nonzero axes work.
+    let scale = std.num.max(x.abs(), std.num.max(y.abs(), z.abs()))
+    if scale == 0.0 { fail .InvalidAxis }
+    let sx = x / scale
+    let sy = y / scale
+    let sz = z / scale
+    let length = (sx * sx + sy * sy + sz * sz).sqrt()
+    [sx / length, sy / length, sz / length]
+}
+
+/// The `/tf_static` edges in joint name order, stamped at the caller's time.
+pub fn Tree.fixed_transforms(tree: Tree, stamp: bros.builtin_interfaces.msg.Time)
+    -> Vec<bros.geometry_msgs.msg.TransformStamped> fails { KinematicsError, bros.tf.TransformError } {
+    let selected: Vec<(u64, f64)> = []
+    for index in 0..tree.joints.len() {
+        if tree.joints[index].kind is .Fixed { selected.push((index, 0.0)) }
+    }
+    stamped_transforms(tree, mut selected, stamp)?
+}
+
+/// The `/tf` edges for moving joints named in a single sample. Unknown and
+/// fixed names are ignored; the first position for each name wins. Output is
+/// in joint name order and uses the sample stamp. Velocity, effort and the
+/// sample's frame ID do not affect the result.
+pub fn Tree.moving_transforms(tree: Tree, state: bros.sensor_msgs.msg.JointState)
+    -> Vec<bros.geometry_msgs.msg.TransformStamped> fails { KinematicsError, bros.tf.TransformError } {
+    if state.name.len() != state.position.len() { fail .PositionCount }
+    let positions = Map.new<str, f64>()
+    for index in 0..state.name.len() {
+        let name = state.name[index]
+        if !positions.contains(name) { positions.insert(name.clone(), state.position[index]) }
+    }
+
+    let selected: Vec<(u64, f64)> = []
+    for index in 0..tree.joints.len() {
+        let joint = tree.joints[index]
+        if joint.kind is .Fixed { continue }
+        if positions.lookup(joint.name) is .Some(position) { selected.push((index, position)) }
+    }
+    stamped_transforms(tree, mut selected, state.header.stamp)?
+}
+
+priv fn stamped_transforms(
+    tree: Tree, mut selected: Vec<(u64, f64)>, stamp: bros.builtin_interfaces.msg.Time,
+) -> Vec<bros.geometry_msgs.msg.TransformStamped> fails { KinematicsError, bros.tf.TransformError } {
+    selected.sort_by { a, b => std.text.cmp(tree.joints[a.0].name, tree.joints[b.0].name) }
+    let transforms = Vec.with_capacity<bros.geometry_msgs.msg.TransformStamped>(selected.len())
+    for (index, position) in selected {
+        let joint = tree.joints[index]
+        let pose = joint.transform(position)?
+        let xyz = pose.translation()
+        let q = pose.rotation_xyzw()
+        transforms.push(bros.geometry_msgs.msg.TransformStamped {
+            header: bros.std_msgs.msg.Header { stamp, frame_id: joint.parent.clone() },
+            child_frame_id: joint.child.clone(),
+            transform: bros.geometry_msgs.msg.Transform {
+                translation: bros.geometry_msgs.msg.Vector3 { x: xyz[0], y: xyz[1], z: xyz[2] },
+                rotation: bros.geometry_msgs.msg.Quaternion { x: q[0], y: q[1], z: q[2], w: q[3] },
+            },
+        })
+    }
+    transforms
+}
