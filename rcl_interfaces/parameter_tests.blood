@@ -1,0 +1,149 @@
+namespace bros.rcl_interfaces.msg
+
+// Stock ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization.
+// Internal alignment bytes do not carry values; the writer emits zeroes.
+priv fn lyrical_parameter() -> [u8; 127] {
+    [
+        0, 1, 0, 0, 5, 0, 0, 0,
+        0xe6, 0xb8, 0xac, 0x78, 0, 9, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0x80, 0, 0, 0, 0,
+        0, 0, 0, 0x80, 4, 0, 0, 0,
+        0xe6, 0xb8, 0xac, 0, 3, 0, 0, 0,
+        0, 0x80, 0xff, 0, 3, 0, 0, 0,
+        1, 0, 1, 0, 2, 0, 0, 0,
+        0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0x7f, 2, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0xf4, 0x3f, 0, 0, 0, 0,
+        0, 0, 0xf0, 0x7f, 2, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0xc3, 0xa9, 0,
+    ]
+}
+
+test "rcl_interfaces Parameter and ParameterValue match stock Lyrical CDR1 in both directions" {
+    let fixture = lyrical_parameter()
+    let message: Parameter = bros.Message.decode(fixture)?
+    assert message.name == "測x"
+    let value = message.value
+    assert value.r#type == 9 && value.bool_value
+    assert value.integer_value == std.i64.MIN
+    assert value.double_value.to_bits() == 0x8000_0000_0000_0000
+    assert value.string_value == "測"
+    assert value.byte_array_value.view_of() == [0, 128, 255]
+    assert value.bool_array_value.view_of() == [true, false, true]
+    assert value.integer_array_value.view_of() == [-1, std.i64.MAX]
+    assert value.double_array_value.len() == 2 && value.double_array_value[0] == 1.25
+    assert value.double_array_value[1].to_bits() == 0x7ff0_0000_0000_0000
+    assert value.string_array_value.view_of() == ["", "é"]
+    assert message.encode()?.view_of() == fixture[..]
+
+    // Stock standalone ParameterValue bytes: the prefix moves by eight,
+    // including the relative alignment of the first integer.
+    let standalone = std.bytes.Bytes.new()
+    standalone.push_bytes([0, 1, 0, 0, 9, 1, 0, 0, 0, 0, 0, 0])
+    standalone.push_bytes(fixture[20..])
+    assert value.encode()?.view_of() == standalone.view_of()
+    let decoded: ParameterValue = bros.Message.decode(standalone)?
+    assert decoded.encode()?.view_of() == standalone.view_of()
+
+    let parameter = message.to_parameter()?
+    assert parameter.name == "測x"
+    assert parameter.value is .StringArray(items) && items.view_of() == ["", "é"]
+    let rebuilt = Parameter.from_parameter(parameter)
+    assert rebuilt.name == "測x" && rebuilt.value.r#type == 9
+    assert rebuilt.value.string_array_value.view_of() == ["", "é"]
+    assert !rebuilt.value.bool_value && rebuilt.value.integer_value == 0
+    assert rebuilt.value.byte_array_value.is_empty()
+}
+
+test "rcl_interfaces ParameterValue bridges every ROS parameter tag and preserves empty arrays" {
+    let fixture = lyrical_parameter()
+    let message: Parameter = bros.Message.decode(fixture)?
+    let values: Vec<bros.parameters.Value> = [
+        .NotSet, .Bool(true), .Integer(std.i64.MIN),
+        .Double(std.f64.from_bits(0x8000_0000_0000_0000)), .String("測"),
+        .ByteArray([0, 128, 255]), .BoolArray([true, false, true]),
+        .IntegerArray([-1, std.i64.MAX]), .DoubleArray([1.25, std.f64.from_bits(0x7ff0_0000_0000_0000)]),
+        .StringArray(["", "é"]),
+    ]
+    for i in 0..values.len() {
+        message.value.r#type = i.to_u8()
+        let active = ParameterValue.from_value(message.value.to_value()?)
+        let expected = ParameterValue.from_value(values[i])
+        assert expected.r#type == i.to_u8()
+        assert active.encode()?.view_of() == expected.encode()?.view_of()
+        let decoded: ParameterValue = bros.Message.decode(expected.encode()?)?
+        assert decoded.encode()?.view_of() == expected.encode()?.view_of()
+    }
+
+    let empty = ParameterValue.from_value(.ByteArray([]))
+    assert empty.to_value()? is .ByteArray(items) && items.is_empty()
+    message.value.r#type = 255
+    let unknown: Parameter = bros.Message.decode(message.encode()?)?
+    assert unknown.value.r#type == 255 && unknown.value.bool_value
+    assert (try unknown.to_parameter()) is .Err(ParameterValueError.UnknownType { tag: 255 })
+}
+
+test "rcl_interfaces ParameterType and empty ParameterValue accept Lyrical Fast DDS reserved tails" {
+    let type_fixture: [u8; 8] = [0, 1, 0, 0, 0, 0, 0, 0]
+    let kind: ParameterType = bros.Message.decode(type_fixture)?
+    assert kind.structure_needs_at_least_one_member == 0
+    assert kind.encode()?.view_of() == type_fixture[..5]
+    let short_type: Result<ParameterType, std.Malformed> = try bros.Message.decode(type_fixture[..4])
+    let extra_type: Result<ParameterType, std.Malformed> = try bros.Message.decode(type_fixture[..7])
+    assert short_type.is_err() && extra_type.is_err()
+
+    // The reported size includes eight unused bytes after this message body.
+    let stock: [u8; 64] = [
+        0, 1, 0, 0, 0, 0, 0, 0,
+        0x50, 0x81, 0x99, 0x1b, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0, 1, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0x70, 0x9e, 0xad, 0, 0, 0, 0, 0,
+    ]
+    let value: ParameterValue = bros.Message.decode(stock)?
+    assert value.to_value()? is .NotSet
+    assert value.encode()?.len() == 56
+    let malformed: Result<ParameterValue, std.Malformed> = try bros.Message.decode(stock[..60])
+    assert malformed is .Err(std.Malformed { at: 56 })
+
+    let named = Parameter { name: "測x", value }
+    let serialized = named.encode()?
+    let padded = std.bytes.Bytes.new()
+    padded.push_bytes(serialized)
+    padded.push_bytes(stock[56..])
+    let decoded: Parameter = bros.Message.decode(padded)?
+    assert decoded.name == "測x" && decoded.value.to_value()? is .NotSet
+    assert decoded.encode()?.view_of() == serialized.view_of()
+}
+
+test "rcl_interfaces Parameter rejects truncation, excess counts, malformed booleans and extra data" {
+    let fixture = lyrical_parameter()
+    for length in 0..fixture.len() {
+        let result: Result<Parameter, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert result.is_err()
+    }
+    let count_offsets: [u64; 5] = [44, 52, 60, 84, 108]
+    for at in count_offsets {
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(fixture[..at])
+        bad.push_u32_le(std.u32.MAX)
+        bad.push_bytes(fixture[(at + 4)..])
+        let result: Result<Parameter, std.Malformed> = try bros.Message.decode(bad)
+        assert result.is_err()
+    }
+    let bad = fixture[..].to_vec()
+    bad.replace(56, 2)?
+    let malformed: Result<Parameter, std.Malformed> = try bros.Message.decode(bad)
+    assert malformed is .Err(std.Malformed { at: 56 })
+    bad.replace(56, 1)?
+    bad.push(0)
+    let extra: Result<Parameter, std.Malformed> = try bros.Message.decode(bad)
+    assert extra is .Err(std.Malformed { at: 127 })
+}
