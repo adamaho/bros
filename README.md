@@ -419,12 +419,13 @@ wait "$server"
 ```
 
 Look for `bool_value=True` in the stock response. Ordinary nodes still
-require explicit setup to expose a parameter service. Use
-[`ParameterServer.open`](parameter_server.blood) to serve GetParameters,
-SetParameters, ListParameters, SetParametersAtomically, GetParameterTypes
-and DescribeParameters on one node. The six service pairs use 12 consecutive
-local DDS slots beginning at the supplied slot.
-Call `poll` to advance requests and `close` to release the sockets.
+require explicit setup to expose parameter services. The
+[standalone parameter server example](examples/parameter_server/README.md)
+uses [`ParameterServer.open`](parameter_server.blood) to serve all six:
+GetParameters, SetParameters, ListParameters, SetParametersAtomically,
+GetParameterTypes, and DescribeParameters. Call `poll` to advance requests
+and `close` to release the sockets.
+The six service pairs use 12 consecutive local DDS slots.
 The [parameter event publisher](parameter_event.blood) uses reliable,
 volatile KeepLast(1000). The caller supplies each event explicitly.
 
