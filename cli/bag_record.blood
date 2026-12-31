@@ -1,0 +1,279 @@
+namespace bros_cli
+
+priv const RECORD_MAX_TOPICS: u64 = 16
+priv const RECORD_MAX_SECONDS: u64 = 60
+priv const RECORD_POLL_NS: u64 = 5_000_000
+priv const RECORD_FILE: str = "recording_0.mcap"
+priv const RECORD_OWNER: str = "rosbag2_recorder"
+
+priv struct BagRecording {
+    path: str,
+    topics: Vec<str>,
+    duration_ns: u64,
+    options: GraphListOptions,
+}
+
+priv fn parse_bag_record(args: [str]) -> BagRecording fails { UsageError } {
+    let path: Option<str> = .None
+    let duration_ns: Option<u64> = .None
+    let topics: Vec<str> = []
+    let graph_args: Vec<str> = []
+    let cache_set = false
+    let storage_set = false
+    let at: u64 = 0
+    while at < args.len() {
+        let flag = args[at]
+        at += 1
+        if at == args.len() || args[at].starts_with("-") {
+            fail UsageError { message: "$flag requires a value" }
+        }
+        let value = args[at]
+        match flag {
+            "-o" | "--output" if path.is_none() && !value.is_empty() => path = .Some(value.clone()),
+            "-d" | "--max-bag-duration" | "--duration" if duration_ns.is_none() => {
+                let seconds = option_number(args, at, flag)?
+                if seconds > RECORD_MAX_SECONDS {
+                    fail UsageError { message: "$flag must be at most $RECORD_MAX_SECONDS seconds" }
+                }
+                duration_ns = .Some(seconds * 1_000_000_000)
+            },
+            "--topics" if topics.is_empty() => {
+                while at < args.len() && !args[at].starts_with("-") {
+                    let topic = args[at]
+                    validate_topic_argument(topic)?
+                    if topics.contains(topic) {
+                        fail UsageError { message: "recording topic $topic was specified more than once" }
+                    }
+                    if topics.len() == RECORD_MAX_TOPICS {
+                        fail UsageError { message: "recording accepts at most $RECORD_MAX_TOPICS topics" }
+                    }
+                    topics.push(topic.clone())
+                    at += 1
+                }
+                continue
+            },
+            "--max-cache-size" if !cache_set => {
+                if value != "0" {
+                    fail UsageError { message: "--max-cache-size must be 0 (direct recording)" }
+                }
+                cache_set = true
+            },
+            "-s" | "--storage" if !storage_set && value == "mcap" => storage_set = true,
+            "--spin-time" | "--peer-slot" | "--local-slot" => {
+                graph_args.push(flag.clone())
+                graph_args.push(value.clone())
+            },
+            _ => fail UsageError { message: "unsupported or repeated recording option: $flag" },
+        }
+        at += 1
+    }
+    let .Some(path) = move path else { fail UsageError { message: "bag record requires -o PATH" } }
+    let .Some(duration_ns) = duration_ns else { fail UsageError { message: "bag record requires a finite recording duration" } }
+    if topics.is_empty() { fail UsageError { message: "bag record requires --topics" } }
+    BagRecording { path: move path, topics: move topics, duration_ns, options: parse_graph_list(graph_args, .TopicQuery)? }
+}
+
+priv fn record_schema(type_name: str, topic: str) -> bros.bag.writer.Schema fails { BagError } {
+    match type_name {
+        "std_msgs/msg/String" => bros.bag.writer.Schema { id: 1, name: type_name.clone(), definition: "string data\n" },
+        "rosgraph_msgs/msg/Clock" => bros.bag.writer.Schema { id: 2, name: type_name.clone(), definition: """
+builtin_interfaces/Time clock
+================================================================================
+MSG: builtin_interfaces/Time
+int32 sec
+uint32 nanosec
+
+""" },
+        _ => fail BagError { message: "cannot record $topic: unsupported ROS type $type_name" },
+    }
+}
+
+priv fn record_endpoint(topic: str, endpoints: [bros.rtps.SedpEndpoint]) -> bros.EndpointConfig fails { BagError } {
+    let dds_topic = bros.dds.topic_to_dds(topic) catch {
+        _ => fail BagError { message: "invalid recording topic: $topic" },
+    }
+    let dds_type: Option<str> = .None
+    let qos = bros.QoS.keep_last(5)
+    for endpoint in endpoints {
+        let kind = endpoint.endpoint_guid[15]
+        if endpoint.topic_name != dds_topic || (kind != 0x02 && kind != 0x03) { continue }
+        if dds_type is .Some(previous) && previous != endpoint.type_name {
+            fail BagError { message: "cannot record $topic: publishers advertise conflicting types" }
+        }
+        if dds_type.is_none() { dds_type = .Some(endpoint.type_name.clone()) }
+        if endpoint.reliability is .BestEffort { qos.reliability = .BestEffort }
+    }
+    let .Some(dds_type) = move dds_type else {
+        fail BagError { message: "cannot record $topic: no publisher discovered" }
+    }
+    let type_name = bros.dds.type_from_dds(dds_type) catch {
+        _ => fail BagError { message: "cannot record $topic: unsupported DDS type ${std.json.encode(dds_type)}" },
+    }
+    bros.EndpointConfig { topic: topic.clone(), type_name, qos }
+}
+
+priv layer RecordFile(fd: std.os.Fd): bros.bag.writer.Sink needs { std.sys.Fs } {
+    fn write_all(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+}
+
+priv struct RecordSummary {
+    counts: Vec<u32>,
+    start_ns: u64 = std.u64.MAX,
+    end_ns: u64 = 0,
+}
+
+priv fn record_samples(mut writer: bros.bag.writer.Writer, subscriptions: [bros.SubscriptionId], duration_ns: u64)
+    -> RecordSummary needs { bros.Transport, bros.bag.writer.Sink, std.sys.Clock }
+    fails { bros.TransportError, bros.bag.writer.Error } {
+    let summary = RecordSummary { counts: Vec.filled(subscriptions.len(), 0) }
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < duration_ns {
+        let received = false
+        for index in 0..subscriptions.len() {
+            if timer.elapsed_ns() >= duration_ns { break }
+            let .Some(sample) = move bros.Transport.take_with_info(subscriptions[index])? else { continue }
+            if timer.elapsed_ns() >= duration_ns { break }
+            let log_time = std.num.max(std.time.wall_ns(), 0).to_u64()
+            let source_time = sample.info.source_timestamp_ns
+            let sequence = summary.counts[index] + 1
+            writer.append(bros.bag.mcap.Message {
+                channel_id: (index + 1).to_u16(), sequence,
+                log_time_ns: log_time, publish_time_ns: if source_time > 0 { source_time.to_u64() } else { log_time },
+                data: std.mem.take(mut sample.payload),
+            })?
+            summary.counts[index] = sequence
+            summary.start_ns = std.num.min(summary.start_ns, log_time)
+            summary.end_ns = std.num.max(summary.end_ns, log_time)
+            received = true
+        }
+        if !received {
+            let remaining = duration_ns.saturating_sub(timer.elapsed_ns())
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(RECORD_POLL_NS, remaining)))
+        }
+    }
+    summary
+}
+
+priv fn close_record_subscriptions(subscriptions: [bros.SubscriptionId]) needs { bros.Transport } {
+    for id in subscriptions { bros.Transport.unsubscribe(id) ?? () }
+}
+
+priv fn record_mcap(path: str, configs: [bros.EndpointConfig], schemas: [bros.bag.writer.Schema],
+    channels: [bros.bag.writer.Channel], duration_ns: u64) -> RecordSummary
+    needs { bros.Transport, std.sys.Fs, std.sys.Clock }
+    fails { bros.TransportError, bros.bag.writer.Error, std.sys.IoError } {
+    let subscriptions: Vec<bros.SubscriptionId> = []
+    defer close_record_subscriptions(subscriptions)
+    for config in configs {
+        let owner = bros.EndpointOwner { name: RECORD_OWNER, node_namespace: "/" }
+        subscriptions.push(bros.Transport.subscribe(config, .Some(owner))?)
+    }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer std.sys.Fs.remove(path) ?? ()
+    let summary = {
+        errdefer std.sys.Fs.close(move fd) ?? ()
+        provide { RecordFile(fd) } {
+            let limits = bros.bag.writer.Limits {
+                max_file_bytes: BAG_SIZE_LIMIT, max_message_bytes: bros.dds.WRITER_MAX_SAMPLE_BYTES,
+                ..bros.bag.writer.Limits.default()
+            }
+            let writer = bros.bag.writer.Writer.open(schemas, channels, limits)?
+            let summary = record_samples(mut writer, subscriptions, duration_ns)?
+            let _ = bros.bag.writer.Writer.finish(move writer)?
+            summary
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    summary
+}
+
+priv fn record_metadata(configs: [bros.EndpointConfig], summary: RecordSummary) -> str {
+    let count: u64 = 0
+    for messages in summary.counts { count += messages.to_u64() }
+    let start = if count == 0 { 0 } else { summary.start_ns }
+    let duration = summary.end_ns - start
+    let out = """
+rosbag2_bagfile_information:
+  version: 9
+  storage_identifier: mcap
+  duration:
+    nanoseconds: $duration
+  starting_time:
+    nanoseconds_since_epoch: $start
+  message_count: $count
+  topics_with_message_count:
+"""
+    for index in 0..configs.len() {
+        let config = configs[index]
+        out.push("\n")
+        out.push("""
+    - topic_metadata:
+        name: ${std.json.encode(config.topic)}
+        type: ${std.json.encode(config.type_name)}
+        serialization_format: cdr
+        offered_qos_profiles: []
+        type_description_hash: ""
+      message_count: ${summary.counts[index]}
+""")
+    }
+    out.push("\n")
+    out.push("""
+  compression_format: ""
+  compression_mode: ""
+  relative_file_paths:
+    - $RECORD_FILE
+  files:
+    - path: $RECORD_FILE
+      starting_time:
+        nanoseconds_since_epoch: $start
+      duration:
+        nanoseconds: $duration
+      message_count: $count
+  custom_data: {}
+  ros_distro: ""
+
+""")
+    out
+}
+
+priv fn record_bag(recording: BagRecording)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { UsageError, BagError, std.sys.IoError, bros.TransportError } {
+    let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), recording.options)?
+    let endpoints = discover_graph_endpoints(domain, recording.options)?
+    let configs: Vec<bros.EndpointConfig> = []
+    let schemas: Vec<bros.bag.writer.Schema> = []
+    let channels: Vec<bros.bag.writer.Channel> = []
+    for topic in recording.topics {
+        let config = record_endpoint(topic, endpoints)?
+        let schema = record_schema(config.type_name, topic)?
+        channels.push(bros.bag.writer.Channel {
+            id: (channels.len() + 1).to_u16(), schema_id: schema.id, topic: topic.clone(),
+        })
+        if !(schemas.any { existing => existing.id == schema.id }) { schemas.push(move schema) }
+        configs.push(move config)
+    }
+    std.sys.Fs.create_dir_mode(recording.path, 0o755)?
+    errdefer std.sys.Fs.remove(recording.path) ?? ()
+    let mcap_path = std.path.join(recording.path, RECORD_FILE)
+    let summary = provide { bros.dds.MultiLoopback(domain, recording.options.local_slot, recording.options.peer_slots) } {
+        record_mcap(mcap_path, configs, schemas, channels, recording.duration_ns) catch {
+            bros.bag.writer.Error.FileLimit =>
+                fail BagError { message: "recording exceeded the 64 MiB MCAP file limit" },
+            bros.bag.writer.Error.MessageLimit =>
+                fail BagError { message: "recording received a CDR payload larger than 1 MiB" },
+            bros.bag.writer.Error.SinkFailure { cause } => fail cause,
+            _ => fail BagError { message: "cannot write recording MCAP" },
+        }
+    }
+    errdefer std.sys.Fs.remove(mcap_path) ?? ()
+    let metadata_path = std.path.join(recording.path, "metadata.yaml")
+    let fd = std.sys.Fs.open(metadata_path, .CreateNew)?
+    errdefer std.sys.Fs.remove(metadata_path) ?? ()
+    let written = try std.sys.Fs.write_all(fd, record_metadata(configs, summary))
+    let closed = try std.sys.Fs.close(move fd)
+    written?
+    closed?
+}

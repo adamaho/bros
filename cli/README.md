@@ -657,6 +657,44 @@ from `lib/PACKAGE`. It passes every remaining argument verbatim, including
 `--ros-args`, and inherits stdin, stdout and stderr. The CLI does not initialize
 ROS networking and returns the child's exit code (or `128 + signal`).
 
+## Record selected ROS topics
+
+```sh
+.blood/bros bag record -o capture --topics /clock /chatter --duration 10
+ros2 bag info capture
+.blood/bros bag info capture/recording_0.mcap
+```
+
+`bag record` discovers publishers for 1–16 distinct, fully qualified topics
+on the configured DDS loopback peers. It uses `ROS_DOMAIN_ID`, repeatable
+`--peer-slot`, `--local-slot`, and `--spin-time` like `topic list` (peer slot 0
+and a five-second discovery window by default). Every selected topic needs a
+publisher during startup discovery. Conflicting or unsupported types fail
+before creating output. Supported types are `std_msgs/msg/String` and
+`rosgraph_msgs/msg/Clock`, regardless of topic name. There is no late type
+discovery. Subscriptions use volatile KeepLast depth 5, requesting reliable
+delivery unless a discovered publisher for the topic offers best effort.
+Queues may drop samples when the recorder cannot keep up.
+
+The recording window starts after discovery, subscription registration and
+opening the MCAP. It requires a positive integer duration up to 60 seconds.
+Filesystem writes and finalization can extend the command's wall time.
+`-d` / `--max-bag-duration` ends the recording after one segment; stock Lyrical
+uses that flag to split and continue. `-o` / `--output` requires a new
+directory under an existing parent. The recorder writes `recording_0.mcap`
+and `metadata.yaml` there. Stock ROS accepts the directory; Blood's bag
+reader takes the `.mcap` file. `-s mcap` / `--storage mcap` is optional.
+
+The recorder streams CDR directly to disk (`--max-cache-size 0`, the only
+supported cache setting). It writes uncompressed MCAP without chunks or
+indexes and allows at most 1 MiB per delivered sample and 64 MiB per file.
+An I/O or size-limit failure exits nonzero and attempts to remove the
+incomplete output. MCAP log times are Unix nanoseconds when the recorder
+takes each sample; publish times use the DDS source timestamp when available
+and fall back to the log time. Offered QoS and type hashes are not included
+in metadata. There is no signal-triggered finalization, split rotation,
+snapshotting, or simulation-time timestamping.
+
 ## Inspect an MCAP bag
 
 ```sh
