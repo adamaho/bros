@@ -480,8 +480,10 @@ reception, restart their timer after each miss, and clear the change count
 when status is read. TimedMemory models one unkeyed stream
 per endpoint. It aggregates elapsed periods from the injected monotonic
 clock rather than using DDS's background timers, instance handles, or
-listener and wait-set notifications. Clock-free `Memory` and the RTPS
-transports apply deadline matching but do not expose deadline events.
+listener and wait-set notifications. Its two counters saturate independently;
+for a positive interval, new changes are still reported after the lifetime
+count saturates, whereas Fast DDS stops its timer. Clock-free `Memory` and
+the RTPS transports apply deadline matching but do not expose deadline events.
 
 Stock ROS 2 Lyrical (Fast DDS 3.6.3, Docker `--network none`) exchanged
 reliable Strings in both directions with equal 500,000,001 ns deadlines and
