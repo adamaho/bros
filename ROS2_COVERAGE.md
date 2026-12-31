@@ -82,8 +82,8 @@ participant layout produced duplicate `/burger` entries.
 Stock Lyrical `ros2 topic info --verbose` reported the expected RIHS01
 identifiers for the typed String publisher and subscriber and the eleven
 Burger topics (ten outputs and `/cmd_vel`). The [SEDP writer](endpoint_writer.blood)
-looks up [nineteen pinned Lyrical definitions](type_hash.blood) by DDS name,
-including `CameraInfo` and `RegionOfInterest`.
+looks up [twenty pinned Lyrical topic definitions](type_hash.blood) by DDS name,
+including `CameraInfo`, `RegionOfInterest`, and `statistics_msgs/msg/MetricsMessage`.
 [SEDP tests](endpoint_writer_tests.blood) cover the stock `Log`, `ParameterEvent`,
 `GoalStatusArray`, `TransitionEvent` and `LookupTransform_FeedbackMessage` hashes. The
 [typed event publisher](parameter_event.blood) accepts caller-supplied events.
@@ -91,9 +91,12 @@ The hash lookup cannot detect a custom schema reusing one of those names.
 Stock Lyrical `rmw_fastrtps_cpp` 9.4.12 loopback SEDP in a network-isolated
 container advertised the directional request or response hash as `typehash`
 and the enclosing service hash as `sertypehash`. Blood uses the captured
-identifiers for all six parameter services and the five lifecycle services,
-including the shared type for `get_available_transitions` and
-`get_transition_graph`. Unknown types omit this metadata.
+identifiers for fourteen service types: six parameter types, four lifecycle
+types (one shared by `get_available_transitions` and `get_transition_graph`),
+three `std_srvs` types, and `nav_msgs/srv/GetMap`. The `GetMap` request and reply
+and the `MetricsMessage` topic matched the installed Lyrical type-description JSON
+and stock loopback SEDP captured with Docker `--network none`.
+Unknown types omit this metadata.
 
 In a stationary [stock Zstandard recording](README.md#check-a-stock-recording-of-the-simulated-room),
 `bros bag info` and stock `ros2 bag info` agreed on 2,460 messages across
