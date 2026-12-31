@@ -755,8 +755,9 @@ are rejected.
 namespaced nodes, then the exact node mappings. `--no-use-wildcard` skips
 the wildcard selectors. Later mappings replace earlier top-level parameter
 entries before dotted names are expanded. A load with no selected values
-is an error. The file and encoded request must each fit within 65,415
-bytes; invalid files and unsupported values fail before discovery.
+is an error. The file, total expanded name bytes (including intermediate
+mappings), and encoded request are each limited to 65,415 bytes.
+Invalid files and unsupported values fail before discovery.
 
 `load` prints one line per result, with successes on stdout and rejections
 on stderr. As in stock Lyrical, a complete reply exits 0 even when individual
