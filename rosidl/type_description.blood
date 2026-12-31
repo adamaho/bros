@@ -12,6 +12,13 @@ priv enum DescriptionVisit {
     Exit { type_name: str },
 }
 
+pub struct ServiceTypeDescriptions {
+    pub service: bros.type_description_interfaces.msg.TypeDescription,
+    pub request: bros.type_description_interfaces.msg.TypeDescription,
+    pub response: bros.type_description_interfaces.msg.TypeDescription,
+    pub event: bros.type_description_interfaces.msg.TypeDescription,
+}
+
 pub struct ServiceTypeHashes {
     pub service: str,
     pub request: str,
@@ -42,21 +49,8 @@ pub fn message_type_description(message: Message, dependencies: [Message])
         fail .UnsupportedType { type_name: move root_name }
     }
     let local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription> = Map.new()
-    let root = individual_description(message, root_name, "")
-    local.insert(root_name.clone(), root.clone())
-    let references = description_references(root_name, dependencies, indices, local)?
-    let referenced_type_descriptions: Vec<bros.type_description_interfaces.msg.IndividualTypeDescription> = []
-    for type_name in references {
-        let dependency = description_dependency(type_name, dependencies, indices)?
-        if dependency.omitted_defaults {
-            fail .UnsupportedType { type_name: type_name.clone() }
-        }
-        referenced_type_descriptions.push(individual_description(dependency, type_name, ""))
-    }
-    bros.type_description_interfaces.msg.TypeDescription {
-        type_description: move root,
-        referenced_type_descriptions: move referenced_type_descriptions,
-    }
+    local.insert(root_name.clone(), individual_description(message, root_name, ""))
+    typed_description(root_name, dependencies, indices, local)?
 }
 
 /// Compute the REP-2011 RIHS01 identifier for a `parse_message` schema.
@@ -70,6 +64,25 @@ pub fn message_type_hash(message: Message, dependencies: [Message]) -> str
     let local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription> = Map.new()
     local.insert(root_name.clone(), individual_description(message, root_name, ""))
     hash_description(root_name, dependencies, indices, local)?
+}
+
+/// Describe a `.srv` and its generated request, response and introspection event.
+/// Each description lists its own reachable types in ROS type-name order.
+/// Supply all transitive `.msg` dependencies with unique names, including
+/// `service_msgs/ServiceEventInfo` and `builtin_interfaces/Time`. Reachable
+/// schemas with defaults omitted by `parse_message_for_type_hash` are unsupported.
+pub fn service_type_descriptions(service: Service, dependencies: [Message])
+    -> ServiceTypeDescriptions fails { TypeDescriptionError } {
+    let service_name = "${service.name.package_name}/srv/${service.name.name}"
+    let indices = description_indices(service_name, dependencies)?
+    let local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription> = Map.new()
+    insert_service_descriptions(mut local, service_name, service.request, "", service.response, "")
+    ServiceTypeDescriptions {
+        request: typed_description("${service_name}_Request", dependencies, indices, local)?,
+        response: typed_description("${service_name}_Response", dependencies, indices, local)?,
+        event: typed_description("${service_name}_Event", dependencies, indices, local)?,
+        service: typed_description(service_name, dependencies, indices, local)?,
+    }
 }
 
 /// Compute the Lyrical REP-2011 identifiers for a `.srv` and its request,
@@ -180,6 +193,29 @@ priv fn description_indices(root_name: str, dependencies: [Message]) -> Map<str,
         indices.insert(move type_name, index)
     }
     indices
+}
+
+priv fn typed_description(root_name: str, dependencies: [Message], indices: Map<str, u64>,
+    local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription>)
+    -> bros.type_description_interfaces.msg.TypeDescription fails { TypeDescriptionError } {
+    let references = description_references(root_name, dependencies, indices, local)?
+    let root = local.get_view(root_name) ?? fail .MissingDependency { type_name: root_name.clone() }
+    let referenced_type_descriptions: Vec<bros.type_description_interfaces.msg.IndividualTypeDescription> = []
+    for type_name in references {
+        if local.get_view(type_name) is .Some(description) {
+            referenced_type_descriptions.push(description.to_owned())
+        } else {
+            let dependency = description_dependency(type_name, dependencies, indices)?
+            if dependency.omitted_defaults {
+                fail .UnsupportedType { type_name: type_name.clone() }
+            }
+            referenced_type_descriptions.push(individual_description(dependency, type_name, ""))
+        }
+    }
+    bros.type_description_interfaces.msg.TypeDescription {
+        type_description: root.to_owned(),
+        referenced_type_descriptions: move referenced_type_descriptions,
+    }
 }
 
 priv fn hash_description(root_name: str, dependencies: [Message], indices: Map<str, u64>,

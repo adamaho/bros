@@ -1,0 +1,87 @@
+namespace bros.rosidl
+
+// Stock JSON files are copied verbatim from share/<package>/srv in
+// ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5.
+test "typed Empty service descriptions match stock Lyrical JSON" {
+    let service = parse_service("std_srvs", "Empty", "---")?
+    let time = parse_message("builtin_interfaces", "Time", "int32 sec\nuint32 nanosec")?
+    let dependencies = [service_event_info_fixture()?, time]
+    let descriptions = service_type_descriptions(service, dependencies)?
+    let hashes = service_type_hashes(service, dependencies)?
+    provide { std.sys.Host } {
+        let json = std.sys.Fs.read("rosidl/fixtures/lyrical/srv/Empty.json")?
+        let stock = std.json.Cursor.new(json)
+        let description = stock.field("type_description_msg")?
+        assert_stock_type_description(descriptions.service, description)?
+        let references = description.field("referenced_type_descriptions")?
+        // Service JSON stores the generated roots and their dependencies in one list.
+        assert_stock_service_part(descriptions.request, references, 3, [])?
+        assert_stock_service_part(descriptions.response, references, 4, [])?
+        assert_stock_service_part(descriptions.event, references, 2, [0, 1, 3, 4])?
+        assert_stock_service_hashes(hashes, stock.field("type_hashes")?, 2)?
+    }
+}
+
+test "typed GetTypeDescription service retains defaults and matches stock Lyrical JSON" {
+    let service = parse_service("type_description_interfaces", "GetTypeDescription",
+        "string type_name\nstring type_hash\nbool include_type_sources true\n---\nbool successful\nstring failure_reason\nTypeDescription type_description\nTypeSource[] type_sources\nKeyValue[] extra_information")?
+    let dependencies = [
+        parse_message("type_description_interfaces", "TypeSource", "string type_name\nstring encoding\nstring raw_file_contents")?,
+        parse_message("type_description_interfaces", "TypeDescription",
+            "IndividualTypeDescription type_description\nIndividualTypeDescription[] referenced_type_descriptions")?,
+        parse_message("type_description_interfaces", "Field", "string name\nFieldType type\nstring default_value")?,
+        service_event_info_fixture()?,
+        parse_message("type_description_interfaces", "FieldType",
+            "uint8 type_id 0\nuint64 capacity\nuint64 string_capacity\nstring<=255 nested_type_name")?,
+        parse_message("type_description_interfaces", "KeyValue", "string key\nstring value")?,
+        parse_message("builtin_interfaces", "Time", "int32 sec\nuint32 nanosec")?,
+        parse_message("type_description_interfaces", "IndividualTypeDescription", "string<=255 type_name\nField[] fields")?,
+    ]
+    let descriptions = service_type_descriptions(service, dependencies)?
+    let hashes = service_type_hashes(service, dependencies)?
+    provide { std.sys.Host } {
+        let json = std.sys.Fs.read("rosidl/fixtures/lyrical/srv/GetTypeDescription.json")?
+        let stock = std.json.Cursor.new(json)
+        let description = stock.field("type_description_msg")?
+        assert_stock_type_description(descriptions.service, description)?
+        let references = description.field("referenced_type_descriptions")?
+        assert_stock_service_part(descriptions.request, references, 9, [])?
+        assert_stock_service_part(descriptions.response, references, 10, [2, 3, 4, 5, 6, 7])?
+        assert_stock_service_part(descriptions.event, references, 8, [0, 1, 2, 3, 4, 5, 6, 7, 9, 10])?
+        assert_stock_service_hashes(hashes, stock.field("type_hashes")?, 8)?
+    }
+}
+
+priv fn assert_stock_service_part(actual: bros.type_description_interfaces.msg.TypeDescription,
+    stock_references: std.json.Cursor, root_index: u64, reference_indices: [u64]) fails { std.json.Bad } {
+    assert_stock_individual(actual.type_description, stock_references.index(root_index)?)?
+    assert actual.referenced_type_descriptions.len() == reference_indices.len()
+    for index in 0..reference_indices.len() {
+        assert_stock_individual(actual.referenced_type_descriptions[index], stock_references.index(reference_indices[index])?)?
+    }
+}
+
+priv fn assert_stock_service_hashes(actual: ServiceTypeHashes, stock_hashes: std.json.Cursor,
+    event_index: u64) fails { std.json.Bad } {
+    // Stock lists the service hash before the hashes for the references.
+    assert actual.service == stock_hashes.index(0)?.field("hash_string")?.as_str()?
+    assert actual.event == stock_hashes.index(event_index + 1)?.field("hash_string")?.as_str()?
+    assert actual.request == stock_hashes.index(event_index + 2)?.field("hash_string")?.as_str()?
+    assert actual.response == stock_hashes.index(event_index + 3)?.field("hash_string")?.as_str()?
+}
+
+test "typed service descriptions reject discarded defaults only in reachable schemas" {
+    let service = parse_service("test_msgs", "Ping", "Child child\n---\n")?
+    let child = parse_message("test_msgs", "Child", "Leaf leaf")?
+    let leaf = parse_message_for_type_hash("test_msgs", "Leaf", "bool enabled true")?
+    let time = parse_message("builtin_interfaces", "Time", "int32 sec\nuint32 nanosec")?
+    let info = service_event_info_fixture()?
+    assert (try service_type_descriptions(service, [time.clone(), info.clone(), child, leaf.clone()])) is
+        .Err(TypeDescriptionError.UnsupportedType { type_name: "test_msgs/msg/Leaf" })
+
+    let empty = parse_service("test_msgs", "Empty", "---")?
+    let description = service_type_descriptions(empty, [time, info.clone(), leaf])?
+    assert description.event.referenced_type_descriptions.len() == 4
+    assert (try service_type_descriptions(empty, [info])) is
+        .Err(TypeDescriptionError.MissingDependency { type_name: "builtin_interfaces/msg/Time" })
+}
