@@ -43,7 +43,8 @@ priv struct Document {
 
 /// Load the kinematic subset of a UTF-8 URDF document. Visuals, dynamics,
 /// limits and other non-kinematic elements are skipped. Origins default to
-/// zero and moving axes default to +X. DTDs and custom entities are rejected.
+/// zero and moving axes default to +X. Mimic joints, DTDs and custom entities
+/// are rejected.
 /// Limits: 1 MiB per document, 64 KiB per XML token, 16 attributes per tag,
 /// 64 nested elements, 1024 links and joints each, and 256 bytes per name.
 pub fn parse(source: str) -> Tree fails { Error } {
@@ -179,6 +180,8 @@ priv fn PendingJoint.read(mut joint: PendingJoint, token: xml.Token, buf: [u8]) 
         let .Some(axis) = vector_attribute(token, buf, "xyz")? else { fail .MissingAttribute { at, attribute: "xyz" } }
         if !(joint.kind is .Fixed) && axis == ZERO { fail .InvalidAttribute { at, attribute: "xyz" } }
         joint.axis = .Some(axis)
+    } else if std.bytes.eq(tag, "mimic") {
+        fail .UnsupportedMimic { joint: joint.name.clone() }
     } else {
         return .Other
     }
@@ -189,7 +192,7 @@ priv fn required_name(token: xml.Token, buf: [u8], attribute: str) -> str fails 
     let .Some(attr) = token.attr_qualified(buf, attribute) else {
         fail .MissingAttribute { at: token.start, attribute: attribute.clone() }
     }
-    let value = attr.value(buf)
+    let value = attribute_value(attr.raw_value(buf))
     if value.len() > MAX_NAME_BYTES { fail .Limit }
     if only_space(value) { fail .InvalidAttribute { at: attr.value_start, attribute: attribute.clone() } }
     value
@@ -197,7 +200,7 @@ priv fn required_name(token: xml.Token, buf: [u8], attribute: str) -> str fails 
 
 priv fn vector_attribute(token: xml.Token, buf: [u8], attribute: str) -> Option<[f64; 3]> fails { Error } {
     let .Some(attr) = token.attr_qualified(buf, attribute) else { return .None }
-    let value = attr.value(buf)
+    let value = attribute_value(attr.raw_value(buf))
     let vector = parse_vector(value) catch {
         std.Malformed { .. } => fail .InvalidAttribute { at: attr.value_start, attribute: attribute.clone() },
     }
@@ -205,6 +208,23 @@ priv fn vector_attribute(token: xml.Token, buf: [u8], attribute: str) -> Option<
 }
 
 priv fn xml_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }
+
+// Normalize literal XML whitespace first, so whitespace introduced by a
+// character reference remains the referenced character. CRLF is one line break.
+priv fn attribute_value(raw: [u8]) -> str {
+    let end = raw.len()
+    let at = std.bytes.find_byte3(raw, 0, end, '\t', '\n', '\r')
+    if at == end { return xml.decode(raw) }
+    let normalized = std.bytes.Bytes.with_capacity(end)
+    normalized.push_bytes(raw[0..at])
+    while at < end {
+        let byte = raw[at]
+        normalized.push_byte(if xml_space(byte) { ' ' } else { byte })
+        at += 1
+        if byte == '\r' && at < end && raw[at] == '\n' { at += 1 }
+    }
+    xml.decode(normalized.view_of())
+}
 
 priv fn only_space(bytes: [u8]) -> bool {
     for byte in bytes {
