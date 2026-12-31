@@ -7,6 +7,11 @@ Blood's process API. The controller runs in dry-run mode unless you pass
 `--simulate` after the executable paths. Append `--turn-left` to turn
 in place instead of driving forward.
 
+For a stationary sensor check, pass the [scene probe](../burger_scene/README.md)
+as the second executable and append `--scene`. This starts the simulator
+with the obstacle, map and point cloud enabled. The probe checks the scan,
+map, odometry and cloud together. This mode rejects `--simulate`.
+
 Run each mode on Linux in a fresh `ubuntu:26.04` container with
 `--network none`. The programs use DDS domain 0 and communicate over the
 container's loopback interface. No ROS installation or physical robot is
@@ -19,6 +24,12 @@ mkdir -p .blood/burger_launch
 blood build burger_launch.main -o .blood/burger_launch/burger_launch
 blood build burger_udp.main -o .blood/burger_launch/burger_udp
 blood build burger_drive.main -o .blood/burger_launch/burger_drive
+blood build burger_scene.main -o .blood/burger_launch/burger_scene
+
+# Check the stationary scene without a controller.
+docker run --rm --network none \
+  -v "$PWD/.blood/burger_launch:/demo:ro" \
+  ubuntu:26.04 /demo/burger_launch /demo/burger_udp /demo/burger_scene --scene
 
 # Read odometry without publishing velocity commands.
 docker run --rm --network none \
