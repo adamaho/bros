@@ -135,23 +135,25 @@ sequentially because they share the client slots.
 ```
 
 `NODE` can be absolute or relative to the root namespace. `get` prints the
-state label and ID, for example `unconfigured [1]`. `set` accepts a
-case-sensitive transition label or a decimal ID from 0 to 255 without
-leading zeros. It sends the transition directly to the node, which decides
-whether it is available from the current state. An accepted change prints
-`Transitioning successful`. A rejected change prints `Transitioning failed`
-to stderr and exits 1.
+state label and ID, for example `unconfigured [1]`. `set` queries the
+available transitions, then looks for an exact label before comparing
+decimal IDs. If there is no match, it prints the available transitions
+to stderr and exits 1 without requesting a change. An accepted change
+prints `Transitioning successful`. A rejected change prints
+`Transitioning failed` to stderr and exits 1.
 
 `list` prints available transitions in the peer's order, with each
 transition's label, ID, start state and goal state. `--all` (`-a`) lists
 the full transition graph. A reply with no transitions prints nothing.
 
-Discovery and the reply share a five-second timeout. Invalid arguments
-exit 2; a timeout or invalid response exits 1. All three commands use UDPv4
-loopback in `ROS_DOMAIN_ID`. By default, `bros` uses DDS slots 1 and 2
-and talks to a stock ROS peer on slot 0. With `--blood-peer`, `bros`
-uses slots 13 and 14 and talks to the Blood peer on slots 1 and 2 for
-`get`, 3 and 4 for `set`, 7 and 8 for `list`, or 9 and 10 for `list --all`.
+Each command has a five-second timeout, including both service calls for
+`set`. Invalid arguments exit 2; a timeout or invalid response exits 1.
+The commands use UDPv4 loopback in `ROS_DOMAIN_ID`. By default, `bros`
+uses DDS slots 1 and 2 and talks to a stock ROS peer on slot 0.
+With `--blood-peer`, `bros`
+uses slots 13 and 14. The Blood peer uses slots 1 and 2 for `get`,
+7 and 8 for `list` and the `set` lookup, 3 and 4 for the change request
+itself, and 9 and 10 for `list --all`.
 
 ## List and locate installed packages
 
