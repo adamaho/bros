@@ -1,0 +1,53 @@
+namespace bros.rosidl
+
+test "ROS AddTwoInts generates request and response types and CDR codecs" {
+    let service = parse_service("example_interfaces", "AddTwoInts", "int64 a\r\nint64 b\r\n---\r\nint64 sum")?
+    assert service.request().fields().len() == 2
+    assert service.response().fields().len() == 1
+    let source = generate_service(service)?
+    assert source.starts_with("namespace bros.example_interfaces.srv\n\npub struct AddTwoIntsRequest {\n    pub a: i64,\n    pub b: i64,\n}\n")
+    assert source.contains("pub struct AddTwoIntsResponse {\n    pub sum: i64,\n}\n")
+    assert source.contains("writer.write_i64(message.a)\n    writer.write_i64(message.b)")
+    assert source.contains("writer.write_i64(message.sum)")
+    assert source.contains("pub fn AddTwoIntsRequest.encode(message: bros.example_interfaces.srv.AddTwoIntsRequest)")
+    assert source.contains("pub fn AddTwoIntsResponse.decode(payload: [u8]) -> bros.example_interfaces.srv.AddTwoIntsResponse")
+}
+
+test "empty ROS service halves retain the Lyrical CDR dummy member" {
+    let service = parse_service("std_srvs", "Empty", "# Request has no fields\n---\n# Neither does response")?
+    assert service.request().fields().len() == 0
+    assert service.response().fields().len() == 0
+    let source = generate_service(service)?
+    assert source.contains("EmptyRequest, mut writer: bros.cdr.Writer) fails { std.Overflow, std.Malformed } {\n    writer.write_u8(0)\n")
+    assert source.contains("EmptyResponse, mut writer: bros.cdr.Writer) fails { std.Overflow, std.Malformed } {\n    writer.write_u8(0)\n")
+    assert source.contains("    let _ = reader.read_u8()?\n    bros.std_srvs.srv.EmptyRequest {}")
+    assert source.contains("    let _ = reader.read_u8()?\n    bros.std_srvs.srv.EmptyResponse {}")
+}
+
+test "ROS service diagnostics preserve original field and separator lines" {
+    assert (try parse_service("test_msgs", "", "---")) is .Err(ServiceError.InvalidServiceName { name: "" })
+    assert (try parse_service("test_msgs", "Probe", "# ---\n--- # not a separator")) is .Err(ServiceError.MissingSeparator)
+    assert (try parse_service("test_msgs", "Probe", "---\n\n---")) is .Err(ServiceError.DuplicateSeparator { line: 3 })
+    assert (try parse_service("test_msgs", "Probe", "\nuint8 item\nuint8 item\n---")) is
+        .Err(ServiceError.InvalidField { line: 3, detail: "duplicate field 'item'" })
+    assert (try parse_service("test_msgs", "Probe", "uint8 item\n---\n\nuint8 item\nuint8 item")) is
+        .Err(ServiceError.InvalidField { line: 5, detail: "duplicate field 'item'" })
+}
+
+test "ROS service halves share message field rules and retain nested message namespaces" {
+    let service = parse_service("match", "Probe", "ProbeRequest nested\n---\nmatch/ProbeResponse nested")?
+    let source = generate_service(service)?
+    assert source.starts_with("namespace bros.r#match.srv\n")
+    assert source.contains("pub nested: bros.r#match.msg.ProbeRequest")
+    assert source.contains("pub nested: bros.r#match.msg.ProbeResponse")
+    assert source.contains("bros.r#match.msg.ProbeRequest.write_cdr)?")
+    assert source.contains("bros.r#match.msg.ProbeResponse.write_cdr)?")
+    assert source.contains("bros.r#match.msg.ProbeRequest.read_cdr(mut reader)?")
+    assert source.contains("bros.r#match.msg.ProbeResponse.read_cdr(mut reader)?")
+    assert source.contains("    bros.r#match.srv.ProbeRequest {\n")
+    assert source.contains("    bros.r#match.srv.ProbeResponse {\n")
+
+    let unsupported = parse_service("test_msgs", "Probe", "---\nwstring label")?
+    assert (try generate_service(unsupported)) is
+        .Err(GenerateError.UnsupportedField { field: "label", detail: "wstring CDR encoding is unsupported" })
+}

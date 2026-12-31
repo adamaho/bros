@@ -1,0 +1,105 @@
+namespace bros.rosidl
+
+pub enum ServiceError {
+    InvalidPackageName { name: str },
+    InvalidServiceName { name: str },
+    InvalidField { line: u64, detail: str },
+    MissingSeparator,
+    DuplicateSeparator { line: u64 },
+}
+
+pub struct Service {
+    priv request: Message,
+    priv response: Message,
+}
+
+pub fn Service.request(service: Service) -> view Message {
+    service.request
+}
+
+pub fn Service.response(service: Service) -> view Message {
+    service.response
+}
+
+/// Parse a ROS 2 `.srv` with exactly one standalone `---` line. Both halves
+/// accept the same field syntax as `parse_message`, including empty bodies.
+/// Field diagnostics use 1-based lines in the original service source.
+pub fn parse_service(package_name: str, service_name: str, source: str) -> Service
+    fails { ServiceError } {
+    let request_name = "${service_name}Request"
+    let response_name = "${service_name}Response"
+    if service_name.is_empty() || !is_message_name(response_name) {
+        fail ServiceError.InvalidServiceName { name: service_name.clone() }
+    }
+    if !is_lower_name(package_name) {
+        fail .InvalidPackageName { name: package_name.clone() }
+    }
+
+    let request = ""
+    let response = ""
+    let separator: u64 = 0
+    let line: u64 = 0
+    for raw_line in source.lines() {
+        line += 1
+        if raw_line == "---" || raw_line == "---\r" {
+            if separator != 0 { fail ServiceError.DuplicateSeparator { line } }
+            separator = line
+        } else if separator == 0 {
+            request.push(raw_line)
+            request.push("\n")
+        } else {
+            response.push(raw_line)
+            response.push("\n")
+        }
+    }
+    if separator == 0 { fail ServiceError.MissingSeparator }
+    let name = MessageName { package_name: package_name.clone(), name: service_name.clone() }
+    let parsed_request = parse_service_half(name, request_name, request, 0)?
+    let parsed_response = parse_service_half(name, response_name, response, separator)?
+    Service { request: move parsed_request, response: move parsed_response }
+}
+
+priv fn parse_service_half(service: MessageName, half_name: str, source: str,
+    offset: u64) -> Message fails { ServiceError } {
+    parse_message_body(service.package_name, half_name, source, .Service) catch {
+        MsgError.InvalidField { line, detail } => fail .InvalidField { line: offset + line, detail: move detail },
+        MsgError.InvalidPackageName { name } => fail .InvalidPackageName { name: move name },
+        MsgError.InvalidMessageName { .. } => fail .InvalidServiceName { name: service.name.clone() },
+    }
+}
+
+/// Emit `<Name>Request` and `<Name>Response` in `bros.<package>.srv`, with
+/// inherent CDR1 cursor and payload codecs. Nested fields refer to `.msg`
+/// definitions as usual. Empty halves encode the Lyrical IDL dummy uint8.
+/// The same field and inline array limits as `generate_message` apply.
+pub fn generate_service(service: Service) -> str fails { GenerateError } {
+    let name = service.request.name()
+    let namespace_name = "bros.${blood_identifier(name.package_name)}.srv"
+    let source = "namespace $namespace_name\n\n"
+    source.push(generate_service_half(service.request, namespace_name)?)
+    source.push("\n")
+    source.push(generate_service_half(service.response, namespace_name)?)
+    source
+}
+
+priv fn generate_service_half(message: Message, namespace_name: str) -> str fails { GenerateError } {
+    let name = message.name()
+    let generated = generate_message(message)?
+    let header = "namespace ${message_namespace(name.package_name)}\n\n"
+    let message_type = blood_message_type(name)
+    let service_type = "$namespace_name.${name.name}"
+
+    // Keep the generated struct and cursor codecs. Requalify only the owning
+    // type; field types and nested codec calls still refer to `.msg` types.
+    let impl_start = generated.find("\nimpl bros.Message for ") ?? generated.len()
+    let source = generated[header.len()..impl_start].clone()
+        .replace("message: $message_type, mut writer:", "message: $service_type, mut writer:")
+        .replace("-> $message_type fails", "-> $service_type fails")
+        .replace("\n    $message_type {", "\n    $service_type {")
+
+    source.push("\npub fn ${name.name}.encode(message: $service_type) -> std.Vec<u8> fails { std.Overflow, std.Malformed } {\n")
+    source.push("    let writer = bros.cdr.Writer.new()\n    message.write_cdr(mut writer)?\n    writer.finish()\n}\n")
+    source.push("\npub fn ${name.name}.decode(payload: [u8]) -> $service_type fails { std.Malformed } {\n")
+    source.push("    let reader = bros.cdr.Reader.new(payload)?\n    let message = $service_type.read_cdr(mut reader)?\n    reader.finish()?\n    message\n}\n")
+    source
+}
