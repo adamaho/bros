@@ -1,0 +1,184 @@
+namespace lookup_client
+
+// Build with `blood build lookup_client.main -o .blood/lookup-client`.
+// Run the binary in the same `docker run --network none` container as
+// `ros2 run tf2_ros buffer_server`, on ros:lyrical-ros-base with ROS_DOMAIN_ID=0
+// and RMW_IMPLEMENTATION=rmw_fastrtps_cpp. No TF publishers are needed.
+// Stock tf2_ros 0.45.12 aborts on cancellation of a queued lookup because it
+// tries to transition directly from EXECUTING to CANCELED. The probe reports
+// the missing cancel reply as a timeout and exits nonzero.
+priv const ACTION: str = "/tf2_buffer_server/_action"
+priv const LOOKUP: str = "tf2_msgs/action/LookupTransform"
+priv const WAIT_MS: u64 = 5_000
+priv const DISCOVERY_MS: u64 = 15_000
+priv const POLL_MS: i64 = 10
+priv const FRAME: str = "lookup_client_identity"
+priv const MISSING: str = "lookup_client_missing"
+
+priv enum ExampleError {
+    Failed { message: str },
+}
+
+priv fn finish_reply(reader: bros.cdr.Reader, payload: [u8]) fails { std.Malformed } {
+    // Fast DDS can round RTPS DATA up to a four-byte boundary without
+    // setting the CDR encapsulation's padding count. Ignore only that
+    // alignment tail after reading the complete typed reply.
+    if reader.remaining() <= 3 && payload.len() % 4 == 0 && payload[3] == 0 { return }
+    reader.finish()?
+}
+
+priv fn call(mut client: bros.services.SerializedClient, service: str, payload: [u8])
+    -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { ExampleError } {
+    let id = client.send_request(payload) catch {
+        _ => fail .Failed { message: "$service: could not send request" },
+    }
+    errdefer { let _ = client.remove_pending_request(id) }
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < WAIT_MS {
+        let reply = client.take_response(id) catch {
+            _ => fail .Failed { message: "$service: could not receive response" },
+        }
+        if reply is .Some(bytes) { return bytes }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    fail .Failed { message: "$service: timed out waiting for response" }
+}
+
+priv fn send_goal(mut client: bros.services.SerializedClient, target: str, source: str, timeout_sec: i32)
+    -> bros.unique_identifier_msgs.msg.UUID needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { ExampleError, std.os.Errno, std.Overflow, std.Malformed } {
+    let random = std.Uuid.v4()?
+    let id: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        id[i] = (random.hi >> (56 - i * 8)).to_u8()
+        id[i + 8] = (random.lo >> (56 - i * 8)).to_u8()
+    }
+    let goal_id = bros.unique_identifier_msgs.msg.UUID { uuid: id }
+    let latest = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let request = bros.tf2_msgs.action.LookupTransform_SendGoal_Request {
+        goal_id,
+        goal: bros.tf2_msgs.action.LookupTransformGoal {
+            target_frame: target.clone(), source_frame: source.clone(), source_time: latest,
+            timeout: bros.builtin_interfaces.msg.Duration { sec: timeout_sec, nanosec: 0 },
+            target_time: latest, fixed_frame: "", advanced: false,
+        },
+    }
+    let bytes = call(mut client, "send_goal", request.encode()?)?
+    let reader = bros.cdr.Reader.new(bytes)?
+    let response = bros.tf2_msgs.action.LookupTransform_SendGoal_Response.read_cdr(mut reader)?
+    finish_reply(reader, bytes)?
+    if !response.accepted { fail .Failed { message: "send_goal: goal rejected ($source -> $target)" } }
+    goal_id
+}
+
+priv fn get_result(mut client: bros.services.SerializedClient, goal_id: bros.unique_identifier_msgs.msg.UUID)
+    -> bros.tf2_msgs.action.LookupTransform_GetResult_Response needs { std.sys.Net, std.sys.Clock }
+    fails { ExampleError, std.Overflow, std.Malformed } {
+    let request = bros.tf2_msgs.action.LookupTransform_GetResult_Request { goal_id }
+    let bytes = call(mut client, "get_result", request.encode()?)?
+    let reader = bros.cdr.Reader.new(bytes)?
+    let response = bros.tf2_msgs.action.LookupTransform_GetResult_Response.read_cdr(mut reader)?
+    finish_reply(reader, bytes)?
+    response
+}
+
+priv fn cancel_goal(mut client: bros.services.SerializedClient, goal_id: bros.unique_identifier_msgs.msg.UUID)
+    needs { std.sys.Net, std.sys.Clock } fails { ExampleError, std.Malformed } {
+    let request = bros.action_msgs.srv.CancelGoalRequest {
+        goal_info: bros.action_msgs.msg.GoalInfo {
+            goal_id, stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+        },
+    }
+    // Nonzero UUID and zero timestamp select only this goal.
+    let bytes = call(mut client, "cancel_goal", request.encode())?
+    let reader = bros.cdr.Reader.new(bytes)?
+    let response = bros.action_msgs.srv.CancelGoalResponse.read_cdr(mut reader)?
+    finish_reply(reader, bytes)?
+    let success: bros.actions.CancelReturnCode = .None
+    if response.return_code != success.to_i8() ||
+        response.goals_canceling.len() != 1 || response.goals_canceling[0].goal_id.uuid != goal_id.uuid {
+        fail .Failed { message: "cancel_goal: expected the queued goal to be canceling (return code ${response.return_code})" }
+    }
+}
+
+priv fn run() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { ExampleError, bros.TransportError, bros.services.Error, std.os.Errno,
+        std.Overflow, std.Malformed, std.sys.IoError } {
+    // Stock Fast DDS occupies slot 0. Each client binds a distinct pair of
+    // slots with reliable, volatile service QoS and one pending request.
+    let send = bros.services.SerializedClient.open(0, 1, 0, 0, "$ACTION/send_goal", "${LOOKUP}_SendGoal", 1)?
+    defer send.close()
+    let result = bros.services.SerializedClient.open(0, 3, 0, 0, "$ACTION/get_result", "${LOOKUP}_GetResult", 1)?
+    defer result.close()
+    let cancel = bros.services.SerializedClient.open(0, 5, 0, 0, "$ACTION/cancel_goal", "action_msgs/srv/CancelGoal", 1)?
+    defer cancel.close()
+
+    let timer = std.time.Timer.start()
+    loop {
+        let send_ready = send.poll()?
+        let result_ready = result.poll()?
+        let cancel_ready = cancel.poll()?
+        if send_ready && result_ready && cancel_ready { break }
+        if timer.elapsed_ms() >= DISCOVERY_MS {
+            fail .Failed { message: "discovery timed out (send_goal=$send_ready, get_result=$result_ready, cancel_goal=$cancel_ready)" }
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+
+    let succeeded: bros.actions.GoalStatus = .Succeeded
+    let canceled: bros.actions.GoalStatus = .Canceled
+    let identity = send_goal(mut send, FRAME, FRAME, 0)?
+    let found = get_result(mut result, identity)?
+    let stamped = found.result.transform
+    let translation = stamped.transform.translation
+    let rotation = stamped.transform.rotation
+    if found.status != succeeded.to_i8() || found.result.error.error != bros.tf2_msgs.msg.NO_ERROR ||
+        stamped.header.frame_id != FRAME || stamped.child_frame_id != FRAME ||
+        [translation.x, translation.y, translation.z] != [0.0, 0.0, 0.0] ||
+        [rotation.x, rotation.y, rotation.z, rotation.w] != [0.0, 0.0, 0.0, 1.0] {
+        fail .Failed { message: "identity: expected a successful identity transform (status ${found.status})" }
+    }
+    std.sys.Stdio.write_out("identity lookup: succeeded\n")?
+
+    let missing = send_goal(mut send, FRAME, MISSING, 0)?
+    let unknown = get_result(mut result, missing)?
+    // The stock buffer server completes the action and reports the error in
+    // the TF2 result, so the action status itself is still SUCCEEDED.
+    if unknown.status != succeeded.to_i8() || unknown.result.error.error != bros.tf2_msgs.msg.LOOKUP_ERROR ||
+        unknown.result.error.error_string.is_empty() {
+        fail .Failed { message: "unknown frame: expected LOOKUP_ERROR (status ${unknown.status}, TF2 error ${unknown.result.error.error})" }
+    }
+    std.sys.Stdio.write_out("unknown frame: LOOKUP_ERROR\n")?
+
+    // Give the server a finite fallback timeout if the remote cancel cannot
+    // be delivered. It must be long enough to keep the goal queued for cancel.
+    let queued = send_goal(mut send, FRAME, MISSING, 15)?
+    cancel_goal(mut cancel, queued)?
+    let terminal = get_result(mut result, queued)?
+    if terminal.status != canceled.to_i8() {
+        fail .Failed { message: "queued lookup: expected CANCELED (status ${terminal.status})" }
+    }
+    std.sys.Stdio.write_out("queued lookup: canceled\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        try {
+            run()?
+            0
+        } catch {
+            ExampleError.Failed { message } | bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("lookup-client: $message")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("lookup-client: malformed CDR at byte $at")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("lookup-client: could not complete LookupTransform exchange")
+                1
+            },
+        }
+    }
+}
