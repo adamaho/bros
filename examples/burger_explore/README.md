@@ -337,7 +337,7 @@ errors can send the original controller back into realignment: it aims
 alternately at the waypoint position and the required final heading, using
 the same `1e-8` tolerance for meters and radians. The other six failures
 spent 915–989 ticks on translation (76–82% of the budget). They all reached
-one frontier with 6,384–6,396 free cells (up from 6,159), but only 196–245
+one frontier with 6,384–6,396 free cells (up from 6,159), but only 190–245
 occupied cells (down from 298), forcing a third route. At the limit they
 still had 1–9 waypoints to finish, including the active waypoint.
 
