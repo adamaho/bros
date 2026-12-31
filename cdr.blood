@@ -112,11 +112,24 @@ pub fn Writer.write_string(mut writer: Writer, value: str) fails { std.Overflow,
 @derive(Copy)
 pub struct Reader {
     priv body: std.bytes.Reader
+    priv big_endian: bool
 }
 
+/// Read a little-endian CDR1 payload (encapsulation ID 0x0001).
 pub fn Reader.new(payload: [u8]) -> Reader fails { std.Malformed } {
+    Reader.from_payload(payload, false)?
+}
+
+/// Read either big-endian (0x0000) or little-endian (0x0001) plain CDR1.
+pub fn Reader.new_any_endian(payload: [u8]) -> Reader fails { std.Malformed } {
+    Reader.from_payload(payload, true)?
+}
+
+priv fn Reader.from_payload(payload: [u8], allow_big_endian: bool) -> Reader fails { std.Malformed } {
     if payload.len() < 4 { fail std.Malformed { at: payload.len() } }
-    if std.bytes.load_u16_be(payload, 0) != 1 { fail std.Malformed { at: 0 } }
+    let representation = std.bytes.load_u16_be(payload, 0)
+    let big_endian = representation == 0
+    if representation != 1 && !(allow_big_endian && big_endian) { fail std.Malformed { at: 0 } }
     // The low two option bits count trailing bytes outside the CDR body.
     let padding = std.bytes.load_u16_be(payload, 2).to_u64()
     if padding > 3 { fail std.Malformed { at: 2 } }
@@ -127,7 +140,7 @@ pub fn Reader.new(payload: [u8]) -> Reader fails { std.Malformed } {
     for i in end..payload.len() {
         if payload[i] != 0 { fail std.Malformed { at: i } }
     }
-    Reader { body: std.bytes.Reader.new(payload[4..end]) }
+    Reader { body: std.bytes.Reader.new(payload[4..end]), big_endian }
 }
 
 pub fn Reader.remaining(reader: Reader) -> u64 { reader.body.remaining() }
@@ -157,11 +170,15 @@ pub fn Reader.read_u8(mut reader: Reader) -> u8 fails { std.Malformed } {
 }
 
 pub fn Reader.read_u16(mut reader: Reader) -> u16 fails { std.Malformed } {
-    std.bytes.load_u16_le(reader.take_aligned(2)?, 0)
+    let big_endian = reader.big_endian
+    let bytes = reader.take_aligned(2)?
+    if big_endian { std.bytes.load_u16_be(bytes, 0) } else { std.bytes.load_u16_le(bytes, 0) }
 }
 
 pub fn Reader.read_u32(mut reader: Reader) -> u32 fails { std.Malformed } {
-    std.bytes.load_u32_le(reader.take_aligned(4)?, 0)
+    let big_endian = reader.big_endian
+    let bytes = reader.take_aligned(4)?
+    if big_endian { std.bytes.load_u32_be(bytes, 0) } else { std.bytes.load_u32_le(bytes, 0) }
 }
 
 /// Read a bounded sequence count, reporting a bound violation at the count field.
@@ -172,8 +189,13 @@ pub fn Reader.read_bounded_count(mut reader: Reader, maximum: u32) -> u32 fails 
     count
 }
 
+priv fn load_u64(bytes: [u8], at: u64, big_endian: bool) -> u64 {
+    if big_endian { std.bytes.load_u64_be(bytes, at) } else { std.bytes.load_u64_le(bytes, at) }
+}
+
 pub fn Reader.read_u64(mut reader: Reader) -> u64 fails { std.Malformed } {
-    std.bytes.load_u64_le(reader.take_aligned(8)?, 0)
+    let big_endian = reader.big_endian
+    load_u64(reader.take_aligned(8)?, 0, big_endian)
 }
 
 pub fn Reader.read_i8(mut reader: Reader) -> i8 fails { std.Malformed } { reader.read_u8()?.to_i8() }
@@ -188,11 +210,12 @@ pub fn Reader.read_f64_sequence(mut reader: Reader) -> Vec<f64> fails { std.Malf
     if count == 0 { return [] }
     // Align the first element and check the entire span before allocating.
     let first = reader.read_f64()?
+    let big_endian = reader.big_endian
     let rest = reader.read_bytes((count - 1) * 8)?
     let values = Vec.with_capacity<f64>(count)
     values.push(first)
     for i in 0..(count - 1) {
-        values.push(std.f64.from_bits(std.bytes.load_u64_le(rest, i * 8)))
+        values.push(std.f64.from_bits(load_u64(rest, i * 8, big_endian)))
     }
     values
 }

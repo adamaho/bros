@@ -141,3 +141,94 @@ test "CDR1 rejects invalid string lengths, terminators, and UTF-8" {
     let invalid_utf8 = Reader.new([0, 1, 0, 0, 2, 0, 0, 0, 255, 0])?
     assert (try invalid_utf8.read_string()).is_err()
 }
+
+test "opt-in CDR1 reader decodes big-endian primitives and preserves IEEE bits" {
+    let payload: Vec<u8> = [
+        0, 0, 0, 0,
+        0x11, 0xfe, 1, 0xaa,
+        0x22, 0x33, 0x80, 0,
+        0x44, 0x55, 0x66, 0x77,
+        0x80, 0, 0, 0,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x80, 0, 0, 0, 0, 0, 0, 0,
+        0x7f, 0xc0, 0, 0x55, 0xaa, 0xaa, 0xaa, 0xaa,
+        0x80, 0, 0, 0, 0, 0, 0, 0,
+        8, 9,
+    ]
+    let rejected = try Reader.new(payload)
+    assert rejected is .Err(std.Malformed { at: 0 })
+    let reader = Reader.new_any_endian(payload)?
+    assert reader.read_u8()? == 0x11
+    assert reader.read_i8()? == -2
+    assert reader.read_bool()?
+    assert reader.read_u16()? == 0x2233
+    assert reader.read_i16()? == -32768
+    assert reader.read_u32()? == 0x4455_6677
+    assert reader.read_i32()? == -2147483648
+    assert reader.read_u64()? == 0x8899_aabb_ccdd_eeff
+    assert reader.read_i64()? == -9223372036854775808
+    assert reader.read_f32()?.to_bits() == 0x7fc0_0055
+    assert reader.read_f64()?.to_bits() == 0x8000_0000_0000_0000
+    assert reader.read_bytes(2)? == [8, 9]
+    reader.finish()?
+
+    let writer = Writer.new()
+    writer.write_u32(0x4455_6677)
+    let little_endian = writer.finish()
+    let little = Reader.new_any_endian(little_endian)?
+    assert little.read_u32()? == 0x4455_6677
+    little.finish()?
+}
+
+test "opt-in CDR1 reader validates encapsulation and declared padding" {
+    let reader = Reader.new_any_endian([0, 0, 0, 3, 1, 0, 0, 0])?
+    assert reader.remaining() == 1
+    assert reader.read_bool()?
+    let past_body = try reader.read_u8()
+    assert past_body is .Err(std.Malformed { at: 5 })
+    reader.finish()?
+
+    let short = try Reader.new_any_endian([0, 0, 0])
+    assert short is .Err(std.Malformed { at: 3 })
+    let unsupported_ids: [u8; 6] = [2, 3, 6, 7, 8, 9]
+    for id in unsupported_ids {
+        let unsupported = try Reader.new_any_endian([0, id, 0, 0])
+        assert unsupported is .Err(std.Malformed { at: 0 })
+    }
+    let options = try Reader.new_any_endian([0, 0, 1, 0])
+    assert options is .Err(std.Malformed { at: 2 })
+    let missing = try Reader.new_any_endian([0, 0, 0, 1])
+    assert missing is .Err(std.Malformed { at: 3 })
+    let unaligned = try Reader.new_any_endian([0, 0, 0, 1, 0, 0, 0])
+    assert unaligned is .Err(std.Malformed { at: 3 })
+    let nonzero = try Reader.new_any_endian([0, 0, 0, 1, 0, 0, 0, 1])
+    assert nonzero is .Err(std.Malformed { at: 7 })
+}
+
+test "big-endian CDR1 reports malformed fields at message offsets" {
+    let reader = Reader.new_any_endian([0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1, 0])?
+    let bool_reader = reader
+    let invalid_bool = try bool_reader.read_bool()
+    assert invalid_bool is .Err(std.Malformed { at: 4 })
+    assert reader.read_u8()? == 2
+    let truncated = try reader.read_u64()
+    assert truncated is .Err(std.Malformed { at: 5 })
+    let oversized = try reader.read_bytes(std.u64.MAX)
+    assert oversized is .Err(std.Malformed { at: 5 })
+    let bound = try reader.read_bounded_count(255)
+    assert bound is .Err(std.Malformed { at: 8 })
+
+    let sequence = Reader.new_any_endian([
+        0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+        0, 0, 0, 0, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0,
+    ])?
+    let oversized_sequence = try sequence.read_f64_sequence()
+    assert oversized_sequence is .Err(std.Malformed { at: 20 })
+
+    let short_string = Reader.new_any_endian([0, 0, 0, 0, 0, 0, 0, 3, 195, 169])?
+    let missing_byte = try short_string.read_string()
+    assert missing_byte is .Err(std.Malformed { at: 8 })
+    let invalid_string = Reader.new_any_endian([0, 0, 0, 0, 0, 0, 0, 2, 255, 0])?
+    let invalid_utf8 = try invalid_string.read_string()
+    assert invalid_utf8 is .Err(std.Malformed { at: 8 })
+}

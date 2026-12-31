@@ -131,6 +131,15 @@ and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
 0.11.11 (`Stores.ROS2_LYRICAL`) and were independently confirmed with
 stock ROS 2 Lyrical.
 
+For explicit decoding of plain CDR1 buffers, use
+`bros.cdr.Reader.new_any_endian(payload)`. It selects big-endian (`0x0000`) or
+little-endian (`0x0001`) from the encapsulation. Pass the cursor to a codec
+that reads multibyte fields through the cursor, such as
+`bros.sensor_msgs.msg.JointState.read_cdr(mut reader)`, then call
+`reader.finish()` after reading the complete body. `Reader.new`, the writer,
+and the existing transport and message decode entry points remain
+little-endian only.
+
 ### In-memory `/chatter`
 
 This example is tested in `node_tests.blood`:
