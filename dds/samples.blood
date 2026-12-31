@@ -57,7 +57,7 @@ priv struct PendingSample {
 
 pub struct Inbox {
     priv depth: u64
-    priv string_type: bool
+    priv sample_shape: SampleShape
     priv reader_id: [u8; 4]
     priv samples: std.VecDeque<TimedSample<bros.SerializedSample>>
     priv next_expiry: Option<i64>
@@ -74,7 +74,7 @@ pub fn Inbox.new(depth: u64, type_name: str) -> Inbox {
 pub fn Inbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) -> Inbox {
     Inbox {
         depth,
-        string_type: type_name == "std_msgs/msg/String",
+        sample_shape: sample_shape(type_name),
         reader_id,
         samples: std.VecDeque.new(),
         next_expiry: .None,
@@ -146,7 +146,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             let index = sample_sequence_index(inbox, guid)
             if !sample_is_new(inbox, index, data.writer_sn) { continue }
             if limit_writers && !can_admit_sample_writer(inbox, guid, index) { continue }
-            let size = sample_length(inbox, data.payload) catch { std.Malformed { .. } => continue }
+            let size = sample_length(inbox.sample_shape, data.payload) catch { std.Malformed { .. } => continue }
             let sequence = SampleSequence { guid, sn: data.writer_sn }
             let first = if pending_sample_index(inbox, sequence) is .Some(at) {
                 fragment_sample_time(inbox.pending[at].time, time)
@@ -169,7 +169,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             if limit_writers && !can_admit_sample_writer(inbox, guid, index) { continue }
             let sequence = SampleSequence { guid, sn: frag.writer_sn }
             let .Some(sample) = assemble_sample(mut inbox, sequence, frag, time, lifespan) else { continue }
-            let size = sample_length(inbox, sample.sample.payload) catch { std.Malformed { .. } => continue }
+            let size = sample_length(inbox.sample_shape, sample.sample.payload) catch { std.Malformed { .. } => continue }
             sample.sample.payload.truncate(size)
             record_sample_sequence(mut inbox, sequence)
             store_sample(mut inbox, move sample, now)
@@ -373,9 +373,39 @@ priv fn fragment_is_live(frag: bros.rtps.DataFrag, flags: u8) -> bool {
     false
 }
 
-priv fn sample_length(inbox: Inbox, payload: [u8]) -> u64 fails { std.Malformed } {
-    if !inbox.string_type { return payload.len() }
+@derive(Copy)
+priv enum SampleShape {
+    Opaque
+    String
+    ShortScalar { serialized_size: u64 }
+}
+
+priv fn sample_shape(type_name: str) -> SampleShape {
+    match type_name {
+        "std_msgs/msg/String" => .String,
+        "std_msgs/msg/Bool" | "std_msgs/msg/Byte" | "std_msgs/msg/Char" |
+        "std_msgs/msg/Empty" | "std_msgs/msg/Int8" | "std_msgs/msg/UInt8" => .ShortScalar { serialized_size: 5 },
+        "std_msgs/msg/Int16" | "std_msgs/msg/UInt16" => .ShortScalar { serialized_size: 6 },
+        _ => .Opaque,
+    }
+}
+
+priv fn sample_length(shape: SampleShape, payload: [u8]) -> u64 fails { std.Malformed } {
     // Fast DDS can round DATA to four octets without setting the CDR padding option.
+    match shape {
+        .Opaque => payload.len(),
+        .String => string_sample_length(payload)?,
+        .ShortScalar { serialized_size } => {
+            if payload.len() == 8 && std.bytes.load_u32_be(payload, 0) == 0x00010000 {
+                serialized_size
+            } else {
+                payload.len()
+            }
+        },
+    }
+}
+
+priv fn string_sample_length(payload: [u8]) -> u64 fails { std.Malformed } {
     let end = payload.len()
     if end >= 9 && end % 4 == 0 && std.bytes.load_u32_be(payload, 0) == 0x00010000 {
         let serialized_length = 8 + std.bytes.load_u32_le(payload, 4).to_u64()

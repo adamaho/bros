@@ -56,7 +56,7 @@ priv struct ReliableFragmentTime {
 /// Reliable user data for one local subscription.
 pub struct ReliableInbox {
     priv depth: u64,
-    priv string_type: bool,
+    priv sample_shape: SampleShape,
     priv reader_id: [u8; 4],
     priv request_backpressure: bool,
     priv writers: Vec<ReliableWriter>,
@@ -75,7 +75,7 @@ pub fn ReliableInbox.new(depth: u64, type_name: str) -> ReliableInbox {
 pub fn ReliableInbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) -> ReliableInbox {
     ReliableInbox {
         depth,
-        string_type: type_name == "std_msgs/msg/String",
+        sample_shape: sample_shape(type_name),
         reader_id,
         request_backpressure: false,
         writers: [],
@@ -289,10 +289,9 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
             let payload: [u8] = if retired || sample_expired(expires_at, time.now) {
                 // Resolve expired and lifecycle changes without storing a payload.
                 []
-            } else if inbox.string_type {
-                string_sample(data.payload) catch { std.Malformed { .. } => return }
             } else {
-                data.payload
+                let size = sample_length(inbox.sample_shape, data.payload) catch { std.Malformed { .. } => return }
+                data.payload[..size]
             }
             let i = reliable_writer_slot(mut inbox, guid)
             // Resolve each live sample once, even if it has to wait for earlier DATA.
@@ -456,10 +455,8 @@ priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.r
         return released
     }
     let .Some(payload) = assemble_reliable_fragment(mut inbox, sequence, frag) else { return [] }
-    if inbox.string_type {
-        let normalized = string_sample(payload) catch { std.Malformed { .. } => return [] }
-        payload.truncate(normalized.len())
-    }
+    let size = sample_length(inbox.sample_shape, payload) catch { std.Malformed { .. } => return [] }
+    payload.truncate(size)
     let bytes = reliable_large_bytes(payload.len())
     if bytes != 0 && !inbox.writers[i].reader.fragment_is_next(frag.writer_sn) {
         let used: u64 = 0

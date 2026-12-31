@@ -1,0 +1,89 @@
+namespace bros.std_msgs.msg
+
+priv fn assert_scalar_cdr<M: bros.Message>(message: M, name: str, fixture: [u8])
+    fails { std.Overflow, std.Malformed } {
+    assert M.type_name() == "std_msgs/msg/$name"
+    assert message.encode()?.view_of() == fixture
+    let decoded: M = bros.Message.decode(fixture)?
+    assert decoded.encode()?.view_of() == fixture
+    for end in 0..fixture.len() {
+        let truncated: Result<M, std.Malformed> = try bros.Message.decode(fixture[..end])
+        assert truncated.is_err()
+    }
+}
+
+test "std_msgs Bool, Byte, Char and Empty use one CDR1 octet" {
+    assert_scalar_cdr(Bool { data: false }, "Bool", b"\0\x01\0\0\0")?
+    assert_scalar_cdr(Bool { data: true }, "Bool", b"\0\x01\0\0\x01")?
+    assert_scalar_cdr(Byte { data: 255 }, "Byte", b"\0\x01\0\0\xff")?
+    assert_scalar_cdr(Char { data: 255 }, "Char", b"\0\x01\0\0\xff")?
+    // The ROS schema is empty; rosidl inserts a dummy uint8 in the IDL.
+    assert_scalar_cdr(Empty {}, "Empty", b"\0\x01\0\0\0")?
+}
+
+test "std_msgs signed and unsigned scalars retain width, sign, and little-endian order" {
+    assert_scalar_cdr(Int8 { data: -128 }, "Int8", b"\0\x01\0\0\x80")?
+    assert_scalar_cdr(Int16 { data: -32767 }, "Int16", b"\0\x01\0\0\x01\x80")?
+    assert_scalar_cdr(Int32 { data: -2147483647 }, "Int32", b"\0\x01\0\0\x01\0\0\x80")?
+    assert_scalar_cdr(Int64 { data: -9223372036854775807 }, "Int64", b"\0\x01\0\0\x01\0\0\0\0\0\0\x80")?
+    assert_scalar_cdr(UInt8 { data: 255 }, "UInt8", b"\0\x01\0\0\xff")?
+    assert_scalar_cdr(UInt16 { data: 0xfedc }, "UInt16", b"\0\x01\0\0\xdc\xfe")?
+    assert_scalar_cdr(UInt32 { data: 0xfedcba98 }, "UInt32", b"\0\x01\0\0\x98\xba\xdc\xfe")?
+    assert_scalar_cdr(UInt64 { data: 0xfedcba9876543210 }, "UInt64", b"\0\x01\0\0\x10\x32\x54\x76\x98\xba\xdc\xfe")?
+}
+
+test "std_msgs floating-point scalars preserve IEEE 754 bytes including signed zero and NaN payloads" {
+    assert_scalar_cdr(Float32 { data: -2.5 }, "Float32", b"\0\x01\0\0\0\0\x20\xc0")?
+    assert_scalar_cdr(Float64 { data: -2.5 }, "Float64", b"\0\x01\0\0\0\0\0\0\0\0\x04\xc0")?
+    assert_scalar_cdr(Float32 { data: std.f32.from_bits(0x80000000) },
+        "Float32", b"\0\x01\0\0\0\0\0\x80")?
+    assert_scalar_cdr(Float64 { data: std.f64.from_bits(0x7ff8000000000042) },
+        "Float64", b"\0\x01\0\0\x42\0\0\0\0\0\xf8\x7f")?
+}
+
+test "std_msgs scalars accept declared zero padding and reject malformed CDR1" {
+    assert Bool.decode(b"\0\x01\0\x03\x01\0\0\0")?.data
+    assert Byte.decode(b"\0\x01\0\x03\xff\0\0\0")?.data == 255
+    assert UInt16.decode(b"\0\x01\0\x02\xdc\xfe\0\0")?.data == 0xfedc
+    let _ = Empty.decode(b"\0\x01\0\x03\0\0\0\0")?
+    assert (try Bool.decode(b"\0\x01\0\0\x02")).is_err()
+    assert (try Bool.decode(b"\0\x01\0\x03\x01\0\0\xff")).is_err()
+    assert (try Empty.decode(b"\0\x01\0\0\0\0")).is_err()
+    assert (try UInt16.decode(b"\0\x01\0\x02\xdc\xfe\0")).is_err()
+    assert (try UInt16.decode(b"\0\0\0\0\xfe\xdc")).is_err()
+    assert (try Float32.decode(b"\0\x01\0\0\0\0\x20\xc0\0")).is_err()
+}
+
+test "std_msgs cursor codecs share alignment and leave following fields unread" {
+    let writer = bros.cdr.Writer.new()
+    Byte { data: 255 }.write_cdr(mut writer)
+    Empty {}.write_cdr(mut writer)
+    Int64 { data: -2 }.write_cdr(mut writer)
+    Bool { data: true }.write_cdr(mut writer)
+    let payload = writer.finish()
+    assert payload.view_of() == b"\0\x01\0\0\xff\0\0\0\0\0\0\0\xfe\xff\xff\xff\xff\xff\xff\xff\x01"
+    let reader = bros.cdr.Reader.new(payload)?
+    assert Byte.read_cdr(mut reader)?.data == 255
+    let _ = Empty.read_cdr(mut reader)?
+    assert Int64.read_cdr(mut reader)?.data == -2
+    assert Bool.read_cdr(mut reader)?.data
+    reader.finish()?
+}
+
+namespace bros.rtps
+
+test "Lyrical std_msgs scalar SEDP hashes match their ROS schemas" {
+    let schemas = [
+        ("Bool", "bool data"), ("Byte", "byte data"), ("Char", "char data"),
+        ("Empty", ""), ("Float32", "float32 data"), ("Float64", "float64 data"),
+        ("Int8", "int8 data"), ("Int16", "int16 data"), ("Int32", "int32 data"),
+        ("Int64", "int64 data"), ("UInt8", "uint8 data"), ("UInt16", "uint16 data"),
+        ("UInt32", "uint32 data"), ("UInt64", "uint64 data"),
+    ]
+    for (name, source) in schemas {
+        let schema = bros.rosidl.parse_message("std_msgs", name, source)?
+        let hash = bros.rosidl.message_type_hash(schema, [])?
+        assert lyrical_endpoint_user_data("rt/scalar", "std_msgs::msg::dds_::${name}_") ==
+            .Some("typehash=$hash;")
+    }
+}
