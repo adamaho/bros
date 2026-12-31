@@ -252,6 +252,35 @@ timestamp in `bros` clears both the intervals and their baseline; the next
 positive arrival starts a new window. Stock Lyrical clears only the intervals
 at zero and rejects negative clock readings in `rclpy`.
 
+## Measure a topic's receiving bandwidth
+
+```sh
+.blood/bros topic bw /scan --window 20
+```
+
+`topic bw` discovers one named topic and subscribes to serialized samples, so
+ordinary ROS message types do not need Blood bindings. Discovery, domain, and
+local and repeatable peer-slot settings are the same as for
+[`topic hz`](#measure-a-topics-receiving-rate). By default it chooses
+reliability and durability from the discovered publishers. Supplying
+any of `--qos-reliability`, `--qos-durability`, or `--qos-depth` instead
+overrides the sensor-data profile (best effort, volatile, depth 5).
+
+`-w` or `--window` sets the maximum number of recent messages to retain
+(a positive integer, default 100). Each report divides the received bytes in
+the window by the wall time from its oldest arrival to the report. The mean,
+minimum, and maximum serialized message sizes use the same decimal units as the
+bandwidth: B, KB, or MB. The size includes CDR encapsulation and any padding in
+the received serialized sample, but excludes UDP and RTPS headers. For example,
+with Fast DDS on stock Lyrical a one-character String can arrive as 12 bytes,
+while a Blood publisher can send the same message as 10 bytes.
+
+The command checks about once per second. It reports only with at least two
+messages and when the newest arrival timestamp differs from the one in the
+last report. If the report time is at or before the oldest arrival, it warns
+and clears the window. The output reflects samples received by this subscriber;
+it can differ from the publisher's sending bandwidth.
+
 ## Discover services
 
 ```sh

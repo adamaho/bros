@@ -7,6 +7,7 @@ Usage:
   bros topic type TOPIC [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros topic [--include-hidden-topics] find TYPE [-c | --count-topics] [--include-hidden-topics] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros topic hz NAME [-w WINDOW | --window WINDOW] [--wall-time] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
+  bros topic bw NAME [-w WINDOW | --window WINDOW] [--spin-time SECONDS] [TOPIC OPTIONS]
   bros topic echo TOPIC std_msgs/msg/String --once [TOPIC OPTIONS]
   bros topic echo TOPIC std_msgs/msg/SCALAR --once [--field data] [TOPIC OPTIONS]
   bros topic echo TOPIC nav_msgs/msg/Odometry --once [--field PATH] [TOPIC OPTIONS]
@@ -90,7 +91,8 @@ priv struct BagPlayback {
 }
 
 priv enum Command {
-    Topic(TopicCommand), TopicList(GraphListOptions), TopicQuery(TopicQuery), TopicHz(TopicHz),
+    Topic(TopicCommand), TopicList(GraphListOptions), TopicQuery(TopicQuery),
+    TopicHz(TopicMeasurement), TopicBw(TopicMeasurement),
     BagInfo(str), BagPlay(BagPlayback), Param(ParamCommand),
     Lifecycle(LifecycleCommand), Service(ServiceCommand), Pkg(PkgCommand), Interface(InterfaceCommand),
     ServiceList(GraphListOptions), ServiceQuery(ServiceQuery), ActionList(GraphListOptions),
@@ -176,7 +178,8 @@ priv fn parse_command(args: [str]) -> Command fails { UsageError } {
                 "list" if verb_at == 1 => return .TopicList(parse_graph_list(args[2..args.len()], .Topic)?),
                 "info" | "type" if verb_at == 1 => return .TopicQuery(parse_topic_query(args)?),
                 "find" => return .TopicQuery(parse_topic_query(args, verb_at)?),
-                "hz" if verb_at == 1 => return .TopicHz(parse_topic_hz(args[2..args.len()])?),
+                "hz" if verb_at == 1 => return .TopicHz(parse_topic_measurement(args[2..args.len()], .Hz)?),
+                "bw" if verb_at == 1 => return .TopicBw(parse_topic_measurement(args[2..args.len()], .Bw)?),
                 _ => {},
             }
         }
@@ -255,9 +258,7 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
     }
     let at: u64 = if publishing { 5 } else { 4 }
     let once = false
-    let reliability: Option<bros.Reliability> = .None
-    let durability: Option<bros.Durability> = .None
-    let depth: Option<u64> = .None
+    let overrides = TopicQosOverrides {}
     let local_slot: Option<u64> = .None
     let peer_slot: Option<u64> = .None
     let rate: Option<u64> = .None
@@ -298,26 +299,8 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
                     _ => fail UsageError { message: "unexpected or repeated option: $flag" },
                 }
             },
-            "--qos-reliability" if reliability.is_none() => {
-                let value = if at < args.len() { args[at] } else { "" }
-                reliability = match value {
-                    "reliable" => .Some(.Reliable),
-                    "best_effort" => .Some(.BestEffort),
-                    _ => fail UsageError { message: "--qos-reliability requires reliable or best_effort" },
-                }
-                at += 1
-            },
-            "--qos-durability" if durability.is_none() => {
-                let value = if at < args.len() { args[at] } else { "" }
-                durability = match value {
-                    "volatile" => .Some(.Volatile),
-                    "transient_local" => .Some(.TransientLocal),
-                    _ => fail UsageError { message: "--qos-durability requires volatile or transient_local" },
-                }
-                at += 1
-            },
-            "--qos-depth" if depth.is_none() => {
-                depth = .Some(option_number(args, at, flag)?)
+            "--qos-reliability" | "--qos-durability" | "--qos-depth" => {
+                parse_topic_qos_option(mut overrides, args, at, flag)?
                 at += 1
             },
             "--local-slot" if local_slot.is_none() => {
@@ -339,10 +322,7 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
             _ => fail UsageError { message: "unexpected or repeated option: $flag" },
         }
     }
-    let qos = bros.QoS.sensor_data()
-    qos.reliability = reliability ?? qos.reliability
-    qos.durability = durability ?? qos.durability
-    qos.depth = depth ?? qos.depth
+    let qos = topic_qos_with(bros.QoS.sensor_data(), overrides)
     let max_depth = if publishing && qos.reliability is .Reliable {
         bros.dds.WRITER_MAX_DEPTH
     } else { std.i32.MAX.to_u64() }
@@ -372,6 +352,45 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
         fail UsageError { message: "topic echo requires --once" }
     }
     TopicCommand { topic: topic.clone(), action, qos, local_slot, peer_slot }
+}
+
+@derive(Copy)
+priv struct TopicQosOverrides {
+    reliability: Option<bros.Reliability> = .None,
+    durability: Option<bros.Durability> = .None,
+    depth: Option<u64> = .None,
+}
+
+priv fn parse_topic_qos_option(mut qos: TopicQosOverrides, args: [str], at: u64, flag: str)
+    fails { UsageError } {
+    let value = if at < args.len() { args[at] } else { "" }
+    match flag {
+        "--qos-reliability" if qos.reliability.is_none() => {
+            qos.reliability = match value {
+                "reliable" => .Some(.Reliable),
+                "best_effort" => .Some(.BestEffort),
+                _ => fail UsageError { message: "--qos-reliability requires reliable or best_effort" },
+            }
+        },
+        "--qos-durability" if qos.durability.is_none() => {
+            qos.durability = match value {
+                "volatile" => .Some(.Volatile),
+                "transient_local" => .Some(.TransientLocal),
+                _ => fail UsageError { message: "--qos-durability requires volatile or transient_local" },
+            }
+        },
+        "--qos-depth" if qos.depth.is_none() => qos.depth = .Some(option_number(args, at, flag)?),
+        _ => fail UsageError { message: "unexpected or repeated option: $flag" },
+    }
+}
+
+priv fn topic_qos_with(base: bros.QoS, overrides: TopicQosOverrides) -> bros.QoS {
+    bros.QoS {
+        reliability: overrides.reliability ?? base.reliability,
+        durability: overrides.durability ?? base.durability,
+        depth: overrides.depth ?? base.depth,
+        ..base
+    }
 }
 
 priv fn validate_topic_argument(topic: str) fails { UsageError } {

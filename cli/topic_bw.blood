@@ -1,0 +1,86 @@
+namespace bros_cli
+
+@derive(Copy)
+priv struct BwArrival {
+    wall_ns: i64,
+    bytes: u64,
+}
+
+priv struct BwMeasurements {
+    window: u64,
+    arrivals: std.VecDeque<BwArrival>,
+    last_printed_arrival: Option<i64> = .None,
+    last_report_ns: u64,
+}
+
+priv fn start_bw_measurements(window: u64) -> BwMeasurements needs { std.sys.Clock } {
+    BwMeasurements { window, arrivals: std.VecDeque.new(), last_report_ns: std.sys.Clock.now() }
+}
+
+priv fn record_bw_arrival(mut measurements: BwMeasurements, bytes: u64) needs { std.sys.Clock } {
+    if measurements.arrivals.len() == measurements.window {
+        let _ = measurements.arrivals.pop_front()
+    }
+    measurements.arrivals.push_back(BwArrival { wall_ns: std.sys.Clock.wall().ns, bytes })
+}
+
+priv fn report_bw(mut measurements: BwMeasurements) -> Option<str> needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    if now.saturating_sub(measurements.last_report_ns) < MEASUREMENT_REPORT_NS { return .None }
+    measurements.last_report_ns = now
+    let count = measurements.arrivals.len()
+    if count < 2 { return .None }
+    let .Some(latest) = measurements.arrivals.get(count - 1) else { return .None }
+    if measurements.last_printed_arrival == .Some(latest.wall_ns) { return .None }
+
+    let .Some(oldest) = measurements.arrivals.get(0) else { return .None }
+    let wall_now = std.sys.Clock.wall().ns
+    if wall_now <= oldest.wall_ns {
+        std.sys.Stdio.eprintln("WARNING: time is reset!")
+        measurements.arrivals.clear()
+        return .None
+    }
+    let total: f64 = 0.0
+    let min_bytes: u64 = oldest.bytes
+    let max_bytes: u64 = oldest.bytes
+    for i in 0..count {
+        let .Some(arrival) = measurements.arrivals.get(i) else { break }
+        total += arrival.bytes.to_f64()
+        min_bytes = std.num.min(min_bytes, arrival.bytes)
+        max_bytes = std.num.max(max_bytes, arrival.bytes)
+    }
+    measurements.last_printed_arrival = .Some(latest.wall_ns)
+    let rate = total / (wall_now.saturating_sub(oldest.wall_ns).to_f64() * 1.0e-9)
+    .Some(format_bw_report(rate, count, total / count.to_f64(), min_bytes, max_bytes))
+}
+
+priv fn format_bw_report(rate: f64, count: u64, mean: f64, min_bytes: u64, max_bytes: u64) -> str {
+    let (scale, unit, precision): (f64, str, u8) = if rate < 1_000.0 {
+        (1.0, "B", 0)
+    } else if rate < 1_000_000.0 {
+        (1_000.0, "KB", 2)
+    } else {
+        (1_000_000.0, "MB", 2)
+    }
+    let output = ""
+    std.text.push_f64_ties_even(mut output, rate / scale, precision)
+    output.push(" $unit/s from $count messages\n\tMessage size mean: ")
+    std.text.push_f64_ties_even(mut output, mean / scale, precision)
+    output.push(" $unit min: ")
+    std.text.push_f64_ties_even(mut output, min_bytes.to_f64() / scale, precision)
+    output.push(" $unit max: ")
+    std.text.push_f64_ties_even(mut output, max_bytes.to_f64() / scale, precision)
+    output.push(" $unit\n")
+    output
+}
+
+priv fn monitor_topic_bw(id: bros.SubscriptionId, window: u64)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio } fails { bros.TransportError, std.sys.IoError } {
+    let measurements = start_bw_measurements(window)
+    loop {
+        let received = bros.Transport.take(id)?
+        if received is .Some(payload) { record_bw_arrival(mut measurements, payload.len()) }
+        if report_bw(mut measurements) is .Some(output) { std.sys.Stdio.write_out(output)? }
+        if received.is_none() { std.sys.Clock.sleep(std.time.nanos(MEASUREMENT_POLL_NS)) }
+    }
+}

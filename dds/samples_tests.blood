@@ -191,6 +191,35 @@ test "DDS inboxes remove implicit padding from short std_msgs MultiArray DATA" {
     assert (try data_sample_length(shape, b"\0\x01\0\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff")).is_err()
 }
 
+test "DDS raw subscriptions retain the received size for unaligned String, scalar and array samples" {
+    let writers = [rx_writer(1)]
+    let samples: [(str, [u8], u64); 3] = [
+        ("std_msgs/msg/String", b"\0\x01\0\0\x02\0\0\0a\0\0\0", 10),
+        ("std_msgs/msg/Bool", b"\0\x01\0\0\x01\0\0\0", 5),
+        ("std_msgs/msg/UInt8MultiArray", b"\0\x01\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\xaa\xbb\xcc", 17),
+    ]
+    for (type_name, payload, size) in samples {
+        for reliability in [bros.Reliability.BestEffort, bros.Reliability.Reliable] {
+            for raw_payload in [false, true] {
+                let config = bros.EndpointConfig {
+                    topic: "/sample", type_name: type_name.clone(), raw_payload,
+                    qos: bros.QoS { reliability, ..bros.QoS.sensor_data() },
+                }
+                let session = Session.new(SAMPLE_TEST_LOCAL, 0, 0, 1, config, false)?
+                let packet = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 1, payload)?
+                if reliability is .Reliable {
+                    let _ = session.reliable_inbox.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+                } else {
+                    session.inbox.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+                }
+                let sample = take_session_queued(mut session, 0).get()?
+                let expected = if raw_payload { payload } else { payload[..size] }
+                assert std.bytes.eq(sample.payload, expected)
+            }
+        }
+    }
+}
+
 priv fn sample_test_packet(source: [u8; 12], destination: [u8; 12]) -> std.bytes.Bytes {
     let packet = std.bytes.Bytes.new()
     packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header {
