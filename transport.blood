@@ -147,6 +147,7 @@ pub fn DeadlineCounter.take(mut deadline: DeadlineCounter, now: u64) -> Option<D
     .Some(status)
 }
 
+@derive(Copy)
 priv struct IncompatibleQoSCounter {
     total_count: i32 = 0
     total_count_change: i32 = 0
@@ -214,14 +215,9 @@ priv fn memory_matches(offered: EndpointConfig, requested: EndpointConfig) -> bo
     memory_same_topic_type(offered, requested) && qos_check_compatible(offered.qos, requested.qos)
 }
 
-// QoS is fixed at registration. The second endpoint registers each pair once,
-// so both endpoints get the event even if the peer is removed before a take.
-priv fn memory_record_incompatibility(offered: EndpointConfig, requested: EndpointConfig,
-    mut offered_status: IncompatibleQoSCounter, mut requested_status: IncompatibleQoSCounter) {
-    if !memory_same_topic_type(offered, requested) { return }
-    let .Some(policy) = qos_incompatible_policy(offered.qos, requested.qos) else { return }
-    offered_status.record(policy)
-    requested_status.record(policy)
+priv fn memory_incompatible_policy(offered: EndpointConfig, requested: EndpointConfig) -> Option<QoSPolicyKind> {
+    if !memory_same_topic_type(offered, requested) { return .None }
+    qos_incompatible_policy(offered.qos, requested.qos)
 }
 
 priv fn MemorySample.expired(sample: MemorySample, now: u64) -> bool {
@@ -346,10 +342,14 @@ priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointC
     }
     let deadline = DeadlineCounter.new(if timed { writer_config.qos.deadline_ns } else { .None })
     let incompatible_qos = IncompatibleQoSCounter {}
+    // Registration sees each pair once and retains its event across peer removal.
     if timed {
         let subscriptions = memory.subscriptions.values_view_mut()
         for sub in mut subscriptions {
-            memory_record_incompatibility(writer_config, sub.config, mut incompatible_qos, mut sub.incompatible_qos)
+            if memory_incompatible_policy(writer_config, sub.config) is .Some(policy) {
+                incompatible_qos.record(policy)
+                sub.incompatible_qos.record(policy)
+            }
         }
     }
     memory.publishers.insert(id, MemoryPublisher { config: move writer_config, deadline, incompatible_qos })
@@ -384,7 +384,10 @@ priv fn MemoryTransport.subscribe(mut memory: MemoryTransport, config: EndpointC
     if now.is_some() {
         let publishers = memory.publishers.values_view_mut()
         for publisher in mut publishers {
-            memory_record_incompatibility(publisher.config, sub.config, mut publisher.incompatible_qos, mut sub.incompatible_qos)
+            if memory_incompatible_policy(publisher.config, sub.config) is .Some(policy) {
+                publisher.incompatible_qos.record(policy)
+                sub.incompatible_qos.record(policy)
+            }
         }
     }
     memory.subscriptions.insert(id, move sub)
