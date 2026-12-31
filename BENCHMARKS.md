@@ -45,6 +45,40 @@ The separate rclcpp publish/take path measured 3,364 ns at 16 serialized
 bytes and 3,441 ns at 4,096. It uses Fast DDS; the Blood memory timings
 above cannot establish a middleware speedup.
 
+## Robotics messages at `2f69a4d`
+
+Fresh Blood CDR1 operations, measured with the same CPU and sampling flags
+as above using `blood bench message_bench_tests.blood`. The benchmarks ran
+on `52be034`, the isolated benchmark commit before integration. Each checks
+a fixture before timing. No stock C++ timing was collected for these types.
+
+| Operation | Wire bytes | Median ns/op (run range) | Allocations/op |
+| --- | ---: | ---: | ---: |
+| Twist encode | 52 | 77.7 (77.1–78.4) | 1 |
+| Twist decode | 52 | 55.9 (51.9–57.0) | 0 |
+| LaserScan encode | 4,384 | 8,084.6 (7,865.3–9,573.3) | 8 |
+| LaserScan decode | 4,384 | 282.9 (273.8–378.6) | 1 |
+
+The scan contains 1,080 ranges, including infinite values for missing
+returns, and no intensities. These timings exclude discovery and delivery.
+
+### LaserScan encoder comparison
+
+Three further rounds alternated the original encoder (`18327cd`) and the
+preallocated encoder (`2285c82`, integrated as `ad945ff`) on CPU 3 with
+`-k laser_scan_1080` and the same sampling flags. The benchmark and fixture
+were unchanged. Each row gives the median of three run medians.
+
+| Encoder | ns/op (run range) | Allocations/op | Heap bytes/op |
+| --- | ---: | ---: | ---: |
+| Original | 3,551.3 (3,546.7–3,675.5) | 8 | 16,384 |
+| Preallocated | 204.9 (203.4–238.0) | 1 | 4,392 |
+
+Preallocating the complete message and writing float bits into a contiguous
+span gave a 17.3× speedup for this encoder in the paired runs. The original
+timing also varied substantially between sessions on the shared host. Use
+the paired baseline for this comparison. The decoder was unchanged.
+
 ## String codec at `6b00813`
 
 Median nanoseconds per operation, lower is better. Sizes are ASCII input

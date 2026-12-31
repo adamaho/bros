@@ -21,16 +21,17 @@ offline using `Transport.Memory`. Nodes support exact topic remapping and
 local parameter declarations, reads and atomic updates. The memory
 transport supports volatile KeepLast queues and reliability matching.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
-on the transport that created them. The separate loopback probe below uses
-native RTPS. Wiring network delivery into the typed Node API remains open.
+on the transport that created them. `bros.dds.Loopback` connects the same
+typed `Node` API to a single local RTPS peer over UDP.
 
 `spin_once_with_timer` dispatches a single subscription or timer. Local
 `AddTwoInts` clients and servers use an injected memory layer. TF lookups
 compose static and timestamped edges at a common time. `bros.rosidl` can
-generate Blood structs and CDR1 codecs for a subset of `.msg` definitions.
+generate Blood structs and CDR1 codecs for a subset of `.msg` definitions
+and `.srv` request and response halves.
 The generator limits fixed primitive arrays to 64 KiB total per schema.
-`Time`, `Header`, and `LaserScan` have typed codecs tested against Lyrical
-fixtures. The live probe currently exchanges only `String`.
+`Time`, `Header`, `Image`, and `LaserScan` have typed codecs tested against
+Lyrical fixtures. The separate one-shot probe exchanges only `String`.
 
 `lib.blood` emits unpadded little-endian CDR1 and accepts that representation
 and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
@@ -59,6 +60,50 @@ test "two nodes exchange String on /chatter" {
     }
 }
 ```
+
+### Typed nodes over UDP loopback
+
+The [typed example](examples/typed_loopback/main.blood) runs for ten seconds.
+It provides `bros.dds.Loopback(0, 1, 0)` for domain 0, local slot 1 and peer
+slot 0. Each layer owns two loopback sockets and supports one active publisher
+or subscription. Use volatile, best-effort QoS and unfragmented messages.
+Publish and take calls advance discovery. Volatile samples sent before
+matching are dropped, so check delivery at the receiver.
+Remote readers must advertise an explicit `127.0.0.1` unicast locator in
+SEDP. Readers that rely solely on the participant's default SPDP locators
+will not match. Fragment reassembly is separate from the live transport.
+
+**Keep this demo isolated.** Its `--send-twist` mode publishes velocity
+commands on `/cmd_vel`. Use a fresh container with networking disabled for
+each direction, with no robot attached.
+
+```sh
+mkdir -p .blood
+blood build typed_loopback.main -o .blood/typed-loopback
+docker run --rm -it --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/typed-loopback:/typed:ro" ros:lyrical-ros-base bash
+```
+
+Stock publisher → Blood subscription, inside the container:
+
+```sh
+timeout 13s ros2 topic pub -r 10 --qos-reliability best_effort \
+  /chatter std_msgs/msg/String '{data: "hello from ROS"}' >/dev/null &
+/typed --receive
+```
+
+Blood publisher → stock subscription, in a fresh container:
+
+```sh
+timeout 13s ros2 topic echo /cmd_vel geometry_msgs/msg/Twist \
+  --csv --no-daemon --qos-reliability best_effort &
+/typed --send-twist
+```
+
+Expect repeated `/chatter: hello from ROS` lines in the first run. In the
+second, linear x increases by 0.01 per publish and angular z stays at −0.5.
+Use `--send` for String publication and `--receive-twist` for Twist reception.
 
 ### Live discovery probe
 
@@ -163,11 +208,11 @@ Run `blood test --engine native` to verify behavior separately.
 These measurements cover steady-state local work. Benchmark sample percentiles
 describe batch averages, not individual message latency over a network.
 
-## Next milestone: `/chatter` through the typed Node API
+## Next milestone: ROS graph visibility and lifecycle
 
-1. Exercise the same publisher and subscription with a native Blood DDS/RTPS
-   layer. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
-   as a behavioral reference. Keep discovery and sockets behind the service.
+1. Extend the loopback layer to multiple simultaneous endpoints and reliable
+   delivery. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
+   as a behavioral reference.
 2. In an isolated ROS domain with stock Lyrical and `rmw_fastrtps_cpp`,
    start a Blood listener, then run:
 
