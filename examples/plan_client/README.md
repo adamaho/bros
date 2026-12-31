@@ -39,8 +39,9 @@ docker run --init --rm --network none \
 ```
 
 The obstacle probe checks a detour from `(0, 0)` to `(0.50, 0)` and verifies
-footprint clearance along the cardinal route and the short connectors to
-the exact endpoints. A goal at the obstacle center returns an empty `odom`
+that every waypoint is a cell center. It checks footprint clearance along
+the cardinal route and the short connectors to the exact endpoints.
+A goal at the obstacle center returns an empty `odom`
 path with zero or `0.13` m tolerance. With `0.16` m tolerance it returns
 a route to a clear nearby cell center. A goal in the wrong frame still
 returns an empty path at `0.16` m.

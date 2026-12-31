@@ -4,7 +4,6 @@ priv const FRAME: str = "odom"
 priv const SERVICE: str = "/make_plan"
 priv const WAIT_NS: u64 = 5_000_000_000
 priv const POLL_NS: u64 = 10_000_000
-priv const CELL_SIZE: f64 = 0.05
 priv const FOOTPRINT_RADIUS: f64 = 0.1
 priv const ROOM_LIMIT: f64 = 2.0 - FOOTPRINT_RADIUS
 // The grid resolution and request tolerance are both sent as float32.
@@ -58,7 +57,7 @@ priv fn call(mut client: bros.services.SerializedClient, request: bros.nav_msgs.
 }
 
 priv fn validate_route(path: bros.nav_msgs.msg.Path, request: bros.nav_msgs.srv.GetPlanRequest,
-    obstacle: Option<bros.sim.RoomObstacle>) fails { ProbeError } {
+    grid: bros.nav_msgs.msg.MapMetaData, obstacle: Option<bros.sim.RoomObstacle>) fails { ProbeError } {
     if path.header.frame_id != FRAME || path.poses.is_empty() {
         fail ProbeError { message: "expected a nonempty $FRAME path" }
     }
@@ -66,10 +65,12 @@ priv fn validate_route(path: bros.nav_msgs.msg.Path, request: bros.nav_msgs.srv.
     let goal = request.goal.pose.position
     let first = path.poses[0].pose.position
     let last = path.poses[path.poses.len() - 1].pose.position
+    let cell_size = grid.resolution.to_f64()
+    let origin = grid.origin.position
     let start_offset = std.f64.hypot(first.x - start.x, first.y - start.y)
     // GetPlan returns cell centers, so an off-center request can be snapped
     // by up to half a cell on each axis.
-    let snap = CELL_SIZE / 2.0 + EPSILON
+    let snap = cell_size / 2.0 + EPSILON
     let start_matches = if obstacle.is_some() {
         (first.x - start.x).abs() <= snap && (first.y - start.y).abs() <= snap
     } else {
@@ -97,11 +98,17 @@ priv fn validate_route(path: bros.nav_msgs.msg.Path, request: bros.nav_msgs.srv.
             point.z.abs() <= EPSILON) {
             fail ProbeError { message: "waypoint $i is outside the clear room interior" }
         }
+        let column = (point.x - origin.x) / cell_size - 0.5
+        let row = (point.y - origin.y) / cell_size - 0.5
+        if (column - column.round()).abs() * cell_size > EPSILON ||
+            (row - row.round()).abs() * cell_size > EPSILON {
+            fail ProbeError { message: "waypoint $i is not a grid cell center" }
+        }
         if i > 0 {
             let dx = (point.x - previous.x).abs()
             let dy = (point.y - previous.y).abs()
-            if !(dx <= EPSILON && (dy - CELL_SIZE).abs() <= EPSILON ||
-                dy <= EPSILON && (dx - CELL_SIZE).abs() <= EPSILON) {
+            if !(dx <= EPSILON && (dy - cell_size).abs() <= EPSILON ||
+                dy <= EPSILON && (dx - cell_size).abs() <= EPSILON) {
                 fail ProbeError { message: "waypoint $i is not one cardinal cell from its predecessor" }
             }
         }
@@ -124,8 +131,8 @@ priv fn validate_blocked(path: bros.nav_msgs.msg.Path) fails { ProbeError } {
 priv fn run_probe(with_obstacle: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { bros.TransportError, bros.services.Error, bros.sim.RoomObstacleError, std.Malformed, std.Overflow,
         std.sys.IoError, ProbeError } {
+    let grid = bros.sim.room_map(bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })
     let obstacle: Option<bros.sim.RoomObstacle> = if with_obstacle {
-        let grid = bros.sim.room_map(bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })
         .Some(bros.sim.add_demo_obstacle(mut grid)?)
     } else {
         .None
@@ -140,7 +147,7 @@ priv fn run_probe(with_obstacle: bool) needs { std.sys.Net, std.sys.Clock, std.s
     }
     let label = if with_obstacle { "Obstacle detour" } else { "Room route" }
     let exact = call(mut client, request, label)?
-    validate_route(exact.plan, request, obstacle)?
+    validate_route(exact.plan, request, grid.info, obstacle)?
     std.sys.Stdio.write_out("$label: ${exact.plan.poses.len()} cardinal waypoints in $FRAME\n")?
 
     request.goal = if obstacle is .Some(rectangle) {
@@ -168,7 +175,7 @@ priv fn run_probe(with_obstacle: bool) needs { std.sys.Net, std.sys.Clock, std.s
         request.tolerance = 0.2
     }
     let nearby = call(mut client, request, "nearby goal")?
-    validate_route(nearby.plan, request, obstacle)?
+    validate_route(nearby.plan, request, grid.info, obstacle)?
     let tolerance = if with_obstacle { "0.16" } else { "0.2" }
     std.sys.Stdio.write_out("Nearby goal: ${nearby.plan.poses.len()} cardinal waypoints to within $tolerance m of the blocked goal\n")?
 }

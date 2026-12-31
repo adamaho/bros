@@ -4,29 +4,29 @@ test "room route validation checks frames, footprint, endpoints and cardinal spa
     let request = bros.nav_msgs.srv.GetPlanRequest { start: endpoint(0.125, 0.125), goal: endpoint(0.625, 0.375) }
     let grid = bros.sim.room_map(request.start.header.stamp)
     let path = bros.navigation.plan(grid, request.start, request.goal, FOOTPRINT_RADIUS)?
-    validate_route(path, request, .None)?
+    validate_route(path, request, grid.info, .None)?
 
     path.header.frame_id = "map"
-    assert (try validate_route(path, request, .None)).is_err()
+    assert (try validate_route(path, request, grid.info, .None)).is_err()
     path.header.frame_id = FRAME
     path.poses[0].header.frame_id = "map"
-    assert (try validate_route(path, request, .None)).is_err()
+    assert (try validate_route(path, request, grid.info, .None)).is_err()
     path.poses[0].header.frame_id = FRAME
 
     let waypoint = path.poses[1].clone()
     path.poses[1] = endpoint(1.925, 0.125)
-    assert (try validate_route(path, request, .None)).is_err()
+    assert (try validate_route(path, request, grid.info, .None)).is_err()
     path.poses[1] = endpoint(0.175, 0.175)
-    assert (try validate_route(path, request, .None)).is_err()
+    assert (try validate_route(path, request, grid.info, .None)).is_err()
     path.poses[1] = endpoint(0.225, 0.125)
-    assert (try validate_route(path, request, .None)).is_err()
+    assert (try validate_route(path, request, grid.info, .None)).is_err()
     path.poses[1] = waypoint
 
     request.start = endpoint(0.175, 0.125)
-    assert (try validate_route(path, request, .None)).is_err()
+    assert (try validate_route(path, request, grid.info, .None)).is_err()
     request.start = endpoint(0.125, 0.125)
     request.goal = endpoint(0.625, 0.425)
-    assert (try validate_route(path, request, .None)).is_err()
+    assert (try validate_route(path, request, grid.info, .None)).is_err()
 }
 
 test "room route validation distinguishes blocked and tolerated goals" {
@@ -34,16 +34,16 @@ test "room route validation distinguishes blocked and tolerated goals" {
     let grid = bros.sim.room_map(request.start.header.stamp)
     let empty = bros.nav_msgs.msg.Path { header: grid.header.clone(), poses: [] }
     validate_blocked(empty)?
-    assert (try validate_route(empty, request, .None)).is_err()
+    assert (try validate_route(empty, request, grid.info, .None)).is_err()
 
     let nearby = bros.navigation.plan(grid, request.start, endpoint(1.875, 0.125), FOOTPRINT_RADIUS)?
     assert (try validate_blocked(nearby)).is_err()
-    assert (try validate_route(nearby, request, .None)).is_err()
+    assert (try validate_route(nearby, request, grid.info, .None)).is_err()
     request.tolerance = 0.2
-    validate_route(nearby, request, .None)?
+    validate_route(nearby, request, grid.info, .None)?
 
     let too_far = bros.navigation.plan(grid, request.start, endpoint(1.825, 0.275), FOOTPRINT_RADIUS)?
-    assert (try validate_route(too_far, request, .None)).is_err()
+    assert (try validate_route(too_far, request, grid.info, .None)).is_err()
 }
 
 test "obstacle route validation rejects the empty-room route from the exact probe endpoints" {
@@ -52,11 +52,27 @@ test "obstacle route validation rejects the empty-room route from the exact prob
     let direct = bros.navigation.plan(grid, request.start, request.goal, FOOTPRINT_RADIUS)?
     let obstacle = bros.sim.add_demo_obstacle(mut grid)?
     assert !obstacle.segment_clear(request.start.pose.position, request.goal.pose.position)
-    assert (try validate_route(direct, request, .Some(obstacle))).is_err()
+    assert (try validate_route(direct, request, grid.info, .Some(obstacle))).is_err()
 
     let detour = bros.navigation.plan(grid, request.start, request.goal, FOOTPRINT_RADIUS)?
     assert detour.poses.len() > direct.poses.len()
-    validate_route(detour, request, .Some(obstacle))?
+    validate_route(detour, request, grid.info, .Some(obstacle))?
+}
+
+test "obstacle route validation rejects a tolerance fallback offset from the grid centers" {
+    let request = bros.nav_msgs.srv.GetPlanRequest {
+        start: endpoint(0.0, 0.0),
+        goal: endpoint(0.225, 0.025),
+        tolerance: 0.16,
+    }
+    let grid = bros.sim.room_map(request.start.header.stamp)
+    let obstacle = bros.sim.add_demo_obstacle(mut grid)?
+    let path = bros.nav_msgs.msg.Path {
+        header: grid.header.clone(),
+        poses: [endpoint(0.0, 0.0), endpoint(0.0, -0.05), endpoint(0.05, -0.05), endpoint(0.10, -0.05)],
+    }
+    assert (try validate_route(path, request, grid.info, .Some(obstacle))) is .Err(ProbeError { message }) &&
+        message == "waypoint 0 is not a grid cell center"
 }
 
 test "obstacle route validation checks clearance between each exact endpoint and its center" {
@@ -66,12 +82,16 @@ test "obstacle route validation checks clearance between each exact endpoint and
     assert obstacle.segment_clear(exact.pose.position, exact.pose.position)
     assert obstacle.segment_clear(center.pose.position, center.pose.position)
 
+    let grid = bros.sim.room_map(center.header.stamp)
+    let half_cell = grid.info.resolution.to_f64() / 2.0
+    grid.info.origin.position.x = center.pose.position.x - half_cell
+    grid.info.origin.position.y = center.pose.position.y - half_cell
     let path = bros.nav_msgs.msg.Path { header: center.header.clone(), poses: [center.clone()] }
     let request = bros.nav_msgs.srv.GetPlanRequest { start: exact.clone(), goal: center.clone() }
-    assert (try validate_route(path, request, .Some(obstacle))) is .Err(ProbeError { message }) &&
+    assert (try validate_route(path, request, grid.info, .Some(obstacle))) is .Err(ProbeError { message }) &&
         message == "segment to waypoint 0 lacks obstacle clearance"
     request.start = center.clone()
     request.goal = exact.clone()
-    assert (try validate_route(path, request, .Some(obstacle))) is .Err(ProbeError { message }) &&
+    assert (try validate_route(path, request, grid.info, .Some(obstacle))) is .Err(ProbeError { message }) &&
         message == "last waypoint cannot connect safely to the exact goal"
 }
