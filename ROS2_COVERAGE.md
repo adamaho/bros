@@ -60,6 +60,18 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
 
 ### Loopback discovery and publisher QoS
 
+- **Blood simulation:** In isolated Ubuntu containers, the [motion observer](examples/burger_launch/README.md#discover-the-simulator-during-motion)
+  joined after the first moving tick. It verified six advancing streams,
+  wheel-derived pose and twist at 145 matching timestamps going forward
+  and 148 turning left, and a 200 ms stop. The simulated Burger stopped at
+  0.300060 m and 1.570899 rad respectively. Commands targeted a fixed slot.
+- **Recording:** `bros bag record --discover-peers --announce` discovered
+  the simulator without configured peers. Lyrical read 815 messages on ten
+  topics, including one each on `/map`, `/tf_static` and `/robot_description`.
+  Stock playback delivered the occupied map cell at index 3407 (`100`).
+  In another run, stock `ros2 bag info` reported the same counts from the
+  directory and MCAP file: 22 `/chatter` and 10 `/clock` messages from two
+  stock publishers. Counts vary with startup and scheduling.
 - **Stock wire:** Two concurrent Blood [SPDP listeners](README.md#live-discovery-probe)
   each reported slots 0 and 1 exactly once while two Lyrical publishers ran
   in domain 0. In a separate run with only a domain 1 publisher, the domain
@@ -546,6 +558,9 @@ In the same image with `--network none`, `bros interface show` matched
 `ros2 interface show` byte for byte for all 219 unmodified listed definitions,
 including `geometry_msgs/msg/PoseStamped`, `diagnostic_msgs/srv/SelfTest`, and
 `tf2_msgs/action/LookupTransform`.
+`bros interface proto` also matched stock YAML for all 219 definitions.
+`interface packages` matched the 23 package names and the message (21),
+service (12) and action (1) filters. Packages can provide multiple kinds.
 These checks exercise lookup against an existing ament index. They do
 not establish that Blood can build or install those packages.
 
