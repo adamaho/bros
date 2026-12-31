@@ -1,0 +1,107 @@
+namespace bros_cli
+
+test "pkg xml formats the manifest and selects ElementTree-style element text" {
+    let source = """
+<?xml version='1.0'?>
+<?xml-model href='ignored'?>
+<package format='3'>
+  <!--ignored--><depend condition="a &gt; &apos;b&apos;">first &amp; second</depend>
+  <depend>third<!--ignored--><![CDATA[ & fourth]]><nested/>tail</depend>
+  <export>
+    <build_type>ament_cmake</build_type><empty></empty>
+  </export>
+</package>
+""".replace("\n", "\r\n")
+    let whole = """
+<package format="3">
+  <depend condition="a &gt; 'b'">first &amp; second</depend>
+  <depend>third &amp; fourth<nested />tail</depend>
+  <export>
+    <build_type>ament_cmake</build_type><empty />
+  </export>
+</package>
+"""
+    assert format_package_manifest(source, .None)? == "$whole\n"
+    assert format_package_manifest(source, .Some(pkg_xml_selector("depend")?))? == "first & second\nthird & fourth\n"
+    assert format_package_manifest(source, .Some(pkg_xml_selector("export/build_type")?))? == "ament_cmake\n"
+    assert format_package_manifest(source, .Some(pkg_xml_selector(".//build_type")?))? == "ament_cmake\n"
+    assert format_package_manifest(source, .Some(pkg_xml_selector("export/empty")?))? == "None\n"
+    let missing = format_package_manifest(source, .Some(pkg_xml_selector("build_type")?)) catch {
+        PkgXmlError { message } => message,
+    }
+    assert missing == "XML tag not found"
+}
+
+test "pkg xml rejects invalid selectors, declarations, and malformed manifests" {
+    let paths = ["/export/build_type", "../version", "export//", "depend[@condition]"]
+    for path in paths {
+        assert (try pkg_xml_selector(path)).is_err()
+    }
+    let invalid = [
+        "<!DOCTYPE package SYSTEM 'file:///etc/passwd'><package />",
+        "<!DOCTYPE package [<!ENTITY external SYSTEM 'file:///etc/passwd'>]><package>&external;</package>",
+        "<package>&unknown;</package>",
+        "<package><version>1</package>",
+        "<package/><package/>",
+    ]
+    for source in invalid {
+        assert (try format_package_manifest(source, .None)).is_err()
+    }
+    let deep = ""
+    for _ in 0..PKG_XML_DEPTH + 1 { deep.push("<x>") }
+    for _ in 0..PKG_XML_DEPTH + 1 { deep.push("</x>") }
+    assert (try format_package_manifest(deep, .None)).is_err()
+}
+
+test "pkg xml uses the first overlay and confines bounded manifest reads" {
+    if std.path.host_flavor() != .Posix { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("pkg-xml")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let overlay = temp.join("overlay")?
+        let underlay = temp.join("underlay")?
+        let markers = "share/ament_index/resource_index/packages"
+        std.sys.Fs.make_dir_all("$overlay/$markers")?
+        std.sys.Fs.make_dir_all("$underlay/$markers")?
+        std.sys.Fs.make_dir_all("$overlay/share/common")?
+        std.sys.Fs.make_dir_all("$underlay/share/common")?
+        std.sys.write_text("$overlay/$markers/common", "")?
+        std.sys.write_text("$underlay/$markers/common", "")?
+        std.sys.write_text("$underlay/share/common/package.xml", "<package><version>underlay</version></package>")?
+        std.sys.write_text("$overlay/share/common/manifest.xml", "<package><version>overlay</version></package>")?
+        let manifest = "$overlay/share/common/package.xml"
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("AMENT_PREFIX_PATH", "$overlay:$underlay")
+            let command = parse_pkg_command(["pkg", "xml", "common", "--tag=version"])?
+            let missing = package_output(command) catch {
+                PkgXmlError { message } => message,
+                _ => ?,
+            }
+            assert missing == "Package XML manifest not found"
+            std.sys.Fs.symlink("manifest.xml", manifest)?
+            assert package_output(command)? == "overlay\n"
+            std.sys.Fs.remove(manifest)?
+            std.sys.Fs.symlink("$underlay/share/common/package.xml", manifest)?
+            let escaped = package_output(command) catch {
+                PkgXmlError { message } => message,
+                _ => ?,
+            }
+            assert escaped == "Package XML manifest escapes its installation directory"
+            let traversal = parse_pkg_command(["pkg", "xml", "../common"])?
+            let invalid = package_output(traversal) catch {
+                PkgError { message } => message,
+                _ => ?,
+            }
+            assert invalid == "invalid package name '../common'"
+            std.sys.Fs.remove(manifest)?
+            std.sys.Fs.write(manifest, Vec.filled(PKG_XML_BYTES + 1, 'x'))?
+            let oversized = package_output(command) catch {
+                PkgXmlError { message } => message,
+                _ => ?,
+            }
+            assert oversized == "Package XML manifest is not regular or exceeds $PKG_XML_BYTES bytes"
+            std.sys.Env.Test.set("AMENT_PREFIX_PATH", "$underlay:$overlay")
+            assert package_output(command)? == "underlay\n"
+        }
+    }
+}

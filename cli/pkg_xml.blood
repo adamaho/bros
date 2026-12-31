@@ -1,0 +1,276 @@
+namespace bros_cli
+
+priv struct PkgXmlError { message: str }
+
+priv const PKG_XML_BYTES: u64 = 1024 * 1024
+priv const PKG_XML_DEPTH: u64 = 64
+priv const PKG_XML_TAG_BYTES: u64 = 1024
+
+priv fn parse_pkg_xml(args: [str]) -> PkgCommand fails { UsageError } {
+    let usage = "bros pkg xml PACKAGE [-t|--tag TAG]"
+    let error = UsageError { message: "expected $usage" }
+    let name = ""
+    let tag: Option<str> = .None
+    let positional = false
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if !positional && arg == "--" {
+            positional = true
+        } else if !positional && (arg == "-h" || arg == "--help") {
+            return .Help("Usage: $usage\n\nOutput the package manifest or the text of matching XML elements.\n")
+        } else if !positional && (arg == "-t" || arg == "--tag" || arg.starts_with("--tag=")) {
+            if arg.starts_with("--tag=") {
+                if arg.len() - 6 > PKG_XML_TAG_BYTES { fail error }
+                tag = .Some(arg[6..].clone())
+            } else {
+                if index == args.len() || args[index].starts_with("-") || args[index].len() > PKG_XML_TAG_BYTES { fail error }
+                tag = .Some(args[index].clone())
+                index += 1
+            }
+        } else {
+            if arg.is_empty() || arg.len() > 255 || (!positional && arg.starts_with("-")) || !name.is_empty() {
+                fail error
+            }
+            name = arg.clone()
+        }
+    }
+    if name.is_empty() { fail error }
+    .Xml { name, tag }
+}
+
+priv fn package_xml(name: str, tag: Option<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { PkgXmlError, bros.ament_index.Error, std.sys.IoError }
+{
+    let selector: Option<PkgXmlSelector> = if tag is .Some(path) { .Some(pkg_xml_selector(path)?) } else { .None }
+    let prefix = bros.ament_index.find_package_prefix(name) catch {
+        bros.ament_index.Error.PackageNotFound { .. } => fail PkgXmlError { message: "Package not found" },
+        _ => ?,
+    }
+    let manifest = read_package_manifest(prefix, name)?
+    format_package_manifest(manifest, selector)?
+}
+
+priv fn read_package_manifest(prefix: str, name: str) -> str
+    needs { std.sys.Fs, std.os.Libc }
+    fails { PkgXmlError, std.sys.IoError }
+{
+    let flavor = std.path.host_flavor()
+    let root = std.path.resolve(prefix)?
+    let directory = std.path.join_in(flavor, root, "share/$name")
+    let path = std.path.join_in(flavor, directory, "package.xml")
+    let missing = PkgXmlError { message: "Package XML manifest not found" }
+    let base = std.path.resolve(directory) catch { std.sys.IoError { .. } => fail missing }
+    let resolved = std.path.resolve(path) catch { std.sys.IoError { .. } => fail missing }
+    if !std.path.is_under_in(flavor, base, root) || !std.path.is_under_in(flavor, resolved, base) {
+        fail PkgXmlError { message: "Package XML manifest escapes its installation directory" }
+    }
+    let relative = std.path.relative_in(flavor, root, resolved)
+    let canonical = if flavor is .Windows { relative.replace("\\", "/") } else { relative.clone() }
+    // Allow confined symlinks, then open every resolved component without following links.
+    let fd = open_install_file(root, canonical.split("/")) catch {
+        std.os.Errno { .. } => fail missing,
+    }
+    defer std.os.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, PKG_XML_BYTES) catch {
+        std.sys.IoError { kind: .Invalid | .IsDir, .. } =>
+            fail PkgXmlError { message: "Package XML manifest is not regular or exceeds $PKG_XML_BYTES bytes" },
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path },
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail PkgXmlError { message: "Package XML manifest is not valid UTF-8" },
+    }
+}
+
+priv struct PkgXmlSelector {
+    parts: Vec<str>
+    descendants: bool
+}
+
+priv fn pkg_xml_selector(tag: str) -> PkgXmlSelector fails { PkgXmlError } {
+    if tag.is_empty() { fail PkgXmlError { message: "XML tag not found" } }
+    let invalid = PkgXmlError { message: "Invalid XML tag path" }
+    if tag.len() > PKG_XML_TAG_BYTES { fail invalid }
+    if tag == "." { return PkgXmlSelector { parts: [], descendants: false } }
+    let descendants = tag.starts_with(".//")
+    let start: u64 = if descendants { 3 } else if tag.starts_with("./") { 2 } else { 0 }
+    let relative = tag[start..].clone()
+    let parts = relative.split("/")
+    if parts.len() > PKG_XML_DEPTH { fail invalid }
+    for part in parts {
+        if part == "*" { continue }
+        if part.is_empty() || part == "." || part == ".." { fail invalid }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' || c == ':' || c >= 128) {
+                fail invalid
+            }
+        }
+    }
+    PkgXmlSelector { parts, descendants }
+}
+
+priv struct PkgXmlFrame {
+    opening: xml.Token
+    has_content: bool = false
+    has_child: bool = false
+    match_index: Option<u64> = .None
+}
+
+priv struct PkgXmlDocument {
+    selector: Option<PkgXmlSelector>
+    stack: Vec<PkgXmlFrame> = []
+    saw_root: bool = false
+    matches: Vec<str> = []
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn pkg_xml_matches(selector: PkgXmlSelector, stack: [PkgXmlFrame], token: xml.Token, buf: [u8]) -> bool {
+    let depth = stack.len()
+    let count = selector.parts.len()
+    if count == 0 { return depth == 0 }
+    if depth < count || (!selector.descendants && depth != count) { return false }
+    for i in 0..count {
+        let part = selector.parts[i]
+        let candidate = if i + 1 == count { token } else { stack[depth - count + 1 + i].opening }
+        if part != "*" && !std.bytes.eq(candidate.qualified(buf), part) { return false }
+    }
+    true
+}
+
+priv fn format_package_manifest(source: str, move selector: Option<PkgXmlSelector>) -> str fails { PkgXmlError } {
+    let normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    let scanner = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: PKG_XML_BYTES,
+        max_attributes: 128,
+        max_buffer_bytes: PKG_XML_BYTES,
+    })
+    let doc = PkgXmlDocument { selector: move selector }
+    let invalid = PkgXmlError { message: "Invalid package XML manifest" }
+    scanner.try_push(normalized) catch { _ => fail invalid }
+    scanner.finish()
+    loop {
+        let step = scanner.next() catch { _ => fail invalid }
+        match step {
+            .Token { token } => doc.read(token, scanner.buffer())?,
+            .Eof => break,
+            .NeedMore => fail invalid,
+        }
+    }
+    if !doc.saw_root || !doc.stack.is_empty() { fail invalid }
+    if doc.selector.is_some() {
+        if doc.matches.is_empty() { fail PkgXmlError { message: "XML tag not found" } }
+        for text in doc.matches {
+            doc.output.push_str(if text.is_empty() { "None" } else { text })
+            doc.output.push_byte('\n')
+        }
+    } else {
+        doc.output.push_byte('\n')
+    }
+    doc.output.to_str() catch { std.Malformed { .. } => fail invalid }
+}
+
+priv fn PkgXmlDocument.read(mut doc: PkgXmlDocument, token: xml.Token, buf: [u8]) fails { PkgXmlError } {
+    let invalid = PkgXmlError { message: "Invalid package XML manifest" }
+    let depth = doc.stack.len()
+    match token.kind {
+        .StartTag | .EmptyTag => {
+            if depth == PKG_XML_DEPTH || (depth == 0 && doc.saw_root) { fail invalid }
+            doc.saw_root = true
+            if depth > 0 {
+                doc.mark_content()
+                doc.stack[depth - 1].has_child = true
+            }
+            let frame = PkgXmlFrame { opening: token }
+            if doc.selector is .Some(selector) && pkg_xml_matches(selector, doc.stack, token, buf) {
+                frame.match_index = .Some(doc.matches.len())
+                doc.matches.push("")
+            }
+            doc.open_tag(token, buf)?
+            if token.kind is .StartTag { doc.stack.push(frame) }
+        },
+        .EndTag => {
+            let frame = doc.stack.pop() catch { NotFound => fail invalid }
+            let name = token.qualified(buf)
+            if !std.bytes.eq(frame.opening.qualified(buf), name) { fail invalid }
+            if doc.selector.is_none() {
+                if frame.has_content {
+                    doc.output.push_str("</")
+                    doc.output.push_bytes(name)
+                    doc.output.push_byte('>')
+                } else {
+                    doc.output.push_str(" />")
+                }
+            }
+        },
+        .Text | .Cdata => {
+            let body = token.content(buf)
+            if depth == 0 {
+                if token.kind is .Cdata { fail invalid }
+                for byte in body {
+                    if byte != ' ' && byte != '\t' && byte != '\n' { fail invalid }
+                }
+                return
+            }
+            let text = if token.kind is .Cdata { std.text.from_utf8_lossy(body) } else { pkg_xml_decode(body)? }
+            if text.is_empty() { return }
+            doc.mark_content()
+            if doc.selector.is_none() {
+                xml.escape_text(mut doc.output, text)
+            } else if !doc.stack[depth - 1].has_child && doc.stack[depth - 1].match_index is .Some(index) {
+                doc.matches[index].push(text)
+            }
+        },
+        .Declaration => fail PkgXmlError { message: "Package XML manifest declarations are not supported" },
+        .Comment | .Pi => (),
+    }
+}
+
+priv fn PkgXmlDocument.mark_content(mut doc: PkgXmlDocument) {
+    let index = doc.stack.len() - 1
+    if !doc.stack[index].has_content {
+        if doc.selector.is_none() { doc.output.push_byte('>') }
+        doc.stack[index].has_content = true
+    }
+}
+
+priv fn PkgXmlDocument.open_tag(mut doc: PkgXmlDocument, token: xml.Token, buf: [u8]) fails { PkgXmlError } {
+    let write = doc.selector.is_none()
+    if write {
+        doc.output.push_byte('<')
+        doc.output.push_bytes(token.qualified(buf))
+    }
+    let attrs = token.attrs(buf)
+    while attrs.next(buf) is .Some(attr) {
+        let raw = std.text.from_utf8_lossy(attr.raw_value(buf)).replace("\n", " ").replace("\t", " ")
+        let value = pkg_xml_decode(raw)?
+        if write {
+            let escaped = std.bytes.Bytes.new()
+            xml.escape_attr(mut escaped, value)
+            doc.output.push_byte(' ')
+            doc.output.push_bytes(attr.qualified(buf))
+            doc.output.push_str("=\"")
+            doc.output.push_str(std.text.from_utf8_lossy(escaped).replace("&apos;", "'"))
+            doc.output.push_byte('"')
+        }
+    }
+    if write && token.kind is .EmptyTag { doc.output.push_str(" />") }
+}
+
+// The XML decoder only recognizes built-in and numeric references. Reject any
+// reference it would leave verbatim rather than accepting malformed XML.
+priv fn pkg_xml_decode(raw: [u8]) -> str fails { PkgXmlError } {
+    let end = raw.len()
+    let at = std.bytes.find_byte(raw, 0, end, '&')
+    while at < end {
+        let semi = std.bytes.find_byte(raw, at + 1, end, ';')
+        if semi == end || std.bytes.find_byte(raw, at + 1, semi, '&') != semi
+            || xml.decode(raw[at..semi + 1]).len() == semi + 1 - at {
+            fail PkgXmlError { message: "Invalid entity reference in package XML manifest" }
+        }
+        at = std.bytes.find_byte(raw, semi + 1, end, '&')
+    }
+    xml.decode(raw)
+}
