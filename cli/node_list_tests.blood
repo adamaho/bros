@@ -72,7 +72,7 @@ test "node list rejects domains and slots outside the UDP port mapping" {
     assert (try graph_list_domain(.None, peer_max)).is_err()
 }
 
-test "multicast peer discovery is opt-in for list commands only" {
+test "multicast peer discovery is opt-in and excludes explicit peer slots" {
     let node = parse_node_list(["node", "list", "--discover-peers"])?
     let .TopicList(topic) = parse_command(["topic", "list", "-t", "--discover-peers"])? else { assert false; return }
     let .ServiceList(service) = parse_command(["service", "list", "--include-hidden-services", "--discover-peers"])? else {
@@ -92,10 +92,44 @@ test "multicast peer discovery is opt-in for list commands only" {
     assert (try parse_node_list(["node", "list", "--discover-peers", "--discover-peers"])).is_err()
     assert (try parse_node_list(["node", "list", "--discover-peers", "--peer-slot", "1"])).is_err()
     assert (try parse_command(["topic", "list", "--peer-slot", "1", "--discover-peers"])).is_err()
-    assert (try parse_graph_args(["/node", "--discover-peers"], .NodeInfo)).is_err()
-    assert (try parse_command(["topic", "find", "std_msgs/msg/String", "--discover-peers"])).is_err()
-    assert (try parse_command(["service", "type", "/service", "--discover-peers"])).is_err()
-    assert (try parse_command(["action", "info", "/action", "--discover-peers"])).is_err()
+    let (node_info_options, name) = parse_graph_args(["/node", "--discover-peers"], .NodeInfo)?
+    let topic_info = parse_topic_query(["topic", "info", "/topic", "-v", "--discover-peers"])?
+    let service_find = parse_service_query(["service", "find", "std_srvs/srv/Empty", "-c", "--discover-peers"])?
+    let action_info = parse_action_info(["/action", "-ct", "--discover-peers"])?
+    assert name == .Some("/node")
+    assert topic_info.options.verbose && service_find.options.count
+    assert action_info.options.count && action_info.options.show_types
+    for options in [node_info_options, topic_info.options, service_find.options, action_info.options] {
+        assert options.discover_peers && options.local_slot == 9 && options.peer_slots.is_empty()
+    }
+    assert (try parse_command(["service", "type", "/service", "--peer-slot", "1", "--discover-peers"])).is_err()
+    assert (try parse_command(["action", "info", "/action", "--discover-peers", "--discover-peers"])).is_err()
+    assert (try parse_command(["topic", "hz", "/topic", "--discover-peers"])).is_err()
+}
+
+test "graph queries without discovered peers keep empty graph output and do not open a reader" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Stdio.Capture, std.os.Libc } {
+        // An open GraphReader would try to bind this discovery port.
+        let port = bros.addressing.unicast_ports(0, 9)?.discovery
+        let reserved = bros.udp.bind(std.sys.SocketAddr.localhost(port))?
+        defer std.sys.Net.close_quiet(move reserved)
+
+        assert node_command(["node", "info", "/missing", "--discover-peers", "--spin-time", "0"])? == 1
+        assert action_info(parse_action_info(["/missing", "--discover-peers", "--spin-time", "0"])?)? == 0
+        assert topic_query(parse_topic_query(["topic", "info", "/missing", "--discover-peers", "--spin-time", "0"])?)? == 1
+        assert topic_query(parse_topic_query(["topic", "info", "/missing", "-v", "--discover-peers", "--spin-time", "0"])?)? == 1
+        assert topic_query(parse_topic_query(["topic", "type", "/missing", "--discover-peers", "--spin-time", "0"])?)? == 1
+        assert topic_query(parse_topic_query(["topic", "find", "std_msgs/msg/String", "--discover-peers", "--spin-time", "0"])?)? == 0
+        assert topic_query(parse_topic_query(["topic", "find", "std_msgs/msg/String", "-c", "--discover-peers", "--spin-time", "0"])?)? == 0
+        assert service_query(parse_service_query(["service", "info", "/missing", "--discover-peers", "--spin-time", "0"])?)? == 1
+        assert service_query(parse_service_query(["service", "type", "/missing", "--discover-peers", "--spin-time", "0"])?)? == 1
+        assert service_query(parse_service_query(["service", "find", "std_srvs/srv/Empty", "--discover-peers", "--spin-time", "0"])?)? == 0
+        assert service_query(parse_service_query(["service", "find", "std_srvs/srv/Empty", "-c", "--discover-peers", "--spin-time", "0"])?)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Action: /missing\nAction clients: 0\nAction servers: 0\n0\n0\n"
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "Unable to find node '/missing'\nUnknown topic '/missing'\nUnknown topic '/missing'\nUnknown service '/missing'\n"
+    }
 }
 
 priv layer QueuedSpdp(slots: Vec<u64>): bros.rtps.SpdpSocket needs { std.sys.Net } {
