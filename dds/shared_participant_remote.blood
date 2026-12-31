@@ -43,35 +43,37 @@ priv fn remember_retired_prefix(mut prefixes: Vec<[u8; 12]>, prefix: [u8; 12]) {
     prefixes.push(prefix)
 }
 
-priv fn seed_shared_remote(remote: SharedRemote, mut peer: Peer) fails { std.Malformed } {
+priv fn seed_shared_remote(remote: SharedRemote, mut peer: Peer, mut counter: bros.IncompatibleQoSCounter)
+    fails { std.Malformed } {
     if peer.publisher {
-        seed_shared_peer(mut peer, remote.subscriptions, remote.subscription_changes)?
+        seed_shared_peer(mut peer, mut counter, remote.subscriptions, remote.subscription_changes)?
     } else {
-        seed_shared_peer(mut peer, remote.publications, remote.publication_changes)?
+        seed_shared_peer(mut peer, mut counter, remote.publications, remote.publication_changes)?
     }
 }
 
-priv fn seed_shared_peer(mut peer: Peer, cursor: Peer, changes: [SharedRemoteChange]) fails { std.Malformed } {
+priv fn seed_shared_peer(mut peer: Peer, mut counter: bros.IncompatibleQoSCounter,
+    cursor: Peer, changes: [SharedRemoteChange]) fails { std.Malformed } {
     let .Some(prefix) = cursor.remote() else { return }
     peer.remote_prefix = .Some(prefix)
     peer.last_spdp_sn = cursor.last_spdp_sn
     peer.default_unicast = cursor.default_unicast.clone()
     peer.reader = cursor.reader
+    let matches = peer.matches.clone()
     for change in changes {
-        let endpoint: Option<bros.rtps.SedpEndpoint> = .None
-        if !change.body.is_empty() {
-            let sub = bros.rtps.Submessage { id: bros.rtps.DATA, flags: change.flags, body: change.body.view_of() }
-            if move bros.rtps.decode_sedp_change(sub, prefix)? is .Some(decoded) {
-                if move decoded.endpoint is .Alive { endpoint: alive } {
-                    endpoint = matching_endpoint(peer, sub, move alive)?
-                }
-            }
+        let sub = bros.rtps.Submessage { id: bros.rtps.DATA, flags: change.flags, body: change.body.view_of() }
+        let sample = if change.body.is_empty() {
+            bros.rtps.SedpChange { writer_sn: change.sn, endpoint: .Retired { guid: change.guid } }
+        } else {
+            let .Some(decoded) = move bros.rtps.decode_sedp_change(sub, prefix)? else { continue }
+            move decoded
         }
-        let _ = apply_endpoint_change(mut peer.matches, change.guid, move endpoint, change.sn, peer.reader.next_expected(), peer.metadata)
+        let _ = apply_sedp_change(peer, mut matches, mut counter, sub, move sample, peer.reader.next_expected())?
     }
     if peer.publisher || peer.qos.reliability is .Reliable {
-        peer.routable_endpoints = resolve_endpoint_routes(peer.matches.endpoints, peer.default_unicast, peer.metadata)
+        peer.routable_endpoints = resolve_endpoint_routes(matches.endpoints, peer.default_unicast, peer.metadata)
     }
+    peer.matches = move matches
 }
 
 priv fn observe_shared_remote(mut remote: SharedRemote, raw: [u8])

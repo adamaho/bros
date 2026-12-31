@@ -1,0 +1,173 @@
+namespace bros.dds
+
+priv fn send_qos_meta(socket: std.os.Fd, domain: u32, local_slots: [u64], packet: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError, std.Overflow } {
+    for slot in local_slots {
+        let port = bros.addressing.unicast_ports(domain.to_u64(), slot)?.discovery
+        bros.udp.send(socket, std.sys.SocketAddr.localhost(port), packet)?
+    }
+}
+
+priv fn check_dds_incompatible_qos(domain: u32, local_slots: [u64])
+    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.IncompatibleQoSEvents }
+    fails { bros.TransportError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let socket = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    let best_effort = match_config()
+    let reliable = best_effort.clone()
+    reliable.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.default() }
+    let publisher = bros.Transport.advertise(best_effort)?
+    let subscriber = bros.Transport.subscribe(reliable)?
+    let remote_ports = bros.addressing.unicast_ports(domain.to_u64(), 3)?
+    let sedp = SharedSedp.new(MATCH_REMOTE, remote_ports.user)?
+    let writer_id: [u8; 4] = [0, 0, 1, 3]
+    let reader_id: [u8; 4] = [0, 0, 1, 4]
+    let writer = sedp.announce(writer_id, best_effort)?
+    let reader = sedp.announce(reader_id, reliable)?
+    let second_writer = sedp.announce([0, 0, 2, 3], best_effort)?
+    let unrelated = best_effort.clone()
+    unrelated.type_name = "std_msgs/msg/UInt8"
+    let wrong_type = sedp.announce([0, 0, 3, 3], unrelated)?
+    let initial = std.bytes.Bytes.new()
+    initial.push_bytes(sedp.participant_packet(domain, 3, 1)?)
+    initial.push_bytes(writer.wire)
+    initial.push_bytes(reader.wire)
+    initial.push_bytes(second_writer.wire)
+    initial.push_bytes(wrong_type.wire)
+    send_qos_meta(socket, domain, local_slots, initial)?
+    assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)?.is_none()
+    bros.Transport.poll()?
+    assert bros.IncompatibleQoSEvents.take_offered_incompatible_qos(publisher)? ==
+        .Some(bros.IncompatibleQoSStatus { total_count: 1, total_count_change: 1, last_policy_kind: .Reliability })
+    assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)? ==
+        .Some(bros.IncompatibleQoSStatus { total_count: 2, total_count_change: 2, last_policy_kind: .Reliability })
+
+    // The same announcement and a newer copy for the same GUID do not count.
+    send_qos_meta(socket, domain, local_slots, initial)?
+    let repeated = match_packet(MATCH_REMOTE)
+    repeated.push_bytes(sedp.announce(writer_id, best_effort)?.wire)
+    send_qos_meta(socket, domain, local_slots, repeated)?
+    bros.Transport.poll()?
+    assert bros.IncompatibleQoSEvents.take_offered_incompatible_qos(publisher)?.is_none()
+    assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)?.is_none()
+    assert bros.Transport.take(subscriber)?.is_none()
+
+    let changed = best_effort.clone()
+    changed.qos.reliability = .Reliable
+    let update = match_packet(MATCH_REMOTE)
+    update.push_bytes(sedp.announce(writer_id, changed)?.wire)
+    send_qos_meta(socket, domain, local_slots, update)?
+    bros.Transport.poll()?
+    assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)? ==
+        .Some(bros.IncompatibleQoSStatus { total_count: 3, total_count_change: 1, last_policy_kind: .Durability })
+
+    // A compatible replacement clears the incompatibility, so the same
+    // policy can be reported again if this endpoint becomes incompatible.
+    let compatible = match_packet(MATCH_REMOTE)
+    compatible.push_bytes(sedp.announce(writer_id, reliable)?.wire)
+    compatible.push_bytes(sedp.announce(writer_id, changed)?.wire)
+    send_qos_meta(socket, domain, local_slots, compatible)?
+    bros.Transport.poll()?
+    assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)? ==
+        .Some(bros.IncompatibleQoSStatus { total_count: 4, total_count_change: 1, last_policy_kind: .Durability })
+
+    let disposed = match_packet(MATCH_REMOTE)
+    disposed.push_bytes(sedp.dispose(reader_id)?.wire)
+    disposed.push_bytes(sedp.announce(reader_id, reliable)?.wire)
+    send_qos_meta(socket, domain, local_slots, disposed)?
+    bros.Transport.poll()?
+    assert bros.IncompatibleQoSEvents.take_offered_incompatible_qos(publisher)? ==
+        .Some(bros.IncompatibleQoSStatus { total_count: 2, total_count_change: 1, last_policy_kind: .Reliability })
+
+    std.sys.Clock.Test.advance(std.time.Duration { ns: PEER_IDLE_NS })
+    bros.Transport.poll()?
+    send_qos_meta(socket, domain, local_slots, initial)?
+    bros.Transport.poll()?
+    assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)? ==
+        .Some(bros.IncompatibleQoSStatus { total_count: 6, total_count_change: 2, last_policy_kind: .Reliability })
+
+    let replacement = SharedSedp.new(MATCH_OTHER, remote_ports.user)?
+    let next = std.bytes.Bytes.new()
+    next.push_bytes(replacement.participant_packet(domain, 3, 1)?)
+    next.push_bytes(replacement.announce(reader_id, reliable)?.wire)
+    send_qos_meta(socket, domain, local_slots, next)?
+    bros.Transport.poll()?
+    assert bros.IncompatibleQoSEvents.take_offered_incompatible_qos(publisher)? ==
+        .Some(bros.IncompatibleQoSStatus { total_count: 4, total_count_change: 2, last_policy_kind: .Reliability })
+
+    bros.Transport.unadvertise(publisher)?
+    bros.Transport.unsubscribe(subscriber)?
+    assert (try bros.IncompatibleQoSEvents.take_offered_incompatible_qos(publisher)) is .Err(bros.TransportError.UnknownPublisher)
+    assert (try bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)) is .Err(bros.TransportError.UnknownSubscription)
+}
+
+test "DDS Loopback incompatible QoS follows remote endpoint discovery" {
+    let domain: u32 = 170
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, Loopback(domain, 0, 3) } {
+        check_dds_incompatible_qos(domain, [0, 1])?
+    }
+}
+
+test "DDS SharedLoopback incompatible QoS follows remote endpoint discovery" {
+    let domain: u32 = 171
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, SharedLoopback(domain, 0, 3) } {
+        check_dds_incompatible_qos(domain, [0])?
+    }
+}
+
+test "DDS MultiLoopback incompatible QoS follows remote endpoint discovery" {
+    let domain: u32 = 172
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, MultiLoopback(domain, 0, [3, 4]) } {
+        check_dds_incompatible_qos(domain, [0])?
+    }
+}
+
+test "DDS MultiLoopback seeds incompatible QoS from multiple already discovered peers" {
+    let domain: u32 = 173
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, MultiLoopback(domain, 0, [3, 4]) } {
+        let socket = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        for (prefix, slot) in [(MATCH_REMOTE, 3), (MATCH_OTHER, 4)] {
+            let ports = bros.addressing.unicast_ports(domain.to_u64(), slot)?
+            let sedp = SharedSedp.new(prefix, ports.user)?
+            let packet = std.bytes.Bytes.new()
+            packet.push_bytes(sedp.participant_packet(domain, slot, 1)?)
+            packet.push_bytes(sedp.announce([0, 0, 1, 3], match_config())?.wire)
+            send_qos_meta(socket, domain, [0], packet)?
+        }
+        bros.Transport.poll()?
+        let config = match_config()
+        config.qos.reliability = .Reliable
+        let subscriber = bros.Transport.subscribe(config)?
+        assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)? ==
+            .Some(bros.IncompatibleQoSStatus { total_count: 2, total_count_change: 2, last_policy_kind: .Reliability })
+        assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)?.is_none()
+    }
+}
+
+test "DDS incompatible QoS history stays bounded without evicting live GUIDs" {
+    let config = match_config()
+    config.qos.reliability = .Reliable
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, config, false)?
+    let counter = bros.IncompatibleQoSCounter.new()
+    let _ = observe_topic_peer(mut peer, match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?, mut counter)?
+    let malformed = match_packet(MATCH_REMOTE)
+    malformed.push_bytes(match_sedp(match_endpoint([0, 0, 1, 3]), true, [0; 4], 1)?)
+    malformed.push_bytes([bros.rtps.DATA, 5, 40, 0])
+    assert (try observe_topic_peer(mut peer, malformed, mut counter)).is_err()
+    assert counter.take().is_none()
+    for i in 0..SHARED_REMOTE_LIVE_LIMIT + 1 {
+        let packet = match_packet(MATCH_REMOTE)
+        packet.push_bytes(match_sedp(match_endpoint([0, 0, (i + 1).to_u8(), 3]), true, [0; 4], i.to_i64() + 1)?)
+        let _ = observe_topic_peer(mut peer, packet, mut counter)?
+    }
+    assert counter.take() == .Some(bros.IncompatibleQoSStatus {
+        total_count: SHARED_REMOTE_LIVE_LIMIT.to_i32(),
+        total_count_change: SHARED_REMOTE_LIVE_LIMIT.to_i32(),
+        last_policy_kind: .Reliability,
+    })
+    let replay = match_packet(MATCH_REMOTE)
+    replay.push_bytes(match_sedp(match_endpoint([0, 0, 1, 3]), true, [0; 4], SHARED_REMOTE_LIVE_LIMIT.to_i64() + 2)?)
+    let _ = observe_topic_peer(mut peer, replay, mut counter)?
+    assert counter.take().is_none()
+}

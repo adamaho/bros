@@ -1,0 +1,67 @@
+namespace typed_loopback
+
+priv fn probe_incompatible_qos(offered: bool)
+    needs { bros.Transport, bros.IncompatibleQoSEvents, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("incompatible_qos_probe", "/")?
+    let topic = "/incompatible_qos_probe"
+    let publisher: Option<bros.Publisher<bros.std_msgs.msg.String>> = if offered {
+        .Some(node.create_publisher<bros.std_msgs.msg.String>(topic, bros.QoS.sensor_data())?)
+    } else { .None }
+    defer { if publisher is .Some(endpoint) { endpoint.destroy()? } }
+    let subscription: Option<bros.Subscription<bros.std_msgs.msg.String>> = if offered {
+        .None
+    } else {
+        .Some(node.create_subscription<bros.std_msgs.msg.String>(topic, bros.QoS.default())?)
+    }
+    defer { if subscription is .Some(endpoint) { endpoint.destroy()? } }
+
+    let timer = std.time.Timer.start()
+    let observed: Option<u64> = .None
+    while timer.elapsed_ms() < RUN_MS {
+        bros.Transport.poll()?
+        let status: Option<bros.IncompatibleQoSStatus> = if publisher is .Some(endpoint) {
+            endpoint.take_offered_incompatible_qos()?
+        } else if subscription is .Some(endpoint) {
+            if endpoint.take()?.is_some() {
+                fail bros.TransportError.Backend { message: "received data from incompatible publisher" }
+            }
+            endpoint.take_requested_incompatible_qos()?
+        } else { .None }
+        if status is .Some(event) {
+            if event.total_count != 1 || event.total_count_change != 1 || event.last_policy_kind != .Reliability {
+                fail bros.TransportError.Backend { message: "unexpected incompatible QoS event" }
+            }
+            std.sys.Stdio.write_out("Incompatible RELIABILITY: total_count=1, total_count_change=1\n")?
+            observed = .Some(timer.elapsed_ms())
+        }
+        if observed is .Some(at) && timer.elapsed_ms() - at >= 1_000 { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: topic }
+}
+
+pub fn incompatible_qos_probe() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.len() != 1 || (args[0] != "--offered" && args[0] != "--requested") {
+            std.sys.Stdio.eprintln("Usage: incompatible-qos-probe (--offered|--requested)")
+            return 2
+        }
+        try {
+            provide { bros.dds.Loopback(0, 1, 0) } {
+                probe_incompatible_qos(args[0] == "--offered")?
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Incompatible QoS probe failed")
+                1
+            },
+        }
+    }
+}

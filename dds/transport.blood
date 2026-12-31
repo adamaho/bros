@@ -220,13 +220,28 @@ priv fn take_loopback_deadline(state: std.sync.Shared<std.sync.Mutex<Vec<Option<
     })?
 }
 
+priv fn take_loopback_incompatible_qos(state: std.sync.Shared<std.sync.Mutex<Vec<Option<LoopbackEndpoint>>>>,
+    id: u64, publisher: bool) -> Option<bros.IncompatibleQoSStatus>
+    needs { std.sys.Net } fails { bros.TransportError } {
+    let unknown = if publisher { bros.TransportError.UnknownPublisher } else { bros.TransportError.UnknownSubscription }
+    std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+        try {
+            let .Some(offset) = find_loopback_endpoint(active, id, publisher) else { fail unknown }
+            let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail unknown }
+            defer put_loopback_slot(mut active[offset], move endpoint)
+            endpoint.session.incompatible_qos.take()
+        }
+    })?
+}
+
 /// Scoped UDPv4 transport for KeepLast endpoints. Each
 /// endpoint uses its own participant and addresses the same configured peer.
 /// The primary slot is reserved for the scope; additional endpoints use free
 /// slots in the next 15 positions, skipping the peer and busy socket pairs.
 /// Publish and take also poll other live endpoints opportunistically. An
 /// explicit poll attempts every live endpoint and returns the first error.
-pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents
+pub layer Loopback(domain: u32, slot: u64, peer_slot: u64):
+    bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
     let primary: LoopbackSockets = bind_loopback_primary(ports)?
@@ -313,5 +328,13 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport, bros
 
     fn take_requested_deadline_missed(id: bros.SubscriptionId) -> Option<bros.DeadlineMissedStatus> fails { bros.TransportError } {
         take_loopback_deadline(state, id.value, false)?
+    }
+
+    fn take_offered_incompatible_qos(id: bros.PublisherId) -> Option<bros.IncompatibleQoSStatus> fails { bros.TransportError } {
+        take_loopback_incompatible_qos(state, id.value, true)?
+    }
+
+    fn take_requested_incompatible_qos(id: bros.SubscriptionId) -> Option<bros.IncompatibleQoSStatus> fails { bros.TransportError } {
+        take_loopback_incompatible_qos(state, id.value, false)?
     }
 }

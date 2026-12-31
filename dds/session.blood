@@ -43,6 +43,7 @@ pub struct Session {
     priv publisher: bool
     priv service_direction: Option<ServiceDirection>
     priv deadline: bros.DeadlineCounter
+    priv incompatible_qos: bros.IncompatibleQoSCounter
     priv peer: Peer
     priv inbox: Inbox
     priv reliable_inbox: ReliableInbox
@@ -136,6 +137,7 @@ priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, con
         local, entity, domain, slot, user_port: ports.user, peer_meta: std.sys.SocketAddr.localhost(peer_ports.discovery),
         config: config.clone(), publisher, service_direction, peer,
         deadline: bros.DeadlineCounter.new(if service_direction.is_none() { config.qos.deadline_ns } else { .None }),
+        incompatible_qos: bros.IncompatibleQoSCounter.new(),
         inbox: Inbox.new_with_reader_id(depth, config.type_name, reader_id),
         reliable_inbox: move reliable_inbox, writer: move writer, graph: .None,
         last_peer_spdp: .None, next_spdp: 0, next_sedp: 0, spdp_sn: 0, sedp_count: 0, user_sn: 0,
@@ -427,10 +429,12 @@ priv fn observe_meta(mut session: Session, now: u64) -> (Option<bros.rtps.AckNac
         // accepted SPDP announcement. Keep the active SEDP state on refresh.
         let candidate = new_session_peer(session.local, session.peer_meta.port(), session.config, session.publisher,
             session.service_direction)?
-        let reply = candidate.observe(session.bytes)?
+        let counter = session.incompatible_qos
+        let (reply, _) = observe_topic_peer(mut candidate, session.bytes, mut counter)?
         if candidate.remote().is_some() {
             if candidate.remote() != previous {
                 session.peer = move candidate
+                session.incompatible_qos = counter
                 session.last_peer_spdp = .Some(now)
                 session.next_spdp = 0
                 session.next_sedp = 0
@@ -442,14 +446,16 @@ priv fn observe_meta(mut session: Session, now: u64) -> (Option<bros.rtps.AckNac
         }
     }
 
-    let observed = session.peer.observe_with_retirements(session.bytes)?
+    let counter = session.incompatible_qos
+    let (reply, retired) = observe_topic_peer(mut session.peer, session.bytes, mut counter)?
+    session.incompatible_qos = counter
     if previous.is_none() && session.peer.remote().is_some() {
         session.last_peer_spdp = .Some(now)
         session.next_spdp = 0
     } else if refresh {
         session.last_peer_spdp = .Some(now)
     }
-    observed
+    (reply, move retired)
 }
 
 priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12]>, retired: Vec<[u8; 16]>) {

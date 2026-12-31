@@ -21,9 +21,16 @@ priv struct PeerEndpointSequence {
     sn: i64
 }
 
+@derive(Copy)
+priv struct IncompatiblePeerEndpoint {
+    guid: [u8; 16]
+    policy: bros.QoSPolicyKind
+}
+
 priv struct PeerMatches {
     // Matches that need a route inherit participant defaults if unicast is empty.
     endpoints: Vec<bros.rtps.SedpEndpoint>
+    incompatible: Vec<IncompatiblePeerEndpoint>
     // Changes ahead of the contiguous reader base, including disposals.
     out_of_order: Vec<PeerEndpointSequence>
 }
@@ -43,6 +50,7 @@ pub struct Peer {
     priv qos: bros.QoS
     priv publisher: bool
     priv metadata: GraphMetadata
+    priv track_incompatible_qos: bool
     priv remote_prefix: Option<[u8; 12]>
     priv last_spdp_sn: i64
     priv default_unicast: Vec<bros.rtps.Udpv4Locator>
@@ -59,7 +67,9 @@ pub fn Peer.new(local: [u8; 12], peer_port: u16, config: bros.EndpointConfig, pu
     let topic = topic_to_dds(config.topic)?
     if topic.len() > DDS_NAME_MAX { fail std.Overflow {} }
     let type_name = type_to_dds(config.type_name)?
-    peer_with_names(local, peer_port, config.qos, publisher, move topic, move type_name)
+    let peer = peer_with_names(local, peer_port, config.qos, publisher, move topic, move type_name)
+    peer.track_incompatible_qos = true
+    move peer
 }
 
 /// Discover a request or reply endpoint by its fully qualified ROS service name
@@ -80,6 +90,7 @@ priv fn peer_with_names(local: [u8; 12], peer_port: u16, qos: bros.QoS, publishe
         qos,
         publisher,
         metadata: .Nodes,
+        track_incompatible_qos: false,
         remote_prefix: .None,
         last_spdp_sn: 0,
         default_unicast: [],
@@ -87,7 +98,7 @@ priv fn peer_with_names(local: [u8; 12], peer_port: u16, qos: bros.QoS, publishe
         announcement: .Pending,
         announcement_sn: 1,
         announced_last_sn: 1,
-        matches: PeerMatches { endpoints: [], out_of_order: [] },
+        matches: PeerMatches { endpoints: [], incompatible: [], out_of_order: [] },
         routable_endpoints: [],
     }
 }
@@ -133,7 +144,13 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
 /// Report committed match retirements, including same-GUID QoS replacements.
 pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed } {
-    let (reply, retired, _) = observe_peer(mut peer, raw) catch {
+    let counter = bros.IncompatibleQoSCounter.new()
+    observe_topic_peer(mut peer, raw, mut counter)?
+}
+
+priv fn observe_topic_peer(mut peer: Peer, raw: [u8], mut counter: bros.IncompatibleQoSCounter)
+    -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed } {
+    let (reply, retired, _) = observe_peer_changes(mut peer, raw, mut counter) catch {
         TopicDiscoveryCapacity { .. } => fail std.Malformed { at: 0 },
         _ => ?,
     }
@@ -141,6 +158,12 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
 }
 
 priv fn observe_peer(mut peer: Peer, raw: [u8])
+    -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>, bool) fails { std.Malformed, TopicDiscoveryCapacity } {
+    let counter = bros.IncompatibleQoSCounter.new()
+    observe_peer_changes(mut peer, raw, mut counter)?
+}
+
+priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut counter: bros.IncompatibleQoSCounter)
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>, bool) fails { std.Malformed, TopicDiscoveryCapacity } {
     let message = bros.rtps.parse_message(raw)?
     let source = message.header.guid_prefix
@@ -160,6 +183,7 @@ priv fn observe_peer(mut peer: Peer, raw: [u8])
     let announcement = peer.announcement
     let matches: Option<PeerMatches> = .None
     let retired: Vec<[u8; 16]> = []
+    let status = counter
     let from_peer = true
     let destination: [u8; 12] = [0; 12]
     let reply_allowed = false
@@ -194,19 +218,12 @@ priv fn observe_peer(mut peer: Peer, raw: [u8])
                 && (std.bytes.eq(data_reader, reader_id) || std.bytes.eq(data_reader, [0; 4])) {
                 let .Some(sample) = bros.rtps.decode_sedp_change(sub, source)? else { continue }
                 if !reader.deliver(sample.writer_sn) { continue }
-                let (guid, endpoint) = match move sample.endpoint {
-                    .Alive { endpoint } => (endpoint.endpoint_guid, matching_endpoint(peer, sub, move endpoint)?),
-                    .Retired { guid } => {
-                        let missing: Option<bros.rtps.SedpEndpoint> = .None
-                        (guid, move missing)
-                    },
-                }
                 let updated = match move std.mem.take(mut matches) {
                     .Some(staged) => move staged,
                     .None => peer.matches.clone(),
                 }
-                let change = apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn,
-                    reader.next_expected(), peer.metadata)
+                let (guid, change) = apply_sedp_change(peer, mut updated, mut status, sub, move sample,
+                    reader.next_expected())?
                 if change is .AtCapacity && (peer.metadata is .Topics || peer.metadata is .Services) {
                     fail TopicDiscoveryCapacity { subscriptions: peer.publisher }
                 }
@@ -255,6 +272,7 @@ priv fn observe_peer(mut peer: Peer, raw: [u8])
     if refresh_routes {
         peer.routable_endpoints = resolve_endpoint_routes(peer.matches.endpoints, peer.default_unicast, peer.metadata)
     }
+    counter = status
     (reply, move retired, changed)
 }
 
@@ -294,35 +312,35 @@ priv fn matching_endpoint(
     peer: Peer,
     sub: bros.rtps.Submessage,
     move endpoint: bros.rtps.SedpEndpoint,
-) -> Option<bros.rtps.SedpEndpoint> fails { std.Malformed } {
+) -> (Option<bros.rtps.SedpEndpoint>, Option<bros.QoSPolicyKind>) fails { std.Malformed } {
     let joined = joins_node_endpoints(peer.metadata)
     if peer.metadata is .Topics || peer.metadata is .Services || (joined && endpoint.topic_name != GRAPH_TOPIC) {
         if !(peer.metadata is .Services) {
             let topic: Option<str> = try topic_from_dds(endpoint.topic_name)
-            if topic.is_some() { return .Some(move endpoint) }
+            if topic.is_some() { return (.Some(move endpoint), .None) }
         }
         if peer.metadata is .Services || peer.metadata is .NodeEndpoints {
             let service: Option<ParsedServiceEndpoint> = try service_from_dds(endpoint.topic_name, endpoint.type_name)
-            if service.is_some() { return .Some(move endpoint) }
+            if service.is_some() { return (.Some(move endpoint), .None) }
         }
-        return .None
+        return (.None, .None)
     }
-    if joined && peer.publisher { return .None }
-    if endpoint.topic_name != peer.topic || endpoint.type_name != peer.type_name { return .None }
+    if joined && peer.publisher { return (.None, .None) }
+    if endpoint.topic_name != peer.topic || endpoint.type_name != peer.type_name { return (.None, .None) }
     let remote_qos = bros.QoS {
         depth: 0, reliability: endpoint.reliability, durability: endpoint.durability, deadline_ns: endpoint.deadline_ns,
     }
-    let compatible = if peer.publisher {
-        bros.qos_check_compatible(peer.qos, remote_qos)
+    let policy = if peer.publisher {
+        bros.qos_incompatible_policy(peer.qos, remote_qos)
     } else {
-        bros.qos_check_compatible(remote_qos, peer.qos)
+        bros.qos_incompatible_policy(remote_qos, peer.qos)
     }
-    if !compatible { return .None }
+    if policy.is_some() { return (.None, if peer.track_incompatible_qos { policy } else { .None }) }
     if peer.requires_endpoint_route() && (!endpoint.unicast.is_empty() || has_endpoint_locators(sub)?) {
         endpoint.unicast.retain { locator => locator.address == PEER_LOOPBACK }
-        if endpoint.unicast.is_empty() { return .None }
+        if endpoint.unicast.is_empty() { return (.None, .None) }
     }
-    .Some(move endpoint)
+    (.Some(move endpoint), .None)
 }
 
 priv fn has_endpoint_locators(sub: bros.rtps.Submessage) -> bool fails { std.Malformed } {
@@ -340,10 +358,28 @@ priv fn has_endpoint_locators(sub: bros.rtps.Submessage) -> bool fails { std.Mal
     false
 }
 
+priv fn apply_sedp_change(peer: Peer, mut matches: PeerMatches, mut counter: bros.IncompatibleQoSCounter,
+    sub: bros.rtps.Submessage, move sample: bros.rtps.SedpChange, base: u64)
+    -> ([u8; 16], EndpointChange) fails { std.Malformed } {
+    let sn = sample.writer_sn
+    let (guid, endpoint, policy) = match move sample.endpoint {
+        .Alive { endpoint } => {
+            let guid = endpoint.endpoint_guid
+            let (matched, policy) = matching_endpoint(peer, sub, move endpoint)?
+            (guid, move matched, policy)
+        },
+        .Retired { guid } => (guid, .None, .None),
+    }
+    let change = apply_endpoint_change(mut matches, mut counter, guid, move endpoint, policy, sn, base, peer.metadata)
+    (guid, change)
+}
+
 priv fn apply_endpoint_change(
     mut matches: PeerMatches,
+    mut counter: bros.IncompatibleQoSCounter,
     guid: [u8; 16],
     move endpoint: Option<bros.rtps.SedpEndpoint>,
+    policy: Option<bros.QoSPolicyKind>,
     sn: i64,
     base: u64,
     metadata: GraphMetadata,
@@ -356,6 +392,7 @@ priv fn apply_endpoint_change(
     matches.out_of_order.retain { observed => observed.guid != guid && observed.sn.to_u64() >= base }
     if sn.to_u64() >= base { matches.out_of_order.push(PeerEndpointSequence { guid, sn }) }
 
+    update_incompatible_peer(mut matches.incompatible, mut counter, guid, policy)
     let .Some(alive) = move endpoint else {
         let before = matches.endpoints.len()
         matches.endpoints.retain { matched => matched.endpoint_guid != guid }
@@ -391,4 +428,19 @@ priv fn apply_endpoint_change(
     }
     matches.endpoints.push(move alive)
     .Accepted
+}
+
+priv fn update_incompatible_peer(mut endpoints: Vec<IncompatiblePeerEndpoint>, mut counter: bros.IncompatibleQoSCounter,
+    guid: [u8; 16], policy: Option<bros.QoSPolicyKind>) {
+    let existing = endpoints.find_index { endpoint => endpoint.guid == guid }
+    if existing is .Some(i) {
+        if policy == .Some(endpoints[i].policy) { return }
+        let _ = endpoints.try_remove(i)
+    }
+    let .Some(kind) = policy else { return }
+    // Keep separate budgets for match routing and incompatible endpoints.
+    // At capacity, decline new entries rather than evicting and recounting.
+    if endpoints.len() == SHARED_REMOTE_LIVE_LIMIT { return }
+    endpoints.push(IncompatiblePeerEndpoint { guid, policy: kind })
+    counter.record(kind)
 }
