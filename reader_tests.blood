@@ -1,0 +1,120 @@
+namespace bros.rtps
+
+priv fn reader_heartbeat(first_sn: i64, last_sn: i64) -> Heartbeat {
+    Heartbeat {
+        reader_id: [0, 0, 0, 0],
+        writer_id: [0, 0, 3, 0xc2],
+        first_sn,
+        last_sn,
+        count: 42,
+        final_flag: true,
+        liveliness: false,
+    }
+}
+
+priv const TEST_READER_ID: [u8; 4] = [0, 0, 3, 0xc7]
+
+test "SEDP reader requests only missing DATA and cumulatively acknowledges the filled prefix" {
+    let state = ReaderState.new()
+    assert !state.deliver(0)
+    assert !state.deliver(std.i64.MIN)
+    assert state.deliver(4)
+    assert state.deliver(2)
+    assert !state.deliver(4)
+
+    let body: [u8; 28] = [
+        0, 0, 0, 0, 0, 0, 3, 0xc2,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 4,
+        0, 0, 0, 42,
+    ]
+    let beat = parse_heartbeat(Submessage { id: HEARTBEAT, flags: 2, body })?
+    let ack = state.on_heartbeat(beat, TEST_READER_ID)?
+    let request: Vec<u8> = [
+        0x06, 0, 0, 28, 0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 3, 0xa0, 0, 0, 0, 0, 0, 0, 1,
+    ]
+    assert encode_acknack(ack, false) == request
+
+    assert state.deliver(1)
+    assert !state.deliver(2)
+    let partial = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert std.bytes.load_u32_be(partial, 16) == 3
+    assert std.bytes.load_u32_be(partial, 20) == 1
+    assert std.bytes.load_u32_be(partial, 24) == 0x80000000
+
+    assert state.deliver(3)
+    assert !state.deliver(4)
+    let final_ack: Vec<u8> = [
+        0x06, 2, 0, 24, 0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        0, 0, 0, 0, 0, 0, 0, 5,
+        0, 0, 0, 0, 0, 0, 0, 3,
+    ]
+    assert encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false) == final_ack
+}
+
+test "SEDP reader skips unavailable DATA and accepts empty history without regressing" {
+    let state = ReaderState.new()
+    let initial = encode_acknack(state.on_heartbeat(reader_heartbeat(1, 0), TEST_READER_ID)?, false)
+    assert initial[1] == 2 && std.bytes.load_u32_be(initial, 16) == 1
+    assert std.bytes.load_u32_be(initial, 20) == 0
+
+    assert state.deliver(2)
+    assert state.deliver(4)
+    let retained = encode_acknack(state.on_heartbeat(reader_heartbeat(4, 5), TEST_READER_ID)?, false)
+    assert std.bytes.load_u32_be(retained, 16) == 5
+    assert std.bytes.load_u32_be(retained, 24) == 0x80000000
+    assert !state.deliver(3)
+
+    let stale = encode_acknack(state.on_heartbeat(reader_heartbeat(1, 4), TEST_READER_ID)?, false)
+    assert std.bytes.load_u32_be(stale, 16) == 5
+    assert std.bytes.load_u32_be(stale, 24) == 0x80000000
+
+    let drained = encode_acknack(state.on_heartbeat(reader_heartbeat(6, 5), TEST_READER_ID)?, false)
+    assert drained[1] == 2 && std.bytes.load_u32_be(drained, 16) == 6
+    assert std.bytes.load_u32_be(drained, 20) == 0
+    assert !state.deliver(5)
+    assert state.deliver(258) // Reuses the bitmap slot for discarded sequence 2.
+}
+
+test "SEDP reader caps the request at 256 bits and can advance across the window" {
+    let state = ReaderState.new()
+    assert state.deliver(255)
+    assert !state.deliver(257)
+    let beat = reader_heartbeat(1, 1000)
+    let request = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert request.len() == 60
+    assert std.bytes.load_u32_be(request, 16) == 1
+    assert std.bytes.load_u32_be(request, 20) == 256
+    for offset in 0..7 {
+        assert std.bytes.load_u32_be(request, 24 + 4 * offset) == 0xffffffff
+    }
+    assert std.bytes.load_u32_be(request, 52) == 0xfffffffd
+
+    assert state.deliver(1)
+    assert state.deliver(257)
+    assert !state.deliver(257)
+    let jumped = encode_acknack(state.on_heartbeat(reader_heartbeat(513, 1000), TEST_READER_ID)?, false)
+    assert std.bytes.load_u32_be(jumped, 16) == 513
+    assert std.bytes.load_u32_be(jumped, 24) == 0xffffffff
+    assert state.deliver(513) // Reuses sequence 257's slot after a large jump.
+}
+
+test "SEDP reader requests and resolves the largest sequence without arithmetic overflow" {
+    let state = ReaderState.new()
+    let last = std.i64.MAX
+    let beat = reader_heartbeat(last, last)
+    let request = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert std.bytes.load_u32_be(request, 12) == 0x7fffffff
+    assert std.bytes.load_u32_be(request, 16) == 0xffffffff
+    assert std.bytes.load_u32_be(request, 20) == 1
+    assert std.bytes.load_u32_be(request, 24) == 0x80000000
+    assert state.deliver(last)
+    assert !state.deliver(last)
+    let ack = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert ack[1] == 2
+    assert std.bytes.load_u32_be(ack, 12) == 0x7fffffff
+    assert std.bytes.load_u32_be(ack, 16) == 0xffffffff
+    assert std.bytes.load_u32_be(ack, 20) == 0
+}

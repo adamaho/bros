@@ -1,0 +1,95 @@
+namespace bros.rtps
+
+priv const READER_WINDOW: u64 = 256
+
+/// Reliable SEDP state for one remote writer and one local reader.
+/// The caller matches endpoint IDs and applies payloads for accepted DATA.
+@derive(Copy)
+pub struct ReaderState {
+    // Unsigned so the resolved prefix can extend through i64.MAX.
+    priv base: u64,
+    priv last_sn: u64,
+    // Circular bitmap keyed by absolute sequence number modulo READER_WINDOW.
+    priv delivered: [u64; 4],
+    priv ack_count: u32,
+}
+
+pub fn ReaderState.new() -> ReaderState {
+    ReaderState { base: 1, last_sn: 0, delivered: [0; 4], ack_count: 0 }
+}
+
+/// Records DATA and returns true on its first acceptance, even out of order.
+/// Invalid, resolved, duplicate, and out-of-window DATA return false. DATA
+/// beyond the window must be retried once the window advances.
+pub fn ReaderState.deliver(mut state: ReaderState, sn: i64) -> bool {
+    if sn <= 0 { return false }
+    let sequence = sn.to_u64()
+    if sequence < state.base || sequence - state.base >= READER_WINDOW { return false }
+    if is_delivered(state, sequence) { return false }
+    let word = delivery_word(sequence)
+    state.delivered[word] = state.delivered[word] | delivery_bit(sequence)
+    advance_delivered(mut state)
+    true
+}
+
+/// Applies writer history bounds and builds an ACKNACK for encode_acknack.
+/// Use the matched local reader ID even when the HEARTBEAT is undirected.
+/// The caller decides when to send, including whether to suppress an empty
+/// reply to a final HEARTBEAT.
+pub fn ReaderState.on_heartbeat(mut state: ReaderState, beat: Heartbeat, reader_id: [u8; 4])
+    -> AckNack fails { std.Malformed } {
+    if beat.first_sn <= 0 { fail std.Malformed { at: 8 } }
+    if beat.last_sn < beat.first_sn - 1 { fail std.Malformed { at: 16 } }
+    let first = beat.first_sn.to_u64()
+    if first > state.base {
+        let clear_end = std.num.min(first, state.base + READER_WINDOW)
+        for sn in state.base..clear_end {
+            clear_delivery(mut state, sn)
+        }
+        state.base = first
+        advance_delivered(mut state)
+    }
+    state.last_sn = std.num.max(state.last_sn, beat.last_sn.to_u64())
+
+    let missing: [i64; 256] = [0; 256]
+    let count: u64 = 0
+    let end = std.num.min(state.last_sn + 1, state.base + READER_WINDOW)
+    for sn in state.base..std.num.max(state.base, end) {
+        if !is_delivered(state, sn) {
+            missing[count] = sn.to_i64()
+            count += 1
+        }
+    }
+    // There is no wire representation for a cumulative base of i64.MAX + 1.
+    // Send the largest valid base with no missing bits when MAX is resolved.
+    let base = std.num.min(state.base, std.i64.MAX.to_u64()).to_i64()
+    let reader_sn_state = SequenceNumberSet.new(base, missing[..count])?
+    state.ack_count = if state.ack_count == std.u32.MAX { 0 } else { state.ack_count + 1 }
+    AckNack {
+        reader_id,
+        writer_id: beat.writer_id,
+        reader_sn_state,
+        count: state.ack_count.to_i32(),
+        final_flag: count == 0,
+    }
+}
+
+priv fn delivery_word(sn: u64) -> u64 { (sn % READER_WINDOW) / 64 }
+
+priv fn delivery_bit(sn: u64) -> u64 { 1 << (sn % 64) }
+
+priv fn is_delivered(state: ReaderState, sn: u64) -> bool {
+    (state.delivered[delivery_word(sn)] & delivery_bit(sn)) != 0
+}
+
+priv fn clear_delivery(mut state: ReaderState, sn: u64) {
+    let word = delivery_word(sn)
+    state.delivered[word] = state.delivered[word] & ~delivery_bit(sn)
+}
+
+priv fn advance_delivered(mut state: ReaderState) {
+    while is_delivered(state, state.base) {
+        clear_delivery(mut state, state.base)
+        state.base += 1
+    }
+}
