@@ -1,0 +1,111 @@
+namespace bros_cli
+
+@derive(Copy)
+priv struct LaserScanEcho {
+    field: Option<LaserScanField>,
+    no_arr: bool,
+}
+
+@derive(Copy)
+priv enum LaserScanField {
+    Sec, Nanosec, FrameId,
+    AngleMin, AngleMax, AngleIncrement, TimeIncrement, ScanTime, RangeMin, RangeMax,
+    Ranges(Option<u64>), Intensities(Option<u64>),
+}
+
+priv struct LaserScanFieldError { message: str }
+
+priv fn parse_laser_scan_field(path: str) -> LaserScanField fails { UsageError } {
+    match path {
+        "header.stamp.sec" => .Sec,
+        "header.stamp.nanosec" => .Nanosec,
+        "header.frame_id" => .FrameId,
+        "angle_min" => .AngleMin,
+        "angle_max" => .AngleMax,
+        "angle_increment" => .AngleIncrement,
+        "time_increment" => .TimeIncrement,
+        "scan_time" => .ScanTime,
+        "range_min" => .RangeMin,
+        "range_max" => .RangeMax,
+        "ranges" => .Ranges(.None),
+        "intensities" => .Intensities(.None),
+        _ => {
+            let invalid = UsageError { message: "invalid LaserScan field: ${std.json.encode(path)}" }
+            let parts = path.split(".")
+            if parts.len() != 2 || !parts[1].starts_with("[") || !parts[1].ends_with("]") {
+                fail invalid
+            }
+            let index = decimal(parts[1][1..(parts[1].len() - 1)]) catch { _ => fail invalid }
+            match parts[0] {
+                "ranges" => .Ranges(.Some(index)),
+                "intensities" => .Intensities(.Some(index)),
+                _ => fail invalid,
+            }
+        },
+    }
+}
+
+priv fn laser_scan_yaml(message: bros.sensor_msgs.msg.LaserScan, no_arr: bool) -> str {
+    let output = header_yaml(message.header)
+    output.push("angle_min: ${yaml_float(message.angle_min.to_f64())}\n")
+    output.push("angle_max: ${yaml_float(message.angle_max.to_f64())}\n")
+    output.push("angle_increment: ${yaml_float(message.angle_increment.to_f64())}\n")
+    output.push("time_increment: ${yaml_float(message.time_increment.to_f64())}\n")
+    output.push("scan_time: ${yaml_float(message.scan_time.to_f64())}\n")
+    output.push("range_min: ${yaml_float(message.range_min.to_f64())}\n")
+    output.push("range_max: ${yaml_float(message.range_max.to_f64())}\n")
+    push_scan_sequence_yaml(mut output, "ranges", message.ranges, no_arr)
+    push_scan_sequence_yaml(mut output, "intensities", message.intensities, no_arr)
+    output.push("---\n")
+    output
+}
+
+priv fn push_scan_sequence_yaml(mut output: str, name: str, values: [f32], no_arr: bool) {
+    if no_arr {
+        output.push("$name: '<sequence type: float, length: ${values.len()}>'\n")
+    } else if values.is_empty() {
+        output.push("$name: []\n")
+    } else {
+        output.push("$name:\n")
+        for value in values {
+            output.push("- ${yaml_float(value.to_f64())}\n")
+        }
+    }
+}
+
+priv fn laser_scan_field_yaml(message: bros.sensor_msgs.msg.LaserScan, field: LaserScanField) -> str
+    fails { LaserScanFieldError } {
+    let value = match field {
+        .Sec => return "${message.header.stamp.sec}\n---\n",
+        .Nanosec => return "${message.header.stamp.nanosec}\n---\n",
+        .FrameId => return "${message.header.frame_id}\n---\n",
+        .AngleMin => message.angle_min,
+        .AngleMax => message.angle_max,
+        .AngleIncrement => message.angle_increment,
+        .TimeIncrement => message.time_increment,
+        .ScanTime => message.scan_time,
+        .RangeMin => message.range_min,
+        .RangeMax => message.range_max,
+        .Ranges(index) => return scan_sequence_field("ranges", message.ranges, index)?,
+        .Intensities(index) => return scan_sequence_field("intensities", message.intensities, index)?,
+    }
+    float_field_yaml(value.to_f64())
+}
+
+priv fn scan_sequence_field(name: str, values: [f32], index: Option<u64>) -> str fails { LaserScanFieldError } {
+    if index is .Some(at) {
+        if at >= values.len() {
+            fail LaserScanFieldError { message: "Invalid field '$name.[$at]': array index out of range" }
+        }
+        return float_field_yaml(values[at].to_f64())
+    }
+    // A selected sequence is printed directly as a Python array by Lyrical.
+    if values.is_empty() { return "array('f')\n---\n" }
+    let output = "array('f', ["
+    for i in 0..values.len() {
+        if i > 0 { output.push(", ") }
+        output.push(format_parameter_double(values[i].to_f64()))
+    }
+    output.push("])\n---\n")
+    output
+}

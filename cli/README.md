@@ -11,12 +11,14 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic echo /chatter std_msgs/msg/String --once
 .blood/bros topic echo /odom nav_msgs/msg/Odometry --once --field pose.pose.position.x
 .blood/bros topic echo /cmd_vel geometry_msgs/msg/TwistStamped --once --field twist.angular.z
+.blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --no-arr --peer-slot 1
+.blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --field 'ranges.[0]' --peer-slot 1
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
 Both commands accept fully qualified topic names and `std_msgs/msg/String`.
-`echo` also accepts `nav_msgs/msg/Odometry`, `geometry_msgs/msg/Twist`, and
-`geometry_msgs/msg/TwistStamped`. Both commands use volatile,
+`echo` also accepts `nav_msgs/msg/Odometry`, `geometry_msgs/msg/Twist`,
+`geometry_msgs/msg/TwistStamped`, and `sensor_msgs/msg/LaserScan`. Both commands use volatile,
 best-effort KeepLast QoS with depth 5 by default:
 
 - `--qos-reliability reliable|best_effort`
@@ -38,7 +40,13 @@ Odometry value, supply one `--field PATH`: `pose.pose.position.x`,
 or `twist.twist.angular.z`. Twist output includes both vectors; TwistStamped
 output also includes the header. Use `--field` with `linear.x`, `linear.y`,
 `linear.z`, `angular.x`, `angular.y`, or `angular.z` for Twist, adding the
-`twist.` prefix for TwistStamped. Echo exits 1 after 10 seconds without a sample.
+`twist.` prefix for TwistStamped. LaserScan prints the full arrays by default.
+Use `--no-arr` to show the element type and length of each array, or select a
+single `--field`: a scalar such as `range_min` or `header.frame_id`, a sequence
+such as `ranges` or `intensities`, or a zero-based element such as `ranges.[0]`.
+Selected arrays use stock Lyrical's `array('f', [...])` representation and
+are unaffected by `--no-arr`. An out-of-range index exits 1. Echo exits 1
+after 10 seconds without a sample.
 
 `pub` requires a positive `--times` and accepts an integer
 `--rate` from 1 to 1000 Hz (default 1). The publication schedule may span
