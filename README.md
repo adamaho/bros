@@ -107,8 +107,12 @@ sample, the writer sends a GAP so the reader can continue. Repair requires
 continued polling. Call `bros.Transport.poll()` to advance every endpoint
 when idle. The reliable example polls for another 500 ms after its last
 publish; this gives the reader time to request repairs without guaranteeing
-an acknowledgment. Reliable fragmentation and live transient-local
-durability remain unsupported.
+an acknowledgment. Reliable fragmentation remains unsupported.
+
+For late subscribers, configure both endpoints with reliable,
+transient-local QoS. The writer can replay the samples still in its
+KeepLast history while it remains active and polling. Volatile readers
+receive only new samples. Loopback rejects best-effort transient-local QoS.
 
 **Keep this demo isolated.** Its `--send-twist` mode publishes velocity
 commands on `/cmd_vel`. Use a fresh container with networking disabled for
