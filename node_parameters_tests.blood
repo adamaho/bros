@@ -33,3 +33,55 @@ test "node parameter batches roll back when a later parameter is read-only" {
     assert rate is .Integer(20)
     assert enabled is .Bool(true)
 }
+
+test "node parameter queries preserve request order and duplicates" {
+    let node = Node.new("camera", "/")?
+    let _ = node.declare_parameter("rate", .Integer(20), parameters.Descriptor { dynamic_typing: true })?
+    let _ = node.declare_parameter("enabled", .Bool(true), parameters.Descriptor { read_only: true })?
+    node.set_parameters_atomically([parameters.Parameter { name: "rate", value: .Double(1.5) }])?
+
+    let names: Vec<str> = ["enabled", "rate", "enabled"]
+    let values = node.get_parameters(names)?
+    assert values.len() == 3
+    assert values[0].name == "enabled" && values[0].value is .Bool(true)
+    assert values[1].name == "rate"
+    assert match values[1].value { .Double(value) => value == 1.5, _ => false }
+    assert values[2].name == "enabled" && values[2].value is .Bool(true)
+
+    let types = node.get_parameter_types(names)?
+    assert types.view_of() == [rcl_interfaces.msg.PARAMETER_BOOL, rcl_interfaces.msg.PARAMETER_DOUBLE,
+        rcl_interfaces.msg.PARAMETER_BOOL]
+
+    let descriptors = node.describe_parameters(names)?
+    assert descriptors.len() == 3
+    assert descriptors[0].name == "enabled" && descriptors[0].read_only && !descriptors[0].dynamic_typing
+    assert descriptors[1].name == "rate" && !descriptors[1].read_only && descriptors[1].dynamic_typing
+    assert descriptors[2].name == "enabled" && descriptors[2].read_only
+    let descriptor = node.describe_parameter("rate")?
+    assert descriptor.r#type == types[1] && descriptors[1].r#type == descriptor.r#type
+    assert descriptors[0].r#type == types[0] && descriptors[2].r#type == types[2]
+}
+
+test "node queries distinguish undeclared names from empty requests and NOT_SET" {
+    let node = Node.new("camera", "/")?
+    let _ = node.declare_parameter("enabled", .Bool(true), parameters.Descriptor {})?
+    let dynamic = parameters.Descriptor { dynamic_typing: true }
+    assert (try node.declare_parameter("rate", .NotSet, dynamic)) is .Err(.WrongType { name: "rate" })
+    assert !node.has_parameter("rate")
+    let _ = node.declare_parameter("rate", .Integer(20), dynamic)?
+    node.set_parameters_atomically([parameters.Parameter { name: "rate", value: .NotSet }])?
+    assert node.list_parameters([], 0).names.view_of() == ["enabled"]
+
+    let names: Vec<str> = ["enabled", "rate", "also_missing"]
+    assert (try node.get_parameters(names)) is .Err(.NotDeclared { name: "rate" })
+    assert (try node.get_parameter_types(names)) is .Err(.NotDeclared { name: "rate" })
+    assert (try node.describe_parameters(names)) is .Err(.NotDeclared { name: "rate" })
+    assert (try node.describe_parameter("rate")) is .Err(.NotDeclared { name: "rate" })
+
+    assert node.get_parameters([])?.is_empty()
+    assert node.get_parameter_types([])?.is_empty()
+    assert node.describe_parameters([])?.is_empty()
+    assert node.handle_get_parameters(rcl_interfaces.srv.GetParametersRequest { names: names.clone() }).values.is_empty()
+    assert node.handle_get_parameter_types(rcl_interfaces.srv.GetParameterTypesRequest { names: names.clone() }).types.is_empty()
+    assert node.handle_describe_parameters(rcl_interfaces.srv.DescribeParametersRequest { names }).descriptors.is_empty()
+}

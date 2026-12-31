@@ -40,6 +40,21 @@ parameter, and `CannotUndeclareStatic` for a writable, statically typed
 parameter. A later declaration still uses any configured override.
 Like Lyrical `rclcpp`, direct undeclaration does not publish a parameter event.
 
+`Node.list_parameters(prefixes, depth)` lists declared names in lexicographic
+order and their unique immediate parent prefixes in first appearance order.
+Depth `0` searches recursively; other depths are relative to each prefix.
+`Node.get_parameters`, `Node.get_parameter_types`, and `Node.describe_parameters`
+preserve input order and duplicate names. Those methods and
+`Node.describe_parameter` return `NotDeclared` for an absent name. The
+corresponding parameter services return an empty response sequence if any
+requested name is absent.
+
+The local API supports strict declarations only. Unlike Lyrical `rclcpp`,
+Blood cannot retain an uninitialized declaration: a `NOT_SET` declaration
+fails, and setting a writable dynamic parameter to `NOT_SET` removes it.
+Descriptors report the current type, `read_only`, and `dynamic_typing`;
+the declaration API does not accept description text, constraints, or ranges.
+
 `Node.with_pattern_remaps` is an opt-in Blood extension based on the
 [ROS 2 static remapping design](https://design.ros2.org/articles/static_remapping.html).
 It accepts exact rules and whole-token `*` and `**` captures, with `\1` through
