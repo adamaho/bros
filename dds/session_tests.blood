@@ -10,13 +10,259 @@ test "DDS session rejects unsupported configuration" {
     config.qos.durability = .TransientLocal
     assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.UnsupportedDurability)
     config.qos = bros.QoS.default()
+    assert (try Session.new(local, 100, 0, 1, config, true)).is_ok()
+    config.qos.depth = WRITER_MAX_DEPTH + 1
     assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.Backend { .. })
+    assert (try Session.new(local, 100, 0, 1, config, false)).is_ok()
     config.qos = bros.QoS.sensor_data()
     assert (try Session.new(local, 100, 0, 0, config, true)) is .Err(bros.TransportError.Backend { .. })
     assert (try Session.new(local, 100, 0, std.u64.MAX, config, true)) is .Err(bros.TransportError.Backend { .. })
     assert (try Session.new([0; 12], 100, 0, 1, config, true)) is .Err(bros.TransportError.Backend { .. })
     config.topic = "relative"
     assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.Backend { .. })
+}
+
+priv fn session_test_endpoint(guid: [u8; 16], port: u16, reliability: bros.Reliability) -> bros.rtps.SedpEndpoint {
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: guid,
+        topic_name: "rt/samples",
+        type_name: "std_msgs::msg::dds_::UInt8_",
+        reliability,
+        durability: .Volatile,
+        unicast: [bros.rtps.Udpv4Locator { address: SESSION_LOOPBACK, port }],
+    }
+}
+
+// Seed the result of discovery so the user-socket test can substitute two
+// relay addresses and intentionally drop individual datagrams.
+priv fn session_test_match(mut session: Session, remote: [u8; 12], move endpoints: Vec<bros.rtps.SedpEndpoint>) {
+    let previous = session.peer.remote()
+    session.peer.remote_prefix = .Some(remote)
+    session.peer.announcement = .Acked
+    session.peer.matches.endpoints = move endpoints
+    session.next_spdp = std.u64.MAX
+    session.next_sedp = std.u64.MAX
+    reconcile_session_matches(mut session, previous, [])
+}
+
+priv fn session_test_datagram(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net }
+    fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    if bros.udp.receive(fd, mut bytes, SESSION_MAX_DATAGRAM)?.is_none() { fail std.Malformed { at: 0 } }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "DDS reliable sessions repair a lost sample and cumulative ACK on user sockets without another publish" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_user)
+        let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_user)
+        let pub_relay = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_relay)
+        let sub_relay = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_relay)
+        let pub_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(pub_user)?)
+        let sub_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sub_user)?)
+        let local: [u8; 12] = [1; 12]
+        let remote: [u8; 12] = [2; 12]
+        let sub_guid = packet_guid(remote, SAMPLE_READER_ID)
+        let config = session_config()
+        config.qos = bros.QoS.default()
+        let writer = Session.new(local, 100, 0, 1, config, true)?
+        let reader = Session.new(remote, 100, 1, 0, config, false)?
+        session_test_match(mut writer, remote, [session_test_endpoint(
+            sub_guid, std.sys.Net.local_port(sub_relay)?, .Reliable,
+        )])
+        session_test_match(mut reader, local, [session_test_endpoint(
+            packet_guid(local, SAMPLE_WRITER_ID), std.sys.Net.local_port(pub_relay)?, .Reliable,
+        )])
+        writer.poll(meta, pub_user)?
+        let empty = session_test_datagram(sub_relay)?
+        let empty_beat = bros.rtps.parse_heartbeat(writer_test_sub(empty, sub_guid)?)?
+        assert empty_beat.first_sn == 1 && empty_beat.last_sn == 0
+
+        let too_big: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
+        assert (try writer.publish(meta, pub_user, too_big)).is_err()
+        let lost: Vec<u8> = []
+        for sn in 1..=3 {
+            writer.publish(meta, pub_user, [0, 1, 0, 0, sn.to_u8()])?
+            let packet = session_test_datagram(sub_relay)?
+            let data = bros.rtps.parse_data(writer_test_sub(packet, sub_guid)?)?
+            assert data.writer_sn == sn.to_i64()
+            if sn == 2 {
+                lost = move packet
+            } else {
+                bros.udp.send(sub_relay, sub_addr, packet)?
+            }
+        }
+        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 1])
+        assert reader.take(meta, sub_user)?.is_none()
+
+        // Drop the first HEARTBEAT too: a later poll must reissue it.
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        writer.poll(meta, pub_user)?
+        let dropped = session_test_datagram(sub_relay)?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        writer.poll(meta, pub_user)?
+        let beat = session_test_datagram(sub_relay)?
+        let control = bros.rtps.parse_heartbeat(writer_test_sub(beat, sub_guid)?)?
+        assert !control.final_flag && control.last_sn == 3
+        assert control.count > bros.rtps.parse_heartbeat(writer_test_sub(dropped, sub_guid)?)?.count
+        bros.udp.send(sub_relay, sub_addr, beat)?
+        assert reader.take(meta, sub_user)?.is_none()
+        let request = session_test_datagram(pub_relay)?
+        let ack = session_test_ack(request, remote, local)?
+        assert ack.reader_id == SAMPLE_READER_ID && ack.writer_id == SAMPLE_WRITER_ID
+        assert ack.reader_sn_state.base() == 2 && ack.reader_sn_state.num_bits() == 1
+        assert ack.reader_sn_state.requests(2) && !ack.final_flag
+
+        // Neither a foreign participant, a foreign destination, nor the
+        // correctly addressed packet on the metadata socket drives user repair.
+        bros.udp.send(pub_relay, pub_addr, ack_packet([3; 12], local, ack))?
+        bros.udp.send(pub_relay, pub_addr, ack_packet(remote, [3; 12], ack))?
+        bros.udp.send(pub_relay, std.sys.SocketAddr.localhost(std.sys.Net.local_port(meta)?), request)?
+        writer.poll(meta, pub_user)?
+        let scratch = std.bytes.Bytes.new()
+        assert bros.udp.receive(sub_relay, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+
+        bros.udp.send(pub_relay, pub_addr, request)?
+        writer.poll(meta, pub_user)?
+        let repaired = session_test_datagram(sub_relay)?
+        assert repaired == lost
+        bros.udp.send(sub_relay, sub_addr, repaired)?
+        bros.udp.send(sub_relay, sub_addr, repaired)?
+        bros.udp.send(sub_relay, sub_addr, session_test_datagram(sub_relay)?)?
+        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 2])
+        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 3])
+        assert reader.take(meta, sub_user)?.is_none()
+
+        let cumulative = session_test_datagram(pub_relay)?
+        let ack = session_test_ack(cumulative, remote, local)?
+        assert ack.final_flag && ack.reader_sn_state.base() == 4 && ack.reader_sn_state.num_bits() == 0
+        bros.udp.send(pub_relay, pub_addr, cumulative)?
+        bros.udp.send(pub_relay, pub_addr, request)?
+        writer.poll(meta, pub_user)?
+        assert bros.udp.receive(sub_relay, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        writer.poll(meta, pub_user)?
+        let final_beat = session_test_datagram(sub_relay)?
+        assert bros.rtps.parse_heartbeat(writer_test_sub(final_beat, sub_guid)?)?.final_flag
+
+        bros.udp.send(sub_relay, sub_addr, data_packet(local, sub_guid, 6, [0, 1, 0, 0, 6])?)?
+        assert reader.take(meta, sub_user)?.is_none()
+        reader.last_peer_spdp = .Some(0)
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        reader.poll(meta, sub_user)?
+        assert reader.peer.remote().is_none()
+        session_test_match(mut reader, local, [session_test_endpoint(
+            packet_guid(local, SAMPLE_WRITER_ID), std.sys.Net.local_port(pub_relay)?, .Reliable,
+        )])
+        bros.udp.send(sub_relay, sub_addr, data_packet(local, sub_guid, 1, [0, 1, 0, 0, 7])?)?
+        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 7])
+    }
+}
+
+test "DDS reliable session isolates repairs and retains only eligible history across reader rematches" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_user)
+        let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_user)
+        let pub_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(pub_user)?)
+        let sub_port = std.sys.Net.local_port(sub_user)?
+        let local: [u8; 12] = [1; 12]
+        let remote: [u8; 12] = [2; 12]
+        let first = packet_guid(remote, SAMPLE_READER_ID)
+        let late = packet_guid(remote, [0, 0, 2, 4])
+        let best_effort = packet_guid(remote, [0, 0, 3, 4])
+        let first_endpoint = session_test_endpoint(first, sub_port, .Reliable)
+        let late_endpoint = session_test_endpoint(late, sub_port, .Reliable)
+        let best_effort_endpoint = session_test_endpoint(best_effort, sub_port, .BestEffort)
+        let config = session_config()
+        config.qos = bros.QoS.default()
+        config.qos.depth = 1
+        let writer = Session.new(local, 100, 0, 1, config, true)?
+        session_test_match(mut writer, remote, [])
+        writer.publish(meta, pub_user, [0, 1, 0, 0, 1])?
+        session_test_match(mut writer, remote, [first_endpoint.clone(), best_effort_endpoint.clone()])
+        writer.poll(meta, pub_user)?
+        let first_beat = session_test_datagram(sub_user)?
+        let beat = bros.rtps.parse_heartbeat(writer_test_sub(first_beat, first)?)?
+        assert beat.first_sn == 2 && beat.last_sn == 1
+        writer.publish(meta, pub_user, [0, 1, 0, 0, 2])?
+        for guid in [first, best_effort] {
+            let packet = session_test_datagram(sub_user)?
+            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid)?)?
+            assert sample.reader_id == writer_entity(guid) && sample.writer_sn == 2
+        }
+
+        session_test_match(mut writer, remote, [first_endpoint.clone(), late_endpoint.clone(), best_effort_endpoint.clone()])
+        writer.poll(meta, pub_user)?
+        let late_beat = session_test_datagram(sub_user)?
+        let beat = bros.rtps.parse_heartbeat(writer_test_sub(late_beat, late)?)?
+        assert beat.reader_id == writer_entity(late) && beat.first_sn == 3 && beat.last_sn == 2
+        writer.publish(meta, pub_user, [0, 1, 0, 0, 3])?
+        for guid in [first, late, best_effort] {
+            let packet = session_test_datagram(sub_user)?
+            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid)?)?
+            assert sample.reader_id == writer_entity(guid) && sample.writer_sn == 3
+        }
+
+        for guid in [first, late, best_effort] {
+            let missing: [i64; 2] = if guid == late { [1, 2] } else { [2, 3] }
+            let ack = writer_test_ack(writer_entity(guid), missing[0], missing, 1, true)?
+            bros.udp.send(sub_user, pub_addr, ack_packet(remote, local, ack))?
+        }
+        writer.poll(meta, pub_user)?
+        let first_gap = session_test_datagram(sub_user)?
+        let gap = bros.rtps.parse_gap(writer_test_sub(first_gap, first)?)?
+        assert gap.reader_id == writer_entity(first) && gap.start == 2
+        assert gap.list.requests(2) && !gap.list.requests(3)
+        let repeated = session_test_datagram(sub_user)?
+        let sample = bros.rtps.parse_data(writer_test_sub(repeated, first)?)?
+        assert sample.writer_sn == 3 && std.bytes.eq(sample.payload, [0, 1, 0, 0, 3])
+        let scratch = std.bytes.Bytes.new()
+        assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+
+        writer.poll(meta, pub_user)?
+        let late_gap = session_test_datagram(sub_user)?
+        let gap = bros.rtps.parse_gap(writer_test_sub(late_gap, late)?)?
+        assert gap.reader_id == writer_entity(late) && gap.start == 1
+        assert gap.list.requests(1) && gap.list.requests(2)
+        writer.poll(meta, pub_user)?
+        assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+
+        writer.last_peer_spdp = .Some(0)
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        writer.poll(meta, pub_user)?
+        assert writer.peer.remote().is_none()
+        session_test_match(mut writer, remote, [first_endpoint.clone()])
+        writer.poll(meta, pub_user)?
+        let rematch_beat = session_test_datagram(sub_user)?
+        let beat = bros.rtps.parse_heartbeat(writer_test_sub(rematch_beat, first)?)?
+        assert beat.first_sn == 4 && beat.last_sn == 3
+        writer.publish(meta, pub_user, [0, 1, 0, 0, 4])?
+        let sent = session_test_datagram(sub_user)?
+        let request = writer_test_ack(SAMPLE_READER_ID, 4, [4], 1, true)?
+        bros.udp.send(sub_user, pub_addr, ack_packet(remote, local, request))?
+        writer.poll(meta, pub_user)?
+        assert session_test_datagram(sub_user)? == sent
+    }
+}
+
+priv fn session_test_ack(packet: [u8], source: [u8; 12], dest: [u8; 12]) -> bros.rtps.AckNack
+    fails { std.Malformed } {
+    let message = bros.rtps.parse_message(packet)?
+    assert message.header.guid_prefix == source
+    let .Some(destination) = message.next()? else { fail std.Malformed { at: 20 } }
+    assert destination.id == SAMPLE_INFO_DST && std.bytes.eq(destination.body, dest)
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    bros.rtps.parse_acknack(sub)?
 }
 
 test "DDS session polls both sockets within a fixed budget when unmatched" {

@@ -5,8 +5,27 @@ priv const SESSION_MAX_DATAGRAM: u64 = 65_507
 priv const SESSION_POLL_BUDGET: u64 = 8
 priv const ANNOUNCE_NS: u64 = 250_000_000
 priv const MATCHED_ANNOUNCE_NS: u64 = 1_000_000_000
+priv const USER_HEARTBEAT_NS: u64 = 100_000_000
 // The SPDP decoder exposes the participant and locators, but not its lease.
 priv const PEER_IDLE_NS: u64 = 5_000_000_000
+
+// Use the same CDR padding and String checks in both receive paths.
+priv fn string_sample(payload: [u8]) -> [u8] fails { std.Malformed } {
+    payload[..sample_length(Inbox.new(0, "std_msgs/msg/String"), payload)?]
+}
+
+@derive(Copy)
+priv struct SessionReaderRoute {
+    guid: [u8; 16]
+    port: u16
+    next_heartbeat: u64
+}
+
+priv struct SessionWriter {
+    history: Writer
+    readers: Vec<SessionReaderRoute>
+    next_repair: u64
+}
 
 /// One local endpoint. The caller owns both sockets and must bind them to
 /// IPv4 loopback in nonblocking mode before polling the session.
@@ -20,6 +39,8 @@ pub struct Session {
     priv publisher: bool
     priv peer: Peer
     priv inbox: Inbox
+    priv reliable_inbox: ReliableInbox
+    priv writer: Option<SessionWriter>
     priv last_peer_spdp: Option<u64>
     priv next_spdp: u64
     priv next_sedp: u64
@@ -32,7 +53,6 @@ pub struct Session {
 pub fn Session.new(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, config: bros.EndpointConfig, publisher: bool)
     -> Session fails { bros.TransportError } {
     if config.qos.durability is .TransientLocal { fail .UnsupportedDurability }
-    if config.qos.reliability is .Reliable { fail .Backend { message: "DDS loopback supports best effort only" } }
     if local == [0; 12] { fail .Backend { message: "DDS loopback requires a nonzero GUID prefix" } }
     if slot == peer_slot { fail .Backend { message: "DDS loopback requires distinct local and peer slots" } }
     let ports = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
@@ -46,9 +66,19 @@ pub fn Session.new(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, conf
         std.Overflow { .. } => fail .Backend { message: "DDS loopback endpoint name is too long" },
     }
     let depth = if config.qos.depth == 0 { bros.QoS.default().depth } else { config.qos.depth }
+    let writer: Option<SessionWriter> = if publisher && config.qos.reliability is .Reliable {
+        let history = Writer.new(local, depth) catch {
+            std.Overflow { .. } => fail .Backend { message: "DDS loopback reliable writer depth exceeds $WRITER_MAX_DEPTH" },
+            std.Malformed { .. } => fail .Backend { message: "DDS loopback requires a nonzero GUID prefix" },
+        }
+        .Some(SessionWriter { history: move history, readers: [], next_repair: 0 })
+    } else {
+        .None
+    }
     Session {
         local, domain, slot, user_port: ports.user, peer_meta: std.sys.SocketAddr.localhost(peer_ports.discovery),
         config: config.clone(), publisher, peer, inbox: Inbox.new(depth, config.type_name),
+        reliable_inbox: ReliableInbox.new(depth, config.type_name), writer: move writer,
         last_peer_spdp: .None, next_spdp: 0, next_sedp: 0, spdp_sn: 0, sedp_count: 0, user_sn: 0,
         bytes: std.bytes.Bytes.new(),
     }
@@ -60,16 +90,32 @@ pub fn Session.publish(mut session: Session, meta: std.os.Fd, user: std.os.Fd, p
     if payload.len() > std.u32.MAX.to_u64() {
         fail .Backend { message: "DDS loopback publish: sample size out of range" }
     }
-    if session.user_sn == std.i64.MAX { fail .Backend { message: "DDS loopback user sequence exhausted" } }
-    session.user_sn += 1
+    if session.writer.is_some() && payload.len() > MAX_SAMPLE_BYTES {
+        fail .Backend { message: "DDS loopback reliable publish requires an unfragmented sample of at most $MAX_SAMPLE_BYTES bytes" }
+    }
     try {
         pump(mut session, meta, user)?
+        let sn = if move std.mem.take(mut session.writer) is .Some(writer) {
+            defer { session.writer = .Some(move writer) }
+            let sn = writer.history.record(payload)?
+            for reader in writer.readers {
+                if writer.history.data(reader.guid, sn)? is .Some(packet) {
+                    let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reader.port), packet)?
+                }
+            }
+            sn
+        } else {
+            if session.user_sn == std.i64.MAX { fail std.Overflow {} }
+            session.user_sn += 1
+            session.user_sn
+        }
         if !session.peer.acked() { return }
         for reader in session.peer.endpoints() {
+            if reader.reliability is .Reliable { continue }
             for locator in reader.unicast {
                 if locator.address != SESSION_LOOPBACK || locator.port == 0 { continue }
                 send_user_sample(user, std.sys.SocketAddr.localhost(locator.port), session.local,
-                    reader.endpoint_guid, session.user_sn, payload)?
+                    reader.endpoint_guid, sn, payload)?
                 break
             }
         }
@@ -77,6 +123,17 @@ pub fn Session.publish(mut session: Session, meta: std.os.Fd, user: std.os.Fd, p
         std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback publish: ${kind.message()} ($path)" },
         std.Malformed { at } => fail .Backend { message: "DDS loopback publish: invalid packet at byte $at" },
         std.Overflow { .. } => fail .Backend { message: "DDS loopback publish: packet or sequence out of range" },
+    }
+}
+
+/// Advance discovery and user traffic without publishing or removing a sample.
+/// Continue polling both endpoints after the final publish to allow repair.
+pub fn Session.poll(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    pump(mut session, meta, user) catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback poll: ${kind.message()} ($path)" },
+        std.Malformed { at } => fail .Backend { message: "DDS loopback poll: invalid packet at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback poll: packet or sequence out of range" },
     }
 }
 
@@ -88,6 +145,7 @@ pub fn Session.take(mut session: Session, meta: std.os.Fd, user: std.os.Fd) -> O
         std.Malformed { at } => fail .Backend { message: "DDS loopback take: invalid packet at byte $at" },
         std.Overflow { .. } => fail .Backend { message: "DDS loopback take: packet or sequence out of range" },
     }
+    if session.config.qos.reliability is .Reliable { return session.reliable_inbox.take() }
     session.inbox.take()
 }
 
@@ -148,12 +206,48 @@ priv fn observe_meta(mut session: Session, now: u64) -> (Option<bros.rtps.AckNac
     observed
 }
 
+priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12]>, retired: Vec<[u8; 16]>) {
+    let remote = session.peer.remote()
+    if remote != previous {
+        reset_sample_writers(mut session.inbox)
+        session.reliable_inbox.reconcile([])
+    } else if remote is .Some(prefix) {
+        retire_sample_writers(mut session.inbox, retired)
+        for guid in retired { session.reliable_inbox.forget_writer(guid) }
+        retain_sample_writers(mut session.inbox, prefix, session.peer.endpoints())
+        session.reliable_inbox.reconcile(session.peer.endpoints())
+    }
+
+    let .Some(writer) = move std.mem.take(mut session.writer) else { return }
+    defer { session.writer = .Some(move writer) }
+    let routes = if session.peer.acked() { reliable_routes(session.peer.endpoints()) } else { [] }
+    for reader in writer.readers {
+        if remote != previous || retired.contains(reader.guid) || reliable_port(routes, reader.guid).is_none() {
+            writer.history.unmatch_reader(reader.guid)
+        }
+    }
+    writer.readers.retain { reader =>
+        remote == previous && !retired.contains(reader.guid) && reliable_port(routes, reader.guid).is_some()
+    }
+    for route in routes {
+        if (writer.readers.find_index { reader => reader.guid == route.guid }) is .Some(i) {
+            if writer.readers[i].port != route.port {
+                writer.readers[i].port = route.port
+                writer.readers[i].next_heartbeat = 0
+            }
+        } else if writer.history.match_reader(route.guid) {
+            writer.readers.push(SessionReaderRoute { guid: route.guid, port: route.port, next_heartbeat: 0 })
+        }
+    }
+}
+
 priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let now = std.sys.Clock.now()
     if session.last_peer_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
+        let previous = session.peer.remote()
         session.peer = Peer.new(session.local, session.peer_meta.port(), session.config, session.publisher)?
-        reset_sample_writers(mut session.inbox)
+        reconcile_session_matches(mut session, previous, [])
         session.last_peer_spdp = .None
         session.next_sedp = 0
     }
@@ -170,13 +264,8 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         }
         // Apply each discovery datagram before reading the next one: the same
         // writer GUID can rematch before any datagram arrives on the user socket.
-        let remote = session.peer.remote()
-        if remote != previous {
-            reset_sample_writers(mut session.inbox)
-        } else {
-            retire_sample_writers(mut session.inbox, retired)
-        }
-        if reply is .Some(ack) && remote is .Some(prefix) {
+        reconcile_session_matches(mut session, previous, retired)
+        if reply is .Some(ack) && session.peer.remote() is .Some(prefix) {
             let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, prefix, ack))?
         }
     }
@@ -202,13 +291,74 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         }
     }
 
+    let writer = move std.mem.take(mut session.writer)
+    defer { session.writer = move writer }
     for _ in 0..SESSION_POLL_BUDGET {
         session.bytes.clear()
         let .Some(datagram) = bros.udp.receive(user, mut session.bytes, SESSION_MAX_DATAGRAM)? else { break }
-        if session.publisher || datagram.addr.ip() != session.peer_meta.ip() { continue }
+        if datagram.addr.ip() != session.peer_meta.ip() { continue }
+        if move std.mem.take(mut writer) is .Some(tx) {
+            defer { writer = .Some(move tx) }
+            // UDP source ports can differ from the advertised receive locator.
+            // Writer.receive checks the participant and matched reader entity.
+            tx.history.receive(session.bytes) ?? ()
+            continue
+        }
+        if session.publisher { continue }
         let .Some(remote) = session.peer.remote() else { continue }
-        session.inbox.receive(session.bytes, session.local, remote, session.peer.endpoints()) catch {
-            std.Malformed { .. } => continue,
+        if session.config.qos.reliability is .Reliable {
+            let replies = session.reliable_inbox.receive(
+                session.bytes, session.local, remote, session.peer.endpoints(),
+            ) catch { std.Malformed { .. } => continue }
+            for reply in replies {
+                let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reply.port), reply.packet)?
+            }
+        } else {
+            session.inbox.receive(session.bytes, session.local, remote, session.peer.endpoints()) ?? ()
         }
     }
+    if move std.mem.take(mut writer) is .Some(tx) {
+        defer { writer = .Some(move tx) }
+        progress_session_writer(mut tx, user, now)?
+    }
+}
+
+priv fn progress_session_writer(mut writer: SessionWriter, user: std.os.Fd, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    // Send one bounded repair batch per poll: a GAP, retained DATA and a
+    // HEARTBEAT. Rotate between readers even when a send would block.
+    let count = writer.readers.len()
+    for offset in 0..count {
+        let index = (writer.next_repair + offset) % count
+        let reader = writer.readers[index]
+        let .Some(repair) = writer.history.repair(reader.guid)? else { continue }
+        writer.next_repair = (index + 1) % count
+        let addr = std.sys.SocketAddr.localhost(reader.port)
+        if send_session_repair(mut writer.history, user, addr, reader.guid, repair)? {
+            writer.history.complete_repair(repair)
+            if repair.heartbeat { writer.readers[index].next_heartbeat = now.saturating_add(USER_HEARTBEAT_NS) }
+        }
+        break
+    }
+
+    for reader in mut writer.readers {
+        if now < reader.next_heartbeat { continue }
+        let .Some(packet) = writer.history.heartbeat(reader.guid)? else { continue }
+        if send_session_packet(user, std.sys.SocketAddr.localhost(reader.port), packet)? {
+            reader.next_heartbeat = now.saturating_add(USER_HEARTBEAT_NS)
+        }
+    }
+}
+
+priv fn send_session_repair(mut writer: Writer, user: std.os.Fd, addr: std.sys.SocketAddr, guid: [u8; 16],
+    repair: WriterRepair) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if writer.gap_packet(repair) is .Some(packet) && !send_session_packet(user, addr, packet)? { return false }
+    for sn in repair.samples() {
+        let .Some(packet) = writer.data(guid, sn)? else { continue }
+        if !send_session_packet(user, addr, packet)? { return false }
+    }
+    if repair.heartbeat && writer.heartbeat(guid)? is .Some(packet) {
+        return send_session_packet(user, addr, packet)?
+    }
+    true
 }
