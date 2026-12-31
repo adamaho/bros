@@ -762,6 +762,97 @@ done
 )
 ```
 
+### Six-service tail-latency follow-up
+
+At `5a4a6d3`, the same workload on logical CPU 2 showed a larger, noisier
+gap than the original CPU 3 run. Four alternating pairs gave Blood p99s
+of 374, 417, 733 and 490 µs against stock p99s of 251, 237, 206 and
+202 µs. The default benchmark server spent 189–230 ms of container CPU
+in the half-second after the client exited, versus 3–4 ms for stock.
+
+A diagnostic Blood build timed complete six-service sweeps before the
+100 µs sleep. In three trials, median sweep time was 81–113 µs with no
+reply and 113–192 µs with a reply. These are elapsed times that include
+all DDS work in a sweep and any preemption. A sweep probes up to four UDP
+sockets per service even when all six are idle. The likely main source of
+the gap is fixed sleep plus the cost of sweeping the split services:
+their reply can miss the client's first wake and cost a second client poll
+interval. The sweep times do not isolate the handler or a particular syscall.
+
+Two changes address those costs:
+
+- Each split serialized server allocates its two DDS sessions together at
+  open time. They stay in place as the linear transport owner moves through
+  polling and send paths. With the original sleep in an instrumented A/B,
+  this lowered median no-reply sweep time in all seven pairs across CPUs
+  1 and 2. It adds one allocation per split server at open; dispatch order,
+  request/response bounds and DDS policy do not change.
+- `--benchmark --socket-wait` on Linux waits for UDP activity using all 24
+  sockets and a 10 ms fallback for DDS timers, queued work and replies that
+  need retrying. It still advances all six services in the same order and
+  handles at most one request or reply retry per service per sweep. The
+  edge-triggered watches avoid repeatedly waking on the same datagram when
+  DDS backpressure leaves it unread. The standalone server and the plain
+  `--benchmark` keep their existing wait policies.
+
+Shortening the sleep to 20 µs alone gave p99s of 323–381 µs in three
+diagnostic trials, with 283–319 ms of CPU in the half-second idle window.
+Socket readiness with the original 100 µs periodic fallback gave p99s
+of 180–349 µs but still spent 206–228 ms of idle CPU in three trials with
+edge-triggered watches. Neither setting was retained.
+
+#### Alternating comparison
+
+Each configuration ran once per round, with order varied across six rounds.
+All 24 trials completed 10 warmups and 1,000 timed, validated calls. Every
+trial used a fresh `--network none` container pinned to CPU 2 and the same
+Blood release client built at `5a4a6d3`. The client still sleeps 100 µs
+after an empty reply poll. The stock executable and image are the unmodified
+Lyrical pair above. Builds used Blood 0.0.28 (`de7e0ab5`, store `b6a0044a`).
+
+Values are medians of per-trial results; the p99 column also shows its range.
+CPU is the container's cgroup `usage_usec` delta, expressed in milliseconds.
+The first window includes startup and discovery through client exit; the
+second starts at client exit and includes a 0.5 s sleep with the server alive.
+The first window is total CPU for the workload, including discovery, rather
+than per-call or server-only CPU.
+
+| Server | p50 (µs) | p95 (µs) | p99 (µs; range) | CPU through client exit (ms) | CPU in idle window (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Blood before | 347 | 439 | 597 (336–1,712) | 232.6 | 222.4 |
+| Blood, boxed sessions, same sleep | 294 | 346 | 393 (364–2,771) | 171.9 | 189.6 |
+| Blood, boxed sessions and socket wait | 184 | 189 | 199 (189–697) | 160.9 | 13.8 |
+| Stock C++ | 188 | 228 | 334 (189–424) | 190.9 | 4.6 |
+
+Boxed sessions with the original sleep improved p99 in four of six rounds
+and had the slowest single trial. Socket wait reduced idle CPU in all six
+rounds and p99 in five of six versus boxed sessions with the same sleep.
+Socket wait had lower p99 than stock in four rounds; its worst trial was
+slower than every stock trial in this batch. A preliminary six-round run
+produced median p99s of
+1,644, 465, 236 and 377 µs in table order. The host was shared and the core
+was pinned, not reserved. These trials do not establish a quiet-host
+advantage over stock or cover concurrent clients.
+
+To reproduce, build the client and baseline server from `5a4a6d3` and the
+updated server from this change. Use the paired runner above with CPU 2,
+bind-mount both server binaries, and run the following order, where `before`
+and `boxed` both pass plain `--benchmark` to their respective binaries,
+and `ready` passes `--benchmark --socket-wait` to `boxed`:
+
+```text
+before boxed ready stock
+boxed ready stock before
+ready stock before boxed
+stock before boxed ready
+before stock ready boxed
+ready boxed before stock
+```
+
+Read `usage_usec` from `/sys/fs/cgroup/cpu.stat` in the container just before
+starting the server, just after client exit, and again after `sleep 0.5`.
+Subtract consecutive readings for the two CPU columns.
+
 ## Stock C++ client feasibility for GetParameters
 
 The comparisons above use a Blood client. A matched run with a stock C++

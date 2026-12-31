@@ -140,7 +140,8 @@ pub linear struct SerializedServer {
 }
 
 priv linear enum ServerTransport {
-    Split { sessions: ServiceSessions, writer: ServiceSockets, reader: ServiceSockets },
+    // Keep the DDS state in place when moving the linear socket owner to dispatch.
+    Split { sessions: Box<ServiceSessions>, writer: ServiceSockets, reader: ServiceSockets },
     Owned(bros.dds.OwnedService),
 }
 
@@ -157,7 +158,7 @@ pub fn SerializedServer.open(domain: u32, slot: u64, peer_request_slot: u64, pee
     let writer = bind_service_leg(config, true)?
     errdefer close_service_sockets(move writer)
     let reader = bind_service_leg(config, false)?
-    let transport = ServerTransport.Split { sessions: move sessions, writer: move writer, reader: move reader }
+    let transport = ServerTransport.Split { sessions: Box.new(move sessions), writer: move writer, reader: move reader }
     SerializedServer { server, transport: .Some(move transport), calls: ServerCorrelation.new(max_pending) }
 }
 
@@ -208,6 +209,20 @@ pub fn SerializedServer.close(move server: SerializedServer) needs { std.sys.Net
     close_server_transport(move transport)
 }
 
+/// Add edge-triggered discovery and user socket watches for a split server.
+/// Each event carries `token`. This does not transfer ownership of the sockets.
+/// On error the poller may contain some of the registrations.
+pub fn SerializedServer.watch_split_sockets(server: SerializedServer, mut poller: std.sys.Poller, token: std.sys.Token)
+    needs { std.sys.Poll } fails { Error, std.sys.IoError } {
+    let .Some(.Split { writer, reader, .. }) = server.transport else { fail .Unavailable }
+    // Under DDS backpressure, unread traffic must not keep waking an idle waiter.
+    let readable = std.sys.Interest.of(.Readable).with(.Edge)
+    std.sys.Poll.register_fd(mut poller, writer.meta.borrow(), token, readable)?
+    std.sys.Poll.register_fd(mut poller, writer.user.borrow(), token, readable)?
+    std.sys.Poll.register_fd(mut poller, reader.meta.borrow(), token, readable)?
+    std.sys.Poll.register_fd(mut poller, reader.user.borrow(), token, readable)?
+}
+
 priv fn close_server_transport(move transport: Option<ServerTransport>) needs { std.sys.Net } {
     let .Some(active) = move transport else { return }
     match move active {
@@ -232,7 +247,8 @@ pub fn SerializedServer.poll(mut server: SerializedServer) -> bool needs { std.s
     match move active {
         .Split { sessions, writer, reader } => {
             defer restore_server_transport(mut server.transport, .Split { sessions: move sessions, writer: move writer, reader: move reader })
-            poll_service(mut sessions, writer, reader)?
+            let state = sessions.view_of_mut()
+            poll_service(mut state[0], writer, reader)?
         },
         .Owned(wire) => {
             defer restore_server_transport(mut server.transport, .Owned(move wire))
@@ -252,7 +268,8 @@ pub fn SerializedServer.take_request(mut server: SerializedServer) -> Option<Ser
     let incoming: Option<bros.dds.ReceivedSample> = match move active {
         .Split { sessions, writer, reader } => {
             defer restore_server_transport(mut server.transport, .Split { sessions: move sessions, writer: move writer, reader: move reader })
-            take_service_call(mut sessions, server.calls, writer, reader)?
+            let state = sessions.view_of_mut()
+            take_service_call(mut state[0], server.calls, writer, reader)?
         },
         .Owned(wire) => {
             defer restore_server_transport(mut server.transport, .Owned(move wire))
@@ -289,7 +306,8 @@ pub fn SerializedServer.send_response(mut server: SerializedServer, id: RequestI
     match move active {
         .Split { sessions, writer, reader } => {
             defer restore_server_transport(mut server.transport, .Split { sessions: move sessions, writer: move writer, reader: move reader })
-            send_service_reply(mut sessions, mut server.calls, server.server, id, payload, writer, reader)?
+            let state = sessions.view_of_mut()
+            send_service_reply(mut state[0], mut server.calls, server.server, id, payload, writer, reader)?
         },
         .Owned(wire) => {
             defer restore_server_transport(mut server.transport, .Owned(move wire))

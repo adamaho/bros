@@ -35,6 +35,30 @@ priv fn parameter_test_value(value: i64) -> rcl_interfaces.msg.Parameter {
     }
 }
 
+test "parameter server socket poller watches discovery and user traffic for all six services" {
+    if !(std.os.linux() || std.os.target() is .MacOs) { return }
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Poll.Live } {
+        let slot: u64 = 136
+        let node = Node.new("live_parameters", "/robot")?
+        let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, slot + 12, slot + 13, 1)?
+        defer server.close()
+        let poller = server.open_socket_poller()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let sender = udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let events: Vec<std.sys.PollEvent> = []
+        for offset in 0..12 {
+            let ports = addressing.unicast_ports(PARAMETER_TEST_DOMAIN.to_u64(), slot + offset)?
+            for port in [ports.discovery, ports.user] {
+                udp.send(sender, std.sys.SocketAddr.localhost(port), [0])?
+                assert std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))? == 1
+                assert events[0].readable && events[0].token.raw == offset / 2
+                assert server.poll()? == 0
+            }
+        }
+    }
+}
+
 test "parameter server dispatches all six services to one namespaced node and drops malformed CDR" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
         let slot: u64 = 72

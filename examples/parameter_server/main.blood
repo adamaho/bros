@@ -5,7 +5,8 @@ priv const RUN_MS: u64 = 30_000
 priv const POLL_MS: i64 = 10
 priv const BENCHMARK_POLL_NS: u64 = 100_000
 
-priv fn serve(blood_peer: bool, benchmark: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn serve(blood_peer: bool, benchmark: bool, socket_wait: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll }
     fails { bros.NameError, bros.parameters.Error, bros.TransportError, bros.services.Error, std.sys.IoError } {
     let node = bros.Node.new(NODE_NAME, "/")?
     let _ = node.declare_parameter("camera.enabled", .Bool(true), bros.parameters.Descriptor {})?
@@ -21,6 +22,10 @@ priv fn serve(blood_peer: bool, benchmark: bool) needs { std.sys.Net, std.sys.Cl
     let server = bros.ParameterServer.open(move node, 0, 1, request_slot, reply_slot, 10)?
     defer server.close()
     std.sys.Stdio.write_out("Serving /$NODE_NAME parameter services for ${RUN_MS / 1000}s\n")?
+    if socket_wait {
+        serve_with_socket_wait(mut server)?
+        return
+    }
     let timer = std.time.Timer.start()
     let delay = if benchmark { std.time.nanos(BENCHMARK_POLL_NS) } else { std.time.millis(POLL_MS) }
     while timer.elapsed_ms() < RUN_MS {
@@ -29,17 +34,31 @@ priv fn serve(blood_peer: bool, benchmark: bool) needs { std.sys.Net, std.sys.Cl
     }
 }
 
+priv fn serve_with_socket_wait(mut server: bros.ParameterServer)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { bros.services.Error, std.sys.IoError } {
+    let poller = server.open_socket_poller()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let events: Vec<std.sys.PollEvent> = []
+    let timer = std.time.Timer.start()
+    let timeout_ns = std.time.millis(POLL_MS).ns.to_u64()
+    while timer.elapsed_ms() < RUN_MS {
+        let _ = server.poll()?
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))?
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Poll.Live } {
         let args = std.os.args()
-        let benchmark = args.len() == 1 && args[0] == "--benchmark"
+        let socket_wait = args.len() == 2 && args[0] == "--benchmark" && args[1] == "--socket-wait"
+        let benchmark = socket_wait || (args.len() == 1 && args[0] == "--benchmark")
         let blood_peer = benchmark || (args.len() == 1 && args[0] == "--blood-peer")
         if !args.is_empty() && !blood_peer {
-            std.sys.Stdio.eprintln("Usage: parameter-server [--blood-peer | --benchmark]")
+            std.sys.Stdio.eprintln("Usage: parameter-server [--blood-peer | --benchmark [--socket-wait]]")
             return 2
         }
         try {
-            serve(blood_peer, benchmark)?
+            serve(blood_peer, benchmark, socket_wait)?
             0
         } catch {
             bros.TransportError.Backend { message } => {

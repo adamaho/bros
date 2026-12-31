@@ -21,6 +21,10 @@ mkdir -p .blood
 blood build parameter_server.main -o .blood/parameter-server
 ```
 
+For the split Blood benchmark on Linux, `--benchmark --socket-wait` wakes on
+UDP traffic and falls back to polling after a 10 ms wait. Plain `--benchmark`
+still sleeps 100 µs after each poll. See [the measurements](../../BENCHMARKS.md#six-service-tail-latency-follow-up).
+
 ## Blood CLI over loopback
 
 Build the Blood CLI from the repository root:
