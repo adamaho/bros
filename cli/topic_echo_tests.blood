@@ -263,7 +263,7 @@ test "topic echo discovers peers with explicit or inferred types and no peer slo
 }
 
 priv layer EchoTestEndpoints: bros.dds.TopicEndpoints {
-    fn topic_endpoints() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
+    fn topic_endpoints(_dds_topic: Option<str>) -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
         [query_endpoint("rt/probe", "std_msgs::msg::dds_::Int32_", 1, 0x03)]
     }
 }
@@ -293,12 +293,98 @@ test "dynamic topic echo uses one budget for peer discovery and subscription" {
         let wait = EchoWait { timer, timeout_ns: command.echo_timeout_ns, once: command.echo_once }
         std.sys.Clock.Test.advance(std.time.nanos(15_000_000))
         let .Some(ready) = prepare_topic_echo(command, wait) { spin_ns =>
-            try discover_dynamic_echo_endpoints(timer, spin_ns, fixed_echo_peers)
+            try discover_dynamic_echo_endpoints(command, wait, spin_ns, fixed_echo_peers)
         }? else { assert false; return }
         assert ready.action is .EchoScalar(.Int32, true)
         assert timer.elapsed_ns() == 20_000_000
         run_echo(ready, wait, fixed_echo_peers)?
         assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+priv layer EchoScheduledEndpoints(timer: std.time.Timer, arrivals: [(u64, bros.rtps.SedpEndpoint)]):
+    bros.dds.TopicEndpoints needs { std.sys.Clock } {
+    fn topic_endpoints(dds_topic: Option<str>) -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
+        let .Some(topic) = dds_topic else { assert false; return [] }
+        assert topic == "rt/probe"
+        let elapsed = timer.elapsed_ns()
+        let endpoints: Vec<bros.rtps.SedpEndpoint> = []
+        for (arrival, endpoint) in arrivals {
+            if arrival <= elapsed && topic == endpoint.topic_name {
+                endpoints.push(endpoint.clone())
+            }
+        }
+        move endpoints
+    }
+}
+
+test "dynamic topic echo settles late endpoints before choosing a type and QoS" {
+    let command = parse_topic_command(["topic", "echo", "/probe", "--discover-peers", "--once", "--timeout", "8"])?
+    let reader = query_endpoint("rt/probe", "std_msgs::msg::dds_::String_", 1, 0x04)
+    let writer = query_endpoint("rt/probe", "std_msgs::msg::dds_::String_", 2, 0x03)
+    writer.reliability = .Reliable
+    writer.durability = .TransientLocal
+    let competing = query_endpoint("rt/probe", "std_msgs::msg::dds_::Int32_", 3, 0x04)
+    let cases: Vec<(Vec<(u64, bros.rtps.SedpEndpoint)>, u64, bool, bool)> = [
+        ([(0, reader.clone()), (1_900_000_000, competing.clone())], 2_000_000_000, true, false),
+        ([(2_400_000_000, reader.clone())], 4_400_000_000, false, false),
+        ([(2_400_000_000, reader.clone()), (4_300_000_000, writer)], 4_400_000_000, false, true),
+        ([(2_400_000_000, reader), (4_300_000_000, competing)], 4_400_000_000, true, false),
+    ]
+    for (arrivals, settles_at, ambiguous, publisher_seen) in cases {
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let timer = std.time.Timer.start()
+            let wait = EchoWait { timer, timeout_ns: command.echo_timeout_ns }
+            provide { EchoScheduledEndpoints(timer, arrivals) } {
+                let result = prepare_topic_echo(command, wait) { spin_ns =>
+                    try discover_dynamic_echo_endpoints(command, wait, spin_ns, fixed_echo_peers)
+                } catch {
+                    bros.TransportError.Backend { message } => {
+                        assert ambiguous
+                        assert message == "Cannot echo topic '/probe', as it contains more than one type: [std_msgs/msg/Int32, std_msgs/msg/String]"
+                        .None
+                    },
+                    _ => ?,
+                }
+                assert timer.elapsed_ns() == settles_at
+                assert result.is_some() == !ambiguous
+                if result is .Some(ready) {
+                    assert ready.action is .EchoString(false)
+                    assert (ready.qos.reliability is .Reliable) == publisher_seen
+                    assert (ready.qos.durability is .TransientLocal) == publisher_seen
+                }
+            }
+        }
+    }
+}
+
+test "dynamic topic echo bounds late discovery by the shared deadline and preserves raw discovery" {
+    let late = query_endpoint("rt/probe", "std_msgs::msg::dds_::String_", 1, 0x03)
+    let unrelated = query_endpoint("rt/other", late.type_name, 2, 0x03)
+    let cases: Vec<(Vec<str>, u64, u64, bool)> = [
+        (["--timeout", "3"], 2_400_000_000, 3_000_000_000, true),
+        (["--timeout", "3"], 3_100_000_000, 3_000_000_000, false),
+        (["--timeout", "3", "--raw"], 2_400_000_000, 2_000_000_000, false),
+    ]
+    for (options, arrival, stops_at, resolves) in cases {
+        let args: Vec<str> = ["topic", "echo", "/probe", "--discover-peers", "--once"]
+        for option in options { args.push(option.clone()) }
+        let command = parse_topic_command(args)?
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let timer = std.time.Timer.start()
+            let wait = EchoWait { timer, timeout_ns: command.echo_timeout_ns }
+            provide { EchoScheduledEndpoints(timer, [(0, unrelated.clone()), (arrival, late.clone())]) } {
+                let ready = prepare_topic_echo(command, wait) { spin_ns =>
+                    try discover_dynamic_echo_endpoints(command, wait, spin_ns, fixed_echo_peers)
+                }?
+                assert ready.is_some() == resolves
+                assert timer.elapsed_ns() == stops_at
+                if !resolves {
+                    assert std.sys.Stdio.Capture.stdout_text()? == "WARNING: topic [/probe] does not appear to be published yet\n"
+                    assert std.sys.Stdio.Capture.stderr_text()? == "Could not determine the type for the passed topic\n"
+                }
+            }
+        }
     }
 }
 

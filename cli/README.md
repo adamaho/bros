@@ -37,10 +37,18 @@ Both commands accept
 accepts these scalars and requires a
 fully qualified topic name and an explicit type. `echo` can infer any of its
 supported types from a configured peer or discovered peers. With the type omitted, `echo`
-also accepts relative names and allows two seconds for discovery. It exits 1
+also accepts relative names and initially allows up to two seconds to check for
+competing types. With `--discover-peers`, formatted echo keeps looking if the
+topic is still absent, and gives a late type up to two seconds to settle within
+the same `--timeout` budget (10 seconds by default). It exits 1
 if no type is discovered, the type is unsupported, or endpoints advertise
 multiple types. Pass an explicit type with a fully qualified name to skip type
 discovery or select a type on an ambiguous topic.
+
+`--discover-peers` learns peer slots from loopback multicast. For stock Fast DDS
+using `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, discovery is unicast-only; use
+explicit slots, for example `bros topic echo /chatter --once --peer-slot 0 --local-slot 1`
+when the publisher is on slot 0.
 
 `echo --raw --once` accepts explicit or discovered ROS message types without
 requiring Blood message bindings. It prints the received serialized bytes,

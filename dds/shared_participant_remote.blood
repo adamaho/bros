@@ -7,6 +7,7 @@ priv struct SharedRemoteChange {
     guid: [u8; 16]
     sn: i64
     flags: u8
+    topic: Option<str>
     body: Vec<u8>
 }
 
@@ -46,17 +47,17 @@ priv fn remember_retired_prefix(mut prefixes: Vec<[u8; 12]>, prefix: [u8; 12]) {
     prefixes.push(prefix)
 }
 
-priv fn seed_shared_remote(remote: SharedRemote, mut peer: Peer, mut events: TopicEvents)
+priv fn seed_shared_remote(remote: SharedRemote, mut peer: Peer, mut events: TopicEvents, topic: Option<str> = .None)
     fails { std.Malformed } {
     if peer.publisher {
-        seed_shared_peer(mut peer, mut events, remote.subscriptions, remote.subscription_changes)?
+        seed_shared_peer(mut peer, mut events, remote.subscriptions, remote.subscription_changes, topic)?
     } else {
-        seed_shared_peer(mut peer, mut events, remote.publications, remote.publication_changes)?
+        seed_shared_peer(mut peer, mut events, remote.publications, remote.publication_changes, topic)?
     }
 }
 
 priv fn seed_shared_peer(mut peer: Peer, mut events: TopicEvents,
-    cursor: Peer, changes: [SharedRemoteChange]) fails { std.Malformed } {
+    cursor: Peer, changes: [SharedRemoteChange], topic: Option<str>) fails { std.Malformed } {
     let .Some(prefix) = cursor.remote() else { return }
     peer.remote_prefix = .Some(prefix)
     peer.last_spdp_sn = cursor.last_spdp_sn
@@ -66,6 +67,9 @@ priv fn seed_shared_peer(mut peer: Peer, mut events: TopicEvents,
     let allows_implicit_route = !needs_route || !peer.default_unicast.is_empty()
     let matches = peer.matches.clone()
     for change in changes {
+        // The cache retains only the latest change per GUID, so a scoped
+        // snapshot can skip both retired endpoints and unrelated alive ones.
+        if topic.is_some() && change.topic != topic { continue }
         let sub = bros.rtps.Submessage { id: bros.rtps.DATA, flags: change.flags, body: change.body.view_of() }
         let sample = if change.body.is_empty() {
             bros.rtps.SedpChange { writer_sn: change.sn, endpoint: .Retired { guid: change.guid } }
@@ -209,9 +213,9 @@ priv fn collect_shared_change(committed: Vec<SharedRemoteChange>, mut staged: Op
             .None => committed.clone(),
         }
         defer { staged = .Some(move changes) }
-        let (guid, body): ([u8; 16], Vec<u8>) = match change.endpoint {
-            .Alive { endpoint } => (endpoint.endpoint_guid, sub.body.to_vec()),
-            .Retired { guid } => (guid, []),
+        let (guid, topic, body): ([u8; 16], Option<str>, Vec<u8>) = match move change.endpoint {
+            .Alive { endpoint } => (endpoint.endpoint_guid, .Some(move endpoint.topic_name), sub.body.to_vec()),
+            .Retired { guid } => (guid, .None, []),
         }
         if (changes.find_index { prior => prior.guid == guid }) is .Some(i) {
             if changes[i].sn > sn { return }
@@ -219,7 +223,7 @@ priv fn collect_shared_change(committed: Vec<SharedRemoteChange>, mut staged: Op
         }
         // Retirement markers only need to survive within the reader window.
         if !body.is_empty() || sn.to_u64() >= cursor.next_expected() {
-            changes.push(SharedRemoteChange { guid, sn, flags: sub.flags, body })
+            changes.push(SharedRemoteChange { guid, sn, flags: sub.flags, topic: move topic, body })
         }
     }
 }
