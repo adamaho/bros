@@ -1,0 +1,85 @@
+namespace bros.rtps
+
+priv const MAX_DISCOVERY_PEERS: u64 = 8
+priv const MAX_DISCOVERY_DATAGRAMS: u64 = 256
+priv const SPDP_READER: u32 = 0x000100c7
+
+/// Listen passively on the DDS SPDP multicast address for domain_id, joining
+/// only on 127.0.0.1. Return distinct loopback slots in observation order for
+/// use with MultiLoopback. Stop after wait_ms, 256 datagrams, or eight slots.
+/// A zero wait returns immediately. No packets are sent. Net.Live may fail
+/// to bind when another participant already owns the multicast port.
+pub fn discover_loopback_peer_slots(domain_id: u32, local_slot: u64, wait_ms: u64)
+    -> Vec<u64> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Overflow } {
+    let group = bros.addressing.multicast_destinations(domain_id.to_u64())?.discovery
+    let _ = bros.addressing.unicast_ports(domain_id.to_u64(), local_slot)?
+    let slots: Vec<u64> = []
+    if wait_ms == 0 { return move slots }
+
+    let .V4 { ip, .. } = group else {
+        fail std.sys.IoError { kind: .Invalid, path: "SPDP multicast group" }
+    }
+    let fd = bros.udp.bind(group)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.join_multicast_v4(fd, ip, std.sys.Ipv4Addr.LOCALHOST)?
+
+    let bytes = std.bytes.Bytes.with_capacity(MAX_UDPV4_PAYLOAD)
+    let timer = std.time.Timer.start()
+    let received: u64 = 0
+    while received < MAX_DISCOVERY_DATAGRAMS && slots.len() < MAX_DISCOVERY_PEERS {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= wait_ms { break }
+        bytes.clear()
+        let .Some(datagram) = bros.udp.receive(fd, mut bytes, MAX_UDPV4_PAYLOAD)? else {
+            std.sys.Clock.sleep(std.time.millis(std.num.min(10, wait_ms - elapsed).to_i64()))
+            continue
+        }
+        received += 1
+        let slot = loopback_spdp_slot(domain_id, local_slot, datagram.addr, bytes) catch {
+            std.Malformed { .. } => continue,
+            err => fail err,
+        }
+        if slot is .Some(peer) && !slots.contains(peer) { slots.push(peer) }
+    }
+    move slots
+}
+
+priv fn loopback_spdp_slot(domain_id: u32, local_slot: u64, source: std.sys.SocketAddr, raw: [u8])
+    -> Option<u64> fails { std.Malformed, std.Overflow } {
+    if source.ip() != std.sys.SocketAddr.localhost(0).ip() { return .None }
+    let message = parse_message(raw)?
+    let prefix = message.header.guid_prefix
+    if prefix == [0; 12] { return .None }
+
+    let from_header = true
+    let undirected = true
+    let selected: Option<u64> = .None
+    while message.next()? is .Some(sub) {
+        if sub.id == 0x0c { // INFO_SRC
+            if sub.body.len() < 20 { fail std.Malformed { at: sub.body.len() } }
+            from_header = std.bytes.eq(sub.body[8..20], prefix)
+            continue
+        }
+        if sub.id == 0x0e { // INFO_DST
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            undirected = std.bytes.eq(sub.body, [0; 12])
+            continue
+        }
+        if !from_header || !undirected || !is_spdp_data(sub)? { continue }
+        let reader = std.bytes.load_u32_be(sub.body, 4)
+        if reader != 0 && reader != SPDP_READER { continue }
+        let .Some(data) = parse_live_data(sub)? else { continue }
+        let (participant, _, domain) = decode_spdp_parameters(data.payload, true)?
+        if !std.bytes.eq(participant.participant_guid[..12], prefix) { continue }
+        // A participant may omit PID_DOMAIN_ID; the multicast and unicast
+        // ports are then the domain evidence.
+        if domain is .Some(advertised) && advertised != domain_id { continue }
+        for locator in participant.metatraffic_unicast {
+            if locator.address != std.sys.Ipv4Addr.LOCALHOST.octets() { continue }
+            let .Some(slot) = bros.addressing.discovery_unicast_slot(domain_id.to_u64(), locator.port)? else { continue }
+            if selected is .Some(previous) && previous != slot { return .None }
+            selected = .Some(slot)
+        }
+    }
+    if selected == .Some(local_slot) { .None } else { selected }
+}
