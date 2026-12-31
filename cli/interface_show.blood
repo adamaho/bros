@@ -1,0 +1,259 @@
+namespace bros_cli
+
+priv const INTERFACE_FILE_LIMIT: u64 = 256 * 1024
+priv const INTERFACE_MARKER_LIMIT: u64 = 1024 * 1024
+priv const INTERFACE_PATH_LIMIT: u64 = 4096
+priv const INTERFACE_DEPTH_LIMIT: u64 = 32
+priv const INTERFACE_EXPANSION_LIMIT: u64 = 256
+priv const INTERFACE_OUTPUT_LIMIT: u64 = 4 * 1024 * 1024
+priv const INTERFACE_INDEX: str = "share/ament_index/resource_index"
+
+priv struct InterfaceType {
+    package: str,
+    kind: str,
+    name: str,
+}
+
+priv struct InterfaceExpansion {
+    stack: Vec<str>,
+    expanded: u64,
+    output: str,
+}
+
+priv fn interface_identifier_part(name: str, package: bool) -> bool {
+    if name.is_empty() || name.len() > 240 || !std.text.is_ascii_alpha(name.byte(0)) {
+        return false
+    }
+    for index in 1..name.len() {
+        let byte = name.byte(index)
+        if !std.text.is_ascii_alnum(byte) && byte != '_' && !(package && byte == '-') { return false }
+    }
+    true
+}
+
+priv fn parse_interface_show(args: [str]) -> InterfaceCommand fails { UsageError } {
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        return .Help("Usage: bros interface show TYPE\n\nTYPE: PACKAGE/{msg,srv,action}/NAME\n")
+    }
+    let operands = if args.len() > 0 && args[0] == "--" { args[1..args.len()] } else { args }
+    let error = UsageError { message: "expected interface show PACKAGE/{msg,srv,action}/NAME" }
+    if operands.len() != 1 || operands[0].len() > 488 { fail error }
+    let parts = operands[0].split("/")
+    if parts.len() != 3 || !interface_identifier_part(parts[0], true)
+        || !interface_identifier_part(parts[2], false) {
+        fail error
+    }
+    let kind = parts[1]
+    if kind != "msg" && kind != "srv" && kind != "action" { fail error }
+    .Show(InterfaceType { package: parts[0].clone(), kind: kind.clone(), name: parts[2].clone() })
+}
+
+priv fn interface_prefix(resource: str, package: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+    fails { InterfaceError }
+{
+    bros.ament_index.has_resource(resource, package) catch {
+        bros.ament_index.Error.MissingPrefixPath => fail InterfaceError { message: "AMENT_PREFIX_PATH is not set or is empty" },
+        _ => fail InterfaceError { message: "Could not query the ament index for '$package'" },
+    }
+}
+
+priv fn safe_interface_relative_path(path: str) -> bool {
+    if path.len() > INTERFACE_PATH_LIMIT || path.contains("\\") || path.contains(":") {
+        return false
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.ends_with(".") || part.ends_with(" ") {
+            return false
+        }
+        for index in 0..part.len() {
+            if part.byte(index) < 32 || part.byte(index) == 127 { return false }
+        }
+    }
+    true
+}
+
+priv fn open_interface_file(prefix: str, components: [str]) -> std.os.Fd
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    let dir = std.os.DirFd.open_dir_nofollow(prefix)?
+    for index in 0..components.len() - 1 {
+        let child = dir.open_dir_at_nofollow(components[index]) catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move dir)
+                fail std.os.Errno { code }
+            },
+        }
+        std.os.DirFd.close_quiet(move dir)
+        dir = child
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.sys.open_flags(.ReadNonBlockNoFollow)
+    dir.open_at_bytes(components[components.len() - 1], flags, 0)?
+}
+
+priv fn read_interface_file(prefix: str, relative: str, scope: str, limit: u64) -> str
+    needs { std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError }
+{
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, prefix, relative)
+    let root = std.path.resolve(prefix)?
+    let base = std.path.resolve(std.path.join_in(flavor, root, scope))?
+    let resolved = std.path.resolve(path)?
+    if !std.path.is_under_in(flavor, base, root) || !std.path.is_under_in(flavor, resolved, base) {
+        fail InterfaceError { message: "Interface path '$path' escapes its installation directory" }
+    }
+    let relative_path = std.path.relative_in(flavor, root, resolved)
+    let canonical = if flavor is .Windows { relative_path.replace("\\", "/") } else { relative_path.clone() }
+    if !safe_interface_relative_path(canonical) {
+        fail InterfaceError { message: "Unsafe interface path '$path'" }
+    }
+    // Resolve in-install symlinks, then walk the resolved components relative to
+    // a pinned prefix so a replaced directory or file cannot redirect the read.
+    let fd = open_interface_file(root, canonical.split("/")) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    defer std.os.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) catch {
+        std.sys.IoError { kind: .Invalid, .. } =>
+            fail InterfaceError { message: "Interface file '$path' is not a regular file or exceeds $limit bytes" },
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path },
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => fail InterfaceError { message: "Interface file '$path' is not valid UTF-8" },
+    }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn interface_source(id: InterfaceType) -> str
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError }
+{
+    let package = id.package
+    let .Some(package_prefix) = interface_prefix("packages", package)? else {
+        fail InterfaceError { message: "Unknown package '$package'" }
+    }
+    let .Some(marker_prefix) = interface_prefix(ROSIDL_INTERFACES, package)? else {
+        fail InterfaceError { message: "Package '$package' has no installed interface marker" }
+    }
+    let marker = "$INTERFACE_INDEX/$ROSIDL_INTERFACES"
+    let entries = read_interface_file(marker_prefix, "$marker/$package", marker, INTERFACE_MARKER_LIMIT)?
+    let filename = "${id.name}.${id.kind}"
+    let share = "share/$package"
+    for entry in entries.lines() {
+        // Lyrical matches the first marker entry with this basename, including
+        // packages that install their source in a nonstandard subdirectory.
+        let basename = std.path.file_name(entry) ?? ""
+        if basename != filename { continue }
+        if !safe_interface_relative_path(entry) {
+            fail InterfaceError { message: "Unsafe interface marker path for '$package/${id.kind}/${id.name}'" }
+        }
+        return read_interface_file(package_prefix, "$share/$entry", share, INTERFACE_FILE_LIMIT)?
+    }
+    fail InterfaceError { message: "Interface '${id.kind}/${id.name}' not found in package '$package'" }
+}
+
+priv fn interface_field_type(declaration: str, id: InterfaceType) -> Option<InterfaceType>
+    fails { InterfaceError }
+{
+    let field = if declaration.starts_with("@optional") {
+        declaration[9..declaration.len()].trim()
+    } else { declaration.clone() }
+    if field.is_empty() || field == "---" { return .None }
+    let error = InterfaceError { message: "Invalid declaration in '${id.package}/${id.kind}/${id.name}': $declaration" }
+    let words = std.text.split_whitespace(field)
+    if words.len() < 2 { fail error }
+    // Constants have no nested type. Keep their original spelling and values.
+    let token = words[0]
+    if field[token.len()..field.len()].contains("=") { return .None }
+    let bracket = token.find("[") ?? token.len()
+    let base = token[..bracket].clone()
+    match base {
+        "bool" | "byte" | "char" | "float32" | "float64" | "int8" | "uint8" | "int16" | "uint16"
+        | "int32" | "uint32" | "int64" | "uint64" | "string" | "wstring" | "time" | "duration" => return .None,
+        _ => {},
+    }
+    if base.starts_with("string<=") || base.starts_with("wstring<=") { return .None }
+    let parts = base.split("/")
+    let package = if parts.len() == 1 { id.package.clone() } else { parts[0].clone() }
+    let name = if parts.len() == 1 { parts[0].clone() } else { parts[1].clone() }
+    if parts.len() > 2 || !interface_identifier_part(package, true) || !interface_identifier_part(name, false) {
+        fail error
+    }
+    .Some(InterfaceType { package, kind: "msg", name })
+}
+
+priv fn nested_interface_line(line: str, comment_at: u64) -> str {
+    if comment_at == line.len() { return line.clone() }
+    let start = comment_at
+    while start < line.len() && line.byte(start) == '#' { start += 1 }
+    let raw_comment = line[start..line.len()].clone()
+    let comment = raw_comment.replace("\t", " ").trim()
+    if comment.is_empty() { return line.clone() }
+    // Lyrical removes one unit annotation, then finds the processed comment
+    // in the original line and cuts one character before it.
+    let caption = comment.clone()
+    let unit_start = comment.find("[") ?? comment.len()
+    if unit_start < comment.len() {
+        let unit_end = comment.find_from("]", unit_start + 1) ?? comment.len()
+        if unit_end < comment.len() && unit_end > unit_start + 1
+            && !comment[unit_start + 1..unit_end].contains(",")
+            && !comment[unit_end + 1..comment.len()].contains("[") {
+            let start = comment[..unit_start].trim_end().len()
+            caption = "${comment[..start]}${comment[unit_end + 1..comment.len()]}".trim()
+        }
+    }
+    if caption.is_empty() { return line.clone() }
+    let last = line.floor_char_boundary(line.len() - 1)
+    let found = line.find(caption) ?? last
+    let end = if found > 0 { line.floor_char_boundary(found - 1) } else { last }
+    line[..end].trim()
+}
+
+priv fn expand_interface(id: InterfaceType, indent: str, mut state: InterfaceExpansion)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError }
+{
+    let key = "${id.package}/${id.kind}/${id.name}"
+    if state.stack.contains(key) {
+        let chain = std.text.join(state.stack, " -> ")
+        fail InterfaceError { message: "Recursive interface reference: $chain -> $key" }
+    }
+    if state.stack.len() >= INTERFACE_DEPTH_LIMIT || state.expanded >= INTERFACE_EXPANSION_LIMIT {
+        fail InterfaceError { message: "Interface expansion limit reached at '$key'" }
+    }
+    state.expanded += 1
+    state.stack.push(key.clone())
+    let source = interface_source(id)?
+    let at: u64 = 0
+    while at < source.len() {
+        let end = source.find_from("\n", at) ?? source.len()
+        let line = std.text.trim_end(source[at..end])
+        at = end + 1
+        let comment_at = line.find("#") ?? line.len()
+        let declaration = line[..comment_at].trim()
+        if !indent.is_empty() && declaration.is_empty() { continue }
+        let text = if indent.is_empty() { line.clone() } else { nested_interface_line(line, comment_at) }
+        if state.output.len() + indent.len() + text.len() + 1 > INTERFACE_OUTPUT_LIMIT {
+            fail InterfaceError { message: "Interface output limit reached at '$key'" }
+        }
+        if !text.is_empty() { state.output.push(indent) }
+        state.output.push(text)
+        state.output.push("\n")
+        if interface_field_type(declaration, id)? is .Some(nested) {
+            expand_interface(nested, "$indent\t", mut state)?
+        }
+    }
+    let _ = state.stack.pop() ?? ""
+}
+
+priv fn show_interface(id: InterfaceType) -> str
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError }
+{
+    let state = InterfaceExpansion { stack: [], expanded: 0, output: "" }
+    expand_interface(id, "", mut state)?
+    state.output
+}

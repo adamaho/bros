@@ -282,6 +282,10 @@ output. In a separate unprivileged run, both CLIs skipped a root-owned
 `0700` executable and included a `0755` executable.
 `bros interface list` and `ros2 interface list` also produced identical
 output (222 lines including section headings).
+In the same image with `--network none`, `bros interface show` matched
+`ros2 interface show` byte for byte for all 219 unmodified listed definitions,
+including `geometry_msgs/msg/PoseStamped`, `diagnostic_msgs/srv/SelfTest`, and
+`tf2_msgs/action/LookupTransform`.
 These checks exercise lookup against an existing ament index. They do
 not establish that Blood can build or install those packages.
 

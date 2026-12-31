@@ -1,0 +1,96 @@
+namespace bros_cli
+
+priv fn write_show_fixture(prefix: str, package: str, entries: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all("$prefix/$INTERFACE_INDEX/packages")?
+    std.sys.Fs.make_dir_all("$prefix/$INTERFACE_INDEX/$ROSIDL_INTERFACES")?
+    std.sys.write_text("$prefix/$INTERFACE_INDEX/packages/$package", "")?
+    std.sys.write_text("$prefix/$INTERFACE_INDEX/$ROSIDL_INTERFACES/$package", entries)?
+}
+
+priv fn show_fixture(type_name: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { UsageError, InterfaceError, std.sys.IoError }
+{
+    interface_output(parse_interface_command(["interface", "show", type_name.clone()])?)?
+}
+
+test "interface show expands an installed action and its overlay message dependencies" {
+    if std.path.host_flavor() != .Posix { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("interface-show")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let overlay = temp.join("overlay")?
+        let underlay = temp.join("underlay")?
+        write_show_fixture(overlay, "robot_msgs", "schema/State.msg\r")?
+        write_show_fixture(underlay, "robot_msgs", "msg/State.msg\n")?
+        write_show_fixture(underlay, "demo", "action/Run.idl\nschema/Run.action\nmsg/Point.msg\nsrv/Check.srv\n")?
+        std.sys.Fs.make_dir_all("$overlay/share/robot_msgs/schema")?
+        std.sys.Fs.make_dir_all("$underlay/share/robot_msgs/msg")?
+        std.sys.Fs.make_dir_all("$underlay/share/demo/schema")?
+        std.sys.Fs.make_dir_all("$underlay/share/demo/msg")?
+        std.sys.Fs.make_dir_all("$underlay/share/demo/srv")?
+        std.sys.write_text("$overlay/share/robot_msgs/schema/State.msg", "\n# nested\nbool OK=true #note\ndemo/Point[2] samples\n")?
+        std.sys.write_text("$underlay/share/robot_msgs/msg/State.msg", "int32 shadowed\n")?
+        std.sys.write_text("$underlay/share/demo/msg/Point.msg", "float64 x 0\nstring<=8 label\n")?
+        std.sys.write_text("$underlay/share/demo/schema/Run.action",
+            "# Goal\r\nPoint position  \r\n---\r\n\rrobot_msgs/State[<=4] result # result\n---\n@optional robot_msgs/State feedback")?
+        std.sys.write_text("$underlay/share/demo/srv/Check.srv", "Point request\n---\nbool passed\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("AMENT_PREFIX_PATH", "$overlay:$underlay")
+            let point = "\tfloat64 x 0\n\tstring<=8 label\n"
+            let state = "\tbool OK=true\n\tdemo/Point[2] samples\n\t\tfloat64 x 0\n\t\tstring<=8 label\n"
+            assert show_fixture("demo/action/Run")? ==
+                "# Goal\nPoint position\n${point}---\n\nrobot_msgs/State[<=4] result # result\n${state}---\n@optional robot_msgs/State feedback\n$state"
+            assert show_fixture("demo/srv/Check")? == "Point request\n${point}---\nbool passed\n"
+            assert show_fixture("robot_msgs/msg/State")? ==
+                "\n# nested\nbool OK=true #note\ndemo/Point[2] samples\n$point"
+        }
+    }
+}
+
+test "interface show rejects escaping files and recursive definitions" {
+    if std.path.host_flavor() != .Posix { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("interface-show-unsafe")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let prefix = temp.join("prefix")?
+        let escaped = temp.join("outside")?
+        write_show_fixture(prefix, "demo", "msg/Loop.msg\nmsg/Link.msg\n../Escape.msg\nmsg/Huge.msg\nmsg/Invalid.msg\n")?
+        let dir = "$prefix/share/demo/msg"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(escaped, "int32 private\n")?
+        std.sys.Fs.symlink(escaped, "$dir/Link.msg")?
+        std.sys.write_text("$dir/Loop.msg", "Loop[] children\n")?
+        std.sys.Fs.write("$dir/Huge.msg", Vec.filled(INTERFACE_FILE_LIMIT + 1, 'a'))?
+        std.sys.Fs.write("$dir/Invalid.msg", [255u8])?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("AMENT_PREFIX_PATH", prefix)
+            assert (show_fixture("demo/msg/Loop") catch { InterfaceError { message } => message, _ => ? }) ==
+                "Recursive interface reference: demo/msg/Loop -> demo/msg/Loop"
+            for (name, expected) in [
+                ("demo/msg/Link", "escapes its installation directory"),
+                ("demo/msg/Escape", "Unsafe interface marker path"),
+                ("demo/msg/Huge", "exceeds"),
+                ("demo/msg/Invalid", "not valid UTF-8"),
+                ("demo/msg/Missing", "not found in package 'demo'"),
+                ("absent/msg/Missing", "Unknown package 'absent'"),
+            ] {
+                let error = show_fixture(name) catch { InterfaceError { message } => message, _ => ? }
+                assert error.contains(expected)
+            }
+        }
+    }
+}
+
+test "interface show validates type paths before filesystem lookup" {
+    for name in ["demo/../Point", "../msg/Point", "demo/msg/../Point", "demo/msg/Point.msg",
+        "demo\\bad/msg/Point", "demo/msg/P\u{0}oint", "demo/msg/", "demo/Point", "demo/idl/Point"] {
+        assert (try parse_command(["interface", "show", name.clone()])).is_err()
+    }
+    assert (try parse_command(["interface", "show", "demo/msg/Point", "extra"])).is_err()
+    let command = parse_interface_command(["interface", "show", "--help"])?
+    let .Help(help) = command else { fail UsageError { message: "expected help" } }
+    assert help.starts_with("Usage: bros interface show TYPE")
+}

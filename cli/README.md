@@ -411,15 +411,18 @@ On Linux and macOS, `pkg executables` checks execute access with the
 process's effective credentials. Stock ROS uses real credentials.
 The lists can differ when the two sets of credentials differ.
 
-## List installed interface types
+## Inspect installed interface types
 
 ```sh
 .blood/bros interface list
 .blood/bros interface list --only-srvs --only-actions
 .blood/bros interface package std_msgs -m
+.blood/bros interface show geometry_msgs/msg/PoseStamped
+.blood/bros interface show diagnostic_msgs/srv/SelfTest
+.blood/bros interface show tf2_msgs/action/LookupTransform
 ```
 
-These commands read installed `rosidl_interfaces` markers in
+`list` and `package` read installed `rosidl_interfaces` markers in
 `AMENT_PREFIX_PATH`, with the first marker for each package taking precedence.
 `list` prints sorted `Messages:`, `Services:`, and `Actions:` sections.
 `package` prints `PACKAGE/KIND/TYPE` names without headings. Use
@@ -427,6 +430,18 @@ These commands read installed `rosidl_interfaces` markers in
 alone or together to select interface kinds. `package` sorts names within
 each selected kind, or sorts all names when no filters are given. An installed
 package without matching interfaces prints nothing; an unknown package exits 1.
+
+`show` reads the installed `.msg`, `.srv`, or `.action` definition. It preserves
+the top-level comments and section separators, and expands each nested message
+under its field with tab indentation. It uses the first matching resource
+marker and first matching package prefix in `AMENT_PREFIX_PATH` order, just
+like `ros2 interface show`. It works offline and does not need the ROS daemon.
+The installation must include the original definition; an `.idl` alone is
+insufficient. Marker entries must stay within the package's share directory,
+and symbolic links to files outside the installation are rejected. `show`
+rejects cycles and limits expansion to 32 levels, 256 definitions, and 4 MiB
+of output. Invalid command arguments exit 2; lookup and expansion errors
+exit 1.
 
 ## Run an installed executable
 
