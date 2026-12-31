@@ -180,6 +180,14 @@ Run the [supervised example](examples/burger_launch/README.md) with
 `--detour` to check the plan or `--detour --simulate` to drive it inside
 an isolated container. The goal is 0.50 m ahead of the starting pose.
 
+To run the planner as a separate Blood process, pass the `plan_server`
+path after the simulator and follower paths and use `--plan-service`.
+The follower checks the `/make_plan` response against its own map and
+waits for fresh clock and odometry samples. The default run ends without
+sending velocity commands. In the isolated simulation, append
+`--simulate --verify-detour /demo/burger_observer` to drive the route and
+check wheel motion, obstacle clearance and the final stop.
+
 The [odometry drive example](examples/burger_drive/README.md) runs the
 controller and simulator as separate Blood processes in an isolated Ubuntu
 container. The controller defaults to a dry run. With `--simulate`, it
