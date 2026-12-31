@@ -11,6 +11,22 @@ priv fn framing_config() -> bros.EndpointConfig {
     }
 }
 
+priv fn framing_keep_last_depth(payload: [u8]) -> u64 fails { std.Malformed } {
+    let at: u64 = 4
+    while payload.len() - at >= 4 {
+        let pid = std.bytes.load_u16_le(payload, at)
+        let size = std.bytes.load_u16_le(payload, at + 2).to_u64()
+        let value = at + 4
+        if pid == 1 || size > payload.len() - value { break }
+        if pid == 0x0040 {
+            assert size == 8 && std.bytes.load_u32_le(payload, value) == 0
+            return std.bytes.load_u32_le(payload, value + 4).to_u64()
+        }
+        at = value + size
+    }
+    fail std.Malformed { at }
+}
+
 test "framing SPDP advertises only role-specific endpoints and loopback locators" {
     for publisher in [true, false] {
         let raw = participant_packet(FRAMING_LOCAL, 7, 3, publisher, 42)?
@@ -54,6 +70,7 @@ test "framing SEDP directs publication and subscription DATA and HEARTBEAT" {
         assert data.reader_id == [0, 0, key, 0xc7]
         assert data.writer_id == [0, 0, key, 0xc2]
         assert data.inline_qos.is_none()
+        assert framing_keep_last_depth(data.payload)? == 5
         let .Some(discovery) = bros.rtps.decode_sedp_data(sub, FRAMING_LOCAL)?
             else { fail std.Malformed { at: 36 } }
         assert (discovery.kind is .Publication) == publisher
@@ -101,8 +118,33 @@ test "framing SEDP advertises reliable publications and subscriptions with their
             assert std.bytes.eq(data.payload[92..108], b"\x1a\x00\x0c\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
             let wire_durability: [u8; 8] = [0x1d, 0, 4, 0, if transient { 1 } else { 0 }, 0, 0, 0]
             assert std.bytes.eq(data.payload[108..116], wire_durability)
+            assert framing_keep_last_depth(data.payload)? == 10
         }
     }
+}
+
+test "framing SEDP resolves default history depth and rejects depths beyond a signed DDS long" {
+    let config = framing_config()
+    let depths: [u64; 2] = [0, std.i32.MAX.to_u64()]
+    for depth in depths {
+        config.qos.depth = depth
+        let raw = endpoint_packet(FRAMING_LOCAL, FRAMING_REMOTE, 9167, config, false, 19)?
+        let message = bros.rtps.parse_message(raw)?
+        let _ = message.next()?
+        let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+        let data = bros.rtps.parse_data(sub)?
+        let expected = if depth == 0 { 10 } else { depth }
+        assert framing_keep_last_depth(data.payload)? == expected
+    }
+    config.qos.depth += 1
+    let overflowed = try {
+        let _ = endpoint_packet(FRAMING_LOCAL, FRAMING_REMOTE, 9167, config, false, 19)?
+        false
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow {} => true,
+    }
+    assert overflowed
 }
 
 test "framing SEDP advertises ROS service request and reply names for either DDS role" {
@@ -132,6 +174,7 @@ test "framing SEDP advertises ROS service request and reply names for either DDS
             assert endpoint.reliability is .Reliable && endpoint.durability is .TransientLocal
             assert endpoint.unicast.len() == 1
             assert endpoint.unicast[0].address == [127, 0, 0, 1] && endpoint.unicast[0].port == 9167
+            assert framing_keep_last_depth(bros.rtps.parse_data(sub)?.payload)? == 10
             let .Some(control) = message.next()? else { fail std.Malformed { at: raw.len() } }
             let beat = bros.rtps.parse_heartbeat(control)?
             let key: u8 = if publisher { 3 } else { 4 }
