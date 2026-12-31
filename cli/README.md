@@ -817,6 +817,27 @@ kill "$peer" 2>/dev/null || true
 
 Expect `data: "from ROS"` followed by `---`.
 
+The explicit `std_msgs/msg/` scalar echo types are `Bool`, `Byte`, `Char`,
+`Empty`, `Float32`, `Float64`, `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`,
+`UInt16`, `UInt32`, and `UInt64`. They print a `data:` mapping by default
+or just the value with `--field data`. `Empty` prints `{}` and has no
+selectable fields. The message or value is followed by `---`. Like stock
+Lyrical, `Byte` uses a YAML character in a mapping and a Python bytes
+representation in field output; `Char` prints an unsigned integer.
+
+For example, run these in the same isolated stock ROS container:
+
+```sh
+timeout 15s ros2 topic pub /reading std_msgs/msg/Float32 '{data: 0.1}' \
+  --rate 10 --qos-reliability best_effort >/dev/null &
+peer=$!
+/bros topic echo /reading std_msgs/msg/Float32 --once --field data
+kill "$peer" 2>/dev/null || true
+```
+
+Expect `0.10000000149011612` followed by `---`, the stored 32-bit float
+value displayed at 64-bit precision.
+
 `bros topic pub` → stock ROS subscriber, inside the second container:
 
 ```sh
