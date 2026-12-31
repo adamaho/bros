@@ -1,0 +1,84 @@
+namespace bros.rcl_interfaces.srv
+
+/// Request for `rcl_interfaces/srv/SetParametersAtomically`.
+pub struct SetParametersAtomicallyRequest {
+    pub parameters: Vec<bros.rcl_interfaces.msg.Parameter>
+}
+
+/// Response for `rcl_interfaces/srv/SetParametersAtomically`.
+pub struct SetParametersAtomicallyResponse {
+    pub result: bros.rcl_interfaces.msg.SetParametersResult
+}
+
+pub fn SetParametersAtomicallyRequest.encode(request: SetParametersAtomicallyRequest) -> Vec<u8>
+    fails { std.Overflow, std.Malformed } {
+    let writer = bros.cdr.Writer.new()
+    write_sequence_count(mut writer, request.parameters.len())?
+    for parameter in request.parameters { parameter.write_cdr(mut writer)? }
+    writer.finish()
+}
+
+pub fn SetParametersAtomicallyRequest.decode(payload: [u8]) -> SetParametersAtomicallyRequest fails { std.Malformed } {
+    let reader = bros.cdr.Reader.new(payload)?
+    let body_size = reader.remaining()
+    // A name needs at least five bytes; the nested value needs at least 46.
+    let count = read_sequence_count(mut reader, 51)?
+    let parameters = Vec.with_capacity<bros.rcl_interfaces.msg.Parameter>(count)
+    for _ in 0..count { parameters.push(bros.rcl_interfaces.msg.Parameter.read_cdr(mut reader)?) }
+    if reader.remaining() != 0 {
+        let stock_end: u64 = 4
+        for parameter in parameters {
+            let name_end = stock_string_end(stock_end, parameter.name)
+            stock_end = stock_parameter_value_end(name_end, parameter.value)
+        }
+        if body_size != stock_end { reader.finish()? }
+    }
+    SetParametersAtomicallyRequest { parameters }
+}
+
+pub fn SetParametersAtomicallyResponse.encode(response: SetParametersAtomicallyResponse) -> Vec<u8>
+    fails { std.Overflow, std.Malformed } {
+    let writer = bros.cdr.Writer.new()
+    response.result.write_cdr(mut writer)?
+    writer.finish()
+}
+
+pub fn SetParametersAtomicallyResponse.decode(payload: [u8]) -> SetParametersAtomicallyResponse fails { std.Malformed } {
+    let reader = bros.cdr.Reader.new(payload)?
+    let result = bros.rcl_interfaces.msg.SetParametersResult.read_cdr(mut reader)?
+    reader.finish()?
+    SetParametersAtomicallyResponse { result }
+}
+
+namespace bros
+
+/// Apply the request to the node's existing parameter store as one batch.
+pub fn Node.handle_set_parameters_atomically(mut node: Node, request: rcl_interfaces.srv.SetParametersAtomicallyRequest)
+    -> rcl_interfaces.srv.SetParametersAtomicallyResponse {
+    let updates = Vec.with_capacity<parameters.Parameter>(request.parameters.len())
+    for parameter in request.parameters {
+        let update = parameter.to_parameter() catch {
+            rcl_interfaces.msg.ParameterValueError.UnknownType { tag } => return rcl_interfaces.srv.SetParametersAtomicallyResponse {
+                result: rcl_interfaces.msg.SetParametersResult { reason: "Unknown parameter type $tag for '${parameter.name}'" },
+            },
+        }
+        updates.push(update)
+    }
+    let applied: Result<(), parameters.Error> = try node.set_parameters_atomically(updates)
+    if applied is .Err(error) {
+        let reason = match error {
+            .EmptyName => "parameter name must not be empty",
+            .NotDeclared { .. } => "One or more parameters were not declared before setting",
+            .NoUpdates => "parameter list cannot be empty",
+            .ReadOnly { name } => "parameter '$name' cannot be set because it is read-only",
+            .WrongType { name } => "Wrong parameter type for '$name'",
+            .AlreadyDeclared { name } => "Parameter '$name' is already declared",
+        }
+        return rcl_interfaces.srv.SetParametersAtomicallyResponse {
+            result: rcl_interfaces.msg.SetParametersResult { reason },
+        }
+    }
+    rcl_interfaces.srv.SetParametersAtomicallyResponse {
+        result: rcl_interfaces.msg.SetParametersResult { successful: true },
+    }
+}
