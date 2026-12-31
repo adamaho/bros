@@ -1,0 +1,63 @@
+namespace bros.launch
+
+/// The plan that failed to spawn and the underlying process error.
+pub struct StartError {
+    pub index: u64,
+    pub cause: std.sys.IoError,
+}
+
+/// Owns the child handles for a set of concurrently running plans.
+pub linear struct Supervisor {
+    priv children: Vec<std.sys.IoChild>,
+}
+
+/// Start plans in input order without waiting for any to finish. If spawning
+/// fails, stop and reap already-started children before returning the error.
+/// A child may exit before this call returns; inspect its status with poll.
+pub fn Supervisor.start(plans: [Plan]) -> Supervisor
+    needs { std.sys.Process } fails { StartError }
+{
+    let supervisor = Supervisor { children: Vec.new_linear<std.sys.IoChild>() }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    for index in 0..plans.len() {
+        let command = std.sys.argv_command(plans[index].argv)
+        let child = try {
+            std.sys.spawn_io(command, options)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                supervisor.shutdown()
+                fail StartError { index, cause: std.sys.IoError { kind, path } }
+            },
+        }
+        supervisor.children.push_linear(move child)
+    }
+    move supervisor
+}
+
+/// Reap exited children without blocking. Statuses are in plan order: None
+/// means the child was still running when polled. Reaped statuses are retained
+/// on later calls. Exit statuses do not affect sibling processes.
+pub fn Supervisor.poll(mut supervisor: Supervisor) -> Vec<Option<std.sys.Exit>>
+    fails { std.sys.IoError }
+{
+    let statuses = Vec.with_capacity<Option<std.sys.Exit>>(supervisor.children.len())
+    for index in 0..supervisor.children.len() {
+        statuses.push(std.sys.IoChild.try_wait(mut supervisor.children[index])?)
+    }
+    statuses
+}
+
+/// Force-stop children and reap them, consuming the supervisor even when
+/// poll has already reaped every child.
+pub fn Supervisor.shutdown(move supervisor: Supervisor) needs { std.sys.Process } {
+    let Supervisor { children } = move supervisor
+    for child in move children {
+        child.abort()
+    }
+}

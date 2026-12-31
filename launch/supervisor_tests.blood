@@ -1,0 +1,47 @@
+namespace bros.launch
+
+test "launch supervisor reaps an early exit without waiting for its sibling and reaps the sibling on shutdown" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let sleeping_pid = {
+            let supervisor = Supervisor.start([
+                Plan { argv: ["/bin/sleep", "60"] },
+                Plan { argv: ["/bin/false"] },
+            ])?
+            defer supervisor.shutdown()
+            let sleeper = supervisor.children.view_linear()[0].pid()
+            let early = supervisor.children.view_linear()[1].pid()
+            let start = std.sys.Clock.now()
+            let statuses = supervisor.poll()?
+            while statuses[1].is_none() && std.sys.Clock.now() - start < 5_000_000_000 {
+                statuses = supervisor.poll()?
+            }
+            assert statuses[0].is_none()
+            assert statuses[1] == .Some(std.sys.Exit.Code { code: 1 })
+            assert supervisor.poll()? == statuses
+            assert !std.sys.Fs.exists("/proc/$early")?
+            assert std.sys.Fs.exists("/proc/$sleeper")?
+            sleeper
+        }
+        assert !std.sys.Fs.exists("/proc/$sleeping_pid")?
+    }
+}
+
+test "launch supervisor rolls back earlier children when a later plan cannot spawn" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.read_text("/proc/thread-self/children")?
+        let failed_at_second = try {
+            let supervisor = Supervisor.start([
+                Plan { argv: ["/bin/sleep", "60"] },
+                Plan { argv: [] },
+            ])?
+            supervisor.shutdown()
+            false
+        } catch {
+            StartError { index, cause } => index == 1 && cause.kind == .NotFound,
+        }
+        assert failed_at_second
+        assert std.sys.Fs.read_text("/proc/thread-self/children")? == before
+    }
+}
