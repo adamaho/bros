@@ -220,3 +220,44 @@ test "topic hz samples /clock while its report deadline stays monotonic through 
         assert measurements.intervals.is_empty() && measurements.last_arrival.is_none()
     }
 }
+
+priv layer RewindOnTopicTake(topic: bros.SubscriptionId, ticks: bros.PublisherId, rewind: Vec<u8>):
+    bros.Transport needs { bros.Transport } {
+    fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
+        let payload = bros.Transport.take(id)?
+        if id.value == topic.value && payload.is_some() {
+            bros.Transport.publish(ticks, rewind)?
+        }
+        move payload
+    }
+    ..
+}
+
+test "topic hz does not timestamp a consumed sample using a rewind received during its take" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let config = bros.EndpointConfig { topic: "/chatter", type_name: "std_msgs/msg/String", qos: bros.QoS.default() }
+        let publisher = bros.Transport.advertise(config)?
+        defer bros.Transport.unadvertise(publisher)?
+        let id = bros.Transport.subscribe(config)?
+        defer bros.Transport.unsubscribe(id)?
+        let ticks = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/clock", type_name: "rosgraph_msgs/msg/Clock", qos: bros.QoS.sensor_data(),
+        })?
+        defer bros.Transport.unadvertise(ticks)?
+        let clock = bros.time.Clock.new(.Ros)
+        let source = open_hz_time_source(true, mut clock)?
+        let .Some(subscription) = source else { assert false; return }
+        defer subscription.destroy()?
+        let measurements = start_hz_measurements(10)
+        let first = bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 0 } }
+        let rewind = bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 } }
+        bros.Transport.publish(ticks, first.encode()?)?
+        bros.Transport.publish(publisher, [])?
+        provide { RewindOnTopicTake(id, ticks, rewind.encode()?) } {
+            assert sample_topic_hz(id, source, mut clock, mut measurements)?
+        }
+        assert measurements.last_arrival == .Some(2_000_000_000)
+        assert !sample_topic_hz(id, source, mut clock, mut measurements)?
+        assert clock.now_ns()? == 1_000_000_000 && measurements.last_arrival.is_none()
+    }
+}
