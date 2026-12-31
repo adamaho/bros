@@ -150,6 +150,59 @@ priv fn match_client(mut server: Server, mut client: bros.services.SerializedCli
     fail .Unavailable
 }
 
+priv layer TickOnWallRead: std.sys.Clock needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    fn wall() -> std.time.Timestamp {
+        let now = std.sys.Clock.Test.reading()
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        std.time.Timestamp { ns: now.to_i64() }
+    }
+    ..
+}
+
+test "GetPlan records acceptance before response encoding and timestamps successful delivery later" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc } {
+        let domain: u32 = 191
+        let server = Server.open(domain, .BloodPeer)?
+        defer server.close()
+        let client = bros.services.SerializedClient.open(domain, CLIENT_SLOT, SERVER_SLOT, SERVER_SLOT + 1,
+            SERVICE, SERVICE_TYPE, 1)?
+        defer client.close()
+        match_client(mut server, mut client)?
+
+        let request = bros.nav_msgs.srv.GetPlanRequest { start: pose(0.0, 0.0), goal: pose(0.05, 0.05) }
+        let payload = request.encode()?
+        let id = client.send_request(payload)?
+        // A valid wire request produces a response that cannot be CDR encoded.
+        server.grid.header.frame_id = "odom\0invalid"
+        let events = bros.services.ReplyEvents { enabled: true }
+        provide { TickOnWallRead } {
+            let before = std.sys.Clock.Test.reading().to_i64()
+            assert poll_serving(mut server, mut events)? == 0
+            let .Some(received) = events.request else { fail bros.services.Error.Unavailable }
+            assert received.event_type == bros.service_msgs.msg.REQUEST_RECEIVED
+            assert received.sequence_number == id.sequence.to_i64()
+            let accepted_at = received.stamp.to_ns()?
+            assert accepted_at >= before && accepted_at < std.sys.Clock.Test.reading().to_i64()
+            assert events.response.is_none()
+        }
+        assert client.take_response(id)?.is_none()
+        assert client.remove_pending_request(id)
+
+        server.grid.header.frame_id = "odom"
+        let next = client.send_request(payload)?
+        let delivered = bros.services.ReplyEvents { enabled: true }
+        provide { TickOnWallRead } {
+            assert poll_serving(mut server, mut delivered)? == 1
+        }
+        let .Some(received) = delivered.request else { fail bros.services.Error.Unavailable }
+        let .Some(sent) = delivered.response else { fail bros.services.Error.Unavailable }
+        assert received.sequence_number == next.sequence.to_i64()
+        assert sent.sequence_number == received.sequence_number && sent.client_gid == received.client_gid
+        assert sent.event_type == bros.service_msgs.msg.RESPONSE_SENT
+        assert sent.stamp.to_ns()? == received.stamp.to_ns()? + 1
+    }
+}
+
 test "Blood peer receives a typed GetPlan reply after eight malformed requests are discarded" {
     provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc } {
         let domain: u32 = 193
@@ -215,6 +268,9 @@ test "GetPlan recovers from an abandoned reply but propagates a request poll fai
         let domain: u32 = 192
         let server = Server.open(domain, .BloodPeer)?
         defer server.close()
+        // Split transport cannot publish events. Those failures must not
+        // change the reply retry or the eventual delivery to the client.
+        server.introspection = true
         let client = bros.services.SerializedClient.open(domain, CLIENT_SLOT, SERVER_SLOT, SERVER_SLOT + 1,
             SERVICE, SERVICE_TYPE, 1)?
         defer client.close()

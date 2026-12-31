@@ -88,13 +88,13 @@ pub fn Server.poll(mut server: Server) -> u64
     needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
     let events = bros.services.ReplyEvents { enabled: server.introspection }
     let result = try poll_serving(mut server, mut events)
-    // Event delivery is best effort and does not affect the RPC result.
+    // Drop failed optional events individually; still attempt the other event
+    // and preserve the result of serving the RPC.
     for event in [events.request, events.response] {
         let .Some(info) = event else { continue }
-        let _: Option<()> = try {
-            let payload = bros.nav_msgs.srv.GetPlan_Event { info }.encode()?
-            server.wire.publish_event(payload)?
-        }
+        let encoded: Option<Vec<u8>> = try bros.nav_msgs.srv.GetPlan_Event { info }.encode()
+        let .Some(payload) = move encoded else { continue }
+        server.wire.publish_event(payload) ?? ()
     }
     result?
 }
@@ -111,6 +111,7 @@ priv fn poll_serving(mut server: Server, mut events: bros.services.ReplyEvents) 
     let .Some(call) = move incoming else { return 0 }
     let payload = try {
         let request = bros.nav_msgs.srv.GetPlanRequest.decode(call.payload)?
+        events.record_request(server.wire, call.id)
         respond(server.grid, request, server.radius).encode()?
     } catch {
         std.Malformed { .. } | std.Overflow { .. } => {
