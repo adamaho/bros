@@ -57,6 +57,17 @@ All six wheel-assisted runs reached one frontier within the same tick budget.
 The previously stalled profile finished in 340 ticks; the other took 383.
 These trials vary gyro noise in one room with two fixed encoder profiles.
 
+In the [held-out trials](examples/burger_explore/README.md#held-out-translation-feedback),
+replanning completed 16 of 24 cases. A separate experiment ranked the same
+breadth-first routes by travel time, including turns at 2.84 rad/s and
+translation at 0.22 m/s. It also completed 16 of 24 cases. All 48 runs
+stopped at zero twist. Only one trace changed: with the moved obstacle,
++0.5% / +1.5% encoder errors and seed 101, the replacement route took 914
+ticks instead of 943. Both trials still reached the 1,200-tick limit.
+Occupied-cell IoU fell from 0.552 to 0.422 against each run's own true-pose
+replay. The selector added computation without improving completion, so the
+planner retains its original frontier selection.
+
 ## Blood laser projection
 
 `blood bench` measures one projection and the lifetime of its returned

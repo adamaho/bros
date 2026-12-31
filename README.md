@@ -502,7 +502,8 @@ same flag adds `SendGoal_Event` and `GetResult_Event` bindings prefixed by
 the action name. Each event's `request` and
 `response` sequences hold at most one element each. Include bindings for
 `service_msgs/msg/ServiceEventInfo` and `builtin_interfaces/msg/Time` in
-the consuming package. This option generates codecs only; it does not
+the consuming package. Action bindings also require
+`unique_identifier_msgs/msg/UUID`. This option generates codecs only; it does not
 enable event publication.
 
 To compute a REP-2011 type hash, supply the root `.msg`, `.srv`, or `.action` followed by
