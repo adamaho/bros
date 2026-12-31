@@ -18,8 +18,18 @@ to stop.
 
 Use a URDF with fixed, continuous, revolute, or prismatic joints, including
 [mimic joints](../../robot_state_publisher.md#mimic-joints). Expand xacro before
-starting the command. The file is loaded once, and the command uses wall-clock
-time with no ROS parameter services or simulated time.
+starting the command. The file is loaded once. The command uses wall-clock
+time by default and accepts a startup `use_sim_time` override:
+
+```sh
+.blood/robot_state_publisher /path/to/robot.urdf --ros-args -p use_sim_time:=true
+```
+
+With simulated time enabled, the startup `/tf_static` stamp is zero. The
+publisher uses the latest valid `/clock` sample for clock-jump detection,
+holding that time between samples. A backward jump resets the joint
+publication gate. Moving transforms still carry their input joint-state
+stamps. The command does not expose ROS parameter services.
 
 The executable uses DDS over UDPv4 loopback in `ROS_DOMAIN_ID` (default `0`).
 It binds participant slot `2` and talks to peers in slots `0` and `1`. Run

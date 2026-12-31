@@ -60,6 +60,100 @@ test "robot_state_publisher retains its exact description on the resolved topic"
     }
 }
 
+test "robot_state_publisher declares a boolean use_sim_time through the context" {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let context = bros.Context.init(["robot.urdf"])?
+        defer context.close()
+        let node = context.create_node("robot_state_publisher", "/")?
+        let clock = bros.time.Clock.new(.Ros)
+        assert !use_sim_time(mut node)?
+        let source = open_time_source(node, false, mut clock)?
+        assert source.is_none()
+        assert !clock.ros_time_override_enabled()
+        assert poll_time(source, mut clock)? == std.time.wall_ns()
+    }
+
+    let override = bros.Context.init([
+        "--ros-args", "-p", "use_sim_time:=true", "-p", "use_sim_time:=false",
+    ])?
+    defer override.close()
+    let node = override.create_node("robot_state_publisher", "/")?
+    assert !use_sim_time(mut node)?
+
+    let invalid = bros.Context.init(["--ros-args", "-p", "use_sim_time:=1"])?
+    defer invalid.close()
+    let node = invalid.create_node("robot_state_publisher", "/")?
+    assert try {
+        let _ = use_sim_time(mut node)?
+        false
+    } catch {
+        bros.parameters.Error.WrongType { name } => name == "use_sim_time",
+        _ => ?,
+    }
+}
+
+test "robot_state_publisher starts at simulated zero, holds time and accepts rewinds" {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let context = bros.Context.init(["--ros-args", "-p", "use_sim_time:=true", "-r", "/clock:=/sim/clock"])?
+        defer context.close()
+        let node = context.create_node("robot_state_publisher", "/")?
+        let clock = bros.time.Clock.new(.Ros)
+        let source = open_time_source(node, use_sim_time(mut node)?, mut clock)?
+        let .Some(subscription) = source else { assert false; return }
+        defer subscription.destroy()?
+        let clock_writer = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/sim/clock",
+            type_name: "rosgraph_msgs/msg/Clock",
+            qos: bros.QoS.sensor_data(),
+        })?
+        defer bros.Transport.unadvertise(clock_writer)?
+        let startup = bros.builtin_interfaces.msg.Time.from_ns(clock.now_ns()?)?
+        assert startup.sec == 0 && startup.nanosec == 0
+        let tree = bros.urdf.parse(bros.sim.robot_description().data)?
+        let state = bros.robot_state_publisher.RobotStatePublisher.new(node, move tree,
+            bros.robot_state_publisher.Options {}, startup)?
+        defer state.destroy()?
+        let joints = node.create_publisher<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.sensor_data())?
+        defer joints.destroy()?
+        let moving = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", bros.QoS.default())?
+        defer moving.destroy()?
+
+        let drive = bros.sim.Drive.new()
+        let high = bros.builtin_interfaces.msg.Time { sec: 10, nanosec: 0 }
+        let low = bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 }
+        bros.Transport.publish(clock_writer, bros.rosgraph_msgs.msg.Clock { clock: high }.encode()?)?
+        let now_ns = poll_time(source, mut clock)?
+        assert now_ns == 10_000_000_000
+        joints.publish(drive.joint_state(high))?
+        poll_state(mut state, now_ns)?
+        assert moving.take()?.is_some()
+
+        let invalid = bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 1_000_000_000 }
+        bros.Transport.publish(clock_writer, bros.rosgraph_msgs.msg.Clock { clock: invalid }.encode()?)?
+        assert poll_time(source, mut clock)? == now_ns
+        bros.Transport.publish(clock_writer, [0])?
+        assert poll_time(source, mut clock)? == now_ns
+        assert poll_time(source, mut clock)? == now_ns
+        joints.publish(drive.joint_state(low))?
+        poll_state(mut state, now_ns)?
+        assert moving.take()?.is_none()
+
+        bros.Transport.publish(clock_writer, bros.rosgraph_msgs.msg.Clock { clock: low }.encode()?)?
+        let rewind_ns = poll_time(source, mut clock)?
+        assert rewind_ns == 1_000_000_000
+        poll_state(mut state, rewind_ns)?
+        joints.publish(drive.joint_state(low))?
+        poll_state(mut state, poll_time(source, mut clock)?)?
+        let .Some(update) = moving.take()? else { assert false; return }
+        assert update.transforms.len() == 2
+        assert update.transforms[0].header.stamp.sec == low.sec
+        assert update.transforms[0].header.stamp.nanosec == low.nanosec
+        joints.publish(drive.joint_state(low))?
+        poll_state(mut state, poll_time(source, mut clock)?)?
+        assert moving.take()?.is_none()
+    }
+}
+
 test "robot_state_publisher drops bad joint samples and publishes the next valid sample" {
     provide { bros.Transport.Memory } {
         let node = bros.Node.new("robot_state_publisher", "/")?
