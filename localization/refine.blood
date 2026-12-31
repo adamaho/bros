@@ -1,0 +1,373 @@
+namespace bros.localization
+
+priv const MAX_AXIS: u64 = 256
+priv const MAX_INPUT_BEAMS: u64 = 4096
+priv const MAX_USED_BEAMS: u64 = 72
+priv const MIN_USED_BEAMS: u64 = 12
+priv const MAX_FRAME_BYTES: u64 = 255
+priv const FREE_MAX: i8 = 25
+priv const OCCUPIED_MIN: i8 = 65
+priv const ANGLE_TOLERANCE: f64 = 8.0 * std.f32.EPSILON.to_f64()
+priv const MIN_ANGLE_SEPARATION: f64 = std.f64.PI / 9.0
+priv const COARSE_RADIUS: i64 = 4
+priv const POLISH_RADIUS: i64 = 1
+priv const XY_STEP: f64 = 0.10
+priv const YAW_STEP: f64 = 0.06
+priv const REFINEMENT_LEVELS: u64 = 3
+
+/// Planar pose of the named sensor in `header.frame_id` at `header.stamp`.
+pub struct StampedSensorPose {
+    pub header: bros.std_msgs.msg.Header
+    pub sensor_frame_id: str
+    pub pose: bros.mapping.SensorPose
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefinementError {
+    FrameMismatch
+    InvalidTime
+    InvalidGrid
+    InvalidScan
+    InvalidPose
+    Limit
+    InsufficientObservations
+    Ambiguous
+    SearchBoundary
+}
+
+@derive(Copy)
+priv struct Geometry {
+    width: i64
+    height: i64
+    resolution: f64
+    origin_x: f64
+    origin_y: f64
+    yaw: f64
+    cosine: f64
+    sine: f64
+}
+
+@derive(Copy)
+priv struct Beam {
+    angle: f64
+    range: f64
+}
+
+@derive(Copy)
+priv struct Candidate {
+    offset: bros.mapping.SensorPose
+    mean_squared_error: f64
+    matches: u64
+}
+
+priv struct Search {
+    geometry: Geometry
+    initial: bros.mapping.SensorPose
+    beams: Vec<Beam>
+    residual_cap: f64
+    match_tolerance: f64
+}
+
+/// Refine one scan against a known map, within the local window described in
+/// localization/README.md. The returned pose keeps the estimate's frame IDs
+/// and the scan's first-ray timestamp.
+pub fn refine(
+    grid: bros.nav_msgs.msg.OccupancyGrid,
+    scan: bros.sensor_msgs.msg.LaserScan,
+    estimate: StampedSensorPose,
+) -> StampedSensorPose fails { RefinementError } {
+    validate_metadata(grid, scan, estimate)?
+    let geometry = grid_geometry(grid)?
+    let beams = sample_beams(scan)?
+    let pose = estimate.pose
+    let dx = pose.x - geometry.origin_x
+    let dy = pose.y - geometry.origin_y
+    let local_x = geometry.cosine * dx + geometry.sine * dy
+    let local_y = geometry.cosine * dy - geometry.sine * dx
+    let margin = COARSE_RADIUS.to_f64() * XY_STEP
+    let resolution = geometry.resolution
+    if !(local_x >= -margin && local_x <= geometry.width.to_f64() * resolution + margin &&
+        local_y >= -margin && local_y <= geometry.height.to_f64() * resolution + margin) ||
+        !pose.yaw.is_finite() || pose.yaw.abs() * std.f64.EPSILON > 1e-6 ||
+        std.f64.max(pose.x.abs(), pose.y.abs()) * std.f64.EPSILON > std.f64.min(XY_STEP, resolution) / 16.0 {
+        fail .InvalidPose
+    }
+    let search = Search {
+        geometry,
+        initial: bros.mapping.SensorPose { x: local_x, y: local_y, yaw: wrap_yaw(pose.yaw) - geometry.yaw },
+        beams: move beams,
+        residual_cap: std.f64.max(0.30, 3.0 * resolution),
+        match_tolerance: std.f64.max(0.07, 1.5 * resolution),
+    }
+    let fit = search.find(grid.data.view_of())?
+    StampedSensorPose {
+        header: estimate.header.clone(),
+        sensor_frame_id: estimate.sensor_frame_id.clone(),
+        pose: bros.mapping.SensorPose {
+            x: pose.x + geometry.cosine * fit.x - geometry.sine * fit.y,
+            y: pose.y + geometry.sine * fit.x + geometry.cosine * fit.y,
+            yaw: wrap_yaw(wrap_yaw(pose.yaw) + fit.yaw),
+        },
+    }
+}
+
+priv fn wrap_yaw(yaw: f64) -> f64 {
+    (yaw + std.f64.PI).rem_euclid(std.f64.TAU) - std.f64.PI
+}
+
+priv fn validate_metadata(
+    grid: bros.nav_msgs.msg.OccupancyGrid,
+    scan: bros.sensor_msgs.msg.LaserScan,
+    estimate: StampedSensorPose,
+) fails { RefinementError } {
+    if grid.header.frame_id.len() > MAX_FRAME_BYTES || scan.header.frame_id.len() > MAX_FRAME_BYTES ||
+        estimate.header.frame_id.len() > MAX_FRAME_BYTES || estimate.sensor_frame_id.len() > MAX_FRAME_BYTES {
+        fail .Limit
+    }
+    if grid.header.frame_id.is_empty() || scan.header.frame_id.is_empty() ||
+        grid.header.frame_id == scan.header.frame_id ||
+        grid.header.frame_id != estimate.header.frame_id || scan.header.frame_id != estimate.sensor_frame_id {
+        fail .FrameMismatch
+    }
+    let stamp = scan.header.stamp
+    let prior_stamp = estimate.header.stamp
+    if stamp.nanosec >= 1_000_000_000 || grid.header.stamp.nanosec >= 1_000_000_000 ||
+        grid.info.map_load_time.nanosec >= 1_000_000_000 ||
+        stamp.sec != prior_stamp.sec || stamp.nanosec != prior_stamp.nanosec ||
+        !scan.time_increment.is_finite() || scan.time_increment < 0.0 ||
+        !scan.scan_time.is_finite() || scan.scan_time < 0.0 {
+        fail .InvalidTime
+    }
+}
+
+priv fn grid_geometry(grid: bros.nav_msgs.msg.OccupancyGrid) -> Geometry fails { RefinementError } {
+    let width = grid.info.width.to_u64()
+    let height = grid.info.height.to_u64()
+    let resolution = grid.info.resolution.to_f64()
+    if width == 0 || height == 0 || !grid.has_consistent_dimensions() ||
+        !resolution.is_finite() || resolution <= 0.0 {
+        fail .InvalidGrid
+    }
+    if width > MAX_AXIS || height > MAX_AXIS { fail .Limit }
+    let origin = grid.info.origin.position
+    let q = grid.info.origin.orientation
+    let norm = q.w * q.w + q.z * q.z
+    if !origin.x.is_finite() || !origin.y.is_finite() || !origin.z.is_finite() ||
+        !(q.x.abs() <= 1e-6 && q.y.abs() <= 1e-6 && (norm - 1.0).abs() <= 1e-6) ||
+        std.f64.max(origin.x.abs(), origin.y.abs()) * std.f64.EPSILON > std.f64.min(XY_STEP, resolution) / 16.0 {
+        fail .InvalidGrid
+    }
+    for value in grid.data {
+        if value < -1 || value > 100 { fail .InvalidGrid }
+    }
+    let cosine = (q.w * q.w - q.z * q.z) / norm
+    let sine = 2.0 * q.w * q.z / norm
+    Geometry { width: width.to_i64(), height: height.to_i64(), resolution, origin_x: origin.x, origin_y: origin.y,
+        yaw: std.f64.atan2(sine, cosine), cosine, sine }
+}
+
+priv fn sample_beams(scan: bros.sensor_msgs.msg.LaserScan) -> Vec<Beam> fails { RefinementError } {
+    let count = scan.ranges.len()
+    if count > MAX_INPUT_BEAMS { fail .Limit }
+    let first = scan.angle_min.to_f64()
+    let last = scan.angle_max.to_f64()
+    let increment = scan.angle_increment.to_f64()
+    if !(first.abs() <= std.f64.TAU + ANGLE_TOLERANCE && last.abs() <= std.f64.TAU + ANGLE_TOLERANCE &&
+        increment.abs() <= std.f64.TAU + ANGLE_TOLERANCE) ||
+        !scan.range_min.is_finite() || !scan.range_max.is_finite() ||
+        scan.range_min < 0.0 || scan.range_max <= scan.range_min {
+        fail .InvalidScan
+    }
+    if count == 0 { fail .InsufficientObservations }
+    let span = (count - 1).to_f64() * increment
+    let tolerance = ANGLE_TOLERANCE * std.f64.max(1.0, std.f64.max(first.abs(), last.abs()))
+    if (count > 1 && increment == 0.0) || span.abs() > std.f64.TAU + tolerance ||
+        (first + span - last).abs() > tolerance {
+        fail .InvalidScan
+    }
+
+    let valid = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        let range = scan.ranges[i]
+        if range > 0.0 && range >= scan.range_min && range <= scan.range_max { valid.push(i) }
+    }
+    let used = std.num.min(valid.len(), MAX_USED_BEAMS)
+    if used < MIN_USED_BEAMS { fail .InsufficientObservations }
+    let beams = Vec.with_capacity<Beam>(used)
+    for sample in 0..used {
+        // One return at the center of each equal bin of the valid sequence.
+        let i = valid[(2 * sample + 1) * valid.len() / (2 * used)]
+        beams.push(Beam { angle: first + i.to_f64() * increment, range: scan.ranges[i].to_f64() })
+    }
+    // Many near-identical rays still behave like a single range constraint.
+    let threshold = MIN_ANGLE_SEPARATION.cos()
+    for beam in beams {
+        if (beam.angle - beams[0].angle).cos() <= threshold { return beams }
+    }
+    fail .InsufficientObservations
+}
+
+priv fn Search.find(search: Search, cells: [i8]) -> bros.mapping.SensorPose fails { RefinementError } {
+    let zero = bros.mapping.SensorPose { x: 0.0, y: 0.0, yaw: 0.0 }
+    let best = search.score(cells, zero)
+    let side = (2 * COARSE_RADIUS + 1).to_u64()
+    let coarse = Vec.with_capacity<Candidate>(side * side * side)
+    for yaw in -COARSE_RADIUS..=COARSE_RADIUS {
+        for y in -COARSE_RADIUS..=COARSE_RADIUS {
+            for x in -COARSE_RADIUS..=COARSE_RADIUS {
+                let offset = bros.mapping.SensorPose {
+                    x: x.to_f64() * XY_STEP, y: y.to_f64() * XY_STEP, yaw: yaw.to_f64() * YAW_STEP,
+                }
+                let candidate = search.score(cells, offset)
+                if candidate.mean_squared_error < best.mean_squared_error { best = candidate }
+                coarse.push(candidate)
+            }
+        }
+    }
+    best = search.polish(cells, best, .None)
+    if best.matches * 3 < search.beams.len() * 2 { fail .InsufficientObservations }
+
+    // Keep an independent alternative outside the winning neighborhood. Probe
+    // again around the refined pose so a coarse-grid phase cannot hide a flat
+    // direction (for example, along a wall).
+    let alternative = best
+    alternative.mean_squared_error = std.f64.INFINITY
+    for candidate in coarse {
+        if distinct(candidate.offset, best.offset) && candidate.mean_squared_error < alternative.mean_squared_error {
+            alternative = candidate
+        }
+    }
+    for yaw in -POLISH_RADIUS..=POLISH_RADIUS {
+        for y in -POLISH_RADIUS..=POLISH_RADIUS {
+            for x in -POLISH_RADIUS..=POLISH_RADIUS {
+                if x == 0 && y == 0 && yaw == 0 { continue }
+                let offset = bros.mapping.SensorPose {
+                    x: best.offset.x + x.to_f64() * 2.0 * XY_STEP,
+                    y: best.offset.y + y.to_f64() * 2.0 * XY_STEP,
+                    yaw: best.offset.yaw + yaw.to_f64() * 2.0 * YAW_STEP,
+                }
+                if !within_window(offset) { continue }
+                let candidate = search.score(cells, offset)
+                if candidate.mean_squared_error < alternative.mean_squared_error { alternative = candidate }
+            }
+        }
+    }
+    alternative = search.polish(cells, alternative, .Some(best.offset))
+    let ambiguity_gap = std.f64.max(0.01, 0.25 * search.geometry.resolution)
+    if alternative.mean_squared_error.sqrt() <= best.mean_squared_error.sqrt() + ambiguity_gap { fail .Ambiguous }
+    if best.offset.x.abs() >= margin_edge(XY_STEP) || best.offset.y.abs() >= margin_edge(XY_STEP) ||
+        best.offset.yaw.abs() >= margin_edge(YAW_STEP) {
+        fail .SearchBoundary
+    }
+    best.offset
+}
+
+priv fn margin_edge(step: f64) -> f64 {
+    COARSE_RADIUS.to_f64() * step - 1e-9
+}
+
+priv fn within_window(offset: bros.mapping.SensorPose) -> bool {
+    let radius = COARSE_RADIUS.to_f64() + 1e-9
+    offset.x.abs() <= radius * XY_STEP && offset.y.abs() <= radius * XY_STEP &&
+        offset.yaw.abs() <= radius * YAW_STEP
+}
+
+priv fn distinct(a: bros.mapping.SensorPose, b: bros.mapping.SensorPose) -> bool {
+    (a.x - b.x).abs() >= 2.0 * XY_STEP - 1e-9 || (a.y - b.y).abs() >= 2.0 * XY_STEP - 1e-9 ||
+        (a.yaw - b.yaw).abs() >= 2.0 * YAW_STEP - 1e-9
+}
+
+priv fn Search.polish(search: Search, cells: [i8], start: Candidate, separated_from: Option<bros.mapping.SensorPose>)
+    -> Candidate {
+    let best = start
+    let scale: f64 = 0.5
+    for _level in 0..REFINEMENT_LEVELS {
+        let center = best.offset
+        for yaw in -POLISH_RADIUS..=POLISH_RADIUS {
+            for y in -POLISH_RADIUS..=POLISH_RADIUS {
+                for x in -POLISH_RADIUS..=POLISH_RADIUS {
+                    if x == 0 && y == 0 && yaw == 0 { continue }
+                    let offset = bros.mapping.SensorPose {
+                        x: center.x + x.to_f64() * scale * XY_STEP,
+                        y: center.y + y.to_f64() * scale * XY_STEP,
+                        yaw: center.yaw + yaw.to_f64() * scale * YAW_STEP,
+                    }
+                    if !within_window(offset) { continue }
+                    if separated_from is .Some(winner) {
+                        if !distinct(offset, winner) { continue }
+                    }
+                    let candidate = search.score(cells, offset)
+                    if candidate.mean_squared_error < best.mean_squared_error { best = candidate }
+                }
+            }
+        }
+        scale *= 0.5
+    }
+    best
+}
+
+priv fn Search.score(search: Search, cells: [i8], offset: bros.mapping.SensorPose) -> Candidate {
+    let geometry = search.geometry
+    let x = (search.initial.x + offset.x) / geometry.resolution
+    let y = (search.initial.y + offset.y) / geometry.resolution
+    let capped_error = search.residual_cap * search.residual_cap
+    let origin = geometry.cell_at(x, y)
+    if origin < 0 || cells[origin.to_u64()] < 0 || cells[origin.to_u64()] > FREE_MAX {
+        return Candidate { offset, mean_squared_error: capped_error, matches: 0 }
+    }
+    let squared_error: f64 = 0.0
+    let matches: u64 = 0
+    let yaw = search.initial.yaw + offset.yaw
+    for beam in search.beams {
+        let (dy, dx) = (yaw + beam.angle).sin_cos()
+        let limit = (beam.range + search.residual_cap) / geometry.resolution
+        let distance = geometry.first_hit(cells, x, y, dx, dy, limit) * geometry.resolution
+        let residual = (distance - beam.range).abs()
+        if residual <= search.match_tolerance { matches += 1 }
+        squared_error += std.f64.min(residual * residual, capped_error)
+    }
+    Candidate { offset, mean_squared_error: squared_error / search.beams.len().to_f64(), matches }
+}
+
+priv fn Geometry.cell_at(geometry: Geometry, x: f64, y: f64) -> i64 {
+    if !(x >= 0.0 && x < geometry.width.to_f64() && y >= 0.0 && y < geometry.height.to_f64()) { return -1 }
+    y.floor().to_i64() * geometry.width + x.floor().to_i64()
+}
+
+// Traverse monotonically in grid coordinates; each iteration crosses at
+// least one grid line, so even an arbitrarily long range cannot extend the walk.
+priv fn Geometry.first_hit(geometry: Geometry, cells: [i8], x: f64, y: f64, dx: f64, dy: f64, limit: f64)
+    -> f64 {
+    let col = x.floor().to_i64()
+    let row = y.floor().to_i64()
+    let step_x: i64 = if dx > 0.0 { 1 } else { -1 }
+    let step_y: i64 = if dy > 0.0 { 1 } else { -1 }
+    let delta_x = if dx == 0.0 { std.f64.INFINITY } else { (1.0 / dx).abs() }
+    let delta_y = if dy == 0.0 { std.f64.INFINITY } else { (1.0 / dy).abs() }
+    let edge_x = if dx > 0.0 { col + 1 } else { col }
+    let edge_y = if dy > 0.0 { row + 1 } else { row }
+    let next_x = if dx == 0.0 { std.f64.INFINITY } else { (edge_x.to_f64() - x) / dx }
+    let next_y = if dy == 0.0 { std.f64.INFINITY } else { (edge_y.to_f64() - y) / dy }
+    while true {
+        let distance = std.f64.min(next_x, next_y)
+        if distance > limit { break }
+        // Treat numerically coincident crossings as a corner, not as passage
+        // through a cell touched only at that corner.
+        let tolerance = 8.0 * std.f64.EPSILON * std.f64.max(1.0, distance)
+        let cross_x = next_x <= distance + tolerance
+        let cross_y = next_y <= distance + tolerance
+        if cross_x {
+            col += step_x
+            next_x += delta_x
+        }
+        if cross_y {
+            row += step_y
+            next_y += delta_y
+        }
+        if col < 0 || col >= geometry.width || row < 0 || row >= geometry.height { break }
+        let cell = cells[(row * geometry.width + col).to_u64()]
+        if cell >= OCCUPIED_MIN { return distance }
+        if cell < 0 || cell > FREE_MAX { break }
+    }
+    std.f64.INFINITY
+}

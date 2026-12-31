@@ -1,0 +1,193 @@
+namespace bros.localization
+
+priv const SCAN_STAMP: bros.builtin_interfaces.msg.Time = bros.builtin_interfaces.msg.Time { sec: 17, nanosec: 123_000_000 }
+priv const MAP_STAMP: bros.builtin_interfaces.msg.Time = bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 0 }
+
+priv fn test_pose(x: f64, y: f64, yaw: f64) -> bros.mapping.SensorPose {
+    bros.mapping.SensorPose { x, y, yaw }
+}
+
+priv fn test_estimate(frame: str, x: f64, y: f64, yaw: f64) -> StampedSensorPose {
+    StampedSensorPose {
+        header: bros.std_msgs.msg.Header { stamp: SCAN_STAMP, frame_id: frame.clone() },
+        sensor_frame_id: "base_scan",
+        pose: bros.mapping.SensorPose { x, y, yaw },
+    }
+}
+
+priv fn test_perturb_scan(mut scan: bros.sensor_msgs.msg.LaserScan) {
+    for i in 0..scan.ranges.len() {
+        if i % 31 == 0 {
+            scan.ranges[i] = std.f32.NAN
+        } else if i % 23 == 0 {
+            scan.ranges[i] = std.f32.INFINITY
+        } else if scan.ranges[i].is_finite() {
+            let jitter = ((i * 17) % 13).to_f32() - 6.0
+            scan.ranges[i] += jitter * 0.0025
+            if i % 41 == 0 { scan.ranges[i] += 0.22 }
+        }
+    }
+}
+
+priv fn test_pose_errors(truth: bros.mapping.SensorPose, pose: bros.mapping.SensorPose) -> (f64, f64) {
+    (std.f64.hypot(pose.x - truth.x, pose.y - truth.y), wrap_yaw(pose.yaw - truth.yaw).abs())
+}
+
+test "scan refinement improves three noisy starts in the Burger room with its demo obstacle" {
+    let grid = bros.sim.room_map(MAP_STAMP)
+    let obstacle = bros.sim.add_demo_obstacle(mut grid)?
+    let cases: [(bros.mapping.SensorPose, bros.mapping.SensorPose); 3] = [
+        (test_pose(-0.65, 0.36, 0.41), test_pose(-0.40, 0.18, 0.58)),
+        (test_pose(0.62, -0.53, -1.04), test_pose(0.38, -0.29, -1.22)),
+        (test_pose(0.26, 0.61, 3.12), test_pose(0.44, 0.84, -3.01)),
+    ]
+    for case in cases {
+        let (truth, prior) = case
+        let scan = bros.sim.room_scan_with_obstacles(truth.x, truth.y, truth.yaw, SCAN_STAMP, [obstacle])?
+        test_perturb_scan(mut scan)
+        let estimate = test_estimate("odom", prior.x, prior.y, prior.yaw)
+        let result = refine(grid, scan, estimate)?
+        let (before_xy, before_yaw) = test_pose_errors(truth, prior)
+        let (after_xy, after_yaw) = test_pose_errors(truth, result.pose)
+        dbg((before_xy, before_yaw, after_xy, after_yaw))
+        assert after_xy < before_xy * 0.15 && after_xy < 0.025
+        assert after_yaw < before_yaw * 0.15 && after_yaw < 0.02
+        assert result.header.frame_id == "odom" && result.sensor_frame_id == "base_scan"
+        assert result.header.stamp.sec == SCAN_STAMP.sec && result.header.stamp.nanosec == SCAN_STAMP.nanosec
+        let repeat = refine(grid, scan, estimate)?
+        assert repeat.pose.x == result.pose.x && repeat.pose.y == result.pose.y && repeat.pose.yaw == result.pose.yaw
+    }
+}
+
+test "scan refinement handles a translated and rotated grid and a clockwise scan in an asymmetric room" {
+    // A rectangular room with an inward notch, generated independently of the
+    // simulator's room map. Room edges align with the exact binary cell size.
+    let width: u64 = 58
+    let height: u64 = 42
+    let data = Vec.with_capacity<i8>(width * height)
+    for row in 0..height {
+        for col in 0..width {
+            let occupied = row == 0 || row == height - 1 || col == 0 || col == width - 1 ||
+                (row >= 27 && col >= 31 && col < 42)
+            let value: i8 = if occupied { 100 } else { 0 }
+            data.push(value)
+        }
+    }
+    let walls: [bros.sim.Segment; 8] = [
+        bros.sim.Segment { start: [0.0625, 0.0625], end: [3.5625, 0.0625] },
+        bros.sim.Segment { start: [3.5625, 0.0625], end: [3.5625, 2.5625] },
+        bros.sim.Segment { start: [3.5625, 2.5625], end: [2.625, 2.5625] },
+        bros.sim.Segment { start: [2.625, 2.5625], end: [2.625, 1.6875] },
+        bros.sim.Segment { start: [2.625, 1.6875], end: [1.9375, 1.6875] },
+        bros.sim.Segment { start: [1.9375, 1.6875], end: [1.9375, 2.5625] },
+        bros.sim.Segment { start: [1.9375, 2.5625], end: [0.0625, 2.5625] },
+        bros.sim.Segment { start: [0.0625, 2.5625], end: [0.0625, 0.0625] },
+    ]
+    let origin_yaw: f64 = 0.79
+    let (qz, qw) = (origin_yaw / 2.0).sin_cos()
+    let grid = bros.nav_msgs.msg.OccupancyGrid {
+        header: bros.std_msgs.msg.Header { stamp: MAP_STAMP, frame_id: "map" },
+        info: bros.nav_msgs.msg.MapMetaData {
+            map_load_time: MAP_STAMP, resolution: 0.0625, width: width.to_u32(), height: height.to_u32(),
+            origin: bros.geometry_msgs.msg.Pose {
+                position: bros.geometry_msgs.msg.Point { x: 9.0, y: -5.0, z: 0.0 },
+                orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: qz, w: qw },
+            },
+        },
+        data: move data,
+    }
+    let local = bros.mapping.SensorPose { x: 1.61, y: 0.82, yaw: -0.27 }
+    let scan = bros.sim.lidar_scan(local.x, local.y, local.yaw, SCAN_STAMP, walls[..])
+    for i in 0..scan.ranges.len() / 2 {
+        let other = scan.ranges.len() - 1 - i
+        let range = scan.ranges[i]
+        scan.ranges[i] = scan.ranges[other]
+        scan.ranges[other] = range
+    }
+    scan.angle_min = scan.angle_max
+    scan.angle_max = 0.0
+    scan.angle_increment = -scan.angle_increment
+    test_perturb_scan(mut scan)
+    let (sine, cosine) = origin_yaw.sin_cos()
+    let truth = bros.mapping.SensorPose {
+        x: 9.0 + local.x * cosine - local.y * sine,
+        y: -5.0 + local.x * sine + local.y * cosine,
+        yaw: local.yaw + origin_yaw,
+    }
+    let estimate = test_estimate("map", truth.x - 0.21, truth.y + 0.19, truth.yaw + 0.145)
+    let result = refine(grid, scan, estimate)?
+    let (before_xy, before_yaw) = test_pose_errors(truth, estimate.pose)
+    let (after_xy, after_yaw) = test_pose_errors(truth, result.pose)
+    dbg((before_xy, before_yaw, after_xy, after_yaw))
+    assert after_xy < 0.025 && after_yaw < 0.02
+}
+
+test "scan refinement rejects ambiguous motion along a single visible wall" {
+    let grid = bros.sim.room_map(MAP_STAMP)
+    let wall = bros.sim.Segment { start: [2.0, -2.0], end: [2.0, 2.0] }
+    let scan = bros.sim.lidar_scan(1.2, 0.0, 0.0, SCAN_STAMP, [wall])
+    // Keep nearly perpendicular observations so every candidate with a good
+    // fit is genuinely unconstrained along the wall, including at the ends.
+    for i in 25..scan.ranges.len() - 25 { scan.ranges[i] = std.f32.INFINITY }
+    let estimate = test_estimate("odom", 1.06, 0.13, 0.08)
+    assert (try refine(grid, scan, estimate)) is .Err(.Ambiguous)
+}
+
+test "scan refinement rejects sparse returns and unknown map evidence" {
+    let grid = bros.sim.room_map(MAP_STAMP)
+    let scan = bros.sim.room_scan(0.0, 0.3, 0.2, SCAN_STAMP)
+    let estimate = test_estimate("odom", 0.1, 0.2, 0.3)
+    let sparse = scan.clone()
+    for i in 11..sparse.ranges.len() { sparse.ranges[i] = std.f32.INFINITY }
+    assert (try refine(grid, sparse, estimate)) is .Err(.InsufficientObservations)
+    let narrow = scan.clone()
+    narrow.angle_max = 0.12
+    narrow.angle_increment = narrow.angle_max / (narrow.ranges.len() - 1).to_f32()
+    assert (try refine(grid, narrow, estimate)) is .Err(.InsufficientObservations)
+    for i in 0..grid.data.len() {
+        if grid.data[i] == 100 { grid.data[i] = -1 }
+    }
+    assert (try refine(grid, scan, estimate)) is .Err(.InsufficientObservations)
+}
+
+test "scan refinement rejects a fit clipped by the search window" {
+    let grid = bros.sim.room_map(MAP_STAMP)
+    let obstacle = bros.sim.add_demo_obstacle(mut grid)?
+    let scan = bros.sim.room_scan_with_obstacles(-0.65, 0.36, 0.41, SCAN_STAMP, [obstacle])?
+    let estimate = test_estimate("odom", -1.10, 0.36, 0.41)
+    assert (try refine(grid, scan, estimate)) is .Err(.SearchBoundary)
+}
+
+test "scan refinement rejects invalid frames, times, geometry and oversized inputs" {
+    let grid = bros.sim.room_map(MAP_STAMP)
+    let scan = bros.sim.room_scan(0.0, 0.3, 0.2, SCAN_STAMP)
+    let estimate = test_estimate("map", 0.1, 0.2, 0.3)
+    assert (try refine(grid, scan, estimate)) is .Err(.FrameMismatch)
+    estimate.header.frame_id = "odom"
+    estimate.sensor_frame_id = "laser"
+    assert (try refine(grid, scan, estimate)) is .Err(.FrameMismatch)
+    estimate.sensor_frame_id = "base_scan"
+    estimate.header.stamp.nanosec += 1
+    assert (try refine(grid, scan, estimate)) is .Err(.InvalidTime)
+    estimate.header.stamp = SCAN_STAMP
+    grid.info.map_load_time.nanosec = 1_000_000_000
+    assert (try refine(grid, scan, estimate)) is .Err(.InvalidTime)
+    grid.info.map_load_time = MAP_STAMP
+    scan.time_increment = std.f32.NAN
+    assert (try refine(grid, scan, estimate)) is .Err(.InvalidTime)
+    scan.time_increment = 0.0
+    grid.info.origin.orientation.x = 0.1
+    assert (try refine(grid, scan, estimate)) is .Err(.InvalidGrid)
+    grid.info.origin.orientation.x = 0.0
+    grid.data[0] = -2
+    assert (try refine(grid, scan, estimate)) is .Err(.InvalidGrid)
+    grid.data[0] = 100
+    scan.angle_max = 1.0
+    assert (try refine(grid, scan, estimate)) is .Err(.InvalidScan)
+    scan.angle_max = 6.28
+    estimate.pose.yaw = std.f64.INFINITY
+    assert (try refine(grid, scan, estimate)) is .Err(.InvalidPose)
+    estimate.pose.yaw = 0.3
+    scan.ranges = Vec.filled(4097, 1.0)
+    assert (try refine(grid, scan, estimate)) is .Err(.Limit)
+}
