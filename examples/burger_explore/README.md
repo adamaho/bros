@@ -294,3 +294,23 @@ These are deterministic trials in one simulated room with a single obstacle,
 constant wheel scale errors, one motion noise stream, and three startup noise
 streams. They measure neither general exploration reliability nor physical
 stopping or collision clearance on hardware.
+
+### Replan when new scans invalidate the route
+
+```sh
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-held-out --replan
+```
+
+This adds a third controller to each paired trial. After a waypoint scan it
+checks the remaining waypoints against the updated map. A blocked route uses
+one of the three available route attempts. Replanning starts from the latest
+estimated odometry, with the same cumulative 1,200-tick limit, per-tick
+clearance check and simulator collision guard. All controllers must stop.
+With `--replan`, only the replanning controller must complete every trial for
+the command to exit successfully. Without it, translation feedback must do so.
+
+Replanning completed 11 of 12 trials with the original obstacle and 5 of
+12 with the moved obstacle. Seven moved-obstacle trials hit the tick limit.
+Reaching a frontier alone does not count as completion: the map must also gain
+both free and occupied cells. All 72 runs ended at zero twist. The command
+exited 1 because some replanning trials remained incomplete.
