@@ -260,6 +260,11 @@ range, so nearby obstacle faces can disappear from `/scan` and `/points`
 while still blocking motion. This changes the simulator
 only; the standalone map and planning servers still use the empty room.
 
+The [read-only scene probe](examples/burger_scene/README.md) joins after
+map publication and checks all 360 laser returns against that map. It
+also checks each projected XYZ point against its beam at the same
+simulation timestamp. Run it with the robot stationary at the origin.
+
 For additional point fields, use
 [`bros.laser_geometry.project_laser_with_options`](laser_geometry/project_laser_with_options.blood).
 It can include intensity, original beam index, distance, time offset and
