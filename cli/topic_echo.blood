@@ -89,16 +89,49 @@ priv fn resolve_topic_echo(command: TopicCommand, endpoints: [bros.rtps.SedpEndp
     TopicCommand { action, qos, ..command.clone() }
 }
 
-priv fn discover_topic_echo(command: TopicCommand, domain: u32, timer: std.time.Timer) -> TopicCommand
+priv fn prepare_topic_echo(command: TopicCommand, wait: EchoWait,
+    discover: (u64) -> Result<Vec<bros.rtps.SedpEndpoint>, bros.TransportError>) -> Option<TopicCommand>
+    needs { std.sys.Stdio }
+    fails { UsageError, bros.TransportError, std.sys.IoError } {
+    let .DiscoverEcho { input_name, .. } = command.action else { return .Some(command.clone()) }
+    let spin_ns = std.num.min(ECHO_DISCOVERY_NS, wait.timeout_ns ?? ECHO_TIMEOUT_NS)
+    let endpoints = discover(spin_ns)?
+    let ready = resolve_topic_echo(command, endpoints) catch {
+        TopicFieldError { message } => fail UsageError { message, show_usage: false },
+        MissingTopicType { topic } => {
+            if wait.timeout_ns.is_some() {
+                std.sys.Stdio.write_out("WARNING: topic [$input_name] does not appear to be published yet\n")?
+                std.sys.Stdio.eprintln("Could not determine the type for the passed topic")
+                return .None
+            }
+            fail bros.TransportError.Backend { message: "Could not discover the type of topic '$topic'" }
+        },
+        _ => ?,
+    }
+    .Some(move ready)
+}
+
+priv fn discover_fixed_echo_offers(command: TopicCommand, domain: u32, timer: std.time.Timer, spin_ns: u64)
+    -> Vec<bros.rtps.SedpEndpoint>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random }
-    fails { UsageError, TopicFieldError, MissingTopicType, bros.TransportError } {
+    fails { bros.TransportError } {
     let options = GraphListOptions {
-        spin_ns: std.num.min(ECHO_DISCOVERY_NS, command.echo_timeout_ns ?? ECHO_TIMEOUT_NS),
-        include_hidden: true, show_types: false, count: false,
+        spin_ns, include_hidden: true, show_types: false, count: false,
         peer_slots: [command.peer_slot], local_slot: command.local_slot,
     }
-    let endpoints = discover_graph_endpoints(domain, options, false, .Some(timer))?
-    resolve_topic_echo(command, endpoints)?
+    discover_graph_endpoints(domain, options, false, .Some(timer))?
+}
+
+priv fn discover_dynamic_echo_offers(timer: std.time.Timer, spin_ns: u64, poll: () -> Result<(), bros.TransportError>)
+    -> Vec<bros.rtps.SedpEndpoint>
+    needs { bros.dds.TopicOffers, std.sys.Clock } fails { bros.TransportError } {
+    while timer.elapsed_ns() < spin_ns {
+        poll()?
+        let remaining = spin_ns.saturating_sub(timer.elapsed_ns())
+        if remaining == 0 { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(ECHO_POLL_NS, remaining)))
+    }
+    bros.dds.TopicOffers.publishers()?
 }
 
 priv fn echo<M: bros.Message>(topic: str, qos: bros.QoS, wait: EchoWait,

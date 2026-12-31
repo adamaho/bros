@@ -155,7 +155,7 @@ test "topic echo skips take when polling peers consumes the remaining time" {
     }
 }
 
-test "topic echo discovers peers only for an explicit type without a peer slot" {
+test "topic echo discovers peers with explicit or inferred types and no peer slot" {
     let typed = parse_topic_command(["topic", "echo", "/probe", "std_msgs/msg/Int32",
         "--discover-peers", "--field", "data", "--timeout", "4"])?
     assert typed.discover_peers && typed.local_slot == 9 && !typed.echo_once
@@ -166,9 +166,13 @@ test "topic echo discovers peers only for an explicit type without a peer slot" 
     assert raw.discover_peers && raw.local_slot == 0 && raw.echo_once
     assert raw.action is .EchoRaw("example_msgs/msg/Reading")
 
+    let inferred = parse_topic_command(["topic", "echo", "probe", "--discover-peers", "--once"])?
+    assert inferred.topic == "/probe" && inferred.discover_peers && inferred.local_slot == 9
+    assert inferred.action is .DiscoverEcho { adapt_qos: true, .. }
+
     let rejected: Vec<(Vec<str>, str)> = [
-        (["topic", "echo", "/probe", "--discover-peers", "--once"],
-            "topic echo --discover-peers requires an explicit message type"),
+        (["topic", "echo", "/probe", "--discover-peers", "--peer-slot", "0", "--once"],
+            "--discover-peers and --peer-slot cannot be used together"),
         (["topic", "echo", "/probe", "std_msgs/msg/Int32", "--peer-slot", "0", "--discover-peers", "--once"],
             "--discover-peers and --peer-slot cannot be used together"),
         (["topic", "echo", "/probe", "std_msgs/msg/Int32", "--discover-peers", "--discover-peers", "--once"],
@@ -182,6 +186,28 @@ test "topic echo discovers peers only for an explicit type without a peer slot" 
             UsageError { message, .. } => message,
         }
         assert message == expected
+    }
+}
+
+priv layer EchoTestOffers: bros.dds.TopicOffers {
+    fn publishers() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
+        [query_endpoint("rt/probe", "std_msgs::msg::dds_::Int32_", 1, 0x03)]
+    }
+}
+
+test "dynamic topic echo uses one budget for peer discovery and subscription" {
+    let command = parse_topic_command(["topic", "echo", "/probe", "--discover-peers", "--timeout", ".02", "--field", "data"])?
+    provide { bros.Transport.Memory, RejectExpiredEcho, EchoTestOffers, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let timer = std.time.Timer.start()
+        let wait = EchoWait { timer, timeout_ns: command.echo_timeout_ns, once: command.echo_once }
+        std.sys.Clock.Test.advance(std.time.nanos(15_000_000))
+        let .Some(ready) = prepare_topic_echo(command, wait) { spin_ns =>
+            try discover_dynamic_echo_offers(timer, spin_ns, fixed_echo_peers)
+        }? else { assert false; return }
+        assert ready.action is .EchoScalar(.Int32, true)
+        assert timer.elapsed_ns() == 20_000_000
+        run_echo(ready, wait, fixed_echo_peers)?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }
 

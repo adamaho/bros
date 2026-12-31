@@ -290,43 +290,41 @@ pub fn main() -> u8 {
                         validate_slots(domain, topic_command.local_slot, topic_command.peer_slot)?
                     }
                     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
-                        if topic_command.action is .Publish(publication) && topic_command.discover_peers {
-                            provide { std.os.Libc } {
-                                publish_with_discovery(domain, topic_command.local_slot, topic_command.topic, publication, topic_command.qos)?
+                        if topic_command.action is .Publish(publication) {
+                            if topic_command.discover_peers {
+                                provide { std.os.Libc } {
+                                    publish_with_discovery(domain, topic_command.local_slot, topic_command.topic, publication, topic_command.qos)?
+                                }
+                            } else {
+                                provide { bros.dds.Loopback(domain, topic_command.local_slot, topic_command.peer_slot) } {
+                                    publish(bros.Node.new("bros_topic_pub", "/")?, topic_command.topic, publication, topic_command.qos)?
+                                }
                             }
                             return 0
                         }
                         let timer = std.time.Timer.start()
                         let wait = EchoWait { timer, timeout_ns: topic_command.echo_timeout_ns, once: topic_command.echo_once }
-                        let ready = if topic_command.action is .DiscoverEcho { input_name, .. } {
-                            discover_topic_echo(topic_command, domain, timer) catch {
-                                TopicFieldError { message } => fail UsageError { message, show_usage: false },
-                                MissingTopicType { topic } => {
-                                    if wait.timeout_ns.is_some() {
-                                        std.sys.Stdio.write_out("WARNING: topic [$input_name] does not appear to be published yet\n")?
-                                        std.sys.Stdio.eprintln("Could not determine the type for the passed topic")
-                                        return 1
-                                    }
-                                    fail bros.TransportError.Backend { message: "Could not discover the type of topic '$topic'" }
-                                },
-                                _ => ?,
-                            }
-                        } else { topic_command.clone() }
-                        if wait.timeout_ns is .Some(limit) && timer.elapsed_ns() >= limit { return 0 }
-                        if ready.discover_peers {
-                            provide { std.os.Libc, bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(domain, ready.local_slot, []) } {
-                                let listener = bros.rtps.LoopbackSpdpListener.open(domain, ready.local_slot)?
+                        if topic_command.discover_peers {
+                            if wait.timeout_ns is .Some(limit) && timer.elapsed_ns() >= limit &&
+                                !(topic_command.action is .DiscoverEcho { .. }) { return 0 }
+                            provide { std.os.Libc, bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(domain, topic_command.local_slot, []) } {
+                                let listener = bros.rtps.LoopbackSpdpListener.open(domain, topic_command.local_slot)?
                                 defer bros.rtps.LoopbackSpdpListener.close(move listener)
                                 bros.dds.enable_shared_spdp_multicast()?
+                                let .Some(ready) = prepare_topic_echo(topic_command, wait) { spin_ns =>
+                                    try discover_dynamic_echo_offers(timer, spin_ns) {
+                                        try bros.dds.MultiDiscovery.poll_peers(mut listener)
+                                    }
+                                }? else { return 1 }
                                 run_echo(ready, wait) { try bros.dds.MultiDiscovery.poll_peers(mut listener) }?
                             }
                         } else {
+                            let .Some(ready) = prepare_topic_echo(topic_command, wait) { spin_ns =>
+                                try discover_fixed_echo_offers(topic_command, domain, timer, spin_ns)
+                            }? else { return 1 }
+                            if wait.timeout_ns is .Some(limit) && timer.elapsed_ns() >= limit { return 0 }
                             provide { bros.dds.Loopback(domain, ready.local_slot, ready.peer_slot) } {
-                                if ready.action is .Publish(publication) {
-                                    publish(bros.Node.new("bros_topic_pub", "/")?, ready.topic, publication, ready.qos)?
-                                } else {
-                                    run_echo(ready, wait, fixed_echo_peers)?
-                                }
+                                run_echo(ready, wait, fixed_echo_peers)?
                             }
                         }
                     }
