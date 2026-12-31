@@ -186,3 +186,81 @@ test "LookupTransform client rolls back all local slots on a later bind failure"
         open_and_close_lookup_client(domain, slot)?
     }
 }
+
+priv const LOOKUP_FEEDBACK_TEST_DOMAIN: u32 = 191
+priv const LOOKUP_FEEDBACK_TEST_ACTION: str = "/lookup_feedback"
+priv const LOOKUP_FEEDBACK_TEST_BUDGET_NS: u64 = 5_000_000_000
+
+priv fn serve_lookup_feedback(received: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, std.Malformed, std.Overflow, std.NotFound } {
+    provide { bros.dds.Loopback(LOOKUP_FEEDBACK_TEST_DOMAIN, 67, 68) } {
+        let node = bros.Node.new("lookup_feedback_server", "/")?
+        let wire = LookupTransformWire.open_paired(node, LOOKUP_FEEDBACK_TEST_ACTION,
+            LOOKUP_FEEDBACK_TEST_DOMAIN, 69, 75, 1)?
+        defer wire.close()?
+        let timer = std.time.Timer.start()
+        let pending: Option<LookupTransformRequest<bros.tf2_msgs.action.LookupTransform_GetResult_Request>> = .None
+        while timer.elapsed_ns() < LOOKUP_FEEDBACK_TEST_BUDGET_NS {
+            let _ = wire.poll()?
+            if wire.take_goal_request()? is .Some(call) {
+                wire.send_goal_response(call.id, bros.tf2_msgs.action.LookupTransform_SendGoal_Response {
+                    accepted: true, stamp: bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 0 },
+                })?
+            }
+            if pending.is_none() && wire.feedback.subscription_count()? > 0 {
+                if wire.take_result_request()? is .Some(call) {
+                    let id = call.message.goal_id
+                    assert id.uuid == lookup_wire_test_goal().goal_id.uuid
+                    let other = bros.unique_identifier_msgs.msg.UUID { uuid: [9; 16] }
+                    for goal_id in [other, other, id] {
+                        wire.publish_feedback(bros.tf2_msgs.action.LookupTransform_FeedbackMessage {
+                            goal_id, feedback: bros.tf2_msgs.action.LookupTransformFeedback {},
+                        })?
+                    }
+                    pending = .Some(call)
+                }
+            }
+            if pending is .Some(call) && received.load(.Acquire) > 0 {
+                let request = lookup_wire_test_goal()
+                wire.send_result_response(call.id, bros.tf2_msgs.action.LookupTransform_GetResult_Response {
+                    status: 4, result: Buffer.new().try_lookup_goal(request.goal),
+                })?
+                return
+            }
+            std.tasks.sleep(std.time.millis(5)) ?? return
+        }
+        fail std.NotFound {}
+    }
+}
+
+priv fn receive_lookup_feedback(received: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, LookupTransformClientError,
+        std.Malformed, std.Overflow, std.NotFound } {
+    provide { bros.dds.Loopback(LOOKUP_FEEDBACK_TEST_DOMAIN, 68, 67) } {
+        let node = bros.Node.new("lookup_feedback_client", "/")?
+        let client = LookupTransformClient.open_paired(LOOKUP_FEEDBACK_TEST_ACTION,
+            LOOKUP_FEEDBACK_TEST_DOMAIN, 75, 69)?
+        defer client.close()
+        let subscription = client.subscribe_feedback(node)?
+        defer subscription.destroy()?
+        let request = lookup_wire_test_goal()
+        let timer = std.time.Timer.start()
+        let _ = client.send_goal(request, timer, LOOKUP_FEEDBACK_TEST_BUDGET_NS)?
+        let .Some(result) = client.get_result_with_feedback(
+            request.goal_id, timer, LOOKUP_FEEDBACK_TEST_BUDGET_NS, subscription) { _ =>
+            let _ = received.fetch_add(1, .Release)
+        }? else { fail std.NotFound {} }
+        assert result.status is .Succeeded
+        assert result.result.error.error == bros.tf2_msgs.msg.LOOKUP_ERROR
+    }
+}
+
+test "LookupTransform client dispatches only feedback for its goal while waiting for a typed result" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let received = std.sync.Atomic.new(0u64)
+        let _ = all { receive_lookup_feedback(received)?, serve_lookup_feedback(received)? }
+        assert received.load(.Acquire) == 1
+    }
+}

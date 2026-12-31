@@ -14,13 +14,15 @@ priv struct ActionGoalCommand {
     source: ActionGoalSource,
     timeout_s: u64,
     blood_peer: bool,
+    feedback: bool,
 }
 
 priv fn parse_action_goal_command(args: [str]) -> ActionGoalCommand fails { UsageError } {
-    let usage = UsageError { message: "expected action send_goal NAME tf2_msgs/action/LookupTransform (--stdin | YAML) [-t | --timeout N] [--blood-peer]" }
+    let usage = UsageError { message: "expected action send_goal NAME tf2_msgs/action/LookupTransform (--stdin | YAML) [-f | --feedback] [-t | --timeout N] [--blood-peer]" }
     let operands: Vec<str> = []
     let timeout_s: Option<u64> = .None
     let blood_peer = false
+    let feedback = false
     let stdin = false
     let at: u64 = 0
     while at < args.len() {
@@ -36,6 +38,7 @@ priv fn parse_action_goal_command(args: [str]) -> ActionGoalCommand fails { Usag
                 at += 1
             },
             "--blood-peer" if !blood_peer => blood_peer = true,
+            "-f" | "--feedback" if !feedback => feedback = true,
             "--stdin" if !stdin => stdin = true,
             _ if operands.len() < 3 && (!arg.starts_with("-") ||
                 (operands.len() == 2 && arg.starts_with("---"))) => operands.push(arg.clone()),
@@ -51,7 +54,7 @@ priv fn parse_action_goal_command(args: [str]) -> ActionGoalCommand fails { Usag
         fail UsageError { message: "unsupported action type: ${std.json.encode(operands[1])}", show_usage: false }
     }
     let source: ActionGoalSource = if stdin { .Stdin } else { .Inline(parse_action_goal_yaml(operands[2])?) }
-    ActionGoalCommand { name, source, timeout_s: timeout_s ?? ACTION_GOAL_DEFAULT_TIMEOUT_S, blood_peer }
+    ActionGoalCommand { name, source, timeout_s: timeout_s ?? ACTION_GOAL_DEFAULT_TIMEOUT_S, blood_peer, feedback }
 }
 
 priv fn parse_action_goal_yaml(input: str) -> ActionGoalInput fails { UsageError } {
@@ -85,6 +88,22 @@ priv fn send_action_goal(domain: u32, command: ActionGoalCommand, input: ActionG
     fails { bros.NameError, bros.TransportError, bros.services.Error, bros.tf.LookupTransformClientError,
         std.Malformed, std.Overflow, std.os.Errno, std.sys.IoError } {
     let timer = std.time.Timer.start()
+    if command.feedback {
+        // The Blood wire publishes feedback from slot 7 and sends to slot 0.
+        // The stock peer uses slot 0; slots 1–6 are the local action services.
+        let (slot, peer_slot) = if command.blood_peer { (0u64, 7u64) } else { (7u64, 0u64) }
+        provide { bros.dds.Loopback(domain, slot, peer_slot) } {
+            run_action_goal(domain, command, input, timer)?
+        }
+    } else {
+        provide { bros.Transport.Memory } { run_action_goal(domain, command, input, timer)? }
+    }
+}
+
+priv fn run_action_goal(domain: u32, command: ActionGoalCommand, input: ActionGoalInput, timer: std.time.Timer)
+    needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, bros.tf.LookupTransformClientError,
+        std.Malformed, std.Overflow, std.os.Errno, std.sys.IoError } {
     let budget_ns = command.timeout_s * ACTION_GOAL_NS_PER_SECOND
     let client = if command.blood_peer {
         bros.tf.LookupTransformClient.open_paired(command.name, domain, 9, 1)?
@@ -92,9 +111,16 @@ priv fn send_action_goal(domain: u32, command: ActionGoalCommand, input: ActionG
         bros.tf.LookupTransformClient.open(command.name, domain, 1, 0, 0)?
     }
     defer client.close()
+    let feedback: Option<bros.Subscription<bros.tf2_msgs.action.LookupTransform_FeedbackMessage>> = if command.feedback {
+        .Some(client.subscribe_feedback(bros.Node.new("bros_action_send_goal", "/")?)?)
+    } else { .None }
+    defer { if feedback is .Some(subscription) { subscription.destroy()? } }
 
     std.sys.Stdio.write_out("Waiting for an action server to become available...\n")?
-    let ready = wait_service_discovery(timer, budget_ns) { client.poll()? }?
+    let ready = wait_service_discovery(timer, budget_ns) {
+        if feedback.is_some() { bros.Transport.poll()? }
+        client.poll()?
+    }?
     if !ready {
         std.sys.Stdio.write_out("Action server is not available after waiting ${command.timeout_s} seconds.\n")?
         return
@@ -117,7 +143,16 @@ priv fn send_action_goal(domain: u32, command: ActionGoalCommand, input: ActionG
     }
 
     std.sys.Stdio.write_out("Goal accepted with ID: ${std.enc.hex_str(goal_id.uuid)}\n\n")?
-    let outcome = client.get_result(goal_id, timer, budget_ns) catch {
+    let outcome = try {
+        if feedback is .Some(subscription) {
+            client.get_result_with_feedback(goal_id, timer, budget_ns, subscription) { _ =>
+                // ROS echoes the empty feedback payload as YAML followed by a blank line.
+                std.sys.Stdio.write_out("Feedback:\n    {}\n\n")?
+            }?
+        } else {
+            client.get_result(goal_id, timer, budget_ns)?
+        }
+    } catch {
         bros.tf.LookupTransformClientError.Timeout => {
             std.sys.Stdio.write_out("Timed out waiting for result after ${command.timeout_s} seconds.\n")?
             return
