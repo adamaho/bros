@@ -1,0 +1,63 @@
+namespace bros.rosidl
+
+test "typed action descriptions retain defaults and reject only reachable discarded defaults" {
+    let action = parse_action("test_msgs", "Example", "bool enabled true\n---\nChild child\n---\n")?
+    let uuid = parse_message("unique_identifier_msgs", "UUID", "uint8[16] uuid")?
+    let time = parse_message("builtin_interfaces", "Time", "int32 sec\nuint32 nanosec")?
+    let info = service_event_info_fixture()?
+    let child = parse_message("test_msgs", "Child", "float64 value 1.0")?
+    let discarded_child = parse_message_for_type_hash("test_msgs", "Child", "float64 value 1.0")?
+    let unrelated = parse_message_for_type_hash("test_msgs", "Unrelated", "bool enabled true")?
+    let descriptions = action_type_descriptions(action, [info.clone(), uuid.clone(), time.clone(), child, unrelated])?
+    assert descriptions.goal.type_description.fields[0].default_value == "True"
+    assert descriptions.goal.referenced_type_descriptions.is_empty()
+    assert descriptions.send_goal.request.referenced_type_descriptions[0].fields[0].default_value == "True"
+    assert descriptions.result.referenced_type_descriptions[0].fields[0].default_value == "1.0"
+    assert descriptions.feedback.type_description.fields[0].name == "structure_needs_at_least_one_member"
+    let event_fields = descriptions.send_goal.event.type_description.fields
+    assert event_fields[1].r#type.type_id == 97 && event_fields[1].r#type.capacity == 1
+    assert event_fields[1].r#type.nested_type_name == "test_msgs/action/Example_SendGoal_Request"
+    assert (try action_type_descriptions(action, [info, uuid, time, discarded_child])) is
+        .Err(TypeDescriptionError.UnsupportedType { type_name: "test_msgs/msg/Child" })
+}
+
+test "typed LookupTransform action descriptions match stock Lyrical JSON" {
+    provide { std.sys.Host } {
+        let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
+            std.r#test.skip("BROS_LYRICAL_SHARE is not set")
+            return
+        }
+        let path = "$share/tf2_msgs/action/LookupTransform"
+        let action = parse_action("tf2_msgs", "LookupTransform", std.sys.Fs.read_text("$path.action")?)?
+        let json = std.sys.Fs.read("$path.json")?
+        let stock = std.json.Cursor.new(json).field("type_description_msg")?
+        let references = stock.field("referenced_type_descriptions")?
+        let entries = references
+        let dependencies: Vec<Message> = []
+        while entries.next_elem()? is .Some(entry) {
+            let name = entry.field("type_name")?.as_str()?
+            let parts = name.split("/")
+            assert parts.len() == 3
+            if parts[1] == "msg" {
+                dependencies.push(parse_message(parts[0], parts[2], std.sys.Fs.read_text("$share/$name.msg")?)?)
+            }
+        }
+
+        let descriptions = action_type_descriptions(action, dependencies)?
+        assert_stock_type_description(descriptions.action, stock)?
+        // Stock action JSON stores the generated roots and dependencies in one
+        // ordered list. Select each root and its own transitive references.
+        assert_stock_description_part(descriptions.goal, references, 14, [0, 1])?
+        assert_stock_description_part(descriptions.result, references, 15, [1, 2, 3, 4, 5, 7, 20])?
+        assert_stock_description_part(descriptions.feedback, references, 8, [])?
+        assert_stock_description_part(descriptions.feedback_message, references, 9, [8, 21])?
+        assert_stock_description_part(descriptions.send_goal.service, references, 16, [0, 1, 6, 14, 17, 18, 19, 21])?
+        assert_stock_description_part(descriptions.send_goal.request, references, 18, [0, 1, 14, 21])?
+        assert_stock_description_part(descriptions.send_goal.response, references, 19, [1])?
+        assert_stock_description_part(descriptions.send_goal.event, references, 17, [0, 1, 6, 14, 18, 19, 21])?
+        assert_stock_description_part(descriptions.get_result.service, references, 10, [1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 15, 20, 21])?
+        assert_stock_description_part(descriptions.get_result.request, references, 12, [21])?
+        assert_stock_description_part(descriptions.get_result.response, references, 13, [1, 2, 3, 4, 5, 7, 15, 20])?
+        assert_stock_description_part(descriptions.get_result.event, references, 11, [1, 2, 3, 4, 5, 6, 7, 12, 13, 15, 20, 21])?
+    }
+}
