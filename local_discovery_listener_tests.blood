@@ -1,0 +1,154 @@
+namespace bros.rtps
+
+priv const LISTENER_TEST_DOMAIN: u32 = 7
+priv const LISTENER_TEST_LOCAL_SLOT: u64 = 1
+priv const SCRIPTED_SPDP_FD: i32 = -451
+
+@derive(Copy, Eq)
+priv struct ListenerCalls {
+    opens: u64 = 0
+    joins: u64 = 0
+    receives: u64 = 0
+    closes: u64 = 0
+}
+
+priv struct ListenerDatagram {
+    source: std.sys.SocketAddr
+    payload: Vec<u8>
+}
+
+priv struct ListenerScript {
+    datagrams: Vec<ListenerDatagram>
+    reject_join: bool
+    calls: ListenerCalls = ListenerCalls {}
+}
+
+priv layer ScriptedSpdpSocket(state: std.sync.Shared<std.sync.Mutex<ListenerScript>>): SpdpSocket {
+    fn open(domain: u32) -> std.os.Fd {
+        assert domain == LISTENER_TEST_DOMAIN
+        std.sync.Shared.with_mutex(state) { mut script => script.calls.opens += 1 }
+        std.os.from_raw(SCRIPTED_SPDP_FD)
+    }
+}
+
+priv layer ScriptedSpdpNet(state: std.sync.Shared<std.sync.Mutex<ListenerScript>>): std.sys.Net needs { std.sys.Net } {
+    fn join_multicast_v4(_fd: std.os.Fd, group: std.sys.Ipv4Addr, interface: std.sys.Ipv4Addr)
+        fails { std.sys.IoError } {
+        assert group.octets() == [239, 255, 0, 1]
+        assert interface == std.sys.Ipv4Addr.LOCALHOST
+        let reject = std.sync.Shared.with_mutex(state) { mut script =>
+            assert script.calls.opens == 1 && script.calls.closes == 0
+            script.calls.joins += 1
+            script.reject_join
+        }
+        if reject { fail std.sys.io(.NotPermitted, "scripted SPDP join") }
+    }
+
+    fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo
+        fails { std.sys.IoError } {
+        assert into.is_empty()
+        let datagram = std.sync.Shared.with_mutex(state) { mut script =>
+            assert script.calls.joins == 1 && script.calls.closes == 0
+            let index = script.calls.receives
+            script.calls.receives += 1
+            script.datagrams.get_cloned(index)
+        }
+        let .Some(packet) = datagram else { fail std.sys.io(.WouldBlock, "") }
+        assert packet.payload.len() <= max
+        into.push_bytes(packet.payload)
+        std.sys.DatagramInfo { addr: packet.source, len: packet.payload.len() }
+    }
+
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 {
+        assert false
+        0
+    }
+
+    fn close(move fd: std.os.Fd) {
+        let raw = std.os.into_raw(move fd)
+        assert raw == SCRIPTED_SPDP_FD
+        std.sync.Shared.with_mutex(state) { mut script => script.calls.closes += 1 }
+    }
+    ..
+}
+
+priv layer ListenerTestEnv = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.SimNet,
+    std.sys.Clock.Test,
+}
+
+priv fn run_listener_script(move datagrams: Vec<ListenerDatagram>, wait_ms: u64, reject_join: bool)
+    -> (Result<Vec<u64>, std.sys.IoError>, ListenerCalls, u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl } fails { std.Overflow } {
+    let state = std.sync.Shared.new_mutex(ListenerScript { datagrams: move datagrams, reject_join })
+    defer std.sync.Shared.release_mutex(move state)
+    let result: Result<Vec<u64>, std.sys.IoError> = provide { ScriptedSpdpSocket(state), ScriptedSpdpNet(state) } {
+        try {
+            .Ok(discover_loopback_peer_slots(LISTENER_TEST_DOMAIN, LISTENER_TEST_LOCAL_SLOT, wait_ms)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+            err => fail err,
+        }
+    }
+    let calls = std.sync.Shared.with_mutex(state) { mut script => script.calls }
+    (move result, calls, std.sys.Clock.Test.reading())
+}
+
+priv fn listener_announcement(slot: u64, source: std.sys.SocketAddr) -> ListenerDatagram fails { std.Malformed, std.Overflow } {
+    let guid: [u8; 16] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 1, 0xc1]
+    guid[11] = slot.to_u8()
+    let announcement = SpdpAnnouncement.udp_v4(guid, 0x27, LISTENER_TEST_DOMAIN, slot, [127, 0, 0, 1], 1000)?
+    ListenerDatagram { source, payload: encode_spdp_packet(announcement, 1)? }
+}
+
+test "loopback SPDP listener does not open or sleep for a zero wait" {
+    let (result, calls, elapsed) = provide { ListenerTestEnv } { run_listener_script([], 0, false)? }
+    assert result?.is_empty()
+    assert calls == ListenerCalls {}
+    assert elapsed == 0
+}
+
+test "loopback SPDP listener closes after an idle timeout" {
+    let (result, calls, elapsed) = provide { ListenerTestEnv } { run_listener_script([], 23, false)? }
+    assert result?.is_empty()
+    assert calls == ListenerCalls { opens: 1, joins: 1, receives: 3, closes: 1 }
+    assert elapsed == 23_000_000
+}
+
+test "loopback SPDP listener counts rejected datagrams toward the 256 datagram cap" {
+    let source = std.sys.SocketAddr.localhost(54321)
+    let datagrams = Vec.filled(255, ListenerDatagram { source, payload: [0] })
+    datagrams.push(listener_announcement(4, source)?)
+    datagrams.push(listener_announcement(5, source)?)
+    let (result, calls, elapsed) = provide { ListenerTestEnv } { run_listener_script(move datagrams, 100, false)? }
+    assert result? == [4]
+    assert calls == ListenerCalls { opens: 1, joins: 1, receives: 256, closes: 1 }
+    assert elapsed == 0
+}
+
+test "loopback SPDP listener filters packets and stops after eight distinct slots in observation order" {
+    let source = std.sys.SocketAddr.localhost(54321)
+    let remote = std.sys.SocketAddr.parse("192.0.2.1:54321")?
+    let datagrams: Vec<ListenerDatagram> = [
+        ListenerDatagram { source, payload: [0] },
+        listener_announcement(12, remote)?,
+        listener_announcement(LISTENER_TEST_LOCAL_SLOT, source)?,
+        listener_announcement(9, source)?,
+        listener_announcement(9, source)?,
+    ]
+    for slot in [4u64, 8, 3, 7, 2, 6, 5, 10] { datagrams.push(listener_announcement(slot, source)?) }
+    let (result, calls, elapsed) = provide { ListenerTestEnv } { run_listener_script(move datagrams, 100, false)? }
+    assert result? == [9, 4, 8, 3, 7, 2, 6, 5]
+    assert calls == ListenerCalls { opens: 1, joins: 1, receives: 12, closes: 1 }
+    assert elapsed == 0
+}
+
+test "loopback SPDP listener propagates join failures and closes without receiving" {
+    let (result, calls, elapsed) = provide { ListenerTestEnv } { run_listener_script([], 100, true)? }
+    assert result is .Err(std.sys.IoError { kind: .NotPermitted, path: "scripted SPDP join" })
+    assert calls == ListenerCalls { opens: 1, joins: 1, closes: 1 }
+    assert elapsed == 0
+}
