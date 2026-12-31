@@ -1,6 +1,6 @@
 # Standalone ROS 2 parameter server
 
-The Blood server exposes all six ROS 2 parameter services under
+By default, the Blood server exposes all six ROS 2 parameter services under
 `/blood_parameters`. It polls for 30 seconds, then closes its sockets. The
 server uses DDS domain 0 and local participant slots 1–12 (one request/reply
 pair per service). By default it expects one stock Fast DDS participant at
@@ -108,3 +108,47 @@ camera.rate]}` to `GetParameters`, `GetParameterTypes` and
 `[30, "demo", 30]`, type IDs `[2, 4, 2]` and three descriptors in request
 order. With `{names: [camera.rate, absent]}`, each service returned an
 empty sequence. The equivalent local `Node` queries report `NotDeclared`.
+
+### Remap the node and one service
+
+Put server flags before `--ros-args` or after a closing `--`. This example
+renames the node to `/robot/cam`, moves only `get_parameters` to
+`/read_camera`, and sets `camera.rate` to `42`:
+
+```sh
+docker run --rm --network none \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/parameter-server:/parameter-server:ro" \
+  ros:lyrical-ros-base bash -ec '
+    /parameter-server --ros-args -r __node:=cam -r __ns:=/robot \
+      -r "cam:rosservice://~/get_parameters:=/read_camera" -p camera.rate:=42 &
+    server=$!
+    trap "kill $server 2>/dev/null || true" EXIT
+
+    timeout 7s ros2 service call --timeout 4 /read_camera \
+      rcl_interfaces/srv/GetParameters "{names: [camera.rate]}"
+    timeout 7s ros2 service call --timeout 4 /robot/cam/list_parameters \
+      rcl_interfaces/srv/ListParameters "{prefixes: [camera], depth: 1}"
+
+    for old in /robot/cam/get_parameters /blood_parameters/get_parameters; do
+      status=0
+      timeout 3s ros2 service call --timeout 2 "$old" \
+        rcl_interfaces/srv/GetParameters "{names: [camera.rate]}" || status=$?
+      test "$status" -eq 124
+    done
+  '
+```
+
+Expect `integer_value=42`, the four original camera parameter names, and
+both old `get_parameters` names to time out waiting for a service.
+
+For file overrides, add `--params-file /path/to/camera.yaml` inside the ROS
+argument block. The file must be accessible to the server; mount it if running
+in Docker. Use the remapped node name as the YAML selector, for example:
+
+```yaml
+/robot/cam:
+  ros__parameters:
+    camera:
+      gain: 2.5
+```

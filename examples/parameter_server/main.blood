@@ -4,11 +4,11 @@ priv const NODE_NAME: str = "blood_parameters"
 priv const RUN_MS: u64 = 30_000
 priv const POLL_MS: i64 = 10
 priv const BENCHMARK_POLL_NS: u64 = 100_000
+priv const USAGE: str = "Usage: parameter-server [--blood-peer | --benchmark [--socket-wait]] [--ros-args ...]"
 
-priv fn serve(blood_peer: bool, benchmark: bool, socket_wait: bool)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll }
-    fails { bros.NameError, bros.parameters.Error, bros.TransportError, bros.services.Error, std.sys.IoError } {
-    let node = bros.Node.new(NODE_NAME, "/")?
+priv fn configured_node(context: bros.Context, benchmark: bool) -> bros.Node
+    fails { bros.ContextError, bros.NameError, bros.RosArgumentError, bros.parameters.Error } {
+    let node = context.create_node(NODE_NAME, "/")?
     let _ = node.declare_parameter("camera.enabled", .Bool(true), bros.parameters.Descriptor {})?
     let _ = node.declare_parameter("camera.rate", .Integer(30), bros.parameters.Descriptor {})?
     let _ = node.declare_parameter("camera.gain", .Double(1.25), bros.parameters.Descriptor {})?
@@ -16,12 +16,18 @@ priv fn serve(blood_peer: bool, benchmark: bool, socket_wait: bool)
     if benchmark {
         let _ = node.declare_parameter("use_sim_time", .Bool(true), bros.parameters.Descriptor {})?
     }
+    node
+}
 
+priv fn serve(move node: bros.Node, blood_peer: bool, benchmark: bool, socket_wait: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Poll }
+    fails { bros.TransportError, bros.services.Error, std.sys.IoError } {
+    let node_name = node.get_fully_qualified_name()
     // DDS domain 0, local slots 1–12. The Blood client uses separate request and reply slots.
     let (request_slot, reply_slot): (u64, u64) = if blood_peer { (13, 14) } else { (0, 0) }
     let server = bros.ParameterServer.open(move node, 0, 1, request_slot, reply_slot, 10)?
     defer server.close()
-    std.sys.Stdio.write_out("Serving /$NODE_NAME parameter services for ${RUN_MS / 1000}s\n")?
+    std.sys.Stdio.write_out("Serving $node_name parameter services for ${RUN_MS / 1000}s\n")?
     if socket_wait {
         serve_with_socket_wait(mut server)?
         return
@@ -48,17 +54,28 @@ priv fn serve_with_socket_wait(mut server: bros.ParameterServer)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Poll.Live } {
-        let args = std.os.args()
+    provide {
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio,
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Poll.Live,
+    } {
+        let context = bros.Context.init_with_files(std.os.args()) catch {
+            _ => {
+                std.sys.Stdio.eprintln("parameter-server: invalid ROS arguments or parameter file\n$USAGE")
+                return 2
+            },
+        }
+        defer context.close()
+        let args = context.non_ros_arguments()
         let socket_wait = args.len() == 2 && args[0] == "--benchmark" && args[1] == "--socket-wait"
         let benchmark = socket_wait || (args.len() == 1 && args[0] == "--benchmark")
         let blood_peer = benchmark || (args.len() == 1 && args[0] == "--blood-peer")
         if !args.is_empty() && !blood_peer {
-            std.sys.Stdio.eprintln("Usage: parameter-server [--blood-peer | --benchmark [--socket-wait]]")
+            std.sys.Stdio.eprintln(USAGE)
             return 2
         }
         try {
-            serve(blood_peer, benchmark, socket_wait)?
+            let node = configured_node(context, benchmark)?
+            serve(move node, blood_peer, benchmark, socket_wait)?
             0
         } catch {
             bros.TransportError.Backend { message } => {
@@ -66,7 +83,7 @@ pub fn main() -> u8 {
                 1
             },
             _ => {
-                std.sys.Stdio.eprintln("parameter-server: could not serve /$NODE_NAME")
+                std.sys.Stdio.eprintln("parameter-server: could not start or serve parameter services")
                 1
             },
         }
