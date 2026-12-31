@@ -6,6 +6,7 @@ priv const DRAIN_NS: u64 = 500_000_000
 priv const SEND_US: u64 = 2_000
 priv const POLL_US: u64 = 100
 priv const SEQUENCE_BASE: u64 = 1_000_000
+priv const SEQUENCE_DIGITS: u64 = 7
 
 priv struct Measurements {
     latency_ns: Vec<u64>
@@ -19,18 +20,26 @@ priv fn sample(sequence: u64, padding: str) -> bros.std_msgs.msg.String {
     bros.std_msgs.msg.String { data }
 }
 
+priv fn parse_sequence(data: str) -> u64 fails { std.Malformed, std.Overflow } {
+    if data.len() < SEQUENCE_DIGITS { fail std.Malformed { at: data.len() } }
+    for at in 0..SEQUENCE_DIGITS {
+        if !std.text.is_ascii_digit(data.byte(at)) { fail std.Malformed { at } }
+    }
+    std.num.parse_u64(data[..SEQUENCE_DIGITS])?
+}
+
 priv fn drain_expired(finished_at: u64, now: u64) -> bool {
     finished_at != 0 && now.saturating_sub(finished_at) >= DRAIN_NS
 }
 
 priv fn send(
-    domain: u32, writer: u64, reader: u64, count: u64, padding: str,
+    domain: u32, writer: u64, reader: u64, qos: bros.QoS, count: u64, padding: str,
     warmed: std.sync.Atomic<bool>, finished: std.sync.Atomic<u64>, sent: std.sync.Mutex<Vec<u64>>,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow, std.tasks.Cancelled } {
     provide { bros.dds.Loopback(domain, writer, reader) } {
         let node = bros.Node.new("writer", "/udp_latency")?
-        let publisher = node.create_publisher<bros.std_msgs.msg.String>("sample", bros.QoS.sensor_data())?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("sample", qos)?
         defer publisher.destroy()?
 
         let start = std.sys.Clock.now()
@@ -49,18 +58,26 @@ priv fn send(
             publisher.publish(message)?
             if index + 1 < count { std.tasks.sleep(std.time.nanos(SEND_US * 1000))? }
         }
-        finished.store(std.sys.Clock.now(), .Release)
+        let finished_at = std.sys.Clock.now()
+        finished.store(finished_at, .Release)
+        if qos.reliability is .Reliable {
+            // Keep sending heartbeats and handling repair requests after the last publish.
+            while !drain_expired(finished_at, std.sys.Clock.now()) {
+                bros.Transport.poll()?
+                std.tasks.sleep(std.time.nanos(POLL_US * 1000))?
+            }
+        }
     }
 }
 
 priv fn receive(
-    domain: u32, writer: u64, reader: u64, count: u64, bytes: u64,
+    domain: u32, writer: u64, reader: u64, qos: bros.QoS, count: u64, bytes: u64,
     warmed: std.sync.Atomic<bool>, finished: std.sync.Atomic<u64>, sent: std.sync.Mutex<Vec<u64>>,
 ) -> Measurements needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow, std.tasks.Cancelled } {
+    fails { bros.TransportError, bros.NameError, std.Malformed, std.tasks.Cancelled } {
     provide { bros.dds.Loopback(domain, reader, writer) } {
         let node = bros.Node.new("reader", "/udp_latency")?
-        let subscription = node.create_subscription<bros.std_msgs.msg.String>("sample", bros.QoS.sensor_data())?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("sample", qos)?
         defer subscription.destroy()?
 
         let measurements = Measurements {
@@ -69,10 +86,17 @@ priv fn receive(
         let seen = Vec.filled(count, false)
         let warmup_count: u64 = 0
         let previous_poll: u64 = 0
-        while measurements.latency_ns.len() < count {
+        while true {
             let before = std.sys.Clock.now()
             let done = finished.load(.Acquire)
             if drain_expired(done, before) { break }
+            if measurements.latency_ns.len() == count {
+                if qos.reliability is .BestEffort { break }
+                // Reply to heartbeats through the drain even after all samples arrived.
+                bros.Transport.poll()?
+                std.tasks.sleep(std.time.nanos(POLL_US * 1000))?
+                continue
+            }
             let measure_poll = warmup_count == WARMUP_SAMPLES && done == 0
             if measure_poll {
                 measurements.polls += 1
@@ -86,7 +110,9 @@ priv fn receive(
                 if message.data.len() != bytes - 9 {
                     fail .Backend { message: "received unexpected String size" }
                 }
-                let sequence = std.num.parse_u64(message.data[0..7])?
+                let sequence = parse_sequence(message.data) catch {
+                    _ => fail .Backend { message: "received malformed sequence prefix" },
+                }
                 if sequence == SEQUENCE_BASE {
                     if warmup_count < WARMUP_SAMPLES {
                         warmup_count += 1
@@ -115,7 +141,7 @@ priv fn receive(
     }
 }
 
-priv fn measure(bytes: u64, count: u64) -> Measurements
+priv fn measure(bytes: u64, count: u64, qos: bros.QoS) -> Measurements
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow,
         std.os.Errno, std.tasks.Cancelled, std.tasks.Timeout } {
@@ -141,8 +167,8 @@ priv fn measure(bytes: u64, count: u64) -> Measurements
         try {
             return with_timeout(std.time.millis(15_000)) {
                 let (result, _) = all {
-                    receive(domain, writer, reader, count, bytes, warmed, finished, sent)?,
-                    send(domain, writer, reader, count, padding, warmed, finished, sent)?,
+                    receive(domain, writer, reader, qos, count, bytes, warmed, finished, sent)?,
+                    send(domain, writer, reader, qos, count, padding, warmed, finished, sent)?,
                 }
                 result
             }
@@ -169,22 +195,29 @@ pub fn main() -> u8 {
         std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
     } {
-        let extra = std.sys.Env.arg(1).is_some()
-        let count: u64 = match std.sys.Env.arg(0) {
-            .None => 1_000,
-            .Some(arg) if arg == "--smoke" && !extra => 8,
-            _ => {
-                std.sys.Stdio.eprintln("Usage: udp_latency [--smoke]")
-                return 2
-            },
+        let smoke = false
+        let reliable = false
+        for arg in std.os.args() {
+            match arg {
+                "--smoke" if !smoke => smoke = true,
+                "--reliable" if !reliable => reliable = true,
+                _ => {
+                    std.sys.Stdio.eprintln("Usage: udp_latency [--smoke] [--reliable]")
+                    return 2
+                },
+            }
         }
+        let count: u64 = if smoke { 8 } else { 1_000 }
+        let reliability: bros.Reliability = if reliable { .Reliable } else { .BestEffort }
+        let qos = bros.QoS { reliability, ..bros.QoS.sensor_data() }
+        let mode = if reliable { "reliable" } else { "best-effort" }
         try {
-            std.sys.Stdio.write_out("Two typed String nodes, IPv4 UDP loopback, same process, best-effort.\n")?
+            std.sys.Stdio.write_out("Two typed String nodes, IPv4 UDP loopback, same process, $mode, KeepLast depth ${qos.depth}.\n")?
             std.sys.Stdio.write_out("Publish-to-take includes codec, DDS, polling and scheduling.\n")?
             std.sys.Stdio.write_out("$count sends per size, $SEND_US us sleep between sends, $POLL_US us requested sleep after empty take.\n")?
             let completely_lost = false
             for bytes in [16u64, 4096] {
-                let result = measure(bytes, count)?
+                let result = measure(bytes, count, qos)?
                 let received = result.latency_ns.len()
                 let latency = percentiles(mut result.latency_ns)
                 let gap = percentiles(mut result.poll_gap_ns)

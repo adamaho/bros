@@ -152,23 +152,28 @@ loop deadlines.
 
 ### Blood typed UDP loopback
 
-Run `blood run --release udp_latency.main` from the workspace root. Pass
-`-- --smoke` to try eight sends at each size before collecting a full run.
+Run `blood run --release udp_latency.main` from the workspace root for
+best-effort or `blood run --release udp_latency.main -- --reliable` for
+reliable delivery. Add `--smoke` after `--` (with either mode) to try eight
+sends at each size before collecting a full run.
 
 Two concurrent Blood nodes in one process communicate over IPv4 UDP loopback
-with best-effort QoS. The benchmark verifies 16 and 4,096 serialized CDR String
-bytes before sending, excluding RTPS and UDP headers. Each size gets its own
-discovery and eight received warmup samples. The sender then publishes 1,000
-numbered messages with a requested 2 ms sleep between publishes. Each size
-has a 15 s overall deadline, including a 5 s limit for discovery and warmup.
+with volatile KeepLast QoS at depth 5 in both modes. The benchmark verifies
+16 and 4,096 serialized CDR String bytes before sending, excluding RTPS and
+UDP headers. Each size gets its own discovery and eight received warmup
+samples. The sender then publishes 1,000 numbered messages with a requested
+2 ms sleep between publishes. Each size has a 15 s overall deadline,
+including a 5 s limit for discovery and warmup.
 
 Latency spans immediately before typed `publish` to immediately after
 successful typed `take`, using the same monotonic clock on both tasks.
 The output reports nearest-rank p50/p95/p99 in microseconds over unique
 received samples, and how many sends were missing after a 500 ms receive
-window following the final send. It also reports empty `take` calls and
-observed start-to-start polling gaps between warmup completion and sender
-completion. Only an empty `take` requests a 100 µs sleep.
+window following the final send. In reliable mode both endpoints keep
+polling through that window to allow repair. The output also reports empty
+`take` calls and observed start-to-start polling gaps between warmup
+completion and sender completion. During measurement, only an empty `take`
+requests a 100 µs sleep.
 
 These are application delivery measurements, including serialization,
 deserialization, DDS work, task scheduling and polling. The sockets use the
