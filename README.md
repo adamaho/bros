@@ -505,6 +505,15 @@ announces finite deadlines in SEDP and rejects durations whose whole seconds
 exceed the signed 32-bit wire limit. Deadline does not schedule publication
 or expire samples.
 
+`Transport.TimedMemory()` also provides `MatchedEvents`. Call
+`publisher.take_publication_matched()` or
+`subscription.take_subscription_matched()` to check for compatible peers
+joining or leaving. `total_count` includes rematches and `current_count`
+counts connected peers. A successful take clears `total_count_change` and
+`current_count_change`. If a peer joins and leaves between takes, the
+total increases by one and the current count changes by zero. A take
+returns `None` when there are no new events.
+
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `IncompatibleQoSEvents`. For a publisher
 and subscription with the same topic and type, an incompatible pair raises
