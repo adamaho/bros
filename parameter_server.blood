@@ -26,23 +26,27 @@ priv fn ParameterEndpoint.close(move endpoint: ParameterEndpoint) needs { std.sy
     server.close()
 }
 
-/// The four parameter services of one node on loopback UDP.
+/// The six parameter services of one node on loopback UDP.
 pub linear struct ParameterServer {
     priv node: Node
     priv get: ParameterEndpoint
     priv set: ParameterEndpoint
     priv list: ParameterEndpoint
     priv atomic: ParameterEndpoint
+    priv types: ParameterEndpoint
+    priv describe: ParameterEndpoint
 }
 
-/// Serve the node under its fully qualified name. The four consecutive pairs
-/// at `slot` through `slot + 7` are Get, Set, List, and SetAtomically, in order.
+/// Serve the node under its fully qualified name. The six consecutive pairs
+/// at `slot` through `slot + 11` are `GetParameters`, `SetParameters`,
+/// `ListParameters`, `SetParametersAtomically`, `GetParameterTypes`, and
+/// `DescribeParameters`, in order.
 /// Pass the same peer slot twice for a peer using a single DDS participant.
 /// `depth` is the DDS history depth on each service.
 pub fn ParameterServer.open(move node: Node, domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
     depth: u64,
 ) -> ParameterServer from {} needs { std.sys.Net, std.sys.Random } fails { TransportError } {
-    if slot > std.u64.MAX - 7 {
+    if slot > std.u64.MAX - 11 {
         fail .Backend { message: "parameter service local slots out of range" }
     }
     let prefix = if node.node_namespace == "/" { "" } else { node.node_namespace.clone() }
@@ -58,11 +62,22 @@ pub fn ParameterServer.open(move node: Node, domain: u32, slot: u64, peer_reques
     errdefer list.close()
     let atomic = ParameterEndpoint.open(domain, slot + 6, peer_request_slot, peer_reply_slot,
         base, "set_parameters_atomically", "SetParametersAtomically", depth)?
-    ParameterServer { node: move node, get: move get, set: move set, list: move list, atomic: move atomic }
+    errdefer atomic.close()
+    let types = ParameterEndpoint.open(domain, slot + 8, peer_request_slot, peer_reply_slot,
+        base, "get_parameter_types", "GetParameterTypes", depth)?
+    errdefer types.close()
+    let describe = ParameterEndpoint.open(domain, slot + 10, peer_request_slot, peer_reply_slot,
+        base, "describe_parameters", "DescribeParameters", depth)?
+    ParameterServer {
+        node: move node, get: move get, set: move set, list: move list, atomic: move atomic,
+        types: move types, describe: move describe,
+    }
 }
 
 pub fn ParameterServer.close(move server: ParameterServer) needs { std.sys.Net } {
-    let ParameterServer { node: _, get, set, list, atomic } = move server
+    let ParameterServer { node: _, get, set, list, atomic, types, describe } = move server
+    describe.close()
+    types.close()
     atomic.close()
     list.close()
     set.close()
@@ -75,6 +90,8 @@ priv enum ParameterService {
     Set
     List
     Atomic
+    Types
+    Describe
 }
 
 priv enum ParameterRequest {
@@ -82,6 +99,8 @@ priv enum ParameterRequest {
     Set(rcl_interfaces.srv.SetParametersRequest)
     List(rcl_interfaces.srv.ListParametersRequest)
     Atomic(rcl_interfaces.srv.SetParametersAtomicallyRequest)
+    Types(rcl_interfaces.srv.GetParameterTypesRequest)
+    Describe(rcl_interfaces.srv.DescribeParametersRequest)
 }
 
 priv fn decode_parameter_payload(service: ParameterService, payload: [u8]) -> ParameterRequest fails { std.Malformed } {
@@ -90,6 +109,8 @@ priv fn decode_parameter_payload(service: ParameterService, payload: [u8]) -> Pa
         .Set => .Set(rcl_interfaces.srv.SetParametersRequest.decode(payload)?),
         .List => .List(rcl_interfaces.srv.ListParametersRequest.decode(payload)?),
         .Atomic => .Atomic(rcl_interfaces.srv.SetParametersAtomicallyRequest.decode(payload)?),
+        .Types => .Types(rcl_interfaces.srv.GetParameterTypesRequest.decode(payload)?),
+        .Describe => .Describe(rcl_interfaces.srv.DescribeParametersRequest.decode(payload)?),
     }
 }
 
@@ -152,6 +173,19 @@ priv fn get_parameter_reply_size(node: Node, request: rcl_interfaces.srv.GetPara
     .Some(offset.saturating_add(4))
 }
 
+priv fn describe_parameter_reply_size(node: Node, request: rcl_interfaces.srv.DescribeParametersRequest) -> Option<u64> {
+    let offset: u64 = 8 // Encapsulation and sequence count.
+    for name in request.names {
+        if node.parameter_store.get_parameter_view(name).is_none() { return .None }
+        if offset <= dds.SERVICE_MAX_PAYLOAD_BYTES {
+            // The node handler writes only name, type and read-only. In CDR
+            // the fixed tail includes the remaining default fields and padding.
+            offset = align_parameter_reply(offset + name.len() + 6, 4) + 24
+        }
+    }
+    .Some(offset)
+}
+
 priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node)
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
     match request {
@@ -165,6 +199,15 @@ priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node)
         .Set(decoded) => node.handle_set_parameters(decoded).encode()?,
         .List(decoded) => node.handle_list_parameters(decoded).encode()?,
         .Atomic(decoded) => node.handle_set_parameters_atomically(decoded).encode()?,
+        // The response uses one byte per name, so it cannot exceed the request.
+        .Types(decoded) => node.handle_get_parameter_types(decoded).encode()?,
+        .Describe(decoded) => {
+            let .Some(size) = describe_parameter_reply_size(node, decoded) else {
+                return rcl_interfaces.srv.DescribeParametersResponse {}.encode()?
+            }
+            if size > dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+            node.handle_describe_parameters(decoded).encode()?
+        },
     }
 }
 
@@ -211,7 +254,7 @@ priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node,
     endpoint.flush_reply()?
 }
 
-/// Advance all four services without waiting. Each service handles at most one
+/// Advance all six services without waiting. Each service handles at most one
 /// new request or retries one previous response. Returns the number of replies
 /// sent. Malformed requests and oversized or unencodable replies are dropped. An unavailable
 /// reply is retried on the next two polls, then discarded and reported as an error.
@@ -221,5 +264,7 @@ pub fn ParameterServer.poll(mut server: ParameterServer) -> u64
     let set = try server.set.serve(mut server.node, .Set)
     let list = try server.list.serve(mut server.node, .List)
     let atomic = try server.atomic.serve(mut server.node, .Atomic)
-    get? + set? + list? + atomic?
+    let types = try server.types.serve(mut server.node, .Types)
+    let describe = try server.describe.serve(mut server.node, .Describe)
+    get? + set? + list? + atomic? + types? + describe?
 }
