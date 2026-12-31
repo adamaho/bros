@@ -1,0 +1,112 @@
+namespace buffer_server
+
+priv const ACTION: str = "/tf2_buffer_server"
+priv const RUN_MS: u64 = 30_000
+priv const POLL_MS: i64 = 10
+priv const MAX_GOALS: u64 = 16
+priv const MAX_REQUESTS: u64 = 16
+priv const RESULT_TIMEOUT_NS: i64 = 5_000_000_000
+
+@derive(Copy)
+priv struct DeferredResult {
+    id: bros.services.RequestId
+    request: bros.tf2_msgs.action.LookupTransform_GetResult_Request
+}
+
+priv fn serve() needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, bros.actions.GoalResultOptionsError,
+        bros.tf.BufferError, bros.tf.TransformError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let buffer = bros.tf.Buffer.new()
+    let map_from_odom = bros.tf.Transform.new([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_static("map", "odom", map_from_odom)?
+    let server = bros.tf.LookupTransformServer.new(MAX_GOALS, RESULT_TIMEOUT_NS)?
+    let node = bros.Node.new("tf2_buffer_server", "/")?
+    // The topic transport uses local slots starting at 7; the services use 1–6.
+    let wire = bros.tf.LookupTransformWire.open(node, ACTION, 0, 1, 0, 0, MAX_REQUESTS)?
+    // This also releases any outstanding request IDs on shutdown.
+    defer wire.close()?
+    let deferred = Vec.with_capacity<DeferredResult>(MAX_REQUESTS)
+
+    wire.publish_status(server.status_snapshot())?
+    let status_size: u64 = 0
+    std.sys.Stdio.write_out("Serving $ACTION: map -> odom for ${RUN_MS / 1000}s\n")?
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < RUN_MS {
+        let _ = wire.poll()?
+        // Without /clock, node and system time both use the wall clock.
+        let now = std.sys.Clock.wall().ns
+        server.expire(now)
+        let completed = server.poll(now, now,
+            |goal| buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.NO_ERROR,
+            |goal| buffer.try_lookup_goal(goal),
+        )
+        let status_changed = !completed.is_empty()
+
+        // Take at most one request per service per tick so request traffic
+        // cannot starve the timeout poll or the other services.
+        let goal = wire.take_goal_request() catch { std.Malformed { .. } => .None, _ => ? }
+        if goal is .Some(call) {
+            let reply = server.send_goal(call.message, now, now,
+                |goal| buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.NO_ERROR,
+                |goal| buffer.try_lookup_goal(goal),
+            )?
+            wire.send_goal_response(call.id, reply) catch {
+                bros.services.Error.Unavailable => { let _ = wire.discard_goal_request(call.id) },
+                _ => ?,
+            }
+            status_changed = status_changed || reply.accepted
+        }
+        let cancel = wire.take_cancel_request() catch { std.Malformed { .. } => .None, _ => ? }
+        if cancel is .Some(call) {
+            let reply = server.cancel_goal(call.message, now)
+            wire.send_cancel_response(call.id, reply) catch {
+                bros.services.Error.Unavailable => { let _ = wire.discard_cancel_request(call.id) },
+                _ => ?,
+            }
+            status_changed = status_changed || !reply.goals_canceling.is_empty()
+        }
+        let status = server.status_snapshot()
+        if status_changed || status.status_list.len() != status_size {
+            wire.publish_status(status)?
+            status_size = status.status_list.len()
+        }
+
+        let result = wire.take_result_request() catch { std.Malformed { .. } => .None, _ => ? }
+        if result is .Some(call) {
+            // Wire admission already limits this service to MAX_REQUESTS IDs.
+            deferred.push(DeferredResult { id: call.id, request: call.message })
+        }
+        let index: u64 = 0
+        while index < deferred.len() {
+            let entry = deferred[index]
+            let .Some(reply) = server.get_result(entry.request) else {
+                index += 1
+                continue
+            }
+            wire.send_result_response(entry.id, reply) catch {
+                bros.services.Error.Unavailable => { let _ = wire.discard_result_request(entry.id) },
+                _ => ?,
+            }
+            let _ = deferred.try_remove(index)
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        try {
+            provide { bros.dds.Loopback(0, 7, 0) } { serve()? }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("buffer-server: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("buffer-server: could not serve $ACTION")
+                1
+            },
+        }
+    }
+}

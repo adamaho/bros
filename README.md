@@ -400,6 +400,54 @@ wait "$server"
 Look for `bool_value=True` in the stock response. Ordinary nodes still
 require explicit setup to expose a parameter service.
 
+### Live TF2 buffer server
+
+The [buffer server example](examples/buffer_server/main.blood) serves
+`tf2_msgs/action/LookupTransform` at the stock default name
+`/tf2_buffer_server`. It starts with a static `map` → `odom` transform:
+translation `(1, 2, 3)`, identity rotation.
+
+Build from the repository root:
+
+```sh
+mkdir -p .blood
+blood build buffer_server.main -o .blood/buffer-server
+docker run --rm -it --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/buffer-server:/buffer-server:ro" ros:lyrical-ros-base bash
+```
+
+In the container, run the server and look up the sample:
+
+```sh
+/buffer-server &
+ros2 action send_goal --timeout 10 /tf2_buffer_server tf2_msgs/action/LookupTransform \
+  '{target_frame: map, source_frame: odom}'
+```
+
+Expect `SUCCEEDED`, with `frame_id='map'`, `child_frame_id='odom'`,
+the translation above, and `error=0`. Use a fresh container and server
+for the timeout case:
+
+```sh
+/buffer-server &
+ros2 action send_goal --timeout 10 /tf2_buffer_server tf2_msgs/action/LookupTransform \
+  '{target_frame: map, source_frame: missing, timeout: {sec: 2}}'
+```
+
+The goal is accepted, then returns `ABORTED` when the two-second lookup
+timeout elapses. As in stock Lyrical, this timeout path returns the default
+result (`error=0`); the failure is indicated by the action status.
+
+The example runs for 30 seconds. It polls the pending lookups alongside
+discovery and requests, so a missing transform does not block other goals
+or cancellation. It retains results for five seconds, with at most 16
+active or retained goals and 16 outstanding request IDs per service.
+It uses wall time and does not subscribe to `/tf`, `/tf_static`, or `/clock`;
+it publishes status but does not send feedback. The loopback transport
+uses separate DDS participants for the endpoints and targets one local
+Fast DDS peer in domain 0, participant slot 0.
+
 ### Live discovery probe
 
 The [one-shot probe](examples/discover_once/main.blood) listens on
