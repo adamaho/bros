@@ -1069,6 +1069,26 @@ On Linux and macOS, `pkg executables` checks execute access with the
 process's effective credentials. Stock ROS uses real credentials.
 The lists can differ when the two sets of credentials differ.
 
+## List registered component types
+
+```sh
+.blood/bros component types
+.blood/bros component types tf2_ros
+.blood/bros component types --help
+```
+
+Like `ros2 component types`, this offline command reads `rclcpp_components`
+markers from `AMENT_PREFIX_PATH`. The first regular marker for each package
+wins, including symlinks to regular markers. The unfiltered command prints
+package headings in index order with component names indented two spaces.
+Passing a package prints its component names without a heading, or a blank
+line if the package is installed but has no registered components. Component
+names appear in marker order; library paths are omitted.
+
+An unknown package, an unset or empty `AMENT_PREFIX_PATH`, or a marker that
+cannot be read exits 1. Markers must be UTF-8 and at most 1 MiB. Extra
+operands and unsupported options exit 2.
+
 ## Inspect installed interface types
 
 ```sh

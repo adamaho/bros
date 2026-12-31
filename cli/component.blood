@@ -1,0 +1,145 @@
+namespace bros_cli
+
+priv const COMPONENT_RESOURCE: str = "rclcpp_components"
+priv const COMPONENT_MARKER_BYTES: u64 = 1_048_576
+
+priv const COMPONENT_TYPES_HELP: str = """
+usage: bros component types [-h] [package_name]
+
+Output a list of components registered in the ament index
+
+positional arguments:
+  package_name  Package name to look for registered components in
+
+options:
+  -h, --help    show this help message and exit
+"""
+
+priv struct ComponentError { message: str }
+
+priv enum ComponentCommand {
+    Help(str),
+    Types(Option<str>),
+}
+
+// Stock component types reports packages in directory iteration order.
+priv layer ComponentIndexFs: std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        std.os.list_dir(dir) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, dir),
+        }
+    }
+
+    ..
+}
+
+priv fn parse_component_command(args: [str]) -> ComponentCommand fails { UsageError } {
+    let error = UsageError { message: "expected component types [PACKAGE]" }
+    if args.len() < 2 { fail error }
+    if args[1] == "-h" || args[1] == "--help" {
+        return .Help("Usage: bros component types [PACKAGE]\n")
+    }
+    if args[1] != "types" { fail error }
+    let package: Option<str> = .None
+    let options = true
+    for arg in args[2..args.len()] {
+        if options {
+            if arg == "-h" || (arg.len() > 2 && "--help".starts_with(arg)) {
+                return .Help("$COMPONENT_TYPES_HELP\n")
+            }
+            if arg == "--" {
+                options = false
+                continue
+            }
+            if arg.len() > 1 && arg.starts_with("-") { fail error }
+        }
+        if package.is_some() { fail error }
+        package = .Some(arg.clone())
+    }
+    .Types(package)
+}
+
+priv fn component_output(command: ComponentCommand) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ComponentError, std.sys.IoError }
+{
+    let output = ""
+    try {
+        match command {
+            .Help(text) => return text.clone(),
+            .Types(.Some(package)) => {
+                if !bros.ament_index.get_packages_with_prefixes()?.contains(package) {
+                    fail ComponentError { message: "Unable to find package '$package'" }
+                }
+                append_component_types(mut output, package, "")?
+            },
+            .Types(.None) => {
+                let resources = bros.ament_index.get_resources(COMPONENT_RESOURCE)?
+                for package in resources.keys_view() {
+                    output.push("$package\n")
+                    append_component_types(mut output, package, "  ")?
+                }
+            },
+        }
+    } catch {
+        bros.ament_index.Error.MissingPrefixPath =>
+            fail ComponentError { message: "AMENT_PREFIX_PATH is not set or is empty" },
+        bros.ament_index.Error.InvalidResourceName { name } =>
+            fail ComponentError { message: "Invalid component resource name '$name'" },
+        ComponentError { message } => fail ComponentError { message },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail ComponentError { message: "Could not query the ament component index" },
+    }
+    output
+}
+
+priv fn append_component_types(mut output: str, package: str, indent: str)
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ComponentError, bros.ament_index.Error, std.sys.IoError }
+{
+    let resource = bros.ament_index.get_resource(COMPONENT_RESOURCE, package, .Some(COMPONENT_MARKER_BYTES)) catch {
+        bros.ament_index.Error.ResourceNotFound { .. } => {
+            output.push("\n")
+            return
+        },
+        std.Malformed { .. } =>
+            fail ComponentError { message: "Component resource '$package' is not valid UTF-8" },
+        std.sys.IoError { kind: .Invalid | .IsDir, .. } =>
+            fail ComponentError { message: "Component resource '$package' is not regular or exceeds $COMPONENT_MARKER_BYTES bytes" },
+        _ => ?,
+    }
+    let marker = resource.content
+    if marker.is_empty() {
+        output.push("\n")
+        return
+    }
+    // Match splitlines() and retain only the first semicolon-delimited field.
+    let start: u64 = 0
+    let name_end = marker.len()
+    let at: u64 = 0
+    while at < marker.len() {
+        let boundary = at
+        let decoded = std.text.decode_char(marker, at)
+        at += decoded.len
+        let codepoint: u32 = decoded.c
+        match codepoint {
+            ';' if name_end == marker.len() => name_end = boundary,
+            0x0a | 0x0b | 0x0c | 0x0d | 0x1c | 0x1d | 0x1e | 0x85 | 0x2028 | 0x2029 => {
+                output.push(indent)
+                output.push(marker[start..std.num.min(boundary, name_end)])
+                output.push("\n")
+                if codepoint == 0x0d && at < marker.len() && marker.byte(at) == '\n' {
+                    at += 1
+                }
+                start = at
+                name_end = marker.len()
+            },
+            _ => {},
+        }
+    }
+    if start < marker.len() {
+        output.push(indent)
+        output.push(marker[start..name_end])
+        output.push("\n")
+    }
+}

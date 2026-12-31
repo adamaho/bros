@@ -1,0 +1,99 @@
+namespace bros_cli
+
+test "component types dispatches and accepts one positional package and help" {
+    assert parse_command(["component", "types"])? is .Component(.Types(.None))
+    assert parse_command(["component", "types", "tf2_ros"])? is .Component(.Types(.Some("tf2_ros")))
+    assert parse_command(["component", "types", "--", "-fixture"])? is .Component(.Types(.Some("-fixture")))
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        for flag in ["-h", "--help"] {
+            let help = component_output(parse_component_command(["component", "types", flag.clone()])?)?
+            assert help.starts_with("usage: bros component types [-h] [package_name]\n")
+            assert help.ends_with("  -h, --help    show this help message and exit\n")
+        }
+    }
+    let invalid: Vec<Vec<str>> = [
+        ["component"], ["component", "list"], ["component", "types", "--unknown"],
+        ["component", "types", "--package-name", "tf2_ros"], ["component", "types", "first", "second"],
+    ]
+    for args in invalid {
+        assert (try parse_command(args)).is_err()
+    }
+}
+
+test "component types follows overlays and preserves stock grouping and line formatting" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let index = "share/ament_index/resource_index"
+        let overlay = "/overlay/$index/rclcpp_components"
+        let underlay = "/underlay/$index/rclcpp_components"
+        let packages = "/underlay/$index/packages"
+        std.sys.Fs.make_dir_all("$overlay/directory")?
+        std.sys.Fs.make_dir_all(underlay)?
+        std.sys.Fs.make_dir_all(packages)?
+        std.sys.write_text("$packages/shared", "")?
+        std.sys.write_text("$packages/no_components", "")?
+        std.sys.write_text("$packages/empty_marker", "")?
+        std.sys.write_text("$overlay/.hidden", "Hidden;libhidden.so\n")?
+        std.sys.write_text("/overlay/shared-marker", "ns::Z;libz.so\r\n\n ns::A ;liba.so;extra\rUntyped\u{2028};lib.so\nns::Z;libz.so")?
+        std.sys.Fs.symlink("/overlay/shared-marker", "$overlay/shared")?
+        std.sys.write_text("$underlay/shared", "Underlay;underlay.so\n")?
+        std.sys.write_text("$underlay/empty_marker", "")?
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay:/underlay")
+
+        assert component_output(.Types(.None))? ==
+            "shared\n  ns::Z\n  \n   ns::A \n  Untyped\n  \n  ns::Z\nempty_marker\n\n"
+        assert component_output(.Types(.Some("shared")))? == "ns::Z\n\n ns::A \nUntyped\n\nns::Z\n"
+        assert component_output(.Types(.Some("no_components")))? == "\n"
+        assert component_output(.Types(.Some("empty_marker")))? == "\n"
+        let missing = component_output(.Types(.Some("../shared"))) catch {
+            ComponentError { message } => message,
+            _ => ?,
+        }
+        assert missing == "Unable to find package '../shared'"
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/underlay:/overlay")
+        assert component_output(.Types(.Some("shared")))? == "Underlay\n"
+
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/absent")
+        assert component_output(.Types(.None))? == ""
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "")
+        let missing_prefix = component_output(.Types(.None)) catch {
+            ComponentError { message } => message,
+            _ => ?,
+        }
+        assert missing_prefix == "AMENT_PREFIX_PATH is not set or is empty"
+    }
+}
+
+test "component types rejects invalid or oversized selected markers without falling back" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let index = "share/ament_index/resource_index"
+        let overlay = "/overlay/$index/rclcpp_components"
+        let underlay = "/underlay/$index/rclcpp_components"
+        let packages = "/underlay/$index/packages"
+        std.sys.Fs.make_dir_all(overlay)?
+        std.sys.Fs.make_dir_all(underlay)?
+        std.sys.Fs.make_dir_all(packages)?
+        std.sys.write_text("$packages/shared", "")?
+        std.sys.write_text("$underlay/shared", "Underlay;lib.so\n")?
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay:/underlay")
+
+        std.sys.Fs.write("$overlay/shared", [255])?
+        let malformed = component_output(.Types(.Some("shared"))) catch {
+            ComponentError { message } => message,
+            _ => ?,
+        }
+        assert malformed == "Component resource 'shared' is not valid UTF-8"
+        let malformed_all = component_output(.Types(.None)) catch {
+            ComponentError { message } => message,
+            _ => ?,
+        }
+        assert malformed_all == malformed
+
+        let bytes = Vec.filled<u8>(COMPONENT_MARKER_BYTES + 1, 'x')
+        std.sys.Fs.write("$overlay/shared", bytes)?
+        let oversized = component_output(.Types(.Some("shared"))) catch {
+            ComponentError { message } => message,
+            _ => ?,
+        }
+        assert oversized == "Component resource 'shared' is not regular or exceeds $COMPONENT_MARKER_BYTES bytes"
+    }
+}
