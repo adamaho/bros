@@ -1,10 +1,11 @@
 # Burger simulation sensor benchmark
 
-From this directory, build and run the benchmark in release mode:
+From the repository root, build and run the benchmark in release mode:
 
 ```sh
-blood build burger_sim.sensor_benchmark.main -o /tmp/burger-sensor-benchmark
-/tmp/burger-sensor-benchmark
+mkdir -p .blood
+blood build burger_sim.sensor_benchmark.main -o .blood/burger-sensor-benchmark
+.blood/burger-sensor-benchmark
 ```
 
 The three synthetic cases measure handoff for prebuilt `LaserScan` and `Image`

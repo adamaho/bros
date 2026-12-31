@@ -1396,3 +1396,8 @@ and mutex-protected access to the in-memory transport. The timed queue has
 at most one unread sample; the depth-five overflow check is untimed. These
 results do not measure concurrent delivery, fan-out, DDS or network
 latency, or end-to-end sensor production.
+
+The [moving Burger benchmark](examples/burger_sim/README.md) includes
+ray casting and point-cloud projection. In that workload, transferring
+ownership halved allocations per scan from six to three. The timing
+ranges overlapped.
