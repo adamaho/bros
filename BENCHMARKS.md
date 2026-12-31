@@ -351,8 +351,9 @@ UDP endpoints; the writer sent 3,000 measured messages with a requested
 immediately before publish to wait readiness. CPU time is process-wide
 user plus system time, including setup, warmup, and teardown.
 
-All 54,000 samples in the final six blocks arrived in order. Values below
-are medians across trials, with the trial range in parentheses.
+All 54,000 samples in the six measured blocks arrived in order. These
+trials preceded the task-scope cancellation fix. Values below are medians
+across trials, with the trial range in parentheses.
 
 | Wait mode | p50 (µs) | p99 (µs) | CPU time (s) |
 | --- | ---: | ---: | ---: |

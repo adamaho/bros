@@ -69,7 +69,7 @@ pub fn WaitSet.close(move set: WaitSet) {
 ///
 /// Zero timeout polls once, a negative timeout waits indefinitely, and a
 /// positive timeout gets one final scan after the first observation of expiry
-/// if the preceding scan found no readiness. Context
+/// if the preceding scan found no readiness. Context or task-scope
 /// cancellation observed before scanning guards takes precedence over
 /// readiness. With no members an active set fails with `Empty`. No guard is
 /// consumed on clock failure.
@@ -123,7 +123,7 @@ pub fn WaitSet.wait_loopback_subscription(
 ) -> WaitResult needs { std.sys.Clock, std.sys.Poll, Transport, SubscriptionReadiness, bros.dds.LoopbackReadiness }
     fails { WaitSetError, std.Overflow, TransportError } {
     let subscriptions = [subscription]
-    if set.cancellation.is_cancelled() { return .Cancelled }
+    if wait_cancelled(set) { return .Cancelled }
     if timeout.ns == 0 { return wait_for_subscriptions(set, subscriptions, timers, clock, .Relative(timeout))? }
     let started = std.sys.Clock.now()
     let deadline = remaining_wait_timeout(timeout, started)
@@ -183,7 +183,7 @@ priv fn wait_on_loopback(
 ) -> WaitResult needs { std.sys.Clock, std.sys.Poll, Transport, SubscriptionReadiness, bros.dds.LoopbackReadiness }
     fails { WaitSetError, std.Overflow, TransportError } {
     let subscriptions = [subscription]
-    if set.cancellation.is_cancelled() { return .Cancelled }
+    if wait_cancelled(set) { return .Cancelled }
     if timeout.ns == 0 { return wait_for_subscriptions(set, subscriptions, timers, clock, .Relative(timeout))? }
     let started = std.sys.Clock.now()
     let deadline = remaining_wait_timeout(timeout, started)
@@ -211,7 +211,7 @@ priv fn wait_with_poller(
         || scan_wait_subscriptions(subscriptions)?,
         |pause_ns| {
             let before = std.sys.Clock.now()
-            if (std.sys.Poll.wait(mut poller, mut events, .Some(pause_ns)) ?? 0) == 0 {
+            if (std.sys.Poll.wait(mut poller, mut events, .Some(pause_ns)) ?? 0) == 0 && !wait_cancelled(set) {
                 let elapsed = std.sys.Clock.now().saturating_sub(before)
                 let remaining = pause_ns.saturating_sub(elapsed)
                 if remaining > 0 { sleep_wait(remaining) }
@@ -246,6 +246,10 @@ priv fn sleep_wait(ns: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
 }
 
+priv fn wait_cancelled(set: WaitSet) -> bool {
+    set.cancellation.is_cancelled() || std.tasks.scope_cancelled()
+}
+
 priv fn scan_wait_subscriptions(subscriptions: [SubscriptionId]) -> Vec<u64>
     needs { Transport, SubscriptionReadiness } fails { TransportError } {
     Transport.poll()?
@@ -277,14 +281,14 @@ priv fn wait_loop(
     scan_subscriptions: || -> Vec<u64> fails E,
     pause: |u64| -> (),
 ) -> WaitResult needs { std.sys.Clock } fails { WaitSetError, std.Overflow, E } {
-    if set.cancellation.is_cancelled() { return .Cancelled }
+    if wait_cancelled(set) { return .Cancelled }
     let guards = set.guards.view_linear()
     if guards.is_empty() && timers.is_empty() && !has_subscriptions { fail WaitSetError.Empty }
 
     let started_ns = if timeout is .Relative(duration) && duration.ns > 0 { std.sys.Clock.now() } else { 0u64 }
     let final_scan = false
     loop {
-        if set.cancellation.is_cancelled() { return .Cancelled }
+        if wait_cancelled(set) { return .Cancelled }
         let ready_guards: Vec<u64> = []
         let ready_timers: Vec<u64> = []
         let pause_ns = SPIN_POLL_NS
@@ -307,7 +311,7 @@ priv fn wait_loop(
         }
 
         let ready_subscriptions = scan_subscriptions()?
-        if set.cancellation.is_cancelled() { return .Cancelled }
+        if wait_cancelled(set) { return .Cancelled }
         for index in 0..guards.len() {
             if guards[index].reset() { ready_guards.push(index) }
         }

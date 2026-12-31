@@ -199,6 +199,73 @@ test "DDS reusable Loopback wait closes partial registrations and counts setup a
     }
 }
 
+priv layer WaitForScopeCancellation(polling: std.tasks.CancelSource): std.sys.Poll
+    needs { std.sys.Poll, std.tasks.Tasks, std.sim.NetCtrl } {
+    fn wait(mut _poller: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>)
+        -> u64 fails { std.sys.IoError } {
+        assert !std.tasks.scope_cancelled()
+        assert std.sim.NetCtrl.live_pollers().len() == 1
+        polling.cancel()
+        std.tasks.sleep(std.time.seconds(2)) ?? ()
+        assert std.tasks.scope_cancelled()
+        0
+    }
+    ..
+}
+
+priv fn cancelled_loopback_wait(polling: std.tasks.CancelSource, reuse: bool) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.tasks.Tasks, std.sim.NetCtrl }
+    fails { bros.TransportError, bros.RosArgumentError, bros.ContextError, bros.WaitSetError, std.Overflow } {
+    provide { Loopback(198, 2, 3), WaitForScopeCancellation(polling) } {
+        let reader = bros.Transport.subscribe(bros.EndpointConfig {
+            topic: "/cancel_wait", type_name: "std_msgs/msg/UInt8", qos: bros.QoS.sensor_data(),
+        })?
+        defer bros.Transport.unsubscribe(reader)?
+        let context = bros.Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let clock = bros.time.Clock.new(.Steady)
+        let forever = std.time.Duration { ns: -1 }
+        let start = std.sys.Clock.now()
+        let result = if reuse {
+            provide { bros.LoopbackWait.Reuse(set, reader) } {
+                bros.LoopbackWait.wait([], clock, forever)?
+            }
+        } else {
+            set.wait_loopback_subscription(reader, [], clock, forever)?
+        }
+        assert context.ok()
+        assert std.sys.Clock.now() == start
+        assert std.sim.NetCtrl.live_pollers().is_empty()
+        result is .Cancelled
+    }
+}
+
+test "DDS Loopback wait exits on active task-scope cancellation and releases its poller" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        for reuse in [false, true] {
+            let polling = std.tasks.CancelSource.new()
+            defer polling.close()
+            scope {
+                let waiter = fork {
+                    let result: Result<bool, str> = try {
+                        .Ok(cancelled_loopback_wait(polling, reuse)?)
+                    } catch {
+                        _ => .Err("unexpected wait error"),
+                    }
+                    result
+                }
+                let entered = polling.token().wait_timeout(2_000_000_000)
+                std.tasks.scope_token().cancel()
+                assert std.tasks.Task.join(move waiter) is .Ok(.Ok(true))
+                assert entered
+            }
+        }
+    }
+}
+
 test "DDS SharedLoopback readiness checks best-effort samples without polling or taking" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, SharedLoopback(198, 2, 3) } {
         check_subscription_readiness(198, .BestEffort)?
