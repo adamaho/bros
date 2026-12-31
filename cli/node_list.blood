@@ -13,21 +13,17 @@ priv struct GraphListOptions {
     local_slot: u64,
 }
 
-@derive(Copy)
-priv enum GraphOptionsKind { NodeList, TopicList, TopicQuery }
+@derive(Copy, Eq)
+priv enum GraphListKind { Node, Topic, Service, TopicQuery }
 
 priv fn parse_node_list(args: [str]) -> GraphListOptions fails { UsageError } {
     if args.len() < 2 || args[1] != "list" {
         fail UsageError { message: "expected node list" }
     }
-    parse_graph_list(args[2..args.len()], false)?
+    parse_graph_list(args[2..args.len()], .Node)?
 }
 
-priv fn parse_graph_list(args: [str], topics: bool) -> GraphListOptions fails { UsageError } {
-    parse_graph_options(args, if topics { .TopicList } else { .NodeList })?
-}
-
-priv fn parse_graph_options(args: [str], kind: GraphOptionsKind) -> GraphListOptions fails { UsageError } {
+priv fn parse_graph_list(args: [str], kind: GraphListKind) -> GraphListOptions fails { UsageError } {
     let spin_ns: Option<u64> = .None
     let peer_slots: Vec<u64> = []
     let local_slot: Option<u64> = .None
@@ -38,9 +34,10 @@ priv fn parse_graph_options(args: [str], kind: GraphOptionsKind) -> GraphListOpt
         let flag = args[at]
         at += 1
         match flag {
-            "-a" | "--all" if kind is .NodeList && !include_hidden => include_hidden = true,
-            "--include-hidden-topics" if kind is .TopicList && !include_hidden => include_hidden = true,
-            "-t" | "--show-types" if kind is .TopicList && !show_types => show_types = true,
+            "-a" | "--all" if kind == .Node && !include_hidden => include_hidden = true,
+            "--include-hidden-topics" if kind == .Topic && !include_hidden => include_hidden = true,
+            "--include-hidden-services" if kind == .Service && !include_hidden => include_hidden = true,
+            "-t" | "--show-types" if (kind == .Topic || kind == .Service) && !show_types => show_types = true,
             "--spin-time" if spin_ns.is_none() => {
                 let error = UsageError { message: "--spin-time requires seconds from 0 to ${MAX_GRAPH_SPIN_SECONDS}" }
                 if at == args.len() { fail error }
@@ -120,6 +117,15 @@ priv fn poll_graph_list(mut reader: bros.dds.GraphReader, mut cache: bros.graph.
         if remaining == 0 { break }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(GRAPH_POLL_NS, remaining)))
     }
+}
+
+priv fn discover_graph_endpoints(domain: u32, options: GraphListOptions) -> Vec<bros.rtps.SedpEndpoint>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    let cache = bros.graph.Cache.new()
+    let reader = bros.dds.GraphReader.open_topics(domain, options.local_slot, options.peer_slots)?
+    defer reader.close(mut cache)
+    poll_graph_list(mut reader, mut cache, options.spin_ns)?
+    reader.topic_endpoints()
 }
 
 priv fn node_command(args: [str])

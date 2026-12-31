@@ -115,3 +115,36 @@ test "DDS topic discovery reports capacity before acknowledging an unrecorded pu
         }
     }
 }
+
+test "DDS graph endpoint discovery retains valid ROS service metadata alongside topics" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 205
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+        defer std.sys.Net.close_quiet(move meta)
+        let destination = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery)
+        let cache = bros.graph.Cache.new()
+        let reader = GraphReader.open_topics(domain, 1, [0])?
+        defer reader.close(mut cache)
+        let remote = GRAPH_TEST_REMOTE
+        let sedp = SharedSedp.new(remote, ports.user)?
+        let request = sedp.announce_named([0, 0, 1, 4], GRAPH_QOS,
+            "rq/mapRequest", "nav_msgs::srv::dds_::GetMap_Request_")?
+        let reply = sedp.announce_named([0, 0, 1, 3], GRAPH_QOS,
+            "rr/mapReply", "nav_msgs::srv::dds_::GetMap_Response_")?
+        let malformed = sedp.announce_named([0, 0, 2, 3], GRAPH_QOS,
+            "rr/malformedReply", "nav_msgs::srv::dds_::GetMap_Request_")?
+        let topic = sedp.announce_named([0, 0, 3, 3], GRAPH_QOS,
+            "rt/odom", "nav_msgs::msg::dds_::Odometry_")?
+        bros.udp.send(meta, destination, sedp.participant_packet(domain, 0, 1)?)?
+        for packet in sedp.packets(reader.local, [request, reply, malformed, topic], .None, .None, 8192)? {
+            bros.udp.send(meta, destination, packet)?
+        }
+        reader.poll(mut cache)?
+        let endpoints = reader.topic_endpoints()
+        assert endpoints.len() == 3
+        assert (endpoints.any { endpoint => endpoint.topic_name == "rq/mapRequest" })
+        assert (endpoints.any { endpoint => endpoint.topic_name == "rr/mapReply" })
+        assert (endpoints.any { endpoint => endpoint.topic_name == "rt/odom" })
+    }
+}

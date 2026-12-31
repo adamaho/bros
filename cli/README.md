@@ -134,6 +134,25 @@ $ /bros topic type /cmd_vel --peer-slot 1 --spin-time 2
 geometry_msgs/msg/TwistStamped
 ```
 
+## List services
+
+```sh
+.blood/bros service list
+.blood/bros service list -t --include-hidden-services --peer-slot 1 --peer-slot 2
+```
+
+`service list` prints discovered service names in lexical order. A service
+appears when its request reader or reply writer is discovered. Client
+endpoints alone do not add names or types to the list. `-t` (`--show-types`)
+appends the sorted distinct ROS types, for example `/map [nav_msgs/srv/GetMap]`.
+Use `--include-hidden-services` to include names with a component starting
+with `_`.
+
+The command uses the same `ROS_DOMAIN_ID`, `--spin-time`, `--peer-slot`, and
+`--local-slot` settings as [node list](#list-nodes). Start the peers first.
+An empty result prints nothing and exits 0. Invalid arguments exit 2;
+transport and output errors exit 1.
+
 ## List nodes
 
 ```sh

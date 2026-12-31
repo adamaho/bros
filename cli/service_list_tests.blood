@@ -1,0 +1,66 @@
+namespace bros_cli
+
+test "service list parses its flags and graph discovery options" {
+    let .ServiceList(defaults) = parse_command(["service", "list"])? else {
+        assert false
+        return
+    }
+    assert !defaults.show_types && !defaults.include_hidden && defaults.peer_slots == [0]
+    let .ServiceList(options) = parse_command(["service", "list", "--show-types",
+        "--include-hidden-services", "--spin-time", "0.5", "--peer-slot", "1",
+        "--peer-slot", "2", "--local-slot", "0"])? else {
+        assert false
+        return
+    }
+    assert options.show_types && options.include_hidden && options.spin_ns == 500_000_000
+    assert options.local_slot == 0 && options.peer_slots == [1, 2]
+    assert (try parse_command(["service", "list", "-t", "--show-types"])).is_err()
+    assert (try parse_command(["service", "list", "--include-hidden-services", "--include-hidden-services"])).is_err()
+    assert (try parse_command(["service", "list", "--include-hidden-topics"])).is_err()
+    assert (try parse_command(["topic", "list", "--include-hidden-services"])).is_err()
+    assert (try parse_node_list(["node", "list", "--include-hidden-services"])).is_err()
+}
+
+priv fn test_service_endpoint(topic_name: str, type_name: str, kind: u8) -> bros.rtps.SedpEndpoint {
+    let guid: [u8; 16] = [0; 16]
+    guid[15] = kind
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: guid, topic_name: topic_name.clone(), type_name: type_name.clone(),
+        reliability: .BestEffort, durability: .Volatile, lifespan_ns: .None, unicast: [],
+    }
+}
+
+test "service list demangles and sorts distinct service types from server endpoints" {
+    let endpoints = [
+        test_service_endpoint("rr/zReply", "std_srvs::srv::dds_::Trigger_Response_", 3),
+        test_service_endpoint("rq/zRequest", "std_srvs::srv::dds_::Trigger_Request_", 4),
+        test_service_endpoint("rr/zReply", "nav_msgs::srv::dds_::GetMap_Response_", 2),
+        test_service_endpoint("rq/aRequest", "std_srvs::srv::dds_::SetBool_Request_", 7),
+        test_service_endpoint("rq/_private/resetRequest", "std_srvs::srv::dds_::Trigger_Request_", 4),
+        test_service_endpoint("rr/a/_action/send_goalReply", "tf2_msgs::action::dds_::LookupTransform_SendGoal_Response_", 3),
+        test_service_endpoint("rq/clientRequest", "std_srvs::srv::dds_::Trigger_Request_", 3),
+        test_service_endpoint("rr/clientReply", "std_srvs::srv::dds_::Trigger_Response_", 4),
+        test_service_endpoint("rq/zRequest", "std_srvs::srv::dds_::SetBool_Request_", 3),
+        test_service_endpoint("rt/z/_service_event", "std_srvs::srv::dds_::Trigger_Event_", 3),
+    ]
+    assert format_service_list(endpoints, parse_graph_list([], .Service)?) == "/a\n/z\n"
+    assert format_service_list(endpoints, parse_graph_list(["-t"], .Service)?) ==
+        "/a [std_srvs/srv/SetBool]\n/z [nav_msgs/srv/GetMap, std_srvs/srv/Trigger]\n"
+    assert format_service_list(endpoints, parse_graph_list(["-t", "--include-hidden-services"], .Service)?) ==
+        "/_private/reset [std_srvs/srv/Trigger]\n/a [std_srvs/srv/SetBool]\n/a/_action/send_goal [tf2_msgs/action/LookupTransform_SendGoal]\n/z [nav_msgs/srv/GetMap, std_srvs/srv/Trigger]\n"
+}
+
+test "service list drops invalid endpoint roles, names and types even when hidden services are included" {
+    let endpoints = [
+        test_service_endpoint("rq/forgedRequest", "std_srvs::srv::dds_::Trigger_Request_", 0xc4),
+        test_service_endpoint("rr/swappedReply", "std_srvs::srv::dds_::Trigger_Request_", 3),
+        test_service_endpoint("rq//badRequest", "std_srvs::srv::dds_::Trigger_Request_", 4),
+        test_service_endpoint("rq/bad\n/nameRequest", "std_srvs::srv::dds_::Trigger_Request_", 4),
+        test_service_endpoint("rq/_escape\u{001b}Request", "std_srvs::srv::dds_::Trigger_Request_", 4),
+        test_service_endpoint("rr/bad_typeReply", "std_srvs::srv::dds_::Trigger\r_Response_", 3),
+        test_service_endpoint("rr/bad_packageReply", "std_\0srvs::srv::dds_::Trigger_Response_", 3),
+        test_service_endpoint("rr/foreignReply", "DDS::Custom_Response_", 3),
+    ]
+    assert format_service_list(endpoints, parse_graph_list(["--include-hidden-services"], .Service)?).is_empty()
+    assert format_service_list(endpoints, parse_graph_list(["-t", "--include-hidden-services"], .Service)?).is_empty()
+}
