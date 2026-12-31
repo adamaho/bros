@@ -404,6 +404,22 @@ It compares each point against the odometry pose and the scanner height
 of 0.143 m. `BROS_REQUIRE_TURN=1` requires at least ten distinct matched
 timestamps and a yaw change of more than 0.45 rad from the first match.
 
+To replay the same transform chain using only Blood, build the listener
+and start it after the player has published the static transforms. The
+listener runs on slot 1, so `--peer-slot 1` puts the player on slot 0.
+
+```sh
+blood build tf2_echo.main -o .blood/turn-demo/tf2_echo
+docker run --init --rm --network none \
+  -v "$PWD/.blood/turn-demo:/demo:ro" -v "$capture/turn:/turn:ro" \
+  ubuntu:26.04 bash -ec '
+    /demo/bros_cli bag play /turn --topics /tf /tf_static --peer-slot 1 & player=$!
+    sleep 3
+    /demo/tf2_echo odom base_scan & listener=$!
+    wait "$player"
+    kill "$listener"'
+```
+
 To check the recorded transform chain independently, replay the same bag
 with stock Lyrical after the simulation exits:
 
