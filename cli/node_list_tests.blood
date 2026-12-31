@@ -51,3 +51,42 @@ test "node list waits only its discovery window and succeeds with an empty graph
         assert std.sys.Clock.Test.reading() == 25_000_000
     }
 }
+
+priv layer AnnouncePeerOnSleep(packet: Vec<u8>, destination: std.sys.SocketAddr): std.sys.Clock
+    needs { std.sys.Clock.TestControl, std.sys.Net } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        try {
+            let source = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move source)
+            bros.udp.send(source, destination, packet)?
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        std.sys.Clock.Test.advance(duration)
+    }
+}
+
+test "node list polls an announcement received during a 10 ms discovery window" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 220
+        let peer_port = bros.addressing.unicast_ports(domain.to_u64(), 0)?.discovery
+        let reader_port = bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(peer_port))?
+        defer std.sys.Net.close_quiet(move peer)
+        let writer = bros.dds.GraphWriter.new([1; 12], reader_port, false)?
+        let announcement = writer.participant_packet(domain, 0, 1)?
+        let options = parse_node_list(["node", "list", "--spin-time", "0.01"])?
+        provide { AnnouncePeerOnSleep(announcement, std.sys.SocketAddr.localhost(reader_port)) } {
+            assert discover_node_names(domain, options)?.is_empty()
+        }
+        assert std.sys.Clock.Test.reading() == 10_000_000
+        let bytes = std.bytes.Bytes.new()
+        assert (bros.udp.receive(peer, mut bytes, 8192)?).is_some()
+        bytes.clear()
+        // The initial SPDP is followed by a reply only after the peer is discovered.
+        assert (bros.udp.receive(peer, mut bytes, 8192)?).is_some()
+    }
+}
