@@ -1,0 +1,289 @@
+namespace bros.urdf
+
+priv const MAX_DOCUMENT_BYTES: u64 = 1_048_576
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_LINKS: u64 = 1024
+priv const MAX_JOINTS: u64 = 1024
+priv const MAX_NAME_BYTES: u64 = 256
+priv const ZERO: [f64; 3] = [0.0, 0.0, 0.0]
+priv const DEFAULT_AXIS: [f64; 3] = [1.0, 0.0, 0.0]
+
+@derive(Copy)
+priv enum Element {
+    Robot
+    Link
+    Joint
+    Leaf
+    Other
+}
+
+@derive(Copy)
+priv struct OpenTag {
+    name_start: u64
+    name_end: u64
+    element: Element
+}
+
+priv struct PendingJoint {
+    name: str = ""
+    kind: JointKind = .Fixed
+    parent: Option<str> = .None
+    child: Option<str> = .None
+    origin: Option<([f64; 3], [f64; 3])> = .None
+    axis: Option<[f64; 3]> = .None
+}
+
+priv struct Document {
+    name: Option<str> = .None
+    links: Vec<str> = []
+    joints: Vec<Joint> = []
+    joint: PendingJoint = PendingJoint {}
+    stack: Vec<OpenTag> = []
+}
+
+/// Load the kinematic subset of a UTF-8 URDF document. Visuals, dynamics,
+/// limits and other non-kinematic elements are skipped. Origins default to
+/// zero and moving axes default to +X. DTDs and custom entities are rejected.
+/// Limits: 1 MiB per document, 64 KiB per XML token, 16 attributes per tag,
+/// 64 nested elements, 1024 links and joints each, and 256 bytes per name.
+pub fn parse(source: str) -> Tree fails { Error } {
+    if source.len() > MAX_DOCUMENT_BYTES { fail .Limit }
+    let scanner = xml.Scanner.with_options(xml.Options {
+        max_token_bytes: 65_536,
+        max_attributes: 16,
+    })
+    scanner.push(source)
+    scanner.finish()
+
+    let document = Document {}
+    loop {
+        let step = scanner.next() catch {
+            xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } => fail .Limit,
+            xml.Error.Malformed { at, .. } | xml.Error.Truncated { at } | xml.Error.WrongState { at } => fail .Xml { at },
+        }
+        match step {
+            .Token { token } => document.read(token, scanner.buffer())?,
+            .Eof => break,
+            .NeedMore => fail .Xml { at: scanner.offset() },
+        }
+    }
+    let .Some(name) = document.name else { fail .Xml { at: source.len() } }
+    if !document.stack.is_empty() { fail .Xml { at: source.len() } }
+    let root = root_link(document.links, document.joints)?
+    Tree { name, root, links: document.links, joints: document.joints }
+}
+
+priv fn Document.read(mut doc: Document, token: xml.Token, buf: [u8]) fails { Error } {
+    let depth = doc.stack.len()
+    let parent = if depth == 0 { Element.Robot } else { doc.stack[depth - 1].element }
+    let at = token.start
+    match token.kind {
+        .StartTag | .EmptyTag => {
+            if depth == MAX_DEPTH { fail .Limit }
+            validate_attributes(token, buf)?
+            let element = doc.open(token, buf, parent)?
+            if token.kind is .StartTag {
+                doc.stack.push(OpenTag { name_start: token.name_start, name_end: token.name_end, element })
+            } else {
+                doc.close(element)?
+            }
+        },
+        .EndTag => {
+            let open = doc.stack.pop() catch { NotFound => fail .Xml { at } }
+            if !std.bytes.eq(buf[open.name_start..open.name_end], token.qualified(buf)) { fail .Xml { at } }
+            doc.close(open.element)?
+        },
+        .Text => {
+            let body = token.content(buf)
+            let start: u64 = if at == 0 && body.len() >= 3 && std.bytes.eq(body[0..3], "\u{feff}") { 3 } else { 0 }
+            let text = body[start..body.len()]
+            validate_references(text, token.body_start + start)?
+            if depth == 0 || !(parent is .Other) {
+                let blank = if depth == 0 { only_space(text) } else { only_space(xml.decode(text)) }
+                if !blank { fail .Xml { at } }
+            }
+        },
+        .Cdata => {
+            if depth == 0 || (!(parent is .Other) && !only_space(token.content(buf))) { fail .Xml { at } }
+        },
+        .Declaration => fail .Declaration { at },
+        .Pi => {
+            if std.bytes.eq(token.qualified(buf), "xml") {
+                validate_xml_declaration(token, buf)?
+            }
+        },
+        .Comment => (),
+    }
+}
+
+priv fn Document.open(mut doc: Document, token: xml.Token, buf: [u8], parent: Element) -> Element fails { Error } {
+    let tag = token.qualified(buf)
+    if doc.stack.is_empty() {
+        if doc.name.is_some() || !std.bytes.eq(tag, "robot") { fail .Xml { at: token.start } }
+        doc.name = .Some(required_name(token, buf, "name")?)
+        return .Robot
+    }
+    match parent {
+        .Robot => {
+            if std.bytes.eq(tag, "link") {
+                if doc.links.len() == MAX_LINKS { fail .Limit }
+                doc.links.push(required_name(token, buf, "name")?)
+                return .Link
+            }
+            if std.bytes.eq(tag, "joint") {
+                if doc.joints.len() == MAX_JOINTS { fail .Limit }
+                let name = required_name(token, buf, "name")?
+                let kind_text = required_name(token, buf, "type")?
+                let kind: JointKind = match kind_text {
+                    "fixed" => .Fixed,
+                    "continuous" => .Continuous,
+                    "revolute" => .Revolute,
+                    "prismatic" => .Prismatic,
+                    _ => fail .UnsupportedJoint { joint: name, kind: kind_text },
+                }
+                doc.joint = PendingJoint { name, kind }
+                return .Joint
+            }
+            .Other
+        },
+        .Joint => doc.joint.read(token, buf)?,
+        .Leaf => fail .Xml { at: token.start },
+        .Link | .Other => .Other,
+    }
+}
+
+priv fn Document.close(mut doc: Document, element: Element) fails { Error } {
+    if !(element is .Joint) { return }
+    let joint = std.mem.replace(mut doc.joint, PendingJoint {})
+    let .Some(parent) = joint.parent else { fail .MissingEndpoint { joint: joint.name, endpoint: "parent" } }
+    let .Some(child) = joint.child else { fail .MissingEndpoint { joint: joint.name, endpoint: "child" } }
+    let (xyz, rpy) = joint.origin ?? (ZERO, ZERO)
+    let axis: Option<[f64; 3]> = if joint.kind is .Fixed { .None } else { .Some(joint.axis ?? DEFAULT_AXIS) }
+    doc.joints.push(Joint { name: joint.name, kind: joint.kind, parent, child, xyz, rpy, axis })
+}
+
+priv fn PendingJoint.read(mut joint: PendingJoint, token: xml.Token, buf: [u8]) -> Element fails { Error } {
+    let tag = token.qualified(buf)
+    let at = token.start
+    if std.bytes.eq(tag, "parent") {
+        if joint.parent.is_some() { fail .DuplicateElement { at, element: "parent" } }
+        joint.parent = .Some(required_name(token, buf, "link")?)
+    } else if std.bytes.eq(tag, "child") {
+        if joint.child.is_some() { fail .DuplicateElement { at, element: "child" } }
+        joint.child = .Some(required_name(token, buf, "link")?)
+    } else if std.bytes.eq(tag, "origin") {
+        if joint.origin.is_some() { fail .DuplicateElement { at, element: "origin" } }
+        joint.origin = .Some((vector_attribute(token, buf, "xyz")? ?? ZERO, vector_attribute(token, buf, "rpy")? ?? ZERO))
+    } else if std.bytes.eq(tag, "axis") {
+        if joint.axis.is_some() { fail .DuplicateElement { at, element: "axis" } }
+        let .Some(axis) = vector_attribute(token, buf, "xyz")? else { fail .MissingAttribute { at, attribute: "xyz" } }
+        if !(joint.kind is .Fixed) && axis == ZERO { fail .InvalidAttribute { at, attribute: "xyz" } }
+        joint.axis = .Some(axis)
+    } else {
+        return .Other
+    }
+    .Leaf
+}
+
+priv fn required_name(token: xml.Token, buf: [u8], attribute: str) -> str fails { Error } {
+    let .Some(attr) = token.attr_qualified(buf, attribute) else {
+        fail .MissingAttribute { at: token.start, attribute: attribute.clone() }
+    }
+    let value = attr.value(buf)
+    if value.len() > MAX_NAME_BYTES { fail .Limit }
+    if only_space(value) { fail .InvalidAttribute { at: attr.value_start, attribute: attribute.clone() } }
+    value
+}
+
+priv fn vector_attribute(token: xml.Token, buf: [u8], attribute: str) -> Option<[f64; 3]> fails { Error } {
+    let .Some(attr) = token.attr_qualified(buf, attribute) else { return .None }
+    let value = attr.value(buf)
+    let vector = parse_vector(value) catch {
+        std.Malformed { .. } => fail .InvalidAttribute { at: attr.value_start, attribute: attribute.clone() },
+    }
+    .Some(vector)
+}
+
+priv fn xml_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }
+
+priv fn only_space(bytes: [u8]) -> bool {
+    for byte in bytes {
+        if !xml_space(byte) { return false }
+    }
+    true
+}
+
+priv fn parse_vector(bytes: [u8]) -> [f64; 3] fails { std.Malformed } {
+    let result = ZERO
+    let at: u64 = 0
+    for index in 0..3 {
+        while at < bytes.len() && xml_space(bytes[at]) { at += 1 }
+        let start = at
+        while at < bytes.len() && !xml_space(bytes[at]) { at += 1 }
+        if start == at { fail std.Malformed { at } }
+        let value = std.num.parse_f64_bytes(bytes[start..at])?
+        if !std.f64.is_finite(value) { fail std.Malformed { at: start } }
+        result[index] = value
+    }
+    if !only_space(bytes[at..bytes.len()]) { fail std.Malformed { at } }
+    result
+}
+
+priv fn validate_attributes(token: xml.Token, buf: [u8]) fails { Error } {
+    let attrs = token.attrs(buf)
+    while attrs.next(buf) is .Some(attr) {
+        validate_references(attr.raw_value(buf), attr.value_start)?
+    }
+}
+
+// The XML scanner checks markup; its decoder deliberately leaves broken and
+// custom references verbatim. Require every individual reference to decode.
+priv fn validate_references(bytes: [u8], offset: u64) fails { Error } {
+    let end = bytes.len()
+    let at = std.bytes.find_byte(bytes, 0, end, '&')
+    while at < end {
+        let semi = std.bytes.find_byte(bytes, at + 1, end, ';')
+        if semi == end || std.bytes.find_byte(bytes, at + 1, semi, '&') != semi {
+            fail .Xml { at: offset + at }
+        }
+        let reference = bytes[at..semi + 1]
+        if xml.decode(reference).len() == reference.len() { fail .Xml { at: offset + at } }
+        at = std.bytes.find_byte(bytes, semi + 1, end, '&')
+    }
+}
+
+// XML's declaration uses the same quoted-value syntax as tag attributes, but
+// permits only these fields in order. The scanner checks the PI's placement.
+priv fn validate_xml_declaration(token: xml.Token, buf: [u8]) fails { Error } {
+    let at = token.start
+    let body = token.content(buf)
+    let scanner = xml.Scanner.new()
+    scanner.push("<xml")
+    scanner.push(body)
+    scanner.push(">")
+    scanner.finish()
+    let declaration = scanner.next() catch {
+        xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.WrongState { .. }
+        | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } => fail .Xml { at },
+    }
+    let .Token { token: tag } = declaration else { fail .Xml { at } }
+    let data = scanner.buffer()
+    if !(tag.kind is .StartTag) || tag.end != data.len() { fail .Xml { at } }
+    let attrs = tag.attrs(data)
+    let .Some(version) = attrs.next(data) else { fail .Xml { at } }
+    if !std.bytes.eq(version.qualified(data), "version") || !std.bytes.eq(version.raw_value(data), "1.0") {
+        fail .Xml { at }
+    }
+    let next = attrs.next(data)
+    if next is .Some(encoding) && std.bytes.eq(encoding.qualified(data), "encoding") {
+        let value = encoding.raw_value(data)
+        if value.len() != 5 || !std.text.eq_ignore_ascii_case(xml.decode(value), "UTF-8") { fail .Xml { at } }
+        next = attrs.next(data)
+    }
+    if next is .Some(standalone) {
+        let value = standalone.raw_value(data)
+        if !std.bytes.eq(standalone.qualified(data), "standalone")
+            || !(std.bytes.eq(value, "yes") || std.bytes.eq(value, "no"))
+            || attrs.next(data).is_some() { fail .Xml { at } }
+    }
+}

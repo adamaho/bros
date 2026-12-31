@@ -1,0 +1,179 @@
+namespace bros.urdf
+
+test "Burger URDF matches the simulator's fixed transforms and wheel joints" {
+    let tree = parse(bros.sim.robot_description().data)?
+    assert tree.name == "bros_burger"
+    assert tree.root == "base_footprint"
+    assert tree.links == ["base_footprint", "base_link", "base_scan", "imu_link", "wheel_left_link", "wheel_right_link"]
+    assert tree.joints.len() == 5
+    let fixed = bros.sim.fixed_transforms()
+    for index in 0..fixed.len() {
+        let transform = fixed[index]
+        let joint = tree.joints[index]
+        let translation = transform.transform.translation
+        assert joint.name == "${transform.child_frame_id}_joint"
+        assert joint.parent == transform.header.frame_id && joint.child == transform.child_frame_id
+        assert joint.kind is .Fixed
+        assert joint.xyz == [translation.x, translation.y, translation.z]
+        assert joint.rpy == [0.0, 0.0, 0.0] && joint.axis.is_none()
+    }
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let wheel_names = bros.sim.Drive.new().joint_state(stamp).name
+    let wheel_links = ["wheel_left_link", "wheel_right_link"]
+    let wheel_y: [f64; 2] = [0.08, -0.08]
+    for index in 0..wheel_names.len() {
+        let joint = tree.joints[fixed.len() + index]
+        assert joint.name == wheel_names[index]
+        assert joint.parent == "base_link" && joint.child == wheel_links[index]
+        assert joint.kind is .Continuous
+        assert joint.xyz == [0.0, wheel_y[index], 0.0] && joint.rpy == [0.0, 0.0, 0.0]
+        assert joint.axis == .Some([0.0, 1.0, 0.0])
+    }
+}
+
+test "URDF supports revolute and prismatic joints, forward references, and kinematic defaults" {
+    let tree = parse("""
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- The root link is declared last. -->
+<robot name="test">
+  <joint name="hinge" type="revolute">
+    <parent link="base&amp;mount"></parent><child link="middle"/>
+    <origin rpy="-1e-1&#x9; +2.0  .3" xyz=" 1  2  3 "/>
+    <axis xyz="0 0 -2"/>
+    <limit lower="-1" upper="1" effort="1" velocity="1"/>
+  </joint>
+  <link name="middle"><visual><origin xyz="6 7 8"/></visual></link>
+  <joint name="slider" type="prismatic">
+    <child link="tip"/><parent link="middle"/>
+    <limit lower="0" upper="1" effort="1" velocity="1"/>
+  </joint>
+  <link name="tip"/>
+  <link name="base&#38;mount"/>
+</robot>
+""")?
+    assert tree.root == "base&mount"
+    assert tree.joints[0].kind is .Revolute
+    assert tree.joints[0].xyz == [1.0, 2.0, 3.0]
+    assert tree.joints[0].rpy == [-0.1, 2.0, 0.3]
+    assert tree.joints[0].axis == .Some([0.0, 0.0, -2.0])
+    assert tree.joints[1].kind is .Prismatic
+    assert tree.joints[1].xyz == [0.0, 0.0, 0.0] && tree.joints[1].rpy == [0.0, 0.0, 0.0]
+    assert tree.joints[1].axis == .Some([1.0, 0.0, 0.0])
+    let single = parse("<robot name='r'><link name='a'/></robot>")?
+    assert single.root == "a" && single.joints.is_empty()
+}
+
+test "URDF rejects malformed XML and does not resolve custom entities" {
+    for invalid in [
+        "",
+        "<link name='a'/>",
+        "<robot name='r'><link name='a'></robot>",
+        "<robot name='r'><link name='a'/>",
+        "<robot name='r'><link name='a'/></robot><robot name='s'/>",
+        "<robot name='r'><link name='a' name='b'/></robot>",
+        "<robot name='r'><link name='a<b'/></robot>",
+        "<robot name='r'><link name='a'/>non-whitespace</robot>",
+        "<robot name='r'><link name='a'><visual>&unknown;</visual></link></robot>",
+        "<robot name='r'><link name='bad&amp'/></robot>",
+        "<robot name='r'><link name='bad&unknown&amp;'/></robot>",
+        "<robot name='r'><link name='bad&#x0;'/></robot>",
+        "<?xml broken?><robot name='r'><link name='a'/></robot>",
+        "<!DOCTYPE robot SYSTEM 'file:///unavailable.dtd'><robot name='r'><link name='a'/></robot>",
+        "<!DOCTYPE robot [<!ENTITY ext SYSTEM 'file:///unavailable'>]><robot name='r'><link name='&ext;'/></robot>",
+    ] {
+        let result = try parse(invalid)
+        assert result.is_err()
+    }
+}
+
+test "URDF rejects malformed joints, missing fields, and unsupported joint types" {
+    for invalid in [
+        "<robot><link name='a'/></robot>",
+        "<robot name='r'><link/></robot>",
+        "<robot name='r'><link name=' '/></robot>",
+        "<robot name='r'><link name='a'/><joint name='j'/></robot>",
+        "<robot name='r'><link name='a'/><joint name='j' type='fixed'><parent link='a'/></joint></robot>",
+        "<robot name='r'><link name='a'/><joint name='j' type='fixed'><parent/><child link='a'/></joint></robot>",
+    ] {
+        let result = try parse(invalid)
+        assert result.is_err()
+    }
+
+    let robot = "<robot name='r'><link name='a'/><link name='b'/>"
+    for invalid in [
+        "<origin xyz='1 2'/>",
+        "<origin xyz='1 2 3 4'/>",
+        "<origin rpy='1 2 oops'/>",
+        "<origin rpy='1 2 nan'/>",
+        "<origin xyz='1e309 2 3'/>",
+        "<origin/><origin/>",
+        "<origin><axis xyz='1 0 0'/></origin>",
+        "<axis/>",
+        "<axis xyz='0 0 0'/>",
+        "<axis xyz='0 1 0'/><axis xyz='0 1 0'/>",
+        "<parent link='a'/>",
+        "<child link='b'/>",
+    ] {
+        let result = try parse("${robot}<joint name='j' type='continuous'><parent link='a'/><child link='b'/>${invalid}</joint></robot>")
+        assert result.is_err()
+    }
+    for kind in ["floating", "planar", "custom"] {
+        let result = try parse("${robot}<joint name='j' type='$kind'><parent link='a'/><child link='b'/></joint></robot>")
+        assert result is .Err(Error.UnsupportedJoint { joint, kind: found }) && joint == "j" && found == kind
+    }
+}
+
+test "URDF rejects duplicate names, missing links, multiple parents, cycles, and disconnected trees" {
+    let duplicate_link = try parse("<robot name='r'><link name='a'/><link name='&#97;'/></robot>")
+    assert duplicate_link is .Err(Error.DuplicateLink { name }) && name == "a"
+    let disconnected = try parse("<robot name='r'><link name='a'/><link name='b'/></robot>")
+    assert disconnected is .Err(Error.Disconnected)
+    let no_links = try parse("<robot name='r'/>")
+    assert no_links is .Err(Error.Disconnected)
+
+    let robot = "<robot name='r'><link name='a'/><link name='b'/><link name='c'/>"
+    let ab = "<joint name='j' type='fixed'><parent link='a'/><child link='b'/></joint>"
+    let duplicate_joint = try parse("$robot$ab<joint name='j' type='fixed'><parent link='b'/><child link='c'/></joint></robot>")
+    assert duplicate_joint is .Err(Error.DuplicateJoint { name }) && name == "j"
+    let unknown = try parse("$robot<joint name='j' type='fixed'><parent link='missing'/><child link='b'/></joint></robot>")
+    assert unknown is .Err(Error.UnknownLink { joint, link }) && joint == "j" && link == "missing"
+    let multiple_parents = try parse("$robot$ab<joint name='k' type='fixed'><parent link='c'/><child link='b'/></joint></robot>")
+    assert multiple_parents is .Err(Error.MultipleParents { link }) && link == "b"
+    let detached_cycle = try parse("$robot$ab<joint name='k' type='fixed'><parent link='b'/><child link='a'/></joint></robot>")
+    assert detached_cycle is .Err(Error.Cycle { .. })
+    let self_cycle = try parse("<robot name='r'><link name='a'/><joint name='j' type='fixed'><parent link='a'/><child link='a'/></joint></robot>")
+    assert self_cycle is .Err(Error.Cycle { .. })
+}
+
+test "URDF resource bounds apply even inside skipped elements" {
+    let deep = "<robot name='r'><link name='a'>"
+    for _ in 0..64 { deep.push("<extra>") }
+    for _ in 0..64 { deep.push("</extra>") }
+    deep.push("</link></robot>")
+    let deep_result = try parse(deep)
+    assert deep_result is .Err(Error.Limit)
+
+    let wide = "<robot name='r'>"
+    for index in 0..1025 { wide.push("<link name='l$index'/>") }
+    wide.push("</robot>")
+    let wide_result = try parse(wide)
+    assert wide_result is .Err(Error.Limit)
+
+    let attrs = "<robot name='r'><link name='a'><extra"
+    for index in 0..17 { attrs.push(" attr$index='x'") }
+    attrs.push("/></link></robot>")
+    let attrs_result = try parse(attrs)
+    assert attrs_result is .Err(Error.Limit)
+
+    let long_token = "<robot name='r'><link name='a'><!--"
+    let chunk = std.text.from_utf8(Vec.filled(1024, 32u8))?
+    for _ in 0..64 { long_token.push(chunk) }
+    long_token.push("--></robot>")
+    let token_result = try parse(long_token)
+    assert token_result is .Err(Error.Limit)
+
+    let too_large = "<robot name='r'><link name='a'/></robot>"
+    for _ in 0..1024 { too_large.push(chunk) }
+    let large_result = try parse(too_large)
+    assert large_result is .Err(Error.Limit)
+}

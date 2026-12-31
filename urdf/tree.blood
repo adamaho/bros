@@ -1,0 +1,94 @@
+namespace bros.urdf
+
+@derive(Eq, Show, Copy)
+pub enum JointKind {
+    Fixed
+    Continuous
+    Revolute
+    Prismatic
+}
+
+pub struct Joint {
+    pub name: str
+    pub kind: JointKind
+    pub parent: str
+    pub child: str
+    /// Joint origin in the parent link frame, in metres.
+    pub xyz: [f64; 3]
+    /// Roll, pitch and yaw of the joint origin, in radians.
+    pub rpy: [f64; 3]
+    /// Axis in the joint frame. Fixed joints have none. Moving axes retain
+    /// their supplied components without normalization.
+    pub axis: Option<[f64; 3]>
+}
+
+pub struct Tree {
+    pub name: str
+    pub root: str
+    // Links and joints each retain their order in the source document.
+    pub links: Vec<str>
+    pub joints: Vec<Joint>
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Xml { at: u64 }
+    Declaration { at: u64 }
+    Limit
+    MissingAttribute { at: u64, attribute: str }
+    InvalidAttribute { at: u64, attribute: str }
+    MissingEndpoint { joint: str, endpoint: str }
+    DuplicateElement { at: u64, element: str }
+    UnsupportedJoint { joint: str, kind: str }
+    DuplicateLink { name: str }
+    DuplicateJoint { name: str }
+    UnknownLink { joint: str, link: str }
+    MultipleParents { link: str }
+    Cycle { link: str }
+    Disconnected
+}
+
+priv fn root_link(links: Vec<str>, joints: Vec<Joint>) -> str fails { Error } {
+    let indices = Map.new<str, u64>()
+    for index in 0..links.len() {
+        let name = links[index]
+        if indices.contains(name) { fail .DuplicateLink { name: name.clone() } }
+        indices.insert(name.clone(), index)
+    }
+
+    let names = std.Set.new<str>()
+    let missing = links.len()
+    let parents = Vec.filled(missing, missing)
+    for joint in joints {
+        if !names.insert(joint.name.clone()) { fail .DuplicateJoint { name: joint.name.clone() } }
+        let .Some(parent) = indices.lookup(joint.parent) else {
+            fail .UnknownLink { joint: joint.name.clone(), link: joint.parent.clone() }
+        }
+        let .Some(child) = indices.lookup(joint.child) else {
+            fail .UnknownLink { joint: joint.name.clone(), link: joint.child.clone() }
+        }
+        if parents[child] != missing { fail .MultipleParents { link: joint.child.clone() } }
+        parents[child] = parent
+    }
+
+    // Each walk visits every newly encountered ancestor once. Finding a link
+    // marked by this same walk identifies a cycle, even in a separate component.
+    let visited = Vec.filled(missing, missing)
+    for start in 0..links.len() {
+        let at = start
+        while at != missing && visited[at] == missing {
+            visited[at] = start
+            at = parents[at]
+        }
+        if at != missing && visited[at] == start { fail .Cycle { link: links[at].clone() } }
+    }
+
+    let root = missing
+    for index in 0..links.len() {
+        if parents[index] != missing { continue }
+        if root != missing { fail .Disconnected }
+        root = index
+    }
+    if root == missing { fail .Disconnected }
+    links[root].clone()
+}
