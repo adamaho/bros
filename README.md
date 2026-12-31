@@ -405,14 +405,15 @@ blood build rosout.main -o .blood/rosout
 docker run --init --rm --network none -e ROS_DOMAIN_ID=0 \
   -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
   -v "$PWD/.blood/rosout:/logger:ro" ros:lyrical-ros-base bash -ec '
-    /logger &
+    /logger 2>/tmp/logger.stderr &
     sleep 2
     ros2 topic echo --no-daemon --once --timeout 4 --qos-reliability reliable \
-      --qos-durability transient_local /rosout rcl_interfaces/msg/Log
+      --qos-durability transient_local /rosout rcl_interfaces/msg/Log > /tmp/echo.yaml
+    grep -Fx "msg: Hello from Blood" /tmp/echo.yaml
   '
 ```
 
-Look for `Hello from Blood`. The DDS writer expires retained samples on
+Expect `msg: Hello from Blood` from the stock subscriber. The DDS writer expires retained samples on
 publish and poll. A Blood DDS reader can still return an already queued
 sample after its lifespan; use `TimedMemory` for deterministic queue expiry.
 
