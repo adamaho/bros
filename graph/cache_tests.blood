@@ -150,6 +150,7 @@ test "graph joins service readers by GID without counting service writers as top
     let reply = fixture_gid(1, 3, 4)
     let misplaced = fixture_gid(1, 4, 4)
     let foreign = fixture_gid(2, 2, 4)
+    let foreign_reply = fixture_gid(2, 3, 4)
     let request_type = "example::srv::dds_::Echo_Request_"
     let reply_type = "example::srv::dds_::Echo_Response_"
     let snapshot = fixture_snapshot(1, [
@@ -162,7 +163,12 @@ test "graph joins service readers by GID without counting service writers as top
     cache.update_endpoint(.Subscription, fixture_endpoint(reply, "rr/serviceReply", reply_type))?
     cache.update_endpoint(.Subscription, fixture_endpoint(misplaced, "rq/serviceRequest", request_type))?
     cache.update_endpoint(.Subscription, fixture_endpoint(foreign, "rq/serviceRequest", request_type))?
+    let other_client = fixture_endpoint(foreign_reply, "rr/serviceReply", "std_srvs::srv::dds_::Trigger_Response_")
+    cache.update_endpoint(.Subscription, other_client)?
+    cache.update_endpoint(.Subscription, other_client)?
     assert cache.service_servers("node", "/robot").is_empty()
+    assert cache.count_services("/service") == 3
+    assert cache.count_clients("/service") == 2
 
     cache.update_participant(snapshot)?
     let servers = cache.service_servers("node", "/robot")
@@ -177,6 +183,8 @@ test "graph joins service readers by GID without counting service writers as top
 
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rq/serviceRequest", request_type))?
     cache.update_endpoint(.Publication, fixture_endpoint(fixture_gid(1, 3, 3), "rr/serviceReply", reply_type))?
+    assert cache.count_services("/service") == 3
+    assert cache.count_clients("/service") == 2
     for topic in ["/service", "/serviceRequest", "/serviceReply"] {
         assert cache.count_publishers(topic) == 0
         assert cache.count_subscribers(topic) == 0
@@ -188,11 +196,15 @@ test "graph joins service readers by GID without counting service writers as top
     cache.update_endpoint(.Subscription, fixture_endpoint(reply, "rq/replacementRequest", request_type))?
     assert cache.service_clients("node", "/robot").is_empty()
     assert cache.service_servers("node", "/robot")[0].topic_name == "/replacement"
+    assert cache.count_services("/service") == 2 && cache.count_services("/replacement") == 1
+    assert cache.count_clients("/service") == 1
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/topics", "CustomDDS"))?
     assert cache.publishers("node", "/robot").is_empty()
     cache.remove_participant(snapshot.gid)
     cache.update_participant(snapshot)?
     assert cache.service_servers("node", "/robot").is_empty()
+    assert cache.count_services("/service") == 1 && cache.count_services("/replacement") == 0
+    assert cache.count_clients("/service") == 1
 }
 
 test "node graph counts expand relative and private topics without remapping" {
@@ -216,6 +228,28 @@ test "node graph counts expand relative and private topics without remapping" {
     assert node.count_subscribers(observed.cache(), "image")? == 0
     assert (try node.count_publishers(observed.cache(), "bad topic")).is_err()
     assert (try node.count_subscribers(observed.cache(), "/bad//topic")).is_err()
+}
+
+test "node graph counts expand hidden service names without remapping" {
+    let node = bros.Node.with_topic_remaps("camera", "/robot",
+        ["_reset:=/elsewhere", "~/_reset:=/elsewhere"])?
+    let cache = Cache.new()
+    cache.update_endpoint(.Subscription, fixture_endpoint(fixture_gid(1, 2, 4),
+        "rq/robot/_resetRequest", "std_srvs::srv::dds_::Trigger_Request_"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(fixture_gid(1, 3, 4),
+        "rr/robot/camera/_resetReply", "std_srvs::srv::dds_::Trigger_Response_"))?
+
+    assert node.count_services(cache, "_reset")? == 1
+    assert node.count_services(cache, "/robot/_reset")? == 1
+    assert node.count_services(cache, "~/_reset")? == 0
+    assert node.count_clients(cache, "~/_reset")? == 1
+    assert node.count_clients(cache, "/robot/camera/_reset")? == 1
+    assert node.count_clients(cache, "{namespace}/{node}/_reset")? == 1
+    assert node.count_clients(cache, "_reset")? == 0
+    assert cache.count_services("_reset") == 0
+    assert cache.count_clients("~/_reset") == 0
+    assert (try node.count_services(cache, "bad service")).is_err()
+    assert (try node.count_clients(cache, "/bad//service")).is_err()
 }
 
 test "graph rejects oversized snapshots without replacing valid state" {
