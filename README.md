@@ -562,10 +562,10 @@ Keep those two tests running as each dependency is removed.
 
 | Area | Next proof |
 | --- | --- |
-| Interfaces | Generate Blood types and codecs from `.msg` and IDL. Compare nested fields, alignment, bounded sequences and type hashes with ROS. Use `geometry_msgs/msg/Twist` and `sensor_msgs/msg/Image` next. |
-| Client runtime | Implement contexts, remapping, graph queries, clocks, timers, wait sets and executors. Test cancellation and QoS mismatches against stock nodes. |
-| Distributed APIs | Add `.srv` and `.action` generation, request correlation, feedback and cancellation, parameters and lifecycle transitions. Mix Blood and stock clients and servers. |
-| Native middleware | Start with participant and endpoint discovery, ROS topic/type mapping and best-effort UDP. Add reliability, durability, fragmentation and security before claiming parity. Run against Fast DDS and Cyclone DDS without linking ROS libraries. |
+| Interfaces | Extend generation to IDL, bounded sequences and defaults. Compare nested alignment and type descriptions across the interface inventory. |
+| Client runtime | Exercise graph changes, cancellation, clock jumps and callback groups with concurrent subscriptions, services and timers. |
+| Distributed APIs | Verify concurrent remote goals, cancellation, result expiry, parameter events and lifecycle transitions with mixed Blood and stock clients and servers. |
+| Native middleware | Verify concurrent remote participants, discovery after restarts, durability and repair with both Fast DDS and Cyclone DDS. Track security separately. |
 | Tools and packages | Exercise launch, CLI, logging, bag record/replay, transforms, package discovery, builds and diagnostics on a recorded robot workload. Track visualization, simulation, drivers and other middleware backends separately. |
 
 The [Lyrical source manifest](https://github.com/ros2/ros2/blob/lyrical/ros2.repos)

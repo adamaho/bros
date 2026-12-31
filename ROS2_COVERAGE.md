@@ -112,11 +112,28 @@ MCAP with `--topics /clock /odom /scan`. Stock Lyrical recorded 200 clock,
 200 odometry and 20 scan messages. This checks delivery counts; the recorder
 timestamps reflect arrival at the stock subscriber.
 
+### Closed-loop motion and selective repair
+
+The [offline square](examples/burger_square/main.blood) used two Blood
+nodes and odometry feedback. It stopped at tick 568 after four 0.5 m
+sides and four quarter turns. In a separate isolated UDP run, stock
+published 0.22 m/s at 10 Hz for the duration of the simulation. The
+[room model](sim/room_drive.blood) stopped the robot at x = 1.8964 m,
+with a 0.10 m circular footprint and the wall at x = 2 m.
+
+The [relay tests](dds/reliable_image_tests.blood) deliberately drop one
+Image fragment. They check retransmission of only the missing fragment,
+and whole-sample recovery when the fragment heartbeat is also lost.
+In separate runs with selective repair enabled and no injected loss,
+stock verified 183 consecutive outbound Images (18–200) and Blood
+verified 120 inbound Images, all acknowledged. Those stock runs did
+not capture repair traffic.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
 
-| Gate | Evidence at the audited commit | Proof still required |
+| Gate | Historical evidence at `0983d8d` (see progress above for later changes) | Proof still required for full parity |
 | --- | --- | --- |
 | **Middleware** | Stock wire: the [typed example](examples/typed_loopback/main.blood) and [one-shot probe](examples/discover_once/main.blood) document SPDP/SEDP and selected `String`/`Twist` exchanges with Fast DDS 3.6.3, loopback-only, one peer and one endpoint per layer, unfragmented little-endian CDR1, volatile best effort. Remote readers need explicit loopback unicast locators. [Blood UDP test](dds/loopback_tests.blood) exercises repeated `String` exchanges. [HEARTBEAT/ACKNACK](reliability.blood), [GAP](gap.blood), [reader state](reader.blood) and [fragment assembly](reassembly.blood) are building blocks; [live transport](dds/transport.blood) rejects reliable user endpoints and does not assemble fragments. `rmw_dds_common` [graph fixtures](rmw_dds_common/participant_entities_info_tests.blood) cover `Gid`, `NodeEntitiesInfo` and `ParticipantEntitiesInfo` encoding, without a live ROS graph. | [ ] Multi-peer and multi-endpoint discovery, graph publishing/subscription and graph API; stock CLI queries, endpoint disposal, restart and lease tests. [ ] Reliable user data, retransmission, durability/history, requested/offered QoS, payload fragmentation and interprocess/network coverage. [ ] RMW API, wait sets, events, loaning and implementation selection; run RMW fixtures and `test_rmw_implementation`. [ ] Track Fast DDS, Cyclone DDS, Connext and Zenoh roles separately; a DDS peer test does not prove another backend or replace a vendor API. |
 | **Interfaces** | Wire fixtures: `builtin_interfaces/Time`, `std_msgs/Header` and `String`, `geometry_msgs/Vector3` and `Twist`, `sensor_msgs/Image` and `LaserScan`; see [CDR](cdr.blood), [String](lib.blood), [geometry tests](geometry_msgs/geometry_tests.blood) and [scan tests](sensor_msgs/laser_scan_tests.blood). [ROSIDL prototype](rosidl/) parses a subset of `.msg` and `.srv`, generating Blood types and CDR1 codecs; fixed primitive arrays are capped at 64 KiB per schema. The local `example_interfaces/AddTwoInts` codec covers one service. | [ ] Inventory each message/service/action in each interface package. Generate full schemas, including IDL and `.action`, with dependencies, bounds/defaults/constants, type descriptions and hashes; verify representations, introspection and runtime/type support. [ ] Run the upstream ROSIDL generator, introspection, type-support and interface fixtures; prove stock publisher/subscriber and request/reply interop for selected nested schemas. [ ] Track C, C++, Python and Rust outputs and downstream imports separately from Blood code generation. |
