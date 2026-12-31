@@ -1,5 +1,27 @@
 # ROS 2 Lyrical baseline
 
+## Typed UDP loopback at `8ad6e6a`
+
+See the [typed UDP procedure](#blood-typed-udp-loopback) for reproduction
+instructions and timing boundaries.
+
+Three runs on the shared host, with 1,000 measured sends per size per run,
+requested a 2 ms sleep between sends and a 100 µs sleep after empty polls.
+The receiver allowed 500 ms to drain after the last send. Columns show the
+median of the three per-run percentiles in microseconds.
+
+| Serialized bytes | Received | p50 | p95 | p99 | p99 range |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 3,000/3,000 | 115.3 | 214.9 | 1,918.4 | 1,697.5–2,090.6 |
+| 4,096 | 3,000/3,000 | 119.5 | 354.9 | 2,249.5 | 2,017.4–2,279.7 |
+
+Median observed gaps between polls ranged from 159.6 to 162.4 µs across
+the six measurements. No loss was observed at this pacing. These results
+do not establish a delivery guarantee, a real-time deadline, or a comparison
+with a stock ROS network path.
+
+## Historical String measurements
+
 At `6b00813`, the specialized Blood String codec was faster on small
 messages than direct Fast CDR on this machine. At 4,096 bytes, fresh
 decode times were close. These results compare specific implementations

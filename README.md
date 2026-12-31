@@ -11,7 +11,8 @@ through May 2031). This is a proposed baseline, not a support claim.
 
 The release target is the ROS 2 stack below. Verify interoperability with
 stock peers, preserve API behavior, and track package coverage and remaining
-dependencies. The [RViz project](RVIZ.md) is paused and optional.
+dependencies. See the [Lyrical package inventory and replacement gates](ROS2_COVERAGE.md).
+The [RViz project](RVIZ.md) is paused and optional.
 
 ## What works
 
@@ -19,7 +20,8 @@ Run `blood test --engine native` with Blood 0.0.28. Blood nodes can exchange
 typed messages including `std_msgs/msg/String` and `geometry_msgs/msg/Twist`
 offline using `Transport.Memory`. Nodes support exact topic remapping and
 local parameter declarations, reads and atomic updates. The memory
-transport supports volatile KeepLast queues and reliability matching.
+transport supports volatile queues, transient-local KeepLast replay and
+reliability matching.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
 on the transport that created them. `bros.dds.Loopback` connects the same
 typed `Node` API to a single local RTPS peer over UDP.
@@ -30,8 +32,10 @@ compose static and timestamped edges at a common time. `bros.rosidl` can
 generate Blood structs and CDR1 codecs for a subset of `.msg` definitions
 and `.srv` request and response halves.
 The generator limits fixed primitive arrays to 64 KiB total per schema.
-`Time`, `Header`, `Image`, and `LaserScan` have typed codecs tested against
-Lyrical fixtures. The separate one-shot probe exchanges only `String`.
+Typed codecs include `Time`, `Header`, `Image`, `LaserScan`, `Imu`,
+`JointState`, `TwistStamped`, `Odometry`, and `TFMessage`. `TimeSource` can
+apply `/clock` samples to a ROS clock and its timers. The one-shot user
+message probe exchanges `String`.
 
 `lib.blood` emits unpadded little-endian CDR1 and accepts that representation
 and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
@@ -65,13 +69,15 @@ test "two nodes exchange String on /chatter" {
 
 The [typed example](examples/typed_loopback/main.blood) runs for ten seconds.
 It provides `bros.dds.Loopback(0, 1, 0)` for domain 0, local slot 1 and peer
-slot 0. Each layer owns two loopback sockets and supports one active publisher
-or subscription. Use volatile, best-effort QoS and unfragmented messages.
+slot 0. Each endpoint owns a participant and a loopback socket pair. The
+layer uses the requested slot and scans up to 15 more slots, skipping busy
+ports and the peer slot. All endpoints target the same remote participant.
+The default example uses volatile, best-effort QoS.
 Publish and take calls advance discovery. Volatile samples sent before
 matching are dropped, so check delivery at the receiver.
-Remote readers must advertise an explicit `127.0.0.1` unicast locator in
-SEDP. Readers that rely solely on the participant's default SPDP locators
-will not match. Fragment reassembly is separate from the live transport.
+Readers may advertise loopback unicast locators in SEDP or inherit them
+from SPDP. Large best-effort samples use RTPS fragmentation. The receiver
+bounds pending reassembly to 32 samples and 16 MiB.
 
 **Keep this demo isolated.** Its `--send-twist` mode publishes velocity
 commands on `/cmd_vel`. Use a fresh container with networking disabled for
@@ -184,8 +190,9 @@ visibility, reliable user data, or a long-running executor.
 
 ## Benchmarks
 
-See the [ROS 2 Lyrical C++ baseline](BENCHMARKS.md) for matched String
-workloads and the limits of the in-memory comparison.
+See [benchmarks](BENCHMARKS.md) for typed UDP latency, matched String
+workloads and the limits of the in-memory comparison. Run
+`blood run --release udp_latency.main` for the loopback latency test.
 
 Run `blood bench` for a quick check. For a change to a hot path, run the
 first command before editing and the second after editing on the same machine:
@@ -208,10 +215,27 @@ Run `blood test --engine native` to verify behavior separately.
 These measurements cover steady-state local work. Benchmark sample percentiles
 describe batch averages, not individual message latency over a network.
 
+### Check the graph probe
+
+In a fresh isolated container using the discovery probe setup above:
+
+```sh
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=0
+/discover-once --graph &
+probe=$!
+ros2 node list --no-daemon --spin-time 3
+wait "$probe"
+```
+
+Look for `/blood_graph` in the stock CLI. The probe prints
+`ROS graph: published /blood_graph` after receiving an acknowledgment.
+This is a dedicated `ros_discovery_info` experiment. Ordinary
+`Node` instances do not yet publish their graph state automatically.
+
 ## Next milestone: ROS graph visibility and lifecycle
 
-1. Extend the loopback layer to multiple simultaneous endpoints and reliable
-   delivery. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
+1. Extend the loopback layer to multiple remote participants and automatic
+   graph updates. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
    as a behavioral reference.
 2. In an isolated ROS domain with stock Lyrical and `rmw_fastrtps_cpp`,
    start a Blood listener, then run:
