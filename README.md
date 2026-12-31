@@ -120,7 +120,7 @@ timeout 9s ros2 topic pub --qos-reliability reliable -r 10 -t 20 -w 1 \
 ```
 
 Check the simulator's final report for positive x and zero velocity. The
-simulator stops 500 ms after the last valid command arrives. This run uses
+robot stops moving 500 ms after the last valid command arrives. This run uses
 wall time for pacing and command expiry. Use the in-memory example above
 for exact trajectory checks.
 
