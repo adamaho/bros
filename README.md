@@ -505,9 +505,12 @@ announces finite deadlines in SEDP and rejects durations whose whole seconds
 exceed the signed 32-bit wire limit. Deadline does not schedule publication
 or expire samples.
 
-`Transport.TimedMemory()` provides `IncompatibleQoSEvents`. For a publisher
+`Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
+`dds.MultiLoopback` provide `IncompatibleQoSEvents`. For a publisher
 and subscription with the same topic and type, an incompatible pair raises
-one event on each side at registration. Repeated polls leave the count
+one event on each side at registration in memory or discovery over DDS.
+Call `Transport.poll()` to advance DDS discovery. Repeated announcements
+of the same incompatible endpoint and policy leave the count
 unchanged. Call `publisher.take_offered_incompatible_qos()` or
 `subscription.take_requested_incompatible_qos()` to read `total_count`,
 `total_count_change` and `last_policy_kind`. Each take clears only the
@@ -515,6 +518,13 @@ change count and returns `None` if no new incompatibility occurred.
 When several policies conflict, the reported policy is the first of
 reliability, deadline and durability, in that order. Use `.rmw_id()` on
 the policy to get its Lyrical RMW value.
+
+The [incompatible QoS probe](examples/typed_loopback/incompatible_qos_probe.blood)
+checks the event count and policy for one Fast DDS peer on slot 0.
+Build it with `blood build typed_loopback.incompatible_qos_probe -o .blood/qos-probe`.
+Run `--requested` alongside a best-effort String publisher, or `--offered`
+alongside a reliable String subscription. Both use `/incompatible_qos_probe`
+on domain 0. Use a fresh network-isolated container for each direction.
 
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `DeadlineEvents`. Call
