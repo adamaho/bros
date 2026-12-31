@@ -48,8 +48,7 @@ timeout 8s ros2 topic echo --no-daemon --once --timeout 6 \
   --field header --field info --field 'data.[3448]' --field 'data.[3537]' >/tmp/map.txt
 grep -Fx 'frame_id: odom' /tmp/map.txt
 grep -E '^  (sec|nanosec): [1-9][0-9]*$' /tmp/map.txt
-grep -Fx '100' /tmp/map.txt
-grep -Fx -- '-1' /tmp/map.txt
+test "$(grep -E '^-?[0-9]+$' /tmp/map.txt)" = "$(printf '100\n-1\n')"
 wait "$mapper"
 SH
 ```

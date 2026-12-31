@@ -49,6 +49,14 @@ wheel-assisted trials hit the 1,200-tick limit. Each map is compared with
 its own scans replayed at true poses. A run with only the startup scan can
 score perfect map overlap without exploring any new cells.
 
+The [translation feedback comparison](examples/burger_explore/README.md#non-cancelling-encoder-stress-and-translation-feedback)
+uses `--imu-calibration-stress-feedback` in place of `--imu-calibration-stress`.
+The controller estimates the ratio of measured to commanded straight-line
+speed and reduces the final approach speed to avoid overshooting a waypoint.
+All six wheel-assisted runs reached one frontier within the same tick budget.
+The previously stalled profile finished in 340 ticks; the other took 383.
+These trials vary gyro noise in one room with two fixed encoder profiles.
+
 ## Blood laser projection
 
 `blood bench` measures one projection and the lifetime of its returned

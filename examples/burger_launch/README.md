@@ -133,7 +133,7 @@ three processes must succeed.
 Run from the workspace root:
 
 ```sh
-export BLOOD_JOBS=1 TMPDIR=/home/adam/github.com/adamaho/bros/.blood/tmp
+export BLOOD_JOBS=1
 mkdir -p .blood/late-motion
 blood build burger_launch.main -o .blood/late-motion/burger_launch
 blood build burger_udp.main -o .blood/late-motion/burger_udp
