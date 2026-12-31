@@ -1,0 +1,59 @@
+namespace bros.dds
+
+test "DDS topic discovery accepts subscription-only peers and retires SEDP endpoints without a graph snapshot" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 204
+        let source = GRAPH_TEST_LOCAL
+        let writer_source = GRAPH_TEST_REMOTE
+        let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+        let writer_ports = bros.addressing.unicast_ports(domain.to_u64(), 2)?
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.discovery))?
+        defer std.sys.Net.close_quiet(move meta)
+        let writer_meta = bros.udp.bind(std.sys.SocketAddr.localhost(writer_ports.discovery))?
+        defer std.sys.Net.close_quiet(move writer_meta)
+        let destination = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery)
+        let cache = bros.graph.Cache.new()
+        let reader = GraphReader.open_topics(domain, 1, [0, 2])?
+        defer reader.close(mut cache)
+        let local = reader.local
+        let sedp = SharedSedp.new(source, peer_ports.user)?
+        let id: [u8; 4] = [0, 0, 1, 4]
+        let sub = sedp.announce_named(id, bros.QoS.sensor_data(), "rt/cmd_vel", "geometry_msgs::msg::dds_::Twist_")?
+        let beat = SedpHeartbeat { first_sn: 1, last_sn: 1, count: 1 }
+        let packets = sedp.packets(local, [sub], .None, .Some(beat), 8192)?
+        // DATA alone does not establish a peer.
+        bros.udp.send(meta, destination, packets[0])?
+        reader.poll(mut cache)?
+        assert reader.topic_endpoints().is_empty()
+        let participant = bros.rtps.decode_spdp_packet(session_test_datagram(meta)?)?
+        assert participant[0].builtin_endpoint_set == 0x3f
+        let spdp = participant_packet(source, domain, 0, false, 1)?
+        bros.udp.send(meta, destination, spdp)?
+        bros.udp.send(meta, destination, packets[0])?
+
+        let writer = SharedSedp.new(writer_source, writer_ports.user)?
+        let pub_topic = writer.announce_named([0, 0, 1, 3], GRAPH_QOS, "rt/odom", "nav_msgs::msg::dds_::Odometry_")?
+        let graph_topic = writer.announce_named([0, 0, 2, 3], GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
+        bros.udp.send(writer_meta, destination, participant_packet(writer_source, domain, 2, true, 1)?)?
+        for packet in writer.packets(local, [pub_topic, graph_topic], .None, .None, 8192)? {
+            bros.udp.send(writer_meta, destination, packet)?
+        }
+        reader.poll(mut cache)?
+        let reply = session_test_datagram(meta)?
+        let ack = bros.rtps.parse_acknack(graph_reader_test_sub(reply, local, source)?)?
+        assert ack.writer_id == PEER_SUBSCRIPTIONS_WRITER && ack.reader_sn_state.base() == 2
+        let topics = reader.topic_endpoints()
+        assert topics.len() == 2 && topics[0].topic_name == "rt/cmd_vel" && topics[1].topic_name == "rt/odom"
+        assert cache.nodes().is_empty()
+
+        let retired = sedp.dispose(id)?
+        for packet in sedp.packets(local, [retired], .None, .None, 8192)? {
+            bros.udp.send(meta, destination, packet)?
+        }
+        reader.poll(mut cache)?
+        assert reader.topic_endpoints().len() == 1 && reader.topic_endpoints()[0].topic_name == "rt/odom"
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        reader.poll(mut cache)?
+        assert reader.topic_endpoints().is_empty()
+    }
+}

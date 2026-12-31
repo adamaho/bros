@@ -62,6 +62,43 @@ reader=$!
 wait "$reader"
 ```
 
+## List topics
+
+```sh
+.blood/bros topic list
+.blood/bros topic list -t --include-hidden-topics --peer-slot 0 --peer-slot 1
+```
+
+`topic list` discovers remote DDS publications and subscriptions, including
+topics that have only subscribers. It prints one fully qualified topic name
+per line in lexical order. `-t` (`--show-types`) appends the sorted distinct
+types in brackets, for example `/odom [nav_msgs/msg/Odometry]`.
+`--include-hidden-topics` includes topics with any component starting with
+`_`. DDS built-in topics, ROS graph announcements, and service request and
+reply channels are excluded.
+
+The command uses the same loopback discovery window and `ROS_DOMAIN_ID`,
+`--spin-time`, `--peer-slot`, and `--local-slot` settings as [node list](#list-nodes).
+Start the peers first. An empty result prints nothing and exits 0.
+Invalid arguments exit 2; transport and output errors exit 1.
+
+To verify the list against the Blood Burger simulator, run both binaries
+in an isolated container:
+
+```sh
+blood build burger_udp.main -o .blood/burger_udp
+docker run --rm --network none \
+  -v "$PWD/.blood/burger_udp:/burger:ro" -v "$PWD/.blood/bros:/bros:ro" \
+  ubuntu:26.04 sh -ec '
+    /burger & sim=$!
+    /bros topic list -t --peer-slot 1 --spin-time 3
+    wait "$sim"
+  '
+```
+
+Expect `/cmd_vel [geometry_msgs/msg/TwistStamped]` from the Burger's
+subscription, alongside its published topics such as `/odom [nav_msgs/msg/Odometry]`.
+
 ## List nodes
 
 ```sh
@@ -336,6 +373,28 @@ wait "$peer"
 ```
 
 Expect `data: hello` followed by `---` from the stock subscriber.
+
+For topic discovery, start a fresh container with the same options. In it,
+start the stock publisher before the stock subscriber so they occupy slots
+`0` and `1`, respectively:
+
+```sh
+ros2 topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 2 &
+```
+
+Once it is publishing, run:
+
+```sh
+ros2 topic echo /robot/_private std_msgs/msg/String --no-daemon &
+/bros topic list -t --peer-slot 0 --peer-slot 1
+/bros topic list -t --include-hidden-topics --peer-slot 0 --peer-slot 1
+ros2 topic list -t --include-hidden-topics --no-daemon --spin-time 3
+```
+
+Expect `/chatter [std_msgs/msg/String]` in both results.
+`/robot/_private [std_msgs/msg/String]` is a subscription-only topic and
+appears only when hidden topics are included. The typed lists with hidden
+topics included match after sorting the stock output.
 
 For graph discovery, start another fresh container with the same options:
 

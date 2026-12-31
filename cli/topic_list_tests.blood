@@ -1,0 +1,49 @@
+namespace bros_cli
+
+test "topic list parses its flags and the common DDS discovery options" {
+    let .TopicList(defaults) = parse_command(["topic", "list"])? else {
+        assert false
+        return
+    }
+    assert !defaults.show_types && !defaults.include_hidden && defaults.spin_ns == 5_000_000_000
+    let .TopicList(options) = parse_command(["topic", "list", "--peer-slot", "1", "-t",
+        "--include-hidden-topics", "--spin-time", "0.5", "--peer-slot", "0"])? else {
+        assert false
+        return
+    }
+    assert options.show_types && options.include_hidden && options.spin_ns == 500_000_000
+    assert options.local_slot == 2 && options.peer_slots == [1, 0]
+    assert (try parse_command(["topic", "list", "--all"])).is_err()
+    assert (try parse_command(["topic", "list", "-t", "--show-types"])).is_err()
+    assert (try parse_command(["topic", "list", "--include-hidden-topics", "--include-hidden-topics"])).is_err()
+    assert (try parse_node_list(["node", "list", "-t"])).is_err()
+}
+
+priv fn test_topic_endpoint(topic_name: str, type_name: str) -> bros.rtps.SedpEndpoint {
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: [0; 16], topic_name: topic_name.clone(), type_name: type_name.clone(),
+        reliability: .BestEffort, durability: .Volatile, lifespan_ns: .None, unicast: [],
+    }
+}
+
+test "topic list filters DDS internals, deduplicates names and types and sorts typed output" {
+    let endpoints = [
+        test_topic_endpoint("rt/z", "std_msgs::msg::dds_::String_"),
+        test_topic_endpoint("rt/_hidden/child", "std_msgs::msg::dds_::String_"),
+        test_topic_endpoint("rt/a", "std_msgs::msg::dds_::String_"),
+        test_topic_endpoint("rt/z", "geometry_msgs::msg::dds_::Twist_"),
+        test_topic_endpoint("rt/a", "std_msgs::msg::dds_::String_"),
+        test_topic_endpoint("rt/robot/_hidden", "tf2_msgs::action::dds_::LookupTransform_FeedbackMessage_"),
+        test_topic_endpoint("rt/event/_service_event", "std_srvs::srv::dds_::Trigger_Event_"),
+        test_topic_endpoint("rq/testRequest", "std_srvs::srv::dds_::Trigger_Request_"),
+        test_topic_endpoint("rr/testReply", "std_srvs::srv::dds_::Trigger_Response_"),
+        test_topic_endpoint("ros_discovery_info", "rmw_dds_common::msg::dds_::ParticipantEntitiesInfo_"),
+        test_topic_endpoint("DCPSPublication", "DDS::PublicationBuiltinTopicData"),
+    ]
+    assert format_topic_list(endpoints, parse_graph_list([], true)?) == "/a\n/z\n"
+    let typed = format_topic_list(endpoints, parse_graph_list(["--show-types"], true)?)
+    assert typed == "/a [std_msgs/msg/String]\n/z [geometry_msgs/msg/Twist, std_msgs/msg/String]\n"
+    let all = format_topic_list(endpoints, parse_graph_list(["-t", "--include-hidden-topics"], true)?)
+    assert all == "/_hidden/child [std_msgs/msg/String]\n/a [std_msgs/msg/String]\n/event/_service_event [std_srvs/srv/Trigger_Event]\n/robot/_hidden [tf2_msgs/action/LookupTransform_FeedbackMessage]\n/z [geometry_msgs/msg/Twist, std_msgs/msg/String]\n"
+    assert format_topic_list([], parse_graph_list(["-t"], true)?).is_empty()
+}

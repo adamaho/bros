@@ -2,6 +2,7 @@ namespace bros.dds
 
 priv const PEER_LOOPBACK: [u8; 4] = [127, 0, 0, 1]
 priv const PEER_MAX_ENDPOINTS: u64 = 32
+priv const PEER_MAX_TOPIC_ENDPOINTS: u64 = 256
 priv const PEER_INFO_SRC: u8 = 0x0c
 priv const PEER_INFO_DST: u8 = 0x0e
 priv const PEER_SPDP_WRITER: [u8; 4] = [0, 1, 0, 0xc2]
@@ -35,6 +36,7 @@ pub struct Peer {
     priv type_name: str
     priv qos: bros.QoS
     priv publisher: bool
+    priv topic_metadata: bool
     priv remote_prefix: Option<[u8; 12]>
     priv last_spdp_sn: i64
     priv default_unicast: Vec<bros.rtps.Udpv4Locator>
@@ -71,6 +73,7 @@ priv fn peer_with_names(local: [u8; 12], peer_port: u16, qos: bros.QoS, publishe
         type_name: move type_name,
         qos,
         publisher,
+        topic_metadata: false,
         remote_prefix: .None,
         last_spdp_sn: 0,
         default_unicast: [],
@@ -110,7 +113,7 @@ pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] {
 }
 
 priv fn Peer.requires_endpoint_route(peer: Peer) -> bool {
-    peer.publisher || peer.qos.reliability is .Reliable
+    !peer.topic_metadata && (peer.publisher || peer.qos.reliability is .Reliable)
 }
 
 /// Accept metadata from the selected participant and emit at most one ACKNACK.
@@ -186,7 +189,8 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
                     .Some(staged) => move staged,
                     .None => peer.matches.clone(),
                 }
-                let retire = apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn, reader.next_expected())
+                let limit = if peer.topic_metadata { PEER_MAX_TOPIC_ENDPOINTS } else { PEER_MAX_ENDPOINTS }
+                let retire = apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn, reader.next_expected(), limit)
                 if retire && !retired.contains(guid) { retired.push(guid) }
                 matches = .Some(move updated)
             }
@@ -270,6 +274,11 @@ priv fn matching_endpoint(
     sub: bros.rtps.Submessage,
     move endpoint: bros.rtps.SedpEndpoint,
 ) -> Option<bros.rtps.SedpEndpoint> fails { std.Malformed } {
+    if peer.topic_metadata {
+        let topic: Option<str> = try topic_from_dds(endpoint.topic_name)
+        if topic.is_none() { return .None }
+        return .Some(move endpoint)
+    }
     if endpoint.topic_name != peer.topic || endpoint.type_name != peer.type_name { return .None }
     let remote_qos = bros.QoS { depth: 0, reliability: endpoint.reliability, durability: endpoint.durability }
     let compatible = if peer.publisher {
@@ -306,6 +315,7 @@ priv fn apply_endpoint_change(
     move endpoint: Option<bros.rtps.SedpEndpoint>,
     sn: i64,
     base: u64,
+    limit: u64,
 ) -> bool {
     // A newly filled sequence hole can move the base past a newer change.
     // Check ordering before dropping records no longer needed by the window.
@@ -329,6 +339,6 @@ priv fn apply_endpoint_change(
             return reliability_changed || durability_changed
         }
     }
-    if matches.endpoints.len() < PEER_MAX_ENDPOINTS { matches.endpoints.push(move alive) }
+    if matches.endpoints.len() < limit { matches.endpoints.push(move alive) }
     false
 }

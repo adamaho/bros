@@ -5,6 +5,7 @@ priv const GRAPH_READER_ID: [u8; 4] = [0, 0, 2, 4]
 priv struct GraphReaderPeer {
     meta: std.sys.SocketAddr
     discovery: Peer
+    subscriptions: Option<Peer>
     inbox: ReliableInbox
     snapshot_writer: Option<[u8; 16]>
     last_prefix: Option<[u8; 12]>
@@ -16,8 +17,8 @@ priv struct GraphReaderPeer {
     ack_count: u32
 }
 
-/// A reliable, transient-local ROS graph reader with one DDS participant and
-/// one discovery/user socket pair for all configured loopback peers.
+/// A ROS graph observer with one DDS participant and one loopback socket pair.
+/// It reads either reliable graph snapshots or publication/subscription metadata.
 pub linear struct GraphReader {
     priv sockets: LoopbackSockets
     priv domain: u32
@@ -25,6 +26,7 @@ pub linear struct GraphReader {
     priv local: [u8; 12]
     priv slots: PeerSlots
     priv peers: Vec<GraphReaderPeer>
+    priv topics_only: bool
     priv spdp_sn: i64
     priv bytes: std.bytes.Bytes
 }
@@ -39,6 +41,18 @@ pub fn GraphReader.open(domain: u32, slot: u64, peer_slot: u64) -> GraphReader f
 /// same domain. Each peer contributes its own participant snapshot.
 pub fn GraphReader.open_many(domain: u32, slot: u64, peer_slots: [u64]) -> GraphReader from {}
     needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    open_graph_reader(domain, slot, peer_slots, false)?
+}
+
+/// Observe publication and subscription metadata without creating a user endpoint.
+/// Use `topic_endpoints` to read the SEDP snapshot after polling.
+pub fn GraphReader.open_topics(domain: u32, slot: u64, peer_slots: [u64]) -> GraphReader from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    open_graph_reader(domain, slot, peer_slots, true)?
+}
+
+priv fn open_graph_reader(domain: u32, slot: u64, peer_slots: [u64], topics_only: bool) -> GraphReader from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
     let slots = new_peer_slots(domain, slot, peer_slots)?
     let local = loopback_prefix(std.sync.next_unique_id())?
     if local == [0; 12] { fail .Backend { message: "DDS graph reader requires a nonzero GUID prefix" } }
@@ -46,7 +60,9 @@ pub fn GraphReader.open_many(domain: u32, slot: u64, peer_slots: [u64]) -> Graph
     for peer_slot in slots.peers {
         let port = peer_slot.ports.discovery
         peers.push(GraphReaderPeer {
-            meta: std.sys.SocketAddr.localhost(port), discovery: new_graph_reader_peer(local, port),
+            meta: std.sys.SocketAddr.localhost(port),
+            discovery: graph_reader_cursor(local, port, topics_only, false),
+            subscriptions: if topics_only { .Some(graph_reader_cursor(local, port, true, true)) } else { .None },
             inbox: ReliableInbox.new_with_reader_id(GRAPH_QOS.depth, GRAPH_TYPE, GRAPH_READER_ID),
             snapshot_writer: .None, last_prefix: .None, retired_prefixes: [],
             last_spdp: .None, next_spdp: 0, next_sedp: 0, sedp_count: 0, ack_count: 0,
@@ -54,20 +70,22 @@ pub fn GraphReader.open_many(domain: u32, slot: u64, peer_slots: [u64]) -> Graph
     }
     let sockets = bind_loopback_primary(slots.local)?
     GraphReader {
-        sockets: move sockets, domain, slot, local, slots: move slots, peers: move peers,
+        sockets: move sockets, domain, slot, local, slots: move slots, peers: move peers, topics_only,
         spdp_sn: 0, bytes: std.bytes.Bytes.new(),
     }
 }
 
 /// Close both sockets and remove observed participants from the cache.
 pub fn GraphReader.close(move reader: GraphReader, mut cache: bros.graph.Cache) needs { std.sys.Net } {
-    for peer in reader.peers { remove_graph_reader_peer(peer.discovery.remote(), mut cache) }
+    if !reader.topics_only {
+        for peer in reader.peers { remove_graph_reader_peer(peer.discovery.remote(), mut cache) }
+    }
     let GraphReader { sockets, .. } = move reader
     close_loopback_sockets(move sockets)
 }
 
-/// Advance discovery and ACKNACK traffic and apply complete snapshots to
-/// the supplied cache. Use the same cache throughout the reader's lifetime.
+/// Advance discovery and ACKNACK traffic. In node mode, apply complete snapshots
+/// to the supplied cache; use the same cache for the reader's lifetime.
 pub fn GraphReader.poll(mut reader: GraphReader, mut cache: bros.graph.Cache)
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     poll_graph_reader(mut reader, mut cache) catch {
@@ -77,8 +95,36 @@ pub fn GraphReader.poll(mut reader: GraphReader, mut cache: bros.graph.Cache)
     }
 }
 
-priv fn new_graph_reader_peer(local: [u8; 12], peer_port: u16) -> Peer {
-    peer_with_names(local, peer_port, GRAPH_QOS, false, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())
+/// Current remote ROS topic endpoints, independent of ROS node snapshots.
+pub fn GraphReader.topic_endpoints(reader: GraphReader) -> Vec<bros.rtps.SedpEndpoint> {
+    let endpoints: Vec<bros.rtps.SedpEndpoint> = []
+    if !reader.topics_only { return endpoints }
+    for peer in reader.peers {
+        for endpoint in peer.discovery.endpoints() { endpoints.push(endpoint.clone()) }
+        if peer.subscriptions is .Some(subscriptions) {
+            for endpoint in subscriptions.endpoints() { endpoints.push(endpoint.clone()) }
+        }
+    }
+    endpoints
+}
+
+priv fn graph_reader_cursor(local: [u8; 12], peer_port: u16, topics_only: bool, publisher: bool) -> Peer {
+    let cursor = peer_with_names(local, peer_port, GRAPH_QOS, publisher, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())
+    cursor.topic_metadata = topics_only
+    cursor
+}
+
+priv fn graph_reader_prefix(peer: GraphReaderPeer) -> Option<[u8; 12]> {
+    let prefix = peer.discovery.remote()
+    if prefix.is_some() { return prefix }
+    if peer.subscriptions is .Some(subscriptions) { return subscriptions.remote() }
+    .None
+}
+
+priv fn graph_reader_spdp_sn(peer: GraphReaderPeer) -> i64 {
+    let sn = peer.discovery.last_spdp_sn
+    if peer.subscriptions is .Some(subscriptions) { return std.num.max(sn, subscriptions.last_spdp_sn) }
+    sn
 }
 
 priv fn graph_participant_gid(prefix: [u8; 12]) -> bros.rmw_dds_common.msg.Gid {
@@ -98,7 +144,7 @@ priv fn poll_graph_reader(mut reader: GraphReader, mut cache: bros.graph.Cache)
         if reader.peers[index].last_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
             expire_graph_reader_peer(mut reader.peers[index], mut cache)
         }
-        prefixes[index] = reader.peers[index].discovery.remote()
+        prefixes[index] = graph_reader_prefix(reader.peers[index])
     }
 
     let bytes = std.mem.take(mut reader.bytes)
@@ -115,16 +161,19 @@ priv fn poll_graph_reader(mut reader: GraphReader, mut cache: bros.graph.Cache)
         if (reader.peers.any { peer => peer.retired_prefixes.contains(prefix) }) { continue }
         let known = reader.peers.find_index { peer => peer.last_prefix == .Some(prefix) }
         if known.is_some() && known != .Some(index) { continue }
-        let reply = observe_graph_reader_meta(mut reader.peers[index], prefix, bytes, now, mut cache) catch {
+        let replies = observe_graph_reader_meta(mut reader.peers[index], prefix, bytes, now, mut cache) catch {
             std.Malformed { .. } => continue,
         }
-        prefixes[index] = reader.peers[index].discovery.remote()
-        if reply is .Some(ack) {
-            let _ = send_session_packet(reader.sockets.meta, reader.peers[index].meta, ack_packet(reader.local, prefix, ack))?
+        prefixes[index] = graph_reader_prefix(reader.peers[index])
+        for reply in replies {
+            if reply is .Some(ack) {
+                let _ = send_session_packet(reader.sockets.meta, reader.peers[index].meta, ack_packet(reader.local, prefix, ack))?
+            }
         }
     }
 
     announce_graph_reader(mut reader, now)?
+    if reader.topics_only { return }
     for _ in 0..SESSION_POLL_BUDGET {
         bytes.clear()
         let .Some(datagram) = bros.udp.receive(reader.sockets.user, mut bytes, SESSION_MAX_DATAGRAM)? else { break }
@@ -145,37 +194,67 @@ priv fn poll_graph_reader(mut reader: GraphReader, mut cache: bros.graph.Cache)
 }
 
 priv fn clear_graph_reader_peer(mut peer: GraphReaderPeer, mut cache: bros.graph.Cache) {
-    remove_graph_reader_peer(peer.discovery.remote(), mut cache)
+    if peer.subscriptions.is_none() { remove_graph_reader_peer(peer.discovery.remote(), mut cache) }
     peer.inbox = ReliableInbox.new_with_reader_id(GRAPH_QOS.depth, GRAPH_TYPE, GRAPH_READER_ID)
     peer.snapshot_writer = .None
     peer.next_spdp = 0
     peer.next_sedp = 0
 }
 
+priv fn fresh_graph_reader_cursors(peer: GraphReaderPeer) -> (Peer, Option<Peer>) {
+    let local = peer.discovery.local
+    let port = peer.meta.port()
+    let topics_only = peer.subscriptions.is_some()
+    (graph_reader_cursor(local, port, topics_only, false),
+        if topics_only { .Some(graph_reader_cursor(local, port, true, true)) } else { .None })
+}
+
 priv fn expire_graph_reader_peer(mut peer: GraphReaderPeer, mut cache: bros.graph.Cache) {
     clear_graph_reader_peer(mut peer, mut cache)
-    let fresh = new_graph_reader_peer(peer.discovery.local, peer.meta.port())
+    let (fresh, subscriptions) = fresh_graph_reader_cursors(peer)
     // A delayed announcement cannot bring back an expired participant.
     fresh.last_spdp_sn = peer.discovery.last_spdp_sn
+    if peer.subscriptions is .Some(previous) && move subscriptions.take() is .Some(cursor) {
+        let fresh_subscriptions = move cursor
+        fresh_subscriptions.last_spdp_sn = previous.last_spdp_sn
+        subscriptions = .Some(move fresh_subscriptions)
+    }
     peer.discovery = move fresh
+    peer.subscriptions = move subscriptions
     peer.last_spdp = .None
 }
 
+priv fn observe_graph_reader_cursors(mut publications: Peer, mut subscriptions: Option<Peer>, raw: [u8])
+    -> ([Option<bros.rtps.AckNack>; 2], Vec<[u8; 16]>) fails { std.Malformed } {
+    let subscription_reply: Option<bros.rtps.AckNack> = .None
+    let updated_subscriptions: Option<Peer> = .None
+    if subscriptions is .Some(cursor) {
+        let next = cursor.clone()
+        subscription_reply = next.observe(raw)?
+        updated_subscriptions = .Some(move next)
+    }
+    let (publication_reply, retired) = publications.observe_with_retirements(raw)?
+    subscriptions = move updated_subscriptions
+    ([publication_reply, subscription_reply], move retired)
+}
+
 priv fn observe_graph_reader_meta(mut peer: GraphReaderPeer, prefix: [u8; 12], raw: [u8], now: u64,
-    mut cache: bros.graph.Cache) -> Option<bros.rtps.AckNack> fails { std.Malformed } {
-    let previous = peer.discovery.remote()
-    let last_sn = peer.discovery.last_spdp_sn
+    mut cache: bros.graph.Cache) -> [Option<bros.rtps.AckNack>; 2] fails { std.Malformed } {
+    let previous = graph_reader_prefix(peer)
+    let last_sn = graph_reader_spdp_sn(peer)
     let refresh = false
-    let (reply, retired) = if peer.last_prefix != .Some(prefix) {
-        if previous.is_some() && peer.retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT { return .None }
-        let candidate = new_graph_reader_peer(peer.discovery.local, peer.meta.port())
-        let observed = candidate.observe_with_retirements(raw)?
-        if candidate.remote() != .Some(prefix) { return .None }
+    let (replies, retired) = if peer.last_prefix != .Some(prefix) {
+        if previous.is_some() && peer.retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT { return [.None; 2] }
+        let (candidate, subscriptions) = fresh_graph_reader_cursors(peer)
+        let observed = observe_graph_reader_cursors(mut candidate, mut subscriptions, raw)?
+        let sub_prefix: Option<[u8; 12]> = if subscriptions is .Some(cursor) { cursor.remote() } else { .None }
+        if candidate.remote() != .Some(prefix) && sub_prefix != .Some(prefix) { return [.None; 2] }
         if peer.last_prefix is .Some(old) {
             clear_graph_reader_peer(mut peer, mut cache)
             remember_retired_prefix(mut peer.retired_prefixes, old)
         }
         peer.discovery = move candidate
+        peer.subscriptions = move subscriptions
         peer.last_prefix = .Some(prefix)
         refresh = true
         observed
@@ -183,25 +262,30 @@ priv fn observe_graph_reader_meta(mut peer: GraphReaderPeer, prefix: [u8; 12], r
         // Fast DDS can repeat its current announcement while the lease is
         // live. Older sequences do not refresh it.
         if previous.is_some() && contains_spdp(raw)? {
-            let candidate = new_graph_reader_peer(peer.discovery.local, peer.meta.port())
-            let _ = candidate.observe(raw)?
-            refresh = candidate.last_spdp_sn == last_sn
+            let (candidate, subscriptions) = fresh_graph_reader_cursors(peer)
+            let _ = observe_graph_reader_cursors(mut candidate, mut subscriptions, raw)?
+            let sub_sn = if subscriptions is .Some(cursor) { cursor.last_spdp_sn } else { 0 }
+            refresh = std.num.max(candidate.last_spdp_sn, sub_sn) == last_sn
         }
-        peer.discovery.observe_with_retirements(raw)?
+        observe_graph_reader_cursors(mut peer.discovery, mut peer.subscriptions, raw)?
     }
-    if peer.discovery.remote().is_none() { return .None }
-    if refresh || peer.discovery.last_spdp_sn > last_sn {
+    if graph_reader_prefix(peer).is_none() { return [.None; 2] }
+    if refresh || graph_reader_spdp_sn(peer) > last_sn {
         peer.last_spdp = .Some(now)
         if previous != .Some(prefix) { peer.next_spdp = 0 }
     }
-    reconcile_graph_reader_writers(mut peer, retired, graph_participant_gid(prefix), mut cache)
-    if reply is .Some(ack) {
-        peer.ack_count = next_sedp_count(peer.ack_count)
-        let outgoing = ack
-        outgoing.count = peer.ack_count.to_i32()
-        return .Some(outgoing)
+    if peer.subscriptions.is_none() {
+        reconcile_graph_reader_writers(mut peer, retired, graph_participant_gid(prefix), mut cache)
     }
-    .None
+    for index in 0..replies.len() {
+        if replies[index] is .Some(ack) {
+            peer.ack_count = next_sedp_count(peer.ack_count)
+            let outgoing = ack
+            outgoing.count = peer.ack_count.to_i32()
+            replies[index] = .Some(outgoing)
+        }
+    }
+    replies
 }
 
 priv fn announce_graph_reader(mut reader: GraphReader, now: u64)
@@ -209,7 +293,13 @@ priv fn announce_graph_reader(mut reader: GraphReader, now: u64)
     if (reader.peers.any { peer => now >= peer.next_spdp }) {
         if reader.spdp_sn == std.i64.MAX { fail std.Overflow {} }
         let sn = reader.spdp_sn + 1
-        let packet = participant_packet(reader.local, reader.domain, reader.slot, false, sn)?
+        let packet = if reader.topics_only {
+            participant_packet_with_endpoints(reader.local, reader.domain, reader.slot,
+                SEDP_PUBLICATIONS_ANNOUNCER | SEDP_PUBLICATIONS_DETECTOR |
+                SEDP_SUBSCRIPTIONS_ANNOUNCER | SEDP_SUBSCRIPTIONS_DETECTOR, sn)?
+        } else {
+            participant_packet(reader.local, reader.domain, reader.slot, false, sn)?
+        }
         reader.spdp_sn = sn
         for peer in mut reader.peers {
             if now >= peer.next_spdp && send_session_packet(reader.sockets.meta, peer.meta, packet)? {
@@ -217,6 +307,7 @@ priv fn announce_graph_reader(mut reader: GraphReader, now: u64)
             }
         }
     }
+    if reader.topics_only { return }
     for peer in mut reader.peers {
         let .Some(remote) = peer.discovery.remote() else { continue }
         if now < peer.next_sedp { continue }

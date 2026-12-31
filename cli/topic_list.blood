@@ -1,0 +1,52 @@
+namespace bros_cli
+
+priv fn topic_list_type(dds_type: str) -> str {
+    // Like rmw_fastrtps, demangle generated types (including service event
+    // messages) and leave other types on ROS-prefixed topics as advertised.
+    let marker = "dds_::"
+    let at = dds_type.find(marker) catch { std.NotFound { .. } => return dds_type.clone() }
+    let start = at + marker.len()
+    if !dds_type.ends_with("_") || start >= dds_type.len() - 1 { return dds_type.clone() }
+    let prefix = dds_type[..at].clone()
+    let scope = prefix.replace("::", "/")
+    "$scope${dds_type[start..dds_type.len() - 1]}"
+}
+
+priv fn format_topic_list(endpoints: [bros.rtps.SedpEndpoint], options: GraphListOptions) -> str {
+    let topics = Map.new<str, Vec<str>>()
+    for endpoint in endpoints {
+        let topic = bros.dds.topic_from_dds(endpoint.topic_name) catch {
+            std.Malformed { .. } | std.Overflow { .. } => continue,
+        }
+        if !options.include_hidden && topic.contains("/_") { continue }
+        let types: Vec<str> = topics.get(topic) ?? []
+        if options.show_types {
+            let message_type = topic_list_type(endpoint.type_name)
+            if types.contains(message_type) { continue }
+            types.push(move message_type)
+        }
+        topics.insert(move topic, move types)
+    }
+    let names = topics.keys_view().to_vec()
+    names.sort()
+    let output = ""
+    for name in names {
+        output.push(name)
+        if options.show_types {
+            let types = topics.get(name) ?? []
+            types.sort()
+            output.push(" [${std.text.join(types, ", ")}]")
+        }
+        output.push("\n")
+    }
+    output
+}
+
+priv fn discover_topic_list(domain: u32, options: GraphListOptions) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    let cache = bros.graph.Cache.new()
+    let reader = bros.dds.GraphReader.open_topics(domain, options.local_slot, options.peer_slots)?
+    defer reader.close(mut cache)
+    poll_graph_list(mut reader, mut cache, options.spin_ns)?
+    format_topic_list(reader.topic_endpoints(), options)
+}
