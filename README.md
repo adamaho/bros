@@ -120,7 +120,8 @@ timeout 9s ros2 topic pub --qos-reliability reliable -r 10 -t 20 -w 1 \
 ```
 
 Check the simulator's final report for positive x and zero velocity. The
-robot stops moving 500 ms after the last valid command arrives. This run uses
+robot stops moving 500 ms after the last valid command arrives. Commands
+above 0.22 m/s or 2.84 rad/s in magnitude are ignored. This run uses
 wall time for pacing and command expiry. Use the in-memory example above
 for exact trajectory checks.
 
@@ -216,6 +217,44 @@ Use `--send` for String publication and `--receive-twist` for Twist reception.
 To repeat either direction with reliable QoS, change the stock CLI option
 to `--qos-reliability reliable` and append `--reliable` to the `/typed`
 command. A best-effort publisher cannot satisfy a reliable subscription.
+
+### Exchange a parameter service request
+
+The [GetParameters example](examples/parameter_loopback/main.blood) uses
+separate reliable DDS request and response endpoints. It correlates the
+reply to the client's GUID and sequence number. The client asks for the
+boolean `use_sim_time`; the server handles one request and exits.
+
+```sh
+mkdir -p .blood
+blood build parameter_loopback.main -o .blood/parameters
+docker run --init --rm -it --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/parameters:/parameters:ro" ros:lyrical-ros-base bash
+```
+
+Query a stock node from Blood inside the container:
+
+```sh
+ros2 run tf2_ros static_transform_publisher --frame-id map \
+  --child-frame-id odom --ros-args -r __node:=stock_parameters \
+  -p use_sim_time:=true &
+/parameters --client stock_parameters
+```
+
+Expect `/stock_parameters/get_parameters: use_sim_time=true`. In a fresh
+container, query the Blood server from the stock CLI:
+
+```sh
+/parameters --server blood_parameters &
+server=$!
+timeout 16s ros2 service call /blood_parameters/get_parameters \
+  rcl_interfaces/srv/GetParameters '{names: [use_sim_time]}'
+wait "$server"
+```
+
+Look for `bool_value=True` in the stock response. Ordinary nodes still
+require explicit setup to expose a parameter service.
 
 ### Live discovery probe
 
