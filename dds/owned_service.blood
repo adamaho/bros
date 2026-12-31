@@ -1,5 +1,8 @@
 namespace bros.dds
 
+// Give transient discovery loss one peer lease to recover.
+priv const OWNED_REPLY_ROUTE_GRACE_NS: u64 = PEER_IDLE_NS
+
 /// Request reader, response writer, and ROS graph writer on one participant.
 pub linear struct OwnedService {
     priv state: MultiParticipant
@@ -74,6 +77,11 @@ pub fn OwnedService.close(move service: OwnedService) needs { std.sys.Net } {
 pub fn OwnedService.poll(mut service: OwnedService) -> bool
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     poll_multi_participant(mut service.state, service.sockets)?
+    if service.state.endpoints[0].service_peer.is_none() {
+        let .Some(writer) = move std.mem.take(mut service.state.endpoints[1].session.writer) else { return false }
+        expire_unroutable_requests(mut service.state.endpoints[0].session.reliable_inbox, writer.readers, std.sys.Clock.now())
+        service.state.endpoints[1].session.writer = .Some(move writer)
+    }
     owned_service_matched(service.state)
 }
 
@@ -113,7 +121,7 @@ priv fn take_ready_owned_request(mut inbox: ReliableInbox, readers: [SessionRead
         let .Some(entry) = move inbox.samples.pop_front() else { return .None }
         inbox.samples.push_back(move entry)
     }
-    let .Some(TimedSample { sample, .. }) = move pop_reliable_sample(mut inbox) else { return .None }
+    let .Some(ReliableQueuedSample { sample, .. }) = move pop_reliable_sample(mut inbox) else { return .None }
     for _ in 0..index {
         let .Some(skipped) = move inbox.samples.pop_back() else { break }
         inbox.samples.push_front(move skipped)
@@ -125,11 +133,31 @@ priv fn take_ready_owned_request(mut inbox: ReliableInbox, readers: [SessionRead
 priv fn ready_owned_request(inbox: ReliableInbox, readers: [SessionReaderRoute]) -> Option<u64> from {} {
     for i in 0..inbox.samples.len() {
         let .Some(entry) = inbox.samples.get(i) else { break }
-        let identity = owned_request_related(entry.sample) ?? entry.sample.identity
-        let .Some(target) = service_response_destination(identity.writer_guid, true) else { continue }
-        if (readers.any { reader => writer_destination_includes(target, reader.guid) }) { return .Some(i) }
+        if owned_request_can_reply(entry.sample, readers) { return .Some(i) }
     }
     .None
+}
+
+priv fn owned_request_can_reply(sample: ReceivedSample, readers: [SessionReaderRoute]) -> bool from {} {
+    let identity = owned_request_related(sample) ?? sample.identity
+    let .Some(target) = service_response_destination(identity.writer_guid, true) else { return false }
+    readers.any { reader => writer_destination_includes(target, reader.guid) }
+}
+
+priv fn expire_unroutable_requests(mut inbox: ReliableInbox, readers: [SessionReaderRoute], now: u64) {
+    // Evaluate after discovery so a reader that reappears in this poll can
+    // rescue its requests. Age only requests without their own reply route.
+    for _ in 0..inbox.samples.len() {
+        let .Some(entry) = move inbox.samples.pop_front() else { break }
+        if owned_request_can_reply(entry.sample, readers) {
+            entry.unroutable_since = .None
+        } else {
+            let since = entry.unroutable_since ?? now
+            if now.saturating_sub(since) >= OWNED_REPLY_ROUTE_GRACE_NS { continue }
+            entry.unroutable_since = .Some(since)
+        }
+        inbox.samples.push_back(move entry)
+    }
 }
 
 priv fn owned_request_related(sample: ReceivedSample) -> Option<bros.rtps.SampleIdentity> {

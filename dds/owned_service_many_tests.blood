@@ -164,3 +164,89 @@ test "owned service holds requests across reply reader disposal without blocking
         fail bros.services.Error.Unavailable
     }
 }
+
+test "owned service releases stale queue capacity for a recreated reply reader" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let slot: u64 = 140
+        let config = bros.EndpointConfig { topic: "/recreated", type_name: "nav_msgs/srv/GetPlan", qos: bros.QoS.keep_last(2) }
+        let owner = bros.EndpointOwner { name: "recreated", node_namespace: "/" }
+        let server = bros.services.SerializedServer.open_owned_many(domain, slot, [141, 142],
+            config.topic, config.type_name, 1, owner)?
+        defer server.close()
+        let (first, first_sockets) = move owned_service_test_client(domain, 141, slot, [5; 12], config)?
+        defer close_loopback_sockets(move first_sockets)
+        let (second, second_sockets) = move owned_service_test_client(domain, 142, slot, [6; 12], config)?
+        defer close_loopback_sockets(move second_sockets)
+
+        for _ in 0..20 {
+            poll_multi_participant(mut first, first_sockets)?
+            poll_multi_participant(mut second, second_sockets)?
+            let _ = server.poll()?
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        assert owned_test_client_ready(first) && owned_test_client_ready(second)
+        let previous = bros.services.request_related_identity(second.endpoints[1].session.endpoint_guid())
+        assert send_session_sample(mut second.endpoints[0].session, second_sockets.user,
+            [0, 1, 0, 0, 22], .Some(previous))? == .Some(1)
+        assert server.poll()?
+        let old_reader = second.endpoints[1].id
+        remove_multi_endpoint(mut second, old_reader, false)?
+        let _ = add_multi_endpoint(mut second, config, false, .None, .Some(.Response))?
+        for _ in 0..20 {
+            poll_multi_participant(mut first, first_sockets)?
+            poll_multi_participant(mut second, second_sockets)?
+            assert server.take_request()?.is_none()
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        assert second.disposals.is_empty()
+        let recreated = bros.services.request_related_identity(second.endpoints[1].session.endpoint_guid())
+        assert recreated.writer_guid != previous.writer_guid
+        assert send_session_sample(mut second.endpoints[0].session, second_sockets.user,
+            [0, 1, 0, 0, 33], .Some(recreated))? == .Some(2)
+        assert server.take_request()?.is_none()
+        let first_reader = bros.services.request_related_identity(first.endpoints[1].session.endpoint_guid())
+        let _ = send_session_sample(mut first.endpoints[0].session, first_sockets.user, [0, 1, 0, 0, 11], .Some(first_reader))?
+
+        // Keep both participants alive past the grace period without taking
+        // either request. The ready client's queued request must not age out.
+        for _ in 0..60 {
+            poll_multi_participant(mut first, first_sockets)?
+            poll_multi_participant(mut second, second_sockets)?
+            assert server.poll()?
+            std.sys.Clock.Test.advance(std.time.millis(100))
+        }
+        let unrelated = server.take_request()?.get()?
+        assert unrelated.payload[4] == 11 && server.discard_request(unrelated.id)
+        let recovered = server.take_request()?.get()?
+        assert recovered.payload[4] == 33 && recovered.id.sequence == 2
+        server.send_response(recovered.id, recovered.payload)?
+        poll_multi_participant(mut second, second_sockets)?
+        let reply = second.endpoints[1].session.reliable_inbox.take_sample().get()?
+        owned_test_reply(second, reply, 33, 2, true)
+        assert server.take_request()?.is_none()
+    }
+}
+
+test "owned service reply route recovery resets the stale request grace period" {
+    let inbox = ReliableInbox.new(1, "nav_msgs/srv/GetPlan")
+    let prefix: [u8; 12] = [1; 12]
+    let guid = packet_guid(prefix, [0, 0, 4, 4])
+    let route = SessionReaderRoute { guid, port: 7411, next_heartbeat: 0, prefer_whole_repair: false }
+    let request = ReceivedSample {
+        identity: bros.rtps.SampleIdentity { writer_guid: packet_guid(prefix, [0, 0, 3, 3]), sequence_number: 1 },
+        related: .Some(bros.services.request_related_identity(guid)),
+        payload: [0, 1, 0, 0, 42],
+    }
+    inbox.samples.push_back(ReliableQueuedSample { sample: move request, expires_at: .None })
+
+    let grace = OWNED_REPLY_ROUTE_GRACE_NS
+    expire_unroutable_requests(mut inbox, [], 0)
+    expire_unroutable_requests(mut inbox, [route], grace)
+    assert inbox.samples.len() == 1
+    expire_unroutable_requests(mut inbox, [], grace + 1)
+    expire_unroutable_requests(mut inbox, [], grace * 2)
+    assert inbox.samples.len() == 1
+    expire_unroutable_requests(mut inbox, [], grace * 2 + 1)
+    assert inbox.samples.is_empty()
+}

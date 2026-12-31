@@ -15,7 +15,13 @@ pub struct ReceivedSample {
 priv struct ExpectedReply {
     request: bros.rtps.SampleIdentity,
     reader_guid: [u8; 16],
-    sample: Option<TimedSample<ReceivedSample>>,
+    sample: Option<ReliableQueuedSample>,
+}
+
+priv struct ReliableQueuedSample {
+    sample: ReceivedSample,
+    expires_at: Option<i64>,
+    unroutable_since: Option<u64> = .None,
 }
 
 @derive(Copy)
@@ -60,7 +66,7 @@ pub struct ReliableInbox {
     priv reader_id: [u8; 4],
     priv request_backpressure: bool,
     priv writers: Vec<ReliableWriter>,
-    priv samples: std.VecDeque<TimedSample<ReceivedSample>>,
+    priv samples: std.VecDeque<ReliableQueuedSample>,
     priv next_expiry: Option<i64>,
     priv expected_replies: Option<Vec<ExpectedReply>>,
     priv fragments: Vec<ReliableAssembly>,
@@ -132,7 +138,7 @@ priv fn take_reliable_sample(mut inbox: ReliableInbox, now: Option<i64>) -> Opti
     .None
 }
 
-priv fn pop_reliable_sample(mut inbox: ReliableInbox) -> Option<TimedSample<ReceivedSample>> {
+priv fn pop_reliable_sample(mut inbox: ReliableInbox) -> Option<ReliableQueuedSample> {
     let .Some(sample) = inbox.samples.pop_front() else { return .None }
     inbox.large_history_bytes -= reliable_large_bytes(sample.sample.payload.len())
     .Some(move sample)
@@ -363,7 +369,7 @@ priv fn release_reliable_history(mut inbox: ReliableInbox, guid: [u8; 16], move 
             payload: std.mem.take(mut sample.payload),
             info: bros.MessageInfo { source_timestamp_ns: sample.source_timestamp_ns },
         }
-        enqueue_reliable_sample(mut inbox, TimedSample { sample: move received, expires_at: sample.expires_at }, now)
+        enqueue_reliable_sample(mut inbox, ReliableQueuedSample { sample: move received, expires_at: sample.expires_at }, now)
     }
 }
 
@@ -415,7 +421,7 @@ priv fn append_fragment_requests(mut writer: ReliableWriter, fragments: [Reliabl
     }
 }
 
-priv fn enqueue_reliable_sample(mut inbox: ReliableInbox, move sample: TimedSample<ReceivedSample>, now: Option<i64>) {
+priv fn enqueue_reliable_sample(mut inbox: ReliableInbox, move sample: ReliableQueuedSample, now: Option<i64>) {
     if inbox.expected_replies.is_none() {
         if !inbox.request_backpressure {
             let bytes = reliable_large_bytes(sample.sample.payload.len())
