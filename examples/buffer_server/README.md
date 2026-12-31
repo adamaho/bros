@@ -35,3 +35,19 @@ running, request the sample static transform:
 ```
 
 Expect `SUCCEEDED`, `error: 0`, and translation `(1.0, 2.0, 3.0)`.
+
+### CLI acceptance-timeout regression
+
+The probe runs the built `bros` CLI against a Blood peer that receives the
+goal but withholds its acceptance response. It checks for exit 0 and the
+acceptance-timeout message, with no result or cancel request.
+
+```sh
+mkdir -p .blood
+blood build bros_cli.main -o .blood/bros
+blood build buffer_server.acceptance_timeout_probe.main -o .blood/acceptance-timeout-probe
+docker run --rm --init --network none \
+  -v "$PWD/.blood/bros:/bros:ro" \
+  -v "$PWD/.blood/acceptance-timeout-probe:/acceptance-timeout-probe:ro" \
+  ubuntu:26.04 /acceptance-timeout-probe /bros
+```

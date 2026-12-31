@@ -1,0 +1,104 @@
+namespace buffer_server.acceptance_timeout_probe
+
+priv const ACTION: str = "/lookup_acceptance_timeout"
+priv const EXPECTED_STDOUT: str = """
+Waiting for an action server to become available...
+Sending goal:
+     target_frame: map
+source_frame: odom
+source_time:
+  sec: 0
+  nanosec: 0
+timeout:
+  sec: 0
+  nanosec: 0
+target_time:
+  sec: 0
+  nanosec: 0
+fixed_frame: ''
+advanced: false
+
+Timed out waiting for goal acceptance after 3 seconds.
+
+"""
+
+priv struct ProbeError { message: str }
+
+priv fn serve_without_accepting(mut wire: bros.tf.LookupTransformWire, mut child: std.sys.IoChild)
+    needs { bros.Transport, std.sys.Net, std.sys.Clock }
+    fails { ProbeError, bros.TransportError, bros.services.Error, std.Malformed, std.sys.IoError } {
+    let received_goal = false
+    let exited = false
+    while true {
+        let _ = wire.poll()?
+        if wire.take_goal_request()? is .Some(call) {
+            if received_goal || call.message.goal_id.uuid == [0; 16] ||
+                call.message.goal.target_frame != "map" || call.message.goal.source_frame != "odom" {
+                fail ProbeError { message: "received an unexpected goal request" }
+            }
+            received_goal = true
+            // Keep polling the matched services, deliberately withholding the goal response.
+        }
+        if wire.take_result_request()?.is_some() || wire.take_cancel_request()?.is_some() {
+            fail ProbeError { message: "received a result or cancel request before goal acceptance" }
+        }
+        if exited { break }
+        exited = child.wait_within(10_000_000)?.is_some()
+    }
+    if !received_goal { fail ProbeError { message: "CLI exited before the peer received a goal" } }
+}
+
+priv fn acceptance_timeout_probe(program: str)
+    needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { ProbeError, bros.NameError, bros.TransportError, bros.services.Error, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("lookup_acceptance_timeout", "/")?
+    let wire = bros.tf.LookupTransformWire.open_paired(node, ACTION, 0, 1, 9, 2)?
+    defer wire.close()?
+    let command = std.sys.command(program)
+    command.args = ["action", "send_goal", ACTION, "tf2_msgs/action/LookupTransform",
+        "{target_frame: map, source_frame: odom}", "--blood-peer", "--timeout", "3"]
+    command.env = .Some(["ROS_DOMAIN_ID=0"])
+    command.timeout_ns = 10_000_000_000
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    serve_without_accepting(mut wire, mut child) catch {
+        err => {
+            child.abort()
+            fail err
+        },
+    }
+    let output = child.close()?
+    if !(output.status is .Code { code: 0 }) || output.stdout != EXPECTED_STDOUT || !output.stderr.is_empty() {
+        fail ProbeError {
+            message: "unexpected CLI result: status=${std.text.show(output.status)}\nstdout:\n${output.stdout}\nstderr:\n${output.stderr}",
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, bros.Transport.Memory } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("Usage: acceptance-timeout-probe BROS_BINARY")
+            return 2
+        }
+        try {
+            acceptance_timeout_probe(args[0])?
+            std.sys.Stdio.write_out("LookupTransform goal acceptance timeout passed\n")?
+            0
+        } catch {
+            ProbeError { message } | bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("${kind.message()} ($path)")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("acceptance-timeout-probe: action peer failed")
+                1
+            },
+        }
+    }
+}
