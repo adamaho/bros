@@ -20,6 +20,7 @@ pub struct MessageName {
 
 pub enum ElementType {
     Primitive { kind: Primitive },
+    BoundedString { maximum: u32 },
     Nested { name: MessageName },
 }
 
@@ -91,10 +92,10 @@ pub fn Message.field_default(message: Message, field_name: str) -> Option<Scalar
 }
 
 /// Parse a single ROS 2 `.msg` body. Syntax errors carry a 1-based source line.
-/// Supports primitives, nested `Type` or `package/Type`, fixed arrays,
+/// Supports primitives, `string<=N`, nested `Type` or `package/Type`, fixed arrays,
 /// bounded and unbounded sequences, integer constants, and scalar bool,
 /// integer, and finite decimal float defaults. Other defaults and constants,
-/// string bounds, and IDL are unsupported.
+/// wide string bounds, and IDL are unsupported.
 /// Nested names are resolved to package/name pairs; their definitions are
 /// supplied separately by the caller.
 pub fn parse_message(package_name: str, message_name: str, source: str) -> Message
@@ -198,17 +199,21 @@ priv fn parse_cardinality(suffix: str, line: u64) -> Cardinality fails { MsgErro
     let bounded = suffix.starts_with("[<=")
     let start: u64 = if bounded { 3 } else { 1 }
     let label = if bounded { "bounded sequence maximum" } else { "fixed array length" }
-    let length_text = suffix[start..suffix.len() - 1]
-    for byte in 0..length_text.len() {
-        if !std.text.is_ascii_digit(length_text.byte(byte)) {
-            fail .InvalidField { line: line, detail: "invalid $label '$length_text'" }
+    let length = parse_positive_bound(suffix[start..suffix.len() - 1], label, line)?
+    if bounded { .BoundedSequence { maximum: length } } else { .Array { length } }
+}
+
+priv fn parse_positive_bound(text: str, label: str, line: u64) -> u32 fails { MsgError } {
+    for byte in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(byte)) {
+            fail .InvalidField { line: line, detail: "invalid $label '$text'" }
         }
     }
-    let length = std.num.parse_u32(length_text) ?? 0
+    let length = std.num.parse_u32(text) ?? 0
     if length == 0 {
         fail .InvalidField { line: line, detail: "$label must be in 1..4294967295" }
     }
-    if bounded { .BoundedSequence { maximum: length } } else { .Array { length } }
+    length
 }
 
 priv fn parse_element(owner: MessageName, owner_kind: InterfaceKind, text: str, line: u64) -> ElementType
@@ -216,8 +221,12 @@ priv fn parse_element(owner: MessageName, owner_kind: InterfaceKind, text: str, 
     if primitive_type(text) is .Some(kind) {
         return .Primitive { kind: kind }
     }
-    if text.starts_with("string<=") || text.starts_with("wstring<=") {
-        fail .InvalidField { line: line, detail: "bounded strings are unsupported" }
+    if text.starts_with("string<=") {
+        let maximum = parse_positive_bound(text[8..], "bounded string maximum", line)?
+        return .BoundedString { maximum }
+    }
+    if text.starts_with("wstring<=") {
+        fail .InvalidField { line: line, detail: "bounded wide strings are unsupported" }
     }
     let slash = text.find("/") ?? text.len()
     let package_name = if slash == text.len() { owner.package_name.clone() } else { text[0..slash].clone() }

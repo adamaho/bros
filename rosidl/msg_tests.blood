@@ -96,7 +96,7 @@ test "ROS Vector3 and Twist generate deterministic Blood structs" {
     assert fields[0].cardinality is .Scalar
     assert match fields[0].element {
         .Nested { name } => name.package_name == "geometry_msgs" && name.name == "Vector3",
-        .Primitive { .. } => false,
+        _ => false,
     }
 }
 
@@ -182,7 +182,10 @@ test "invalid and unsupported message declarations report their source line and 
     assert_invalid_field("float64[<=0] data", 1, "bounded sequence maximum")
     assert_invalid_field("float64[<=-1] data", 1, "bounded sequence maximum")
     assert_invalid_field("float64[<=4294967296] data", 1, "bounded sequence maximum")
-    assert_invalid_field("string<=5[] data", 1, "bounded strings")
+    for bound in ["", "0", "-1", "+1", "4294967296", "1x"] {
+        assert_invalid_field("string<=$bound data", 1, "bounded string maximum")
+    }
+    assert_invalid_field("wstring<=5 data", 1, "bounded wide strings")
     assert_invalid_field("uint8[0] data", 1, "fixed array length")
     assert_invalid_field("uint8[4294967296] data", 1, "fixed array length")
     assert_invalid_field("uint8[999999999999999999999] data", 1, "fixed array length")
@@ -233,6 +236,31 @@ test "bounded sequences generate vectors with length checks on both CDR paths" {
     assert source.contains("reader.read_bounded_count(3)?")
 }
 
+test "bounded strings retain separate element and container limits in generated codecs" {
+    let message = parse_message("test_msgs", "Probe",
+        "string<=2 label\nstring<=3[4] fixed\nstring<=5[] names\nstring<=6[<=7] aliases")?
+    let fields = message.fields()
+    assert fields[0].element is .BoundedString { maximum: 2 }
+    assert fields[0].cardinality is .Scalar
+    assert fields[1].element is .BoundedString { maximum: 3 }
+    assert fields[1].cardinality is .Array { length: 4 }
+    assert fields[2].element is .BoundedString { maximum: 5 }
+    assert fields[2].cardinality is .Sequence
+    assert fields[3].element is .BoundedString { maximum: 6 }
+    assert fields[3].cardinality is .BoundedSequence { maximum: 7 }
+    let source = generate_message(message)?
+    assert source.contains("pub label: str")
+    assert source.contains("pub fixed: [str; 4]")
+    assert source.contains("pub names: std.Vec<str>")
+    assert source.contains("pub aliases: std.Vec<str>")
+    assert source.contains("writer.write_bounded_string(message.label, 2)?")
+    assert source.contains("let value_1: [str; 4] = [\n        \"\",\n")
+    assert source.contains("value_1[index] = reader.read_bounded_string(3)?")
+    assert source.contains("value_2.push(reader.read_bounded_string(5)?)")
+    assert source.contains("reader.read_bounded_count(7)?")
+    assert source.contains("value_3.push(reader.read_bounded_string(6)?)")
+}
+
 test "typed ROS generation rejects field types without a CDR implementation" {
     let wide = parse_message("test_msgs", "Probe", "wstring label")?
     assert (try generate_message(wide)) is .Err(GenerateError.UnsupportedField { field: "label", detail: "wstring CDR encoding is unsupported" })
@@ -267,4 +295,5 @@ test "both generators bound fixed primitive arrays by aggregate inline bytes" {
     let string_array = parse_message("test_msgs", "Probe", "string[2731] labels")?
     assert (try generate_struct(string_array)) is .Err(GenerateError.UnsupportedField { field: "labels", detail }) &&
         detail.contains("65536-byte per-message inline budget")
+    assert_inline_budget_error(parse_message("test_msgs", "Probe", "string<=1[2731] labels")?, "labels")
 }
