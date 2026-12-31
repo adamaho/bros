@@ -1,0 +1,83 @@
+namespace bros_cli
+
+priv struct ActionInfo {
+    name: str,
+    options: GraphListOptions,
+}
+
+priv fn parse_action_info(args: [str]) -> ActionInfo fails { UsageError } {
+    let (options, operand) = parse_graph_args(args, .ActionInfo)?
+    let .Some(name) = operand else { fail UsageError { message: "action info requires NAME" } }
+    ActionInfo { name, options }
+}
+
+priv fn format_action_role(cache: bros.graph.Cache, nodes: [bros.graph.NodeInfo], feedback_topic: str,
+    options: GraphListOptions, servers: bool) -> str {
+    let rows = ""
+    let count: u64 = 0
+    let kind = if servers { bros.rtps.SedpKind.Publication } else { bros.rtps.SedpKind.Subscription }
+    for node in nodes {
+        let endpoints = cache.first_node_endpoints(node.name, node.node_namespace, kind)
+        let types: Vec<str> = []
+        for endpoint in endpoints {
+            if endpoint.topic_name != feedback_topic { continue }
+            if !types.contains(endpoint.type_name) { types.push(endpoint.type_name.clone()) }
+        }
+        if types.is_empty() { continue }
+        count += 1
+        if options.count { continue }
+        rows.push("    ${full_node_name(node)}")
+        if options.show_types {
+            types.sort()
+            let action_types = types.map { feedback_type =>
+                // Match rcl_action: keep the original type for an ordinary message.
+                if action_from_feedback(feedback_topic, feedback_type) is .Some((_, action_type)) {
+                    action_type
+                } else {
+                    feedback_type.clone()
+                }
+            }
+            rows.push(" [${std.text.join(action_types, ", ")}]")
+        }
+        rows.push("\n")
+    }
+    let role = if servers { "servers" } else { "clients" }
+    "Action $role: $count\n$rows"
+}
+
+priv fn format_action_info(cache: bros.graph.Cache, query: ActionInfo, expanded_name: str) -> str {
+    // rcl_action checks that the first occurrence of the suffix ends the topic.
+    let nodes = if expanded_name.contains(ACTION_FEEDBACK_TOPIC_SUFFIX) { [] } else { cache.nodes() }
+    nodes.sort_by { a, b => std.bytes.cmp(a.participant_gid.data, b.participant_gid.data) }
+    let feedback_topic = "$expanded_name$ACTION_FEEDBACK_TOPIC_SUFFIX"
+    let clients = format_action_role(cache, nodes, feedback_topic, query.options, false)
+    let servers = format_action_role(cache, nodes, feedback_topic, query.options, true)
+    "Action: ${query.name}\n$clients$servers"
+}
+
+priv fn action_info(query: ActionInfo) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { UsageError, bros.TransportError, std.sys.IoError } {
+    let expanded = try {
+        let name = bros.expand_topic_name(query.name, "_bros_action_info", "/")?
+        bros.validate_full_topic_name(name)?
+        name
+    } catch {
+        bros.NameError.InvalidTopicName { at } | bros.NameError.UnknownSubstitution { at } => {
+            std.sys.Stdio.eprintln("bros: invalid action name at byte $at")
+            return 1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("bros: invalid action name")
+            return 1
+        },
+    }
+    let options = query.options
+    let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), options)?
+    let cache = bros.graph.Cache.new()
+    let reader = bros.dds.GraphReader.open_node_topics(domain, options.local_slot, options.peer_slots)?
+    defer reader.close(mut cache)
+    poll_graph_list(mut reader, mut cache, options.spin_ns)?
+    std.sys.Stdio.write_out(format_action_info(cache, query, expanded))?
+    0
+}

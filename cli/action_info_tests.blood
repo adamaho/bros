@@ -1,0 +1,93 @@
+namespace bros_cli
+
+test "action info parses stock flags and shared discovery options" {
+    let .ActionInfo(query) = parse_command(["action", "info", "--show-types", "robot/_lookup",
+        "--count", "--spin-time", "0.5", "--peer-slot", "1", "--peer-slot", "2", "--local-slot", "0"])? else {
+        assert false
+        return
+    }
+    assert query.name == "robot/_lookup"
+    assert query.options.show_types && query.options.count
+    assert query.options.spin_ns == 500_000_000
+    assert query.options.peer_slots == [1, 2] && query.options.local_slot == 0
+    assert (try parse_command(["action", "info", "-t"])).is_err()
+    assert (try parse_command(["action", "info", "/first", "/second"])).is_err()
+    assert (try parse_command(["action", "info", "/lookup", "--count-actions"])).is_err()
+    assert (try parse_command(["action", "list", "--count"])).is_err()
+}
+
+test "action info joins feedback roles, counting graph nodes rather than endpoints" {
+    let cache = bros.graph.Cache.new()
+    let topic = "rt/robot/_lookup/_action/feedback"
+    let lookup = "tf2_msgs::action::dds_::LookupTransform_FeedbackMessage_"
+    let fibonacci = "example_interfaces::action::dds_::Fibonacci_FeedbackMessage_"
+    let client = test_service_endpoint(topic, lookup, 4, 1)
+    let server = test_service_endpoint(topic, lookup, 3, 2)
+    let other_type = test_service_endpoint(topic, fibonacci, 3, 3)
+    let second_writer = test_service_endpoint(topic, lookup, 3, 4)
+    let status = test_service_endpoint("rt/robot/_lookup/_action/status", "action_msgs::msg::dds_::GoalStatusArray_", 4, 5)
+    let orphan = test_service_endpoint(topic, lookup, 3, 6)
+    let ordinary = test_service_endpoint(topic, "std_msgs::msg::dds_::String_", 4, 7)
+    let service = test_service_endpoint("rq/robot/_lookup/_action/feedbackRequest",
+        "std_srvs::srv::dds_::Trigger_Request_", 4, 8)
+    for endpoint in [server.clone(), other_type.clone(), second_writer.clone(), orphan.clone()] {
+        cache.update_endpoint(.Publication, endpoint)?
+    }
+    for endpoint in [client.clone(), status.clone(), ordinary.clone(), service.clone()] {
+        cache.update_endpoint(.Subscription, endpoint)?
+    }
+
+    let no_nodes = parse_action_info(["/robot/_lookup"])?
+    assert format_action_info(cache, no_nodes, "/robot/_lookup") ==
+        "Action: /robot/_lookup\nAction clients: 0\nAction servers: 0\n"
+
+    cache.update_participant(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: bros.rmw_dds_common.msg.Gid { data: [0; 16] },
+        node_entities_info_seq: [
+            bros.rmw_dds_common.msg.NodeEntitiesInfo {
+                node_name: "_listener", node_namespace: "/robot",
+                reader_gid_seq: [bros.rmw_dds_common.msg.Gid { data: client.endpoint_guid }],
+                writer_gid_seq: [],
+            },
+            bros.rmw_dds_common.msg.NodeEntitiesInfo {
+                node_name: "server", node_namespace: "/", reader_gid_seq: [],
+                writer_gid_seq: [
+                    bros.rmw_dds_common.msg.Gid { data: server.endpoint_guid },
+                    bros.rmw_dds_common.msg.Gid { data: other_type.endpoint_guid },
+                    bros.rmw_dds_common.msg.Gid { data: second_writer.endpoint_guid },
+                ],
+            },
+            bros.rmw_dds_common.msg.NodeEntitiesInfo {
+                node_name: "_listener", node_namespace: "/robot",
+                reader_gid_seq: [],
+                writer_gid_seq: [bros.rmw_dds_common.msg.Gid { data: orphan.endpoint_guid }],
+            },
+            bros.rmw_dds_common.msg.NodeEntitiesInfo {
+                node_name: "status_only", node_namespace: "/robot",
+                reader_gid_seq: [bros.rmw_dds_common.msg.Gid { data: status.endpoint_guid }],
+                writer_gid_seq: [],
+            },
+            bros.rmw_dds_common.msg.NodeEntitiesInfo {
+                node_name: "ordinary", node_namespace: "/",
+                reader_gid_seq: [bros.rmw_dds_common.msg.Gid { data: ordinary.endpoint_guid }],
+                writer_gid_seq: [],
+            },
+            bros.rmw_dds_common.msg.NodeEntitiesInfo {
+                node_name: "service_only", node_namespace: "/",
+                reader_gid_seq: [bros.rmw_dds_common.msg.Gid { data: service.endpoint_guid }],
+                writer_gid_seq: [],
+            },
+        ],
+    })?
+
+    assert cache.service_servers("service_only", "/").len() == 1
+    let defaults = parse_action_info(["robot/_lookup"])?
+    assert format_action_info(cache, defaults, "/robot/_lookup") ==
+        "Action: robot/_lookup\nAction clients: 3\n    /robot/_listener\n    /robot/_listener\n    /ordinary\nAction servers: 1\n    /server\n"
+    let typed = parse_action_info(["/robot/_lookup", "-t"])?
+    assert format_action_info(cache, typed, "/robot/_lookup") ==
+        "Action: /robot/_lookup\nAction clients: 3\n    /robot/_listener [tf2_msgs/action/LookupTransform]\n    /robot/_listener [tf2_msgs/action/LookupTransform]\n    /ordinary [std_msgs/msg/String]\nAction servers: 1\n    /server [example_interfaces/action/Fibonacci, tf2_msgs/action/LookupTransform]\n"
+    let counted = parse_action_info(["/robot/_lookup", "-ct"])?
+    assert format_action_info(cache, counted, "/robot/_lookup") ==
+        "Action: /robot/_lookup\nAction clients: 3\nAction servers: 1\n"
+}

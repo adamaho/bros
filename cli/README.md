@@ -253,6 +253,23 @@ ros2 action list -t -c
 Both list `/tf2_buffer_server [tf2_msgs/action/LookupTransform]` in list
 mode and print `1` in count mode.
 
+## Inspect an action
+
+```sh
+.blood/bros action info /tf2_buffer_server --show-types
+.blood/bros action info /tf2_buffer_server --count
+```
+
+`action info NAME` prints the action's client and server counts and lists their
+nodes. It identifies clients by feedback subscriptions and servers by feedback
+publications. `-t` (`--show-types`) adds the discovered types to each node row;
+`-c` (`--count`) suppresses the rows. An action with no discovered endpoints
+prints zero clients and servers. The command includes hidden action names and
+uses the same discovery settings as [node list](#list-nodes).
+
+See [Inspect a node](#inspect-a-node) for a stock ROS 2 comparison of
+`action info`, `node info`, and `topic find` against the same TF2 server.
+
 ## List nodes
 
 ```sh
@@ -348,20 +365,29 @@ reports from one DDS participant. If that participant contains multiple nodes
 with the same name, it reports their combined endpoints and says so in the
 warning.
 
-To compare against stock ROS 2 Lyrical, run both commands in a fresh
+To compare against stock ROS 2 Lyrical, run these commands in a fresh
 `ros:lyrical-ros-base` container with `--network none`, `bros` mounted at
-`/bros`, and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`:
+`/bros`, and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`. Start the stock daemon
+for `ros2 action info`, which has no `--no-daemon` option:
 
 ```sh
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 ros2 run tf2_ros buffer_server &
 ros2 node list --no-daemon --spin-time 2 | grep -Fx /tf_buffer
-/bros node info /tf_buffer --include-hidden --peer-slot 0 --peer-slot 1 --local-slot 2 --spin-time 3
+ros2 daemon start
+/bros action info /tf2_buffer_server -t --peer-slot 0 --peer-slot 1 --local-slot 2 --spin-time 5
+/bros node info /tf_buffer --include-hidden --peer-slot 0 --peer-slot 1 --local-slot 2 --spin-time 5
 ros2 node info /tf_buffer --no-daemon --include-hidden --spin-time 3
+/bros topic find tf2_msgs/action/LookupTransform_FeedbackMessage --include-hidden-topics \
+  --peer-slot 0 --peer-slot 1 --local-slot 2 --spin-time 5
+ros2 topic find tf2_msgs/action/LookupTransform_FeedbackMessage --include-hidden-topics --no-daemon --spin-time 3
+ros2 action info /tf2_buffer_server -t
 ```
 
-Both report the `/tf2_buffer_server` action, and `--include-hidden` exposes
-its `/_action/feedback` topic and its goal, result, and cancel services.
+Both action queries report zero clients and one server, `/tf_buffer`, of type
+`tf2_msgs/action/LookupTransform`. Both node queries show the action and its
+feedback topic and goal, result, and cancel services. Both topic searches find
+`/tf2_buffer_server/_action/feedback` when hidden topics are included.
 
 ## Read and set node parameters
 
