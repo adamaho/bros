@@ -201,6 +201,11 @@ outside each wall. `/points` is a best-effort `sensor_msgs/msg/PointCloud2`
 in the scanner frame, with packed XYZ coordinates for valid beams.
 The two flags work independently. The default run omits both topics.
 
+For additional point fields, use
+[`bros.laser_geometry.project_laser_with_options`](laser_geometry/project_laser_with_options.blood).
+It can include intensity, original beam index, distance, time offset and
+viewpoint. The simulator keeps the XYZ-only layout.
+
 ### Check a stock recording of the simulated room
 
 With `.blood/burger_udp` built as above, run this from the workspace

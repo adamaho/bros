@@ -113,6 +113,10 @@ With the output of `burger_sim --urdf` loaded by the
 stock Lyrical published wheel joint positions of 1 and −1 radians.
 Late stock subscribers received `base_scan` and `imu_link` on `/tf_static`
 and both wheel frames on `/tf`.
+In a recovery run, stock sent a `NaN` wheel position followed by valid
+positions of 1 and −1 radians. The publisher stayed alive. Stock observed
+wheel quaternion y components of 0.479426 and −0.479426 and received the
+retained `base_scan` frame.
 
 The [read-only observer](examples/burger_observer/README.md) checks six
 streams during a supervised drive or turn. It requires advancing stamps,

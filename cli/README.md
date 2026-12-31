@@ -268,7 +268,8 @@ or LZ4 frame compression. Decompressed output is limited to 64 MiB per chunk
 and 256 MiB across the file. Malformed records detected by
 the MCAP reader, unsupported compression, file errors, and summaries that
 would exceed 4 MiB exit 1 without printing a summary. The reader verifies
-nonzero chunk CRCs against uncompressed records. It skips other CRCs and indexes.
+nonzero chunk CRCs against uncompressed records and checks nonzero data section
+and summary CRCs. It skips attachment CRCs and indexes.
 
 ## Play selected topics from an MCAP bag
 
