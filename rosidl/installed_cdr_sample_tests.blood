@@ -1,0 +1,127 @@
+namespace bros.rosidl
+
+priv const INSTALLED_CDR_SAMPLE_LIMIT: u64 = 8192
+
+// Write canonical little-endian CDR1 directly from stock type descriptions.
+// Keep this independent of both .msg parsing and the generated CDR runtime.
+priv fn installed_cdr_sample(json: [u8], name: str) -> Vec<u8>
+    fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let description = std.json.Cursor.new(json).field("type_description_msg")?
+    let root = description.field("type_description")?
+    if root.field("type_name")?.as_str()? != name { fail std.Malformed { at: 0 } }
+    let references = description.field("referenced_type_descriptions")?
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(256) // CDR_LE encapsulation
+    append_installed_cdr_fields(mut bytes, root, references, 0, 1)?
+    if bytes.len() > INSTALLED_CDR_SAMPLE_LIMIT { fail std.Overflow {} }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn append_installed_cdr_fields(mut bytes: std.bytes.Bytes, description: std.json.Cursor,
+    references: std.json.Cursor, depth: u64, seed: u64) fails { std.json.Bad, std.Malformed, std.Overflow } {
+    if depth >= 16 { fail std.Overflow {} }
+    let fields = description.field("fields")?
+    let sample = seed
+    // Keep nested sequences populated without multiplying the fixture size
+    // at every level of a graph such as rosgraph_msgs/msg/Graph.
+    let sequence_count = if depth == 0 { 2u64 } else { 1u64 }
+    while fields.next_elem()? is .Some(field) {
+        let field_type = field.field("type")?
+        let id = field_type.field("type_id")?.as_u64()?
+        let capacity = field_type.field("capacity")?.as_u64()?
+        // FieldType adds 48, 96 or 144 to the base ID for the three containers.
+        let count = match id / 48 {
+            0 => 1u64,
+            1 => capacity,
+            2 => std.num.min(capacity, sequence_count),
+            3 => sequence_count,
+            _ => fail std.Malformed { at: bytes.len() },
+        }
+        if count > 64 || bytes.len() >= INSTALLED_CDR_SAMPLE_LIMIT { fail std.Overflow {} }
+        if id >= 96 { append_installed_cdr_word(mut bytes, 4, count) }
+
+        for item in 0..count {
+            let value = sample + item
+            if id % 48 == 1 {
+                let name = field_type.field("nested_type_name")?.as_str()?
+                append_installed_cdr_reference(mut bytes, references, name, depth + 1, value)?
+            } else {
+                append_installed_cdr_scalar(mut bytes, field, field_type, id, value)?
+            }
+        }
+        sample += 1
+    }
+}
+
+priv fn append_installed_cdr_reference(mut bytes: std.bytes.Bytes, references: std.json.Cursor, name: str,
+    depth: u64, seed: u64) fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let entries = references
+    while entries.next_elem()? is .Some(entry) {
+        if entry.field("type_name")?.as_str()? == name {
+            append_installed_cdr_fields(mut bytes, entry, references, depth, seed)?
+            return
+        }
+    }
+    fail std.Malformed { at: references.offset() }
+}
+
+priv fn append_installed_cdr_scalar(mut bytes: std.bytes.Bytes, field: std.json.Cursor,
+    field_type: std.json.Cursor, type_id: u64, sample: u64)
+    fails { std.json.Bad, std.Malformed, std.Overflow } {
+    let id = type_id % 48
+    if id == 17 || id == 21 {
+        let text = "wire-$sample"
+        let length = if id == 21 {
+            std.num.min(text.len(), field_type.field("string_capacity")?.as_u64()?)
+        } else {
+            text.len()
+        }
+        append_installed_cdr_word(mut bytes, 4, length + 1)
+        bytes.push_str(text[0..length])
+        bytes.push_byte(0)
+        return
+    }
+
+    let width = match id {
+        2 | 3 | 15 | 16 => 1u64,
+        4 | 5 => 2u64,
+        6 | 7 | 10 => 4u64,
+        8 | 9 | 11 => 8u64,
+        _ => fail std.Malformed { at: bytes.len() },
+    }
+    let default_value = if type_id < 48 { field.str_or("default_value", "")? } else { "" }
+    let magnitude = 1 + sample % 61
+    let bits = match id {
+        2 | 4 | 6 | 8 => {
+            let value = if default_value.is_empty() { 0 - magnitude.to_i64() } else { std.num.parse_i64(default_value)? }
+            value.to_u64()
+        },
+        10 | 11 => {
+            let value = if default_value.is_empty() { magnitude.to_f64() + 0.25 } else { std.num.parse_f64(default_value)? }
+            if id == 10 { value.to_f32().to_bits().to_u64() } else { value.to_bits() }
+        },
+        15 => match default_value {
+            "" => sample % 2,
+            "False" => 0,
+            "True" => 1,
+            _ => fail std.Malformed { at: bytes.len() },
+        },
+        _ => {
+            if id == 3 && field.field("name")?.as_str()? == "structure_needs_at_least_one_member" { 0 }
+            else if default_value.is_empty() { magnitude }
+            else { std.num.parse_u64(default_value)? }
+        },
+    }
+    append_installed_cdr_word(mut bytes, width, bits)
+}
+
+priv fn append_installed_cdr_word(mut bytes: std.bytes.Bytes, width: u64, bits: u64) {
+    // Alignment is relative to the body, including across nested fields.
+    let remainder = (bytes.len() - 4) % width
+    if remainder != 0 {
+        for _ in 0..(width - remainder) { bytes.push_byte(0) }
+    }
+    for byte in 0..width {
+        bytes.push_byte((bits >> (8 * byte)).to_u8())
+    }
+}

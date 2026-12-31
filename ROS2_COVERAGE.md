@@ -48,9 +48,10 @@ The [generator test](rosidl/installed_generator_tests.blood) uses the same
 extracted share to generate all 172 installed `.msg` bindings across 21
 packages. It builds them together in a temporary Blood package with the
 production `bros.Message` trait and CDR runtime, then runs the executable
-to check each generated type name. This verifies native compilation of the
-message codecs and their cross-package dependencies. Services, actions and
-message wire compatibility are outside this test's scope.
+to check each generated type name and decode and re-encode one CDR sample
+per message byte for byte. A separate Blood test helper builds these samples
+from stock JSON. This checks nested dependencies and codec round trips.
+Live stock exchanges and generated services and actions require separate tests.
 
 ```sh
 BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \

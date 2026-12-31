@@ -6,7 +6,7 @@ priv enum InstalledGeneratorError {
     InventoryCount,
 }
 
-test "installed Lyrical message bindings compile together" {
+test "installed Lyrical message bindings compile together and round-trip stock schemas" {
     provide { std.sys.Host } {
         let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
             std.r#test.skip("BROS_LYRICAL_SHARE is not set")
@@ -43,7 +43,9 @@ test "installed Lyrical message bindings compile together" {
                 let source = std.sys.Fs.read_text("$share/$qualified.msg")?
                 let message = parse_message(package_name, name, source)?
                 std.sys.write_text("$dir/${package_name}_$name.blood", generate_message(message)?)?
-                calls.push("        verify_codec<bros.$package_name.msg.$name>(payload, \"$qualified\")?\n")
+                let json = std.sys.Fs.read("$share/$qualified.json")?
+                let payload = installed_cdr_sample(json, qualified)?
+                calls.push("    verify_codec<bros.$package_name.msg.$name>(\"${std.enc.hex_str(payload)}\", \"$qualified\")?\n")
             }
             if names.len() > before { packages += 1 }
         }
@@ -55,20 +57,23 @@ test "installed Lyrical message bindings compile together" {
         let main = """
 namespace verify
 
-priv fn verify_codec<T: bros.Message>(payload: [u8], name: str) fails { std.Malformed, std.Overflow } {
-    assert T.type_name() == name
-    if (try T.decode(payload)) is .Ok(message) {
-        let _ = T.encode(message)?
+priv fn verify_codec<T: bros.Message>(hex: str, name: str) fails { std.Malformed, std.Overflow } {
+    errdefer dbg(name.clone())
+    if T.type_name() != name { fail std.Malformed { at: 0 } }
+    let payload = std.enc.hex_decode_vec(hex)?
+    let message = T.decode(payload)?
+    let encoded = T.encode(message)?
+    if encoded.view_of() != payload.view_of() {
+        dbg("Re-encoded CDR differs from the schema-derived sample")
+        fail std.Malformed { at: 0 }
     }
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    provide { std.sys.Host } {
-        let payload = std.sys.Stdio.read_all_bytes(1024)?
+pub fn main() fails { std.Malformed, std.Overflow } {
 """
         main.push("\n")
         main.push(std.text.join(calls, ""))
-        main.push("    }\n}\n")
+        main.push("}\n")
         std.sys.write_text("$dir/main.blood", main)?
 
         let command = std.sys.command("blood")
@@ -82,6 +87,12 @@ pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
             dbg(output.stderr.clone())
             fail std.sys.Nonzero { output }
         }
-        let _ = std.sys.Process.run(std.sys.command("$dir/verify"))?
+        let _ = try { std.sys.Process.run(std.sys.command("$dir/verify"))? } catch {
+            std.sys.Nonzero { output } => {
+                dbg(output.stderr.clone())
+                fail std.sys.Nonzero { output: move output }
+            },
+            _ => ?,
+        }
     }
 }
