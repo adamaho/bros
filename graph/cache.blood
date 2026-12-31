@@ -2,10 +2,14 @@ namespace bros.graph
 
 priv const MAX_PARTICIPANTS: u64 = 32
 priv const MAX_NODES_PER_PARTICIPANT: u64 = 64
-priv const MAX_REFERENCES_PER_PARTICIPANT: u64 = 256
+// One key per reference, with the common participant prefix checked separately.
+priv const EMPTY_ENDPOINT_KEYS: [u32; 256] = [0; 256]
+priv const MAX_REFERENCES_PER_PARTICIPANT: u64 = EMPTY_ENDPOINT_KEYS.len
 // Eight discovery slots, with up to 256 combined topic/service endpoints per direction in each.
 priv const MAX_ENDPOINTS: u64 = 4096
 priv const MAX_NODE_STRING_BYTES: u64 = 256
+priv const MIN_INDEXED_REFERENCES: u64 = 16
+priv const MIN_INDEXED_ENDPOINTS: u64 = 128
 
 pub struct NodeInfo {
     pub participant_gid: bros.rmw_dds_common.msg.Gid
@@ -345,15 +349,45 @@ priv fn first_node_endpoints_for_role(cache: Cache, name: str, node_namespace: s
     let snapshot = cache.participants[participant_index]
     let node = snapshot.node_entities_info_seq[node_index]
     let gids = if role is .Publisher { node.writer_gid_seq.view_of() } else { node.reader_gid_seq.view_of() }
+    if gids.len >= MIN_INDEXED_REFERENCES && cache.endpoints.len() >= MIN_INDEXED_ENDPOINTS {
+        return .Some(indexed_first_node_endpoints(cache, snapshot.gid.data, role, gids))
+    }
+    .Some(collect_first_node_endpoints(cache, snapshot.gid.data, role) { guid =>
+        gids.any { gid => gid.data == guid }
+    })
+}
+
+@inline(never)
+priv fn indexed_first_node_endpoints(cache: Cache, participant: [u8; 16], role: EndpointRole,
+    gids: [bros.rmw_dds_common.msg.Gid]) -> Vec<EndpointInfo> {
+    let keys = EMPTY_ENDPOINT_KEYS
+    let count: u64 = 0
+    for gid in gids {
+        if gid.data[..12] != participant[..12] { continue }
+        keys[count] = std.bytes.load_u32_be(gid.data, 12)
+        count += 1
+    }
+    std.slice.sort_unstable(mut keys[..count])
+    let sorted = keys[..count]
+    collect_first_node_endpoints(cache, participant, role) { guid =>
+        let key = std.bytes.load_u32_be(guid, 12)
+        let found = try sorted.binary_search_by { candidate => std.Ord.cmp(candidate, key) }
+        found.is_ok()
+    }
+}
+
+@inline(always)
+priv fn collect_first_node_endpoints(cache: Cache, participant: [u8; 16], role: EndpointRole,
+    contains: |[u8; 16]| -> bool) -> Vec<EndpointInfo> {
     let endpoints: Vec<EndpointInfo> = []
     for matched in cache.endpoints {
         if matched.role != role { continue }
         let guid = matched.gid.data
-        if guid[..12] == snapshot.gid.data[..12] && (gids.any { gid => gid.data == guid }) {
+        if guid[..12] == participant[..12] && contains(guid) {
             if matched.typed_info() is .Some(info) { endpoints.push(move info) }
         }
     }
-    .Some(move endpoints)
+    endpoints
 }
 
 priv fn endpoints_by_node(cache: Cache, name: str, node_namespace: str, role: EndpointRole) -> Vec<EndpointInfo> {

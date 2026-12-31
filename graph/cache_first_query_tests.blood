@@ -1,0 +1,101 @@
+namespace bros.graph
+
+test "first graph node keeps endpoint order and typed membership across reference sizes" {
+    let cache = Cache.new()
+    let earlier = fixture_gid(1, 2, 3)
+    let later = fixture_gid(1, 4, 3)
+    let untyped = fixture_gid(1, 5, 3)
+    let second_node = fixture_gid(1, 6, 3)
+    let unrelated = fixture_gid(1, 7, 3)
+    let remote = fixture_gid(2, 3, 3)
+    let same_suffix = fixture_gid(1, 3, 3)
+    let dds_type = "std_msgs::msg::dds_::String_"
+    cache.update_endpoint(.Publication, fixture_endpoint(earlier, "rt/z", dds_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(untyped, "rt/untyped", "CustomDDS"))?
+    cache.update_endpoint(.Publication, fixture_endpoint(remote, "rt/remote", dds_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(same_suffix, "rt/same_suffix", dds_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(later, "rt/a", dds_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(second_node, "rt/second_node", dds_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(unrelated, "rt/unrelated", dds_type))?
+    for key in 0..128 {
+        let gid = fixture_gid(3, key.to_u8(), 3)
+        cache.update_endpoint(.Publication, fixture_endpoint(gid, "rt/unrelated", dds_type))?
+    }
+    cache.update_participant(fixture_snapshot(2, [fixture_node("target", "/", [], [remote])]))?
+    for count in [8u64, 16, 31, 32, 64, MAX_REFERENCES_PER_PARTICIPANT - 1] {
+        let refs: Vec<bros.rmw_dds_common.msg.Gid> = [later, later]
+        for key in 0..(count - 5) {
+            let unmatched = fixture_gid(1, (key * 173 % 256).to_u8(), 3)
+            unmatched.data[13] = 1
+            refs.push(unmatched)
+        }
+        refs.push(remote)
+        refs.push(untyped)
+        refs.push(earlier)
+        cache.update_participant(fixture_snapshot(1, [
+            fixture_node("target", "/", [], move refs),
+            fixture_node("target", "/", [], [second_node]),
+        ]))?
+        let endpoints = cache.first_node_endpoints("target", "/", .Publication)
+        assert endpoints.map { endpoint => endpoint.gid } == [earlier, later]
+        let names = cache.topic_names_and_types_by_node("target", "", .Publication)?
+        assert names.keys() == ["/a", "/z"]
+        assert names.get("/a")? == ["std_msgs/msg/String"]
+        assert cache.count_publishers("/untyped") == 1
+    }
+    cache.update_participant(fixture_snapshot(1, [
+        fixture_node("target", "/", [], Vec.filled(MAX_REFERENCES_PER_PARTICIPANT, untyped)),
+    ]))?
+    assert first_query_no_typed_results(cache)
+    assert cache.topic_names_and_types_by_node("target", "/", .Publication)?.is_empty()
+    assert first_node_endpoints_for_role(cache, "absent", "/", .Publisher).is_none()
+    let missing = try {
+        let _ = cache.topic_names_and_types_by_node("absent", "/", .Publication)?
+        false
+    } catch { std.NotFound { .. } => true, _ => ? }
+    assert missing
+}
+
+@budget(max_heap_allocs: 0)
+priv fn first_query_no_typed_results(cache: Cache) -> bool {
+    let .Some(endpoints) = first_node_endpoints_for_role(cache, "target", "/", .Publisher) else { return false }
+    endpoints.is_empty()
+}
+
+test "first graph node indexes readers and distinguishes their roles" {
+    let cache = Cache.new()
+    let server = fixture_gid(1, 2, 4)
+    let client = fixture_gid(1, 3, 4)
+    let subscription = fixture_gid(1, 4, 4)
+    let writer = fixture_gid(1, 5, 3)
+    let untyped_server = fixture_gid(1, 6, 4)
+    let untyped_client = fixture_gid(1, 7, 4)
+    cache.update_endpoint(.Subscription, fixture_endpoint(server, "rq/serverRequest",
+        "example::srv::dds_::Echo_Request_"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(client, "rr/clientReply",
+        "example::srv::dds_::Echo_Response_"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(subscription, "rt/topic", "std_msgs::msg::dds_::String_"))?
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rq/writerRequest",
+        "example::srv::dds_::Echo_Request_"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(untyped_server, "rq/untypedRequest", "CustomDDS"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(untyped_client, "rr/untypedReply",
+        "example::srv::dds_::Echo_Request_"))?
+    for key in 0..128 {
+        let gid = fixture_gid(3, key.to_u8(), 4)
+        cache.update_endpoint(.Subscription, fixture_endpoint(gid, "rt/unrelated", "std_msgs::msg::dds_::String_"))?
+    }
+    let refs = Vec.filled(MAX_REFERENCES_PER_PARTICIPANT - 5, server)
+    refs.push(writer)
+    refs.push(subscription)
+    refs.push(client)
+    refs.push(untyped_server)
+    refs.push(untyped_client)
+    cache.update_participant(fixture_snapshot(1, [fixture_node("target", "/", move refs, [])]))?
+    let requests = cache.service_names_and_types_by_node("target", "/", .Request)?
+    let replies = cache.service_names_and_types_by_node("target", "/", .Response)?
+    assert requests.keys() == ["/server"] && requests.get("/server")? == ["example/srv/Echo"]
+    assert replies.keys() == ["/client"] && replies.get("/client")? == ["example/srv/Echo"]
+    assert cache.count_services("/untyped") == 1 && cache.count_clients("/untyped") == 1
+    assert cache.first_node_endpoints("target", "/", .Subscription).map { endpoint => endpoint.gid } == [subscription]
+    assert cache.first_node_endpoints("target", "/", .Publication).is_empty()
+}

@@ -1,0 +1,119 @@
+namespace bros.graph
+
+priv fn first_query_bench_gid(participant: u64, endpoint: u64) -> bros.rmw_dds_common.msg.Gid {
+    let data: [u8; 16] = [0; 16]
+    data[0] = 1
+    data[11] = participant.to_u8()
+    let key = (endpoint * 173) % 65536
+    data[13] = (key / 256).to_u8()
+    data[14] = (key % 256).to_u8()
+    data[15] = if endpoint < 256 { 3 } else { 4 }
+    bros.rmw_dds_common.msg.Gid { data }
+}
+
+priv fn first_query_bench_cache(participants: u64, endpoints: u64, nodes: u64, refs: u64)
+    -> Cache fails { std.Overflow, bros.NameError } {
+    let cache = Cache.new()
+    let writers = endpoints / 2
+    for entry in 0..participants {
+        let participant = participants - entry
+        let snapshots: Vec<bros.rmw_dds_common.msg.NodeEntitiesInfo> = []
+        for node in 0..nodes {
+            let gids: Vec<bros.rmw_dds_common.msg.Gid> = []
+            if participant == 1 && node == nodes - 1 {
+                for index in 0..refs {
+                    // Unmatched references model snapshots arriving ahead of endpoint discovery.
+                    let endpoint = if index < writers { writers - 1 - index } else { 512 + index }
+                    gids.push(first_query_bench_gid(participant, endpoint))
+                }
+            } else if node == 0 {
+                for index in 0..(if participant == 1 { writers - std.num.min(writers, refs) } else { writers }) {
+                    gids.push(first_query_bench_gid(participant, index))
+                }
+            }
+            snapshots.push(bros.rmw_dds_common.msg.NodeEntitiesInfo {
+                node_namespace: "/robot",
+                node_name: if participant == 1 && node == nodes - 1 { "target" } else { "node_$node" },
+                reader_gid_seq: [],
+                writer_gid_seq: move gids,
+            })
+        }
+        cache.update_participant(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+            gid: first_query_bench_gid(participant, 1023),
+            node_entities_info_seq: move snapshots,
+        })?
+        for endpoint in 0..endpoints {
+            let role: EndpointRole = if endpoint < writers {
+                if participant != 1 && endpoint % 8 == 0 { .ServiceWriter } else { .Publisher }
+            } else {
+                match endpoint % 8 {
+                    0 => .ServiceServer,
+                    1 => .ServiceClient,
+                    _ => .Subscription,
+                }
+            }
+            let topic = endpoint % 16
+            let variant = (endpoint / 16) % 2
+            let type_name: Option<str> = if endpoint % 11 == 0 { .None }
+                else if variant == 0 { .Some("sensor_msgs/msg/LaserScan$variant") }
+                else { .Some("std_msgs/msg/String") }
+            cache.endpoints.push(MatchedEndpoint {
+                role,
+                gid: first_query_bench_gid(participant, endpoint),
+                topic_name: "/robot/topic_$topic",
+                type_name: move type_name,
+            })
+        }
+    }
+    cache
+}
+
+@inline(never)
+priv fn first_query_bench_sample(cache: Cache, node: bros.Node, present: bool, public_listing: bool, iterations: u64)
+    -> (u64, u64, u64, u64) fails { bros.NameError } {
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    let checksum: u64 = 0
+    for _ in 0..iterations {
+        let name = if present.black_box() { "target" } else { "absent" }
+        let count = if public_listing {
+            let result = node.get_publisher_names_and_types_by_node(cache, name, "/robot") catch {
+                std.NotFound { .. } => Map.new<str, Vec<str>>(),
+                _ => ?,
+            }
+            result.len()
+        } else {
+            let result = first_node_endpoints_for_role(cache, name, "/robot", .Publisher)
+            if result is .Some(endpoints) { endpoints.len() } else { 0 }
+        }
+        checksum += count.black_box()
+    }
+    let elapsed = std.perf.now_ns() - start
+    (elapsed, std.perf.heap_allocs() - allocs, std.perf.heap_bytes() - bytes, checksum)
+}
+
+test "benchmark first graph node membership" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BROS_GRAPH_BENCH") != .Some("1") { return }
+        let node = bros.Node.new("query", "/")?
+        for (participants, endpoints, nodes, refs) in [
+            (2u64, 32u64, 4u64, 1u64), (2, 32, 4, 8), (2, 32, 4, 16), (2, 32, 4, 256),
+            (4, 128, 16, 16), (4, 128, 16, 32), (4, 128, 16, 64),
+            (8, 512, 64, 0), (8, 512, 64, 1), (8, 512, 64, 8), (8, 512, 64, 16),
+            (8, 512, 64, 32), (8, 512, 64, 64), (8, 512, 64, 256),
+        ] {
+            let cache = first_query_bench_cache(participants, endpoints, nodes, refs)?
+            let iterations: u64 = if participants == 2 { 20000 } else if participants == 4 { 4000 } else { 1000 }
+            for public_listing in [false, true] {
+                let present = refs > 0
+                let _ = first_query_bench_sample(cache, node, present, public_listing, iterations)?
+                for sample in 0..5 {
+                    let (ns, allocs, bytes, checksum) = first_query_bench_sample(cache, node, present, public_listing,
+                        iterations)?
+                    std.sys.Stdio.eprintln("graph-bench,$participants,$endpoints,$refs,$public_listing,$sample,$iterations,$ns,$allocs,$bytes,$checksum")
+                }
+            }
+        }
+    }
+}

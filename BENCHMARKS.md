@@ -1437,3 +1437,61 @@ The [moving Burger benchmark](examples/burger_sim/README.md) includes
 ray casting and point-cloud projection. In that workload, transferring
 ownership halved allocations per scan from six to three. The timing
 ranges overlapped.
+
+## First matching graph node lookup
+
+The in-memory benchmark compares the linear GID search at `f6fee50` with
+the sorted stack index. It measures both first-node endpoint collection and
+the public publisher names-and-types query, which also validates the name
+and groups the typed results. The cache contains publishers, subscriptions,
+and service readers/writers, with some publisher metadata lacking a
+decodable type. At 8×512 endpoints, there are 64 advertised nodes and 256
+references per participant. The 2×32 case with 256 references also models
+a node snapshot arriving before most endpoint metadata.
+
+Run the same test source with the cache code from each revision. To run
+the base, copy `graph/cache_first_query_bench_tests.blood` from the
+indexed revision into a checkout of `f6fee50`. The benchmark is opt-in,
+uses no sockets, and warms each case once before emitting five batches.
+
+```sh
+export TMPDIR="$PWD/.blood/tmp" BLOOD_JOBS=1 BROS_GRAPH_BENCH=1
+mkdir -p "$TMPDIR"
+taskset -c 5 blood --frozen test --release --engine native --timeout 90 \
+  --show-output -k 'benchmark first graph node membership' 2>&1 | tee graph-query.log
+```
+
+The `graph-bench` rows give participant count, endpoints per participant,
+reference count (`0` means missing node), whether the public listing ran,
+batch number, iterations, elapsed ns, heap allocations, heap bytes, and
+the accumulated result count. Divide elapsed time and allocation counters
+by iterations for per-query results.
+
+The results are medians of 15 batch means per case, on logical CPU 5 of a
+shared Intel Core i7-7700K, Linux 7.0.0-48-generic, Blood 0.0.28
+(`de7e0ab5`, store `b6a0044a`). Times are µs/query, base → indexed.
+Allocation counts, bytes, and result counts matched in every batch; the
+table shows the common per-query allocation counts.
+
+| Participants × endpoints | References | First-node endpoints | Public names/types | Allocations (endpoints / names) |
+| --- | ---: | ---: | ---: | ---: |
+| 2×32 | 1 | 0.227 → 0.255 | 0.401 → 0.424 | 2 / 9 |
+| 2×32 | 8 | 0.570 → 0.644 | 1.150 → 1.227 | 9 / 22 |
+| 2×32 | 16 | 0.926 → 1.003 | 2.256 → 2.318 | 17 / 42 |
+| 2×32 | 256 | 0.920 → 1.017 | 2.218 → 2.324 | 17 / 42 |
+| 4×128 | 16 | 4.026 → 2.689 | 5.423 → 4.062 | 3 / 29 |
+| 4×128 | 32 | 6.193 → 3.226 | 8.602 → 5.679 | 18 / 45 |
+| 4×128 | 64 | 8.232 → 3.876 | 13.093 → 8.882 | 33 / 60 |
+| 8×512 | missing | 0.663 → 0.612 | 0.685 → 0.644 | 0 / 0 |
+| 8×512 | 1 | 8.718 → 9.171 | 9.293 → 9.527 | 1 / 8 |
+| 8×512 | 8 | 13.602 → 15.063 | 14.354 → 16.049 | 2 / 15 |
+| 8×512 | 16 | 20.097 → 14.035 | 21.543 → 15.577 | 3 / 28 |
+| 8×512 | 32 | 30.843 → 15.286 | 33.125 → 18.054 | 19 / 46 |
+| 8×512 | 64 | 49.300 → 16.992 | 55.908 → 23.378 | 35 / 62 |
+| 8×512 | 256 | 109.560 → 21.775 | 129.273 → 44.907 | 122 / 149 |
+
+The index is used from 16 references and 128 cached endpoints. It cut
+first-node lookup time by 30–80% in the indexed cases. Short and sparse
+cases still scan the reference list; some of these controls were slower,
+by up to 1.7 µs. A second implementation with separate endpoint loops
+had a similar short-list cost. Neither implementation adds heap allocations.
