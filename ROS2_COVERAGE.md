@@ -158,6 +158,11 @@ and verified 200 ms of rest. The observer reuses the simulator's collision
 model. The controller uses a known map and ideal odometry; these checks
 do not establish localization or mapping performance.
 
+With the [remote planner](examples/burger_follow/README.md#request-a-path-from-a-separate-blood-process)
+running as a fourth Blood process, the follower obtained its path via
+`/make_plan` and stopped at the same pose. The observer matched 390 wheel
+and odometry samples and verified clearance and 200 ms of rest.
+
 The [Blood GetPlan probe](examples/plan_client/README.md) uses an empty
 room. It received 16 waypoints for a reachable goal and an empty path
 for a wall-adjacent goal. With 0.2 m tolerance it received 36 waypoints

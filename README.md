@@ -834,7 +834,7 @@ received an announcement while the same publisher was running. Active also
 timed out without a peer. Passive received an announcement when the publisher
 was instead started with `ROS_STATIC_PEERS=127.0.0.1`.
 
-### Observe a node's topics
+### Observe a node's topics and services
 
 `bros.dds.GraphReader.open_node_topics` observes one to eight configured
 loopback peers from one local DDS slot. Call `poll` with the same
@@ -847,6 +847,16 @@ excluding service endpoints and unsupported ROS message types. Each peer
 contributes up to 256 publications and 256 subscriptions. The reader
 acknowledges excess topic announcements so graph writer discovery can
 progress on the same SEDP stream.
+
+For service ownership, use `GraphReader.open_node_endpoints` with the
+same arguments. `Cache.service_servers(name, namespace)` matches request
+readers and `Cache.service_clients(name, namespace)` matches response
+readers. Each result carries the ROS service name in `topic_name` and
+service type in `type_name`. In this mode, topics and services share the
+256-endpoint limit per direction per peer. Both joined modes acknowledge
+and omit excess endpoints, so large participants can produce partial
+listings. The [node info command](cli/README.md#inspect-a-node) uses the
+combined mode.
 
 ### One-shot String exchange with stock ROS 2
 
