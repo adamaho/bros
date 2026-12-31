@@ -1230,7 +1230,8 @@ On Linux, call `bros.dds.enable_shared_spdp_multicast()` inside
 `MultiLoopback(domain, local_slot, [])` to announce the participant even
 before any remote peers are known. Keep polling `MultiDiscovery` with a
 matching listener. The [exchange example](examples/discover_once/exchange.blood)
-does both. Each process gets only its own slot and the two sample names.
+does both. Give each process a distinct local slot from 0 to 119 in domain 0,
+its node name and the name it expects to receive.
 
 ```sh
 mkdir -p .blood
