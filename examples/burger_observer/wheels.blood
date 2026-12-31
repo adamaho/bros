@@ -1,0 +1,140 @@
+namespace burger_observer
+
+priv const WHEEL_PENDING_LIMIT: u64 = 32
+priv const WHEEL_TOLERANCE: f64 = 0.000_001
+
+priv struct WheelPoseSample {
+    ns: i64,
+    segment: i64,
+    pose: bros.tf.Transform,
+    linear: f64,
+    angular: f64,
+}
+
+@derive(Copy)
+priv struct WheelAlignment {
+    segment: i64,
+    odom_from_wheels: bros.tf.Transform,
+}
+
+priv struct WheelVerification {
+    estimator: bros.sim.WheelOdometry,
+    last_joint: i64,
+    segment: i64,
+    derived: std.VecDeque<WheelPoseSample>,
+    published: std.VecDeque<WheelPoseSample>,
+    alignment: Option<WheelAlignment>,
+    compared: u64,
+    saw_motion: bool,
+    last_stop: i64,
+}
+
+priv fn new_wheel_verification() -> WheelVerification fails { TelemetryError } {
+    let estimator = bros.sim.WheelOdometry.new(bros.sim.WheelOdometryConfig.burger()) catch {
+        _ => fail .Invalid { topic: "/joint_states", detail: "invalid Burger wheel geometry" },
+    }
+    WheelVerification {
+        estimator: move estimator, last_joint: 0, segment: 0,
+        derived: std.VecDeque.with_capacity(WHEEL_PENDING_LIMIT),
+        published: std.VecDeque.with_capacity(WHEEL_PENDING_LIMIT),
+        alignment: .None, compared: 0, saw_motion: false, last_stop: 0,
+    }
+}
+
+priv fn wheel_pose_sample(ns: i64, segment: i64, odom: bros.nav_msgs.msg.Odometry)
+    -> WheelPoseSample fails { TelemetryError } {
+    let p = odom.pose.pose.position
+    let q = odom.pose.pose.orientation
+    if !p.x.is_finite() || !p.y.is_finite() || p.z != 0.0 || q.x != 0.0 || q.y != 0.0 {
+        fail .Invalid { topic: "/odom", detail: "expected a finite planar pose at $ns ns" }
+    }
+    let pose = bros.tf.Transform.new([p.x, p.y, p.z], [q.x, q.y, q.z, q.w]) catch {
+        _ => fail .Invalid { topic: "/odom", detail: "invalid orientation at $ns ns" },
+    }
+    WheelPoseSample { ns, segment, pose, linear: odom.twist.twist.linear.x, angular: odom.twist.twist.angular.z }
+}
+
+priv fn queue_wheel_sample(mut pending: std.VecDeque<WheelPoseSample>, move sample: WheelPoseSample) {
+    if pending.len() == WHEEL_PENDING_LIMIT { let _ = pending.pop_front() }
+    pending.push_back(move sample)
+}
+
+priv fn record_wheel_reference(mut verification: WheelVerification, ns: i64, odom: bros.nav_msgs.msg.Odometry)
+    fails { TelemetryError } {
+    let sample = wheel_pose_sample(ns, 0, odom)?
+    queue_wheel_sample(mut verification.published, move sample)
+    compare_wheel_pairs(mut verification)?
+}
+
+priv fn record_wheel_joints(mut verification: WheelVerification, ns: i64, joints: bros.sensor_msgs.msg.JointState)
+    fails { TelemetryError } {
+    // A multi-tick wheel delta gives average twist, while /odom reports the last
+    // tick. Start a new segment so we never compare those different intervals.
+    if verification.last_joint == 0 || ns - verification.last_joint != STEP_NS {
+        verification.estimator.reset_baseline()
+        verification.segment = ns
+    }
+    let update = verification.estimator.update(joints) catch {
+        _ => fail .Invalid { topic: "/joint_states", detail: "cannot derive wheel odometry at $ns ns" },
+    }
+    verification.last_joint = ns
+    if update is .Some(odom) {
+        let sample = wheel_pose_sample(ns, verification.segment, odom)?
+        queue_wheel_sample(mut verification.derived, move sample)
+        compare_wheel_pairs(mut verification)?
+    }
+}
+
+priv fn compare_wheel_pairs(mut verification: WheelVerification) fails { TelemetryError } {
+    while true {
+        let .Some(wheel) = verification.derived.front() else { return }
+        let .Some(odom) = verification.published.front() else { return }
+        // Each stream advances independently. Once its head is newer, it cannot
+        // supply a match for the older head of the other queue.
+        if wheel.ns < odom.ns {
+            let _ = verification.derived.pop_front()
+        } else if odom.ns < wheel.ns {
+            let _ = verification.published.pop_front()
+        } else {
+            let .Some(wheel) = verification.derived.pop_front() else { return }
+            let .Some(odom) = verification.published.pop_front() else { return }
+            compare_wheel_pair(mut verification, wheel, odom)?
+        }
+    }
+}
+
+priv fn compare_wheel_pair(mut verification: WheelVerification, wheel: WheelPoseSample, odom: WheelPoseSample)
+    fails { TelemetryError } {
+    let ns = wheel.ns
+    if (wheel.linear - odom.linear).abs() > WHEEL_TOLERANCE ||
+        (wheel.angular - odom.angular).abs() > WHEEL_TOLERANCE {
+        fail .Invalid { topic: "/odom", detail: "wheel-derived twist mismatch at $ns ns" }
+    }
+    if verification.alignment is .Some(alignment) && alignment.segment == wheel.segment {
+        let expected = alignment.odom_from_wheels.compose(wheel.pose)
+        let error = expected.inverse().compose(odom.pose)
+        let translation = error.translation()
+        // The vector part of the error quaternion is sign-invariant in magnitude
+        // and stays small across the yaw wrap at ±π.
+        if !(translation[0].abs() <= WHEEL_TOLERANCE && translation[1].abs() <= WHEEL_TOLERANCE &&
+            error.rotation_xyzw()[2].abs() <= WHEEL_TOLERANCE * 0.5) {
+            fail .Invalid { topic: "/odom", detail: "wheel-derived pose mismatch at $ns ns" }
+        }
+        verification.compared += 1
+        if odom.linear != 0.0 || odom.angular != 0.0 {
+            verification.saw_motion = true
+        } else {
+            verification.last_stop = ns
+        }
+    } else {
+        // The estimator starts from the first observed wheel positions, which
+        // may be well after simulation start and in a different heading.
+        verification.alignment = .Some(WheelAlignment {
+            segment: wheel.segment, odom_from_wheels: odom.pose.compose(wheel.pose.inverse()),
+        })
+    }
+}
+
+priv fn wheel_verification_complete(verification: WheelVerification, stopped_since: i64) -> bool {
+    verification.saw_motion && stopped_since > 0 && verification.last_stop >= stopped_since + STOP_NS
+}

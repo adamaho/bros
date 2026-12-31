@@ -16,6 +16,14 @@ followed by a zero-twist interval containing two `/clock` samples at
 least 200 ms apart. Invalid telemetry or a 12-second timeout exits with
 status 1; a launcher dry run does not produce the required motion.
 
+Pass `--verify-wheels` to also derive odometry from live wheel positions
+in `/joint_states` and compare planar pose and twist with `/odom` at
+identical payload stamps. The observer buffers at most 32 pending samples
+from each stream. It aligns the poses at the first comparable stamp and
+realigns after a gap in joint stamps, since the published twist describes
+a single tick. This mode requires verified motion and a verified stopped
+sample at least 200 ms into the zero-twist interval.
+
 From the workspace root on Linux:
 
 ```sh
@@ -27,12 +35,13 @@ blood build burger_drive.main -o .blood/observer/burger_drive
 
 run_observer() {
     docker run --rm --network none \
+      -e OBSERVER_FLAG="${OBSERVER_FLAG:-}" \
       -v "$PWD/.blood/observer/burger_launch:/burger_launch:ro" \
       -v "$PWD/.blood/observer/burger_udp:/burger_udp:ro" \
       -v "$PWD/.blood/observer/burger_drive:/burger_drive:ro" \
       -v "$PWD/.blood/observer/burger_observer:/burger_observer:ro" \
       ubuntu:26.04 sh -ec '
-        /burger_observer & observer=$!
+        /burger_observer ${OBSERVER_FLAG:+"$OBSERVER_FLAG"} & observer=$!
         /burger_launch /burger_udp /burger_drive "$@"
         wait "$observer"
       ' sh "$@"
@@ -40,6 +49,8 @@ run_observer() {
 
 run_observer --simulate
 run_observer --simulate --turn-left
+OBSERVER_FLAG=--verify-wheels run_observer --simulate
+OBSERVER_FLAG=--verify-wheels run_observer --simulate --turn-left
 ```
 
 Each run uses a fresh container and returns success only when both the

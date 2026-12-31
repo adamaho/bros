@@ -2,7 +2,7 @@ namespace burger_observer
 
 priv const TIMEOUT_NS: u64 = 12_000_000_000
 
-priv fn observe() -> bool needs { bros.Transport, bros.SubscriptionReadiness, std.sys.Clock, std.sys.Stdio }
+priv fn observe(verify_wheels: bool) -> bool needs { bros.Transport, bros.SubscriptionReadiness, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, TelemetryError,
         bros.RosArgumentError, bros.ContextError, bros.WaitSetError, std.Overflow } {
     let context = bros.Context.init([])?
@@ -28,13 +28,20 @@ priv fn observe() -> bool needs { bros.Transport, bros.SubscriptionReadiness, st
     let ids = [clock.wait_id(), odom.wait_id(), scan.wait_id(), tf.wait_id(), imu.wait_id(), joints.wait_id()]
     let steady = bros.time.Clock.new(.Steady)
     let state = new_telemetry()
+    let wheels: Option<WheelVerification> = if verify_wheels { .Some(new_wheel_verification()?) } else { .None }
     let timer = std.time.Timer.start()
     while timer.elapsed_ns() < TIMEOUT_NS {
         let remaining = TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
         let .Ready(ready) = set.wait_with_subscriptions(ids, [], steady, std.time.nanos(remaining))? else { break }
         let active = ready.subscriptions
         if active.contains(CLOCK) && clock.take()? is .Some(message) { let _ = record_stamp(mut state, CLOCK, message.clock)? }
-        if active.contains(ODOM) && odom.take()? is .Some(message) { record_odom(mut state, message)? }
+        if active.contains(ODOM) && odom.take()? is .Some(message) {
+            record_odom(mut state, message)?
+            if move wheels.take() is .Some(verification) {
+                record_wheel_reference(mut verification, state.last[ODOM], message)?
+                wheels = .Some(move verification)
+            }
+        }
         if active.contains(SCAN) && scan.take()? is .Some(message) {
             if !valid_scan(message) { fail .Invalid { topic: "/scan", detail: "unexpected Burger scan geometry" } }
             let _ = record_stamp(mut state, SCAN, message.header.stamp)?
@@ -50,9 +57,19 @@ priv fn observe() -> bool needs { bros.Transport, bros.SubscriptionReadiness, st
             let _ = record_stamp(mut state, TF, transform.header.stamp)?
         }
         if active.contains(IMU) && imu.take()? is .Some(message) { let _ = record_stamp(mut state, IMU, message.header.stamp)? }
-        if active.contains(JOINTS) && joints.take()? is .Some(message) { let _ = record_stamp(mut state, JOINTS, message.header.stamp)? }
+        if active.contains(JOINTS) && joints.take()? is .Some(message) {
+            let ns = record_stamp(mut state, JOINTS, message.header.stamp)?
+            if move wheels.take() is .Some(verification) {
+                record_wheel_joints(mut verification, ns, message)?
+                wheels = .Some(move verification)
+            }
+        }
         // A final readiness scan can finish after the wait timeout.
         if complete(state) && timer.elapsed_ns() < TIMEOUT_NS {
+            if wheels is .Some(verification) {
+                if !wheel_verification_complete(verification, state.stopped_since) { continue }
+                std.sys.Stdio.write_out("Burger observer: verified wheel-derived pose and twist at ${verification.compared} matching /odom stamps, including motion and stop\n")?
+            }
             std.sys.Stdio.write_out("Burger observer: six advancing streams shared stamp ${state.shared_stamp} ns; valid 360-beam scan and 200 ms of clock ticks during zero odometry twist after motion\n")?
             return true
         }
@@ -62,18 +79,23 @@ priv fn observe() -> bool needs { bros.Transport, bros.SubscriptionReadiness, st
         std.sys.Stdio.eprintln("${TOPICS[topic]}: first stamp ${state.first[topic]} ns, last stamp ${state.last[topic]} ns")
     }
     std.sys.Stdio.eprintln("Shared stamp: ${state.shared_stamp} ns; saw motion: ${state.saw_motion}; stopped since: ${state.stopped_since} ns")
+    if wheels is .Some(verification) {
+        std.sys.Stdio.eprintln("Wheel verification: compared ${verification.compared} samples; verified motion: ${verification.saw_motion}; last verified stop: ${verification.last_stop} ns")
+    }
     false
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
-        if !std.os.args().is_empty() {
-            std.sys.Stdio.eprintln("Usage: burger_observer (isolated Burger simulator only)")
+        let args = std.os.args()
+        let verify_wheels = args.len() == 1 && args[0] == "--verify-wheels"
+        if !args.is_empty() && !verify_wheels {
+            std.sys.Stdio.eprintln("Usage: burger_observer [--verify-wheels] (isolated Burger simulator only)")
             return 2
         }
         try {
             provide { bros.dds.SharedLoopback(0, 2, 1) } {
-                if observe()? { 0 } else { 1 }
+                if observe(verify_wheels)? { 0 } else { 1 }
             }
         } catch {
             bros.TransportError.Backend { message } => {

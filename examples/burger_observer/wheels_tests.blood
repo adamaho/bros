@@ -1,0 +1,103 @@
+namespace burger_observer
+
+test "wheel observer aligns a late baseline and checks matching motion and stop" {
+    let verification = new_wheel_verification()?
+    let drive = bros.sim.Drive.new()
+    drive.x = 1.5
+    drive.y = -2.0
+    drive.yaw = 3.13
+    drive.left_angle = 12.0
+    drive.right_angle = 18.0
+    let start: i64 = 400_000_000
+    for tick in 0..15 {
+        let ns = start + tick.to_i64() * STEP_NS
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+        if tick < 4 {
+            drive.step(0.2, 1.0, STEP_NS.to_u64())?
+        } else {
+            drive.step(0.0, 0.0, STEP_NS.to_u64())?
+        }
+        let odom = drive.odometry(stamp)
+        if tick % 2 == 0 {
+            // Equivalent quaternion with the other sign.
+            odom.pose.pose.orientation.z = -odom.pose.pose.orientation.z
+            odom.pose.pose.orientation.w = -odom.pose.pose.orientation.w
+            record_wheel_reference(mut verification, ns, odom)?
+        }
+        record_wheel_joints(mut verification, ns, drive.joint_state(stamp))?
+        if tick % 2 != 0 && tick != 3 {
+            record_wheel_reference(mut verification, ns, odom)?
+        }
+    }
+    assert verification.compared == 12
+    assert wheel_verification_complete(verification, start + 4 * STEP_NS)
+    assert !wheel_verification_complete(verification, start + 5 * STEP_NS)
+}
+
+test "wheel observer bounds both queues and restarts alignment after a joint gap" {
+    let verification = new_wheel_verification()?
+    let drive = bros.sim.Drive.new()
+    for tick in 1..=WHEEL_PENDING_LIMIT + 4 {
+        let ns = tick.to_i64() * STEP_NS
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+        record_wheel_reference(mut verification, ns, drive.odometry(stamp))?
+    }
+    assert verification.published.len() == WHEEL_PENDING_LIMIT
+    let ns = (WHEEL_PENDING_LIMIT + 4).to_i64() * STEP_NS
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+    record_wheel_joints(mut verification, ns, drive.joint_state(stamp))?
+    for tick in 1..=WHEEL_PENDING_LIMIT + 4 {
+        let later = ns + tick.to_i64() * STEP_NS
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(later)?
+        record_wheel_joints(mut verification, later, drive.joint_state(stamp))?
+    }
+    assert verification.published.is_empty()
+    assert verification.derived.len() == WHEEL_PENDING_LIMIT
+    assert verification.compared == 0
+
+    let ns = 2 * ns
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+    record_wheel_reference(mut verification, ns, drive.odometry(stamp))?
+    assert verification.alignment.is_some()
+    let ns = ns + 3 * STEP_NS
+    // The skipped ticks had nonzero motion, while the first received tick is stopped.
+    drive.step(0.2, 1.0, 2 * STEP_NS.to_u64())?
+    drive.step(0.0, 0.0, STEP_NS.to_u64())?
+    for tick in 0..3 {
+        let later = ns + tick.to_i64() * STEP_NS
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(later)?
+        record_wheel_reference(mut verification, later, drive.odometry(stamp))?
+        record_wheel_joints(mut verification, later, drive.joint_state(stamp))?
+    }
+    assert verification.compared == 1
+    assert !verification.saw_motion
+}
+
+test "wheel observer rejects corrupt wheel positions and mismatched pose or twist" {
+    let drive = bros.sim.Drive.new()
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(STEP_NS)?
+    let joints = drive.joint_state(stamp)
+    joints.position[0] = std.f64.NAN
+    let verification = new_wheel_verification()?
+    assert (try record_wheel_joints(mut verification, STEP_NS, joints)) is .Err(.Invalid { .. })
+
+    for change in 0..3 {
+        let verification = new_wheel_verification()?
+        for tick in 1..3 {
+            let ns = tick.to_i64() * STEP_NS
+            let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+            record_wheel_joints(mut verification, ns, drive.joint_state(stamp))?
+            record_wheel_reference(mut verification, ns, drive.odometry(stamp))?
+        }
+        let ns = 3 * STEP_NS
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+        let odom = drive.odometry(stamp)
+        match change {
+            0 => odom.pose.pose.position.x = 0.01,
+            1 => odom.pose.pose.orientation = bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 1.0, w: 0.0 },
+            _ => odom.twist.twist.angular.z = 0.01,
+        }
+        record_wheel_joints(mut verification, ns, drive.joint_state(stamp))?
+        assert (try record_wheel_reference(mut verification, ns, odom)) is .Err(.Invalid { .. })
+    }
+}
