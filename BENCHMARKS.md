@@ -1,5 +1,28 @@
 # ROS 2 Lyrical baseline
 
+## Matched loopback QoS measurements
+
+Three paired rounds used the same [typed UDP procedure](#blood-typed-udp-loopback)
+and volatile KeepLast depth 5, running best effort first each round. The
+benchmark was built from `93be635` plus the `--reliable` benchmark change
+(`718092e` in the measurement checkout). Values are medians of three
+per-run percentiles in microseconds. The last column measures time between
+poll starts.
+
+| QoS | Serialized bytes | Received | p50 | p95 | p99 | Poll gap p50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Best effort | 16 | 3,000/3,000 | 131.5 | 265.4 | 303.4 | 163.7 |
+| Reliable | 16 | 3,000/3,000 | 170.2 | 296.9 | 336.9 | 178.0 |
+| Best effort | 4,096 | 3,000/3,000 | 144.3 | 295.7 | 335.8 | 160.0 |
+| Reliable | 4,096 | 3,000/3,000 | 122.6 | 201.6 | 260.7 | 159.7 |
+
+The shared host was also running builds and interoperability checks.
+The 16-byte best-effort median varied from 109.8 to 168.1 µs across
+rounds. The ordering changed with message size, so these runs do not
+isolate the cost of reliability. No packets were deliberately dropped
+in these timing runs. See the [repair tests](dds/repair_integration_tests.blood)
+for intentional loss.
+
 ## Typed UDP loopback at `8ad6e6a`
 
 See the [typed UDP procedure](#blood-typed-udp-loopback) for reproduction
