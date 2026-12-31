@@ -1,0 +1,162 @@
+namespace bros_cli
+
+priv enum PublishMessage {
+    String(bros.std_msgs.msg.String),
+    Bool(bros.std_msgs.msg.Bool),
+    Byte(bros.std_msgs.msg.Byte),
+    Char(bros.std_msgs.msg.Char),
+    Empty(bros.std_msgs.msg.Empty),
+    Float32(bros.std_msgs.msg.Float32),
+    Float64(bros.std_msgs.msg.Float64),
+    Int8(bros.std_msgs.msg.Int8),
+    Int16(bros.std_msgs.msg.Int16),
+    Int32(bros.std_msgs.msg.Int32),
+    Int64(bros.std_msgs.msg.Int64),
+    UInt8(bros.std_msgs.msg.UInt8),
+    UInt16(bros.std_msgs.msg.UInt16),
+    UInt32(bros.std_msgs.msg.UInt32),
+    UInt64(bros.std_msgs.msg.UInt64),
+    Twist(bros.geometry_msgs.msg.Twist),
+    TwistStamped(bros.geometry_msgs.msg.TwistStamped, bool),
+}
+
+priv const PUBLICATION_YAML_OPTIONS: yaml.Options = yaml.Options {
+    max_input_bytes: 4096,
+    max_decoded_bytes: 4096,
+    max_nodes: 64,
+    max_depth: 8,
+    allow_duplicate_keys: false,
+    max_alias_expansions: 0,
+    validate_aliases: true,
+}
+
+priv fn parse_publication_document(input: str, name: str) -> yaml.Doc fails { UsageError } {
+    yaml.Doc.parse_with(input, PUBLICATION_YAML_OPTIONS) catch {
+        yaml.Error { line, col, msg, .. } => fail UsageError { message: "invalid $name YAML at $line:$col: $msg" },
+    }
+}
+
+priv fn validate_publication_mapping(doc: yaml.Doc, node: yaml.NodeId, fields: [str], path: str) fails { UsageError } {
+    if doc.kind(node) != .Map || doc.tag(node).is_some() || doc.anchor(node).is_some() {
+        fail UsageError { message: "$path must be a YAML mapping" }
+    }
+    for index in 0..doc.pair_count(node) {
+        let .Some(key) = doc.at(node, index * 2) else {
+            fail UsageError { message: "invalid field in $path" }
+        }
+        let name = publication_scalar(doc, key) ?? ""
+        if !std.slice.any(fields, { field => field == name }) {
+            fail UsageError { message: "unknown field in $path: ${std.json.encode(name)}" }
+        }
+    }
+}
+
+priv fn publication_scalar(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    if doc.kind(node) != .Scalar || doc.tag(node).is_some() || doc.anchor(node).is_some() { return .None }
+    doc.as_str(node)
+}
+
+priv fn parse_publish_message(type_name: str, input: Option<str>) -> PublishMessage fails { UsageError } {
+    let missing = UsageError { message: "topic pub requires a YAML message" }
+    match type_name {
+        "std_msgs/msg/String" => .String(parse_message(input ?? fail missing)?),
+        "geometry_msgs/msg/Twist" => .Twist(parse_twist_publication(input ?? fail missing)?),
+        "geometry_msgs/msg/TwistStamped" => parse_stamped_twist_publication(input ?? fail missing)?,
+        _ => {
+            let name = std.text.strip_prefix(type_name, "std_msgs/msg/") ?? (std.text.strip_prefix(type_name, "std_msgs/") ?? "")
+            parse_std_publication(name, input ?? "{}")?
+        },
+    }
+}
+
+priv fn parse_std_publication(name: str, input: str) -> PublishMessage fails { UsageError } {
+    let doc = parse_publication_document(input, name)?
+    let .Some(root) = doc.root_id() else { fail UsageError { message: "$name requires a YAML mapping" } }
+    if name == "Empty" {
+        validate_publication_mapping(doc, root, [], name)?
+        return .Empty(bros.std_msgs.msg.Empty {})
+    }
+    validate_publication_mapping(doc, root, ["data"], name)?
+    let data = doc.get(root, "data")
+    if data is .Some(node) && (doc.anchor(node).is_some() || (name != "Byte" && doc.tag(node).is_some())) {
+        fail UsageError { message: "$name.data does not accept anchors or explicit YAML tags" }
+    }
+    match name {
+        "Bool" => .Bool(bros.std_msgs.msg.Bool { data: publication_bool(doc, data)? }),
+        "Byte" => .Byte(bros.std_msgs.msg.Byte { data: publication_byte(doc, data)? }),
+        "Char" => .Char(bros.std_msgs.msg.Char { data: publication_unsigned(doc, data, std.u8.MAX.to_u64())?.to_u8() }),
+        "Float32" => .Float32(bros.std_msgs.msg.Float32 { data: publication_float(doc, data, std.f32.MAX.to_f64())?.to_f32() }),
+        "Float64" => .Float64(bros.std_msgs.msg.Float64 { data: publication_float(doc, data, std.f64.MAX)? }),
+        "Int8" => .Int8(bros.std_msgs.msg.Int8 { data: publication_signed(doc, data, std.i8.MIN.to_i64(), std.i8.MAX.to_i64())?.to_i8() }),
+        "Int16" => .Int16(bros.std_msgs.msg.Int16 { data: publication_signed(doc, data, std.i16.MIN.to_i64(), std.i16.MAX.to_i64())?.to_i16() }),
+        "Int32" => .Int32(bros.std_msgs.msg.Int32 { data: publication_signed(doc, data, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32() }),
+        "Int64" => .Int64(bros.std_msgs.msg.Int64 { data: publication_signed(doc, data, std.i64.MIN, std.i64.MAX)? }),
+        "UInt8" => .UInt8(bros.std_msgs.msg.UInt8 { data: publication_unsigned(doc, data, std.u8.MAX.to_u64())?.to_u8() }),
+        "UInt16" => .UInt16(bros.std_msgs.msg.UInt16 { data: publication_unsigned(doc, data, std.u16.MAX.to_u64())?.to_u16() }),
+        "UInt32" => .UInt32(bros.std_msgs.msg.UInt32 { data: publication_unsigned(doc, data, std.u32.MAX.to_u64())?.to_u32() }),
+        "UInt64" => .UInt64(bros.std_msgs.msg.UInt64 { data: publication_unsigned(doc, data, std.u64.MAX)? }),
+        _ => fail UsageError { message: "unsupported message type for topic pub; see bros --help for publish types" },
+    }
+}
+
+priv fn publication_bool(doc: yaml.Doc, data: Option<yaml.NodeId>) -> bool fails { UsageError } {
+    let .Some(node) = data else { return false }
+    doc.as_bool(node) ?? fail UsageError { message: "data must be a YAML boolean (true or false)" }
+}
+
+priv fn publication_byte(doc: yaml.Doc, data: Option<yaml.NodeId>) -> u8 fails { UsageError } {
+    let .Some(node) = data else { return 0 }
+    let error = UsageError { message: "Byte.data must be one byte: [0..255] or !!binary with one decoded byte" }
+    if doc.tag(node) is .Some(tag) {
+        if !std.bytes.eq(tag, "tag:yaml.org,2002:binary") { fail error }
+        let .Some(text) = doc.as_str(node) else { fail error }
+        let encoded = text.trim()
+        let decoded = std.enc.base64_decode_vec(encoded, .Standard) catch { _ => fail error }
+        if decoded.len() != 1 { fail error }
+        return decoded[0]
+    }
+    if doc.kind(node) != .Seq || doc.child_count(node) != 1 { fail error }
+    let .Some(item) = doc.first_child(node) else { fail error }
+    if publication_scalar(doc, item).is_none() { fail error }
+    let .Some(value) = doc.as_u64(item) else { fail error }
+    if value > std.u8.MAX.to_u64() { fail error }
+    value.to_u8()
+}
+
+priv fn publication_signed(doc: yaml.Doc, data: Option<yaml.NodeId>, min: i64, max: i64) -> i64 fails { UsageError } {
+    let .Some(node) = data else { return 0 }
+    let error = UsageError { message: "data must be an integer in [$min, $max]" }
+    let .Some(value) = doc.as_i64(node) else { fail error }
+    if value < min || value > max { fail error }
+    value
+}
+
+priv fn publication_unsigned(doc: yaml.Doc, data: Option<yaml.NodeId>, max: u64) -> u64 fails { UsageError } {
+    let .Some(node) = data else { return 0 }
+    let error = UsageError { message: "data must be an integer in [0, $max]" }
+    let .Some(value) = doc.as_u64(node) else { fail error }
+    if value > max { fail error }
+    value
+}
+
+priv fn publication_float(doc: yaml.Doc, data: Option<yaml.NodeId>, max: f64) -> f64 fails { UsageError } {
+    let .Some(node) = data else { return 0.0 }
+    let error = UsageError { message: "data must be a number in [-$max, $max], .inf, -.inf, or .nan" }
+    if doc.as_i64(node) is .Some(value) { return value.to_f64() }
+    if doc.as_u64(node) is .Some(value) { return value.to_f64() }
+    let .Some(text) = publication_scalar(doc, node) else { fail error }
+    if doc.scalar_style(node) != .Plain { fail error }
+    let value = if doc.as_f64(node) is .Some(parsed) {
+        parsed
+    } else {
+        // YAML's float accessor excludes integers, including those wider than u64.
+        let digits = std.text.strip_prefix(text, "-") ?? (std.text.strip_prefix(text, "+") ?? text)
+        if digits.is_empty() || !std.text.is_ascii_digit(digits.byte(0)) { fail error }
+        std.num.parse_f64(text) catch { std.Malformed { .. } => fail error }
+    }
+    if value.abs() > max {
+        // Literal YAML infinity is distinct from a decimal overflowing to infinity.
+        if !std.text.ascii_lower_str(text).ends_with(".inf") { fail error }
+    }
+    value
+}

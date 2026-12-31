@@ -388,6 +388,7 @@ an installed executable. For example, `bros pkg prefix --share std_msgs`
 locates the shared files for `std_msgs`.
 The `topic echo` and `topic pub` commands support `std_msgs/msg/String`,
 `geometry_msgs/msg/Twist`, and `geometry_msgs/msg/TwistStamped`.
+`topic pub` also supports [standard scalar messages](cli/README.md#publish-standard-scalar-messages).
 See the [isolated stock ROS example](cli/README.md#publish-twist-messages)
 for publishing Twist messages.
 With a best-effort publisher in participant slot 0, run

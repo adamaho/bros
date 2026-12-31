@@ -23,8 +23,9 @@ Both commands require a fully qualified topic name and accept
 `std_msgs/msg/String`, `geometry_msgs/msg/Twist`, and
 `geometry_msgs/msg/TwistStamped`. `echo` also accepts
 `nav_msgs/msg/Odometry`, `sensor_msgs/msg/LaserScan`,
-`rosgraph_msgs/msg/Clock`, and `sensor_msgs/msg/JointState`. Both commands use
-volatile, best-effort KeepLast QoS with depth 5 by default:
+`rosgraph_msgs/msg/Clock`, and `sensor_msgs/msg/JointState`. `pub` also accepts
+the [standard scalar messages](#publish-standard-scalar-messages).
+Both commands use volatile, best-effort KeepLast QoS with depth 5 by default:
 
 - `--qos-reliability reliable|best_effort`
 - `--qos-durability volatile|transient_local`
@@ -86,6 +87,36 @@ reader=$!
   --qos-reliability reliable --qos-durability transient_local \
   --local-slot 3 --peer-slot 2
 wait "$reader"
+```
+
+## Publish standard scalar messages
+
+Under `std_msgs/msg/`, `pub` supports `Bool`, `Byte`, `Char`, `Empty`,
+`Float32`, `Float64`, `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`,
+`UInt32`, and `UInt64`. These types also accept the stock `std_msgs/TYPE`
+spelling.
+
+Pass one YAML mapping (flow or block) with a `data` field. `Empty` takes only
+an empty mapping. For these types, `{}` or an omitted YAML argument uses the
+ROS defaults (`false` or zero where applicable).
+
+- `Bool` takes a YAML boolean. Integers take YAML integers within the named
+  width and sign. `Char` takes an integer in `0`–`255`.
+- `Byte` takes a one-element sequence with an integer in `0`–`255`, or a
+  `!!binary` value that decodes to exactly one byte.
+- Floats take YAML numbers or explicit `.inf`, `-.inf`, and `.nan`. A
+  decimal value outside the finite range is rejected.
+
+Input is limited to one document of at most 4096 bytes. Unknown or
+duplicate fields, anchors and aliases, and explicit tags other than
+`Byte`'s `!!binary` are rejected. Quoted strings are not converted to
+numbers or booleans.
+
+```sh
+.blood/bros topic pub /probe/ready std_msgs/msg/Bool '{data: true}' --times 1 --qos-reliability reliable
+.blood/bros topic pub /probe/byte std_msgs/msg/Byte '{data: [255]}' --times 1 --qos-reliability reliable
+.blood/bros topic pub /probe/count std_msgs/msg/UInt64 '{data: 18446744073709551615}' --times 1 --qos-reliability reliable
+.blood/bros topic pub /probe/tick std_msgs/msg/Empty --times 1 --qos-reliability reliable
 ```
 
 ## Publish Twist messages
