@@ -1,0 +1,149 @@
+namespace bros.rtps
+
+test "ordinary HEARTBEAT matches framed wire fixtures in both byte orders" {
+    let beat = Heartbeat {
+        reader_id: [0, 0, 3, 0xc7],
+        writer_id: [0, 0, 3, 0xc2],
+        first_sn: 0x00000001fffffffe,
+        last_sn: 0x0000000201020304,
+        count: -0x01020304,
+        final_flag: true,
+        liveliness: true,
+    }
+    // DDSI-RTPS 2.5 §9.4.5.7: each sequence number is high word first.
+    let little: Vec<u8> = [
+        7, 7, 28, 0,
+        0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff,
+        2, 0, 0, 0, 4, 3, 2, 1,
+        0xfc, 0xfc, 0xfd, 0xfe,
+    ]
+    let big: Vec<u8> = [
+        7, 6, 0, 28,
+        0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe,
+        0, 0, 0, 2, 1, 2, 3, 4,
+        0xfe, 0xfd, 0xfc, 0xfc,
+    ]
+    assert encode_heartbeat(beat, true)? == little
+    assert encode_heartbeat(beat, false)? == big
+}
+
+test "HEARTBEAT encoding accepts empty history and rejects invalid ranges" {
+    let beat = Heartbeat {
+        reader_id: [0, 0, 0, 0],
+        writer_id: [0, 0, 3, 0xc2],
+        first_sn: 1,
+        last_sn: 0,
+        count: 1,
+        final_flag: false,
+        liveliness: false,
+    }
+    let empty: Vec<u8> = [
+        7, 0, 0, 28,
+        0, 0, 0, 0, 0, 0, 3, 0xc2,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1,
+    ]
+    assert encode_heartbeat(beat, false)? == empty
+    beat.first_sn = std.i64.MIN
+    assert (try encode_heartbeat(beat, false)).is_err()
+    beat.first_sn = std.i64.MAX
+    assert (try encode_heartbeat(beat, true)).is_err()
+    beat.last_sn = std.i64.MAX - 1
+    assert (try encode_heartbeat(beat, true)).is_ok()
+    beat.last_sn = std.i64.MAX
+    assert (try encode_heartbeat(beat, true)).is_ok()
+}
+
+test "little-endian ACKNACK decodes the full bitmap before the following submessage" {
+    // Hand-written §9.4.5.3 ACKNACK followed by a PAD. Bits 0, 31, 34 and
+    // 255 are set; the low sequence-number word wraps between bits 0 and 31.
+    let raw: Vec<u8> = [
+        0x52, 0x54, 0x50, 0x53, 2, 5, 1, 15,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        6, 1, 56, 0,
+        0, 0, 4, 0xc7, 0, 0, 4, 0xc2,
+        3, 0, 0, 0, 0xf0, 0xff, 0xff, 0xff,
+        0, 1, 0, 0,
+        1, 0, 0, 0x80, 0, 0, 0, 0x20,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0,
+        4, 3, 2, 0x81,
+        1, 1, 0, 0,
+    ]
+    let message = parse_message(raw)?
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 20 } }
+    let ack = parse_acknack(sub)?
+    assert std.bytes.load_u32_be(ack.reader_id, 0) == 0x000004c7
+    assert std.bytes.load_u32_be(ack.writer_id, 0) == 0x000004c2
+    assert ack.count == -0x7efdfcfc && !ack.final_flag
+    let state = ack.reader_sn_state
+    let base = state.base()
+    assert base == 0x00000003fffffff0 && state.num_bits() == 256
+    assert state.requests(base) && state.requests(base + 31)
+    assert state.requests(base + 34) && state.requests(base + 255)
+    assert !state.requests(std.i64.MIN) && !state.requests(base + 1)
+    assert !state.requests(base + 33) && !state.requests(base + 256)
+    let .Some(pad) = message.next()? else { fail std.Malformed { at: 80 } }
+    assert pad.id == 1 && pad.body.len() == 0
+    assert message.next()?.is_none()
+}
+
+test "big-endian ACKNACK ignores insignificant bits and accepts zero-bit requests" {
+    let body: Vec<u8> = [
+        0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78,
+        0, 0, 0, 33,
+        0x40, 0, 0, 0, 0xc0, 0, 0, 1,
+        0x01, 0x23, 0x45, 0x67,
+    ]
+    let ack = parse_acknack(Submessage { id: ACKNACK, flags: 2, body })?
+    let state = ack.reader_sn_state
+    let base = state.base()
+    assert base == 0x0000000112345678 && state.num_bits() == 33
+    assert ack.final_flag && ack.count == 0x01234567
+    assert !state.requests(base) && state.requests(base + 1)
+    assert state.requests(base + 32) && !state.requests(base + 33) && !state.requests(base + 63)
+
+    // Zero bits: count immediately follows numBits and even i64.MAX is a valid base.
+    let zero: Vec<u8> = [
+        0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0, 0, 0, 0, 0xff, 0xff, 0xff, 0xfe,
+    ]
+    let empty = parse_acknack(Submessage { id: ACKNACK, flags: 0, body: zero })?
+    assert empty.count == -2 && !empty.final_flag
+    assert empty.reader_sn_state.base() == std.i64.MAX && empty.reader_sn_state.num_bits() == 0
+    assert !empty.reader_sn_state.requests(std.i64.MAX)
+}
+
+test "ACKNACK rejects unsupported flags, invalid bitmap bounds and sequence overflow" {
+    let body: Vec<u8> = [
+        0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0, 0, 0, 1, 0x80, 0, 0, 0, 0, 0, 0, 1,
+    ]
+    let ack = parse_acknack(Submessage { id: ACKNACK, flags: 0, body })?
+    assert ack.reader_sn_state.requests(std.i64.MAX)
+    assert (try parse_acknack(Submessage { id: HEARTBEAT, flags: 0, body })).is_err()
+    assert (try parse_acknack(Submessage { id: ACKNACK, flags: 4, body })).is_err()
+    for length in 0..28 {
+        assert (try parse_acknack(Submessage { id: ACKNACK, flags: 0, body: body[..length] })).is_err()
+    }
+
+    body[19] = 2
+    assert (try parse_acknack(Submessage { id: ACKNACK, flags: 0, body })).is_err()
+    body[19] = 0
+    assert (try parse_acknack(Submessage { id: ACKNACK, flags: 0, body })).is_err()
+    body[18] = 1
+    body[19] = 1
+    body[8] = 0
+    assert (try parse_acknack(Submessage { id: ACKNACK, flags: 0, body })).is_err()
+    body[18] = 0
+    body[8] = 0x80
+    assert (try parse_acknack(Submessage { id: ACKNACK, flags: 0, body })).is_err()
+    for at in 8..16 { body[at] = 0 }
+    assert (try parse_acknack(Submessage { id: ACKNACK, flags: 0, body })).is_err()
+}
