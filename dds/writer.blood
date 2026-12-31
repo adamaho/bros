@@ -132,7 +132,7 @@ priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rt
     -> i64 fails { std.Malformed, std.Overflow } {
     if payload.len() < 4 { fail std.Malformed { at: payload.len() } }
     // The graph writer still sends unfragmented DATA.
-    let max_payload = if writer.entity == SAMPLE_WRITER_ID { WRITER_MAX_SAMPLE_BYTES } else { MAX_SAMPLE_BYTES }
+    let max_payload = if writer.entity == GRAPH_WRITER_ID { MAX_SAMPLE_BYTES } else { WRITER_MAX_SAMPLE_BYTES }
     if related is .Some(identity) {
         // Match service_data_packet's inline QoS for the directed packet's vendor ID.
         let qos = bros.rtps.encode_related_sample_identity(identity, true, [0; 2])?
@@ -215,19 +215,40 @@ pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
             if base > writer.last_sn + 1 { continue }
             reader.ack_base = std.num.max(reader.ack_base, base)
             reader.count = .Some(ack.count)
-            reader.pending = .None
             if ack.reader_sn_state.num_bits() > 0 || !ack.final_flag {
                 revision = if revision == std.u64.MAX { 0 } else { revision + 1 }
+                let progress = WriterRepairProgress { gap_history_first: 0, next_sn: 0, sent_fragments: 0 }
+                if reader.pending is .Some(previous)
+                    && writer_same_requests(previous, ack.reader_sn_state, reader.ack_base, writer.last_sn) {
+                    progress = previous.progress
+                }
                 reader.pending = .Some(WriterRequest {
-                    state: ack.reader_sn_state, last_sn: writer.last_sn, heartbeat: !ack.final_flag, revision,
-                    progress: WriterRepairProgress { gap_history_first: 0, next_sn: 0, sent_fragments: 0 },
+                    state: ack.reader_sn_state, last_sn: writer.last_sn, heartbeat: !ack.final_flag, revision, progress,
                 })
+            } else {
+                reader.pending = .None
             }
             readers[index] = .Some(move reader)
         }
     }
     writer.readers = readers
     writer.repair_revision = revision
+}
+
+// Compare only the sequence numbers each request could repair that are still
+// outstanding. The cumulative ACK base is at least both bitmap bases.
+priv fn writer_same_requests(previous: WriterRequest, state: bros.rtps.SequenceNumberSet, ack_base: i64, last_sn: i64)
+    -> bool {
+    let previous_end = std.num.min(previous.last_sn, previous.state.base() + (previous.state.num_bits().to_i64() - 1))
+    let current_end = std.num.min(last_sn, state.base() + (state.num_bits().to_i64() - 1))
+    let end = std.num.max(previous_end, current_end)
+    if end < ack_base { return true }
+    for sn in ack_base..=end {
+        let was_requested = sn <= previous_end && previous.state.requests(sn)
+        let is_requested = sn <= current_end && state.requests(sn)
+        if was_requested != is_requested { return false }
+    }
+    true
 }
 
 /// Get the latest repair for a reader. Only set bits refer to missing changes,
