@@ -1,0 +1,119 @@
+namespace bros.dds
+
+priv const SAMPLE_INFO_SRC: u8 = 0x0c
+priv const SAMPLE_INFO_DST: u8 = 0x0e
+priv const SAMPLE_WRITER_ID: [u8; 4] = [0, 0, 1, 3]
+priv const SAMPLE_READER_ID: [u8; 4] = [0, 0, 1, 4]
+// IPv4 UDP payload limit minus the RTPS header, INFO_DST, and DATA headers.
+priv const MAX_SAMPLE_BYTES: u64 = 65_507 - (20 + 16 + 24)
+
+pub fn data_packet(local: [u8; 12], reader: [u8; 16], sn: i64, payload: [u8])
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if payload.len() > MAX_SAMPLE_BYTES { fail std.Overflow {} }
+    let data = bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: [reader[12], reader[13], reader[14], reader[15]],
+        writer_id: SAMPLE_WRITER_ID,
+        writer_sn: sn,
+        inline_qos: .None,
+        payload,
+    }, true)?
+    let packet = std.bytes.Bytes.with_capacity(36 + data.len())
+    packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header {
+        minor: 3, vendor_id: [0; 2], guid_prefix: local,
+    }))
+    packet.push_bytes([SAMPLE_INFO_DST, 1, 12, 0])
+    packet.push_bytes(reader[..12])
+    packet.push_bytes(data)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+@derive(Copy)
+priv struct SampleSequence {
+    guid: [u8; 16]
+    sn: i64
+}
+
+pub struct Inbox {
+    priv depth: u64
+    priv string_type: bool
+    priv samples: std.VecDeque<Vec<u8>>
+    priv sequences: Vec<SampleSequence>
+}
+
+/// A KeepLast queue for a positive reader depth and a ROS message type name.
+pub fn Inbox.new(depth: u64, type_name: str) -> Inbox {
+    Inbox {
+        depth,
+        string_type: type_name == "std_msgs/msg/String",
+        samples: std.VecDeque.new(),
+        sequences: [],
+    }
+}
+
+pub fn Inbox.receive(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
+    writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    if message.header.guid_prefix != remote { return }
+    // Only keep sequence state for the current match set (at most 32 writers).
+    inbox.sequences.retain { entry => sample_writer_matches(writers, entry.guid) }
+    let addressed_to_us = true
+    while message.next()? is .Some(sub) {
+        // Only consume direct DATA from the source in the RTPS header.
+        if sub.id == SAMPLE_INFO_SRC { break }
+        if sub.id == SAMPLE_INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
+            continue
+        }
+        if !addressed_to_us || sub.id != bros.rtps.DATA || (sub.flags & 0x1c) != 4 { continue }
+        let .Some(data) = bros.rtps.parse_live_data(sub) catch {
+            std.Malformed { .. } => continue,
+        } else { continue }
+        if data.reader_id != SAMPLE_READER_ID && data.reader_id != [0; 4] { continue }
+        let guid: [u8; 16] = [0; 16]
+        for i in 0..12 { guid[i] = remote[i] }
+        for i in 0..4 { guid[12 + i] = data.writer_id[i] }
+        if !sample_writer_matches(writers, guid) { continue }
+
+        let index: u64 = 0
+        while index < inbox.sequences.len() && inbox.sequences[index].guid != guid { index += 1 }
+        if index < inbox.sequences.len() && data.writer_sn <= inbox.sequences[index].sn { continue }
+        let payload = if inbox.string_type {
+            string_sample(data.payload) catch { std.Malformed { .. } => continue }
+        } else {
+            data.payload
+        }
+        if index == inbox.sequences.len() {
+            inbox.sequences.push(SampleSequence { guid, sn: data.writer_sn })
+        } else {
+            inbox.sequences[index].sn = data.writer_sn
+        }
+        if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
+        inbox.samples.push_back(payload.to_vec())
+    }
+}
+
+pub fn Inbox.take(mut inbox: Inbox) -> Option<Vec<u8>> {
+    inbox.samples.pop_front()
+}
+
+priv fn sample_writer_matches(writers: [bros.rtps.SedpEndpoint], guid: [u8; 16]) -> bool {
+    for writer in writers {
+        if writer.endpoint_guid == guid { return true }
+    }
+    false
+}
+
+priv fn string_sample(payload: [u8]) -> [u8] fails { std.Malformed } {
+    // Fast DDS can round DATA to four octets without setting the CDR padding option.
+    let end = payload.len()
+    if end >= 9 && end % 4 == 0 && std.bytes.load_u32_be(payload, 0) == 0x00010000 {
+        let serialized_length = 8 + std.bytes.load_u32_le(payload, 4).to_u64()
+        if serialized_length <= end && end - serialized_length <= 3 {
+            end = serialized_length
+        }
+    }
+    let sample = payload[..end]
+    let _ = bros.decode_string(sample)?
+    sample
+}

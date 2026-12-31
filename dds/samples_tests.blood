@@ -1,0 +1,142 @@
+namespace bros.dds
+
+priv const SAMPLE_TEST_LOCAL: [u8; 12] = [1; 12]
+priv const SAMPLE_TEST_REMOTE: [u8; 12] = [2; 12]
+priv const SAMPLE_TEST_READER: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 4]
+priv const SAMPLE_TEST_BYTES: [u8; 8] = [0, 1, 0, 0, 170, 187, 0, 0]
+
+priv fn sample_test_writer(key: u8) -> bros.rtps.SedpEndpoint {
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, key, 3],
+        topic_name: "rt/test",
+        type_name: "example::msg::dds_::Sample_",
+        reliability: .BestEffort,
+        durability: .Volatile,
+        unicast: [],
+    }
+}
+
+priv fn sample_test_data(reader_id: [u8; 4], key: u8, sn: i64, qos: Option<[u8]>, payload: [u8])
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    bros.rtps.encode_data(bros.rtps.Data {
+        reader_id, writer_id: [0, 0, key, 3], writer_sn: sn, inline_qos: qos, payload,
+    }, true)?
+}
+
+test "DDS user DATA is directed and fits a single IPv4 UDP datagram" {
+    let payload = Vec.filled<u8>(65_447, 42)
+    let packet = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 0x100000002, payload)?
+    assert packet.len() == 65_507
+    let message = bros.rtps.parse_message(packet)?
+    assert message.header.guid_prefix == SAMPLE_TEST_REMOTE
+    let .Some(destination) = message.next()? else { fail std.Malformed { at: 0 } }
+    assert destination.id == 0x0e && std.bytes.eq(destination.body, SAMPLE_TEST_LOCAL)
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 0 } }
+    let data = bros.rtps.parse_data(sub)?
+    assert data.reader_id == [0, 0, 1, 4] && data.writer_id == [0, 0, 1, 3]
+    assert data.writer_sn == 0x100000002 && std.bytes.eq(data.payload, payload)
+    assert data.inline_qos.is_none() && message.next()?.is_none()
+    payload.push(42)
+    let oversized = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 1, payload) catch {
+        std.Overflow { .. } => [],
+        std.Malformed { at } => fail std.Malformed { at },
+    }
+    assert oversized.is_empty()
+    let zero_sn = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 0, SAMPLE_TEST_BYTES) catch {
+        std.Malformed { .. } => [],
+        std.Overflow { .. } => fail std.Overflow {},
+    }
+    assert zero_sn.is_empty()
+    let short = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 1, [0; 3]) catch {
+        std.Malformed { .. } => [],
+        std.Overflow { .. } => fail std.Overflow {},
+    }
+    assert short.is_empty()
+}
+
+test "DDS inbox keeps newest samples in FIFO order across and within datagrams" {
+    let inbox = Inbox.new(2, "example/msg/Sample")
+    let writers = [sample_test_writer(1)]
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 1, [0, 1, 0, 0, 1, 0, 0, 0])?)
+    packet.push_bytes(sample_test_data([0; 4], 1, 2, .None, [0, 1, 0, 0, 2, 0, 0, 0])?)
+    inbox.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    let third = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 3, SAMPLE_TEST_BYTES)?
+    inbox.receive(third, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take() == .Some([0, 1, 0, 0, 2, 0, 0, 0])
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec())
+    assert inbox.take().is_none()
+}
+
+test "DDS inbox ignores unavailable routes and non-live DATA" {
+    let inbox = Inbox.new(4, "example/msg/Sample")
+    let writers = [sample_test_writer(1)]
+    let wrong_source = data_packet([9; 12], SAMPLE_TEST_READER, 99, SAMPLE_TEST_BYTES)?
+    inbox.receive(wrong_source, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+
+    let packet = std.bytes.Bytes.new()
+    let wrong_destination = SAMPLE_TEST_READER
+    wrong_destination[0] = 9
+    packet.push_bytes(data_packet(SAMPLE_TEST_REMOTE, wrong_destination, 99, SAMPLE_TEST_BYTES)?)
+    packet.push_bytes([0x0e, 1, 12, 0])
+    packet.push_bytes([0; 12])
+    packet.push_bytes(sample_test_data([0, 0, 9, 4], 1, 99, .None, SAMPLE_TEST_BYTES)?)
+    packet.push_bytes(sample_test_data([0; 4], 2, 99, .None, SAMPLE_TEST_BYTES)?)
+    let disposed: [u8; 12] = [0x71, 0, 4, 0, 0, 0, 0, 1, 1, 0, 0, 0]
+    let unregistered = disposed
+    unregistered[7] = 2
+    packet.push_bytes(sample_test_data([0; 4], 1, 99, .Some(disposed), SAMPLE_TEST_BYTES)?)
+    packet.push_bytes(sample_test_data([0; 4], 1, 99, .Some(unregistered), SAMPLE_TEST_BYTES)?)
+    packet.push_bytes(sample_test_data([0; 4], 1, 1, .None, SAMPLE_TEST_BYTES)?)
+    packet.push_bytes([0x0c, 1, 20, 0])
+    packet.push_bytes([0; 20])
+    packet.push_bytes(sample_test_data([0; 4], 1, 2, .None, SAMPLE_TEST_BYTES)?)
+    inbox.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec())
+    assert inbox.take().is_none()
+    assert (try inbox.receive([0; 19], SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)) is .Err(std.Malformed { .. })
+}
+
+test "DDS inbox suppresses duplicate and older samples independently per writer after take" {
+    let inbox = Inbox.new(4, "example/msg/Sample")
+    let writers = [sample_test_writer(1), sample_test_writer(2)]
+    let first = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 10, SAMPLE_TEST_BYTES)?
+    inbox.receive(first, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take().is_some()
+
+    let batch = std.bytes.Bytes.new()
+    batch.push_bytes(first)
+    batch.push_bytes(sample_test_data([0; 4], 1, 9, .None, SAMPLE_TEST_BYTES)?)
+    batch.push_bytes(sample_test_data([0; 4], 2, 9, .None, SAMPLE_TEST_BYTES)?)
+    batch.push_bytes(sample_test_data([0; 4], 2, 9, .None, SAMPLE_TEST_BYTES)?)
+    batch.push_bytes(sample_test_data([0; 4], 1, 11, .None, [0, 1, 0, 0, 11, 0, 0, 0])?)
+    inbox.receive(batch, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec())
+    assert inbox.take() == .Some([0, 1, 0, 0, 11, 0, 0, 0])
+    assert inbox.take().is_none()
+}
+
+test "DDS inbox trims implicit Fast DDS String padding only for the ROS String type" {
+    let strings = Inbox.new(1, "std_msgs/msg/String")
+    let opaque = Inbox.new(1, "example/msg/Sample")
+    let writers = [sample_test_writer(1)]
+    let sample = bros.encode_string("hi")?
+    let padded = sample.clone()
+    padded.push(0x99)
+    let explicit = padded.clone()
+    explicit[3] = 1
+    explicit[11] = 0
+    let invalid = padded.clone()
+    invalid[10] = 1
+    let bad_packet = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 9, invalid)?
+    strings.receive(bad_packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert strings.take().is_none()
+    let packet = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 1, padded)?
+    strings.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    opaque.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert strings.take() == .Some(sample)
+    assert opaque.take() == .Some(padded)
+    let explicit_packet = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 2, explicit)?
+    strings.receive(explicit_packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert strings.take() == .Some(explicit)
+}
