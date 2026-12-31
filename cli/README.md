@@ -446,6 +446,10 @@ zero timestamps and positions, identity orientations, and zero tolerance.
 Use the planner's frame (for example, `odom`) in both headers. The request
 is limited to 8 KiB and accepts flow or block mappings with no duplicate
 or unknown fields.
+Use `header: auto` on either pose to stamp a default header, or
+`header: {frame_id: odom, stamp: now}` to keep an explicit frame ID. All
+such stamps in a call share one wall-clock timestamp taken after discovery,
+just before sending. `header: auto` leaves `frame_id` empty.
 
 `call` sends one request and prints the request and response in the format
 used by `ros2 service call`, including the full occupancy grid for

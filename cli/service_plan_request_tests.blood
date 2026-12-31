@@ -57,6 +57,7 @@ test "GetPlan rejects malformed, out of range, and oversized requests" {
         "{start: {header: {stamp: {sec: -2147483649}}}}",
         "{start: {header: {stamp: {nanosec: 4294967296}}}}",
         "{goal: {header: {stamp: {nanosec: -1}}}}", "{tolerance: 1e40}",
+        "{start: {header: now}}", "{goal: {header: {stamp: auto}}}", "{start: auto}",
         "{start: {pose: {position: {x: 1, x: 2}}}}",
         "{start: &p {}, goal: *p}", "{start: !pose {}}", "{}\n---\n{}",
     ] {
@@ -65,6 +66,48 @@ test "GetPlan rejects malformed, out of range, and oversized requests" {
     let input = "{} # "
     for _ in 0..8192 { input.push("x") }
     assert (try parse_get_plan_request(input)).is_err()
+}
+
+test "GetPlan auto and now share one dispatch timestamp in the payload and request display" {
+    let request = parse_get_plan_request("{start: {header: auto}, goal: {header: {frame_id: odom, stamp: 'now'}}}")?
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(3_000_000_042))
+        std.sys.Clock.Test.set_step(std.time.nanos(1))
+        let dispatch = prepare_service_request(request)?
+        assert std.sys.Clock.Test.reading() == 3_000_000_043
+        let sent = bros.nav_msgs.srv.GetPlanRequest.decode(service_request_payload(dispatch)?)?
+        assert sent.start.header.stamp.sec == 3
+        assert sent.start.header.stamp.nanosec == 42
+        assert sent.goal.header.stamp.sec == 3
+        assert sent.goal.header.stamp.nanosec == 42
+        assert sent.start.header.frame_id == ""
+        assert sent.goal.header.frame_id == "odom"
+        let display = service_request_repr(dispatch)
+        assert display.contains("Time(sec=3, nanosec=42), frame_id=''")
+        assert display.contains("Time(sec=3, nanosec=42), frame_id='odom'")
+    }
+}
+
+test "GetPlan preserves explicit stamps and only checks the clock for expansion" {
+    let fields = "{start: {header: {stamp: {sec: -1, nanosec: 9}}}, goal: {header: {stamp: now}}}"
+    let request = parse_get_plan_request(fields)?
+    let explicit = parse_get_plan_request("{start: {header: {stamp: {sec: -1, nanosec: 9}}}}")?
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(2_500_000_000))
+        let dispatch = prepare_service_request(request)?
+        let sent = bros.nav_msgs.srv.GetPlanRequest.decode(service_request_payload(dispatch)?)?
+        assert sent.start.header.stamp.sec == -1
+        assert sent.start.header.stamp.nanosec == 9
+        assert sent.goal.header.stamp.sec == 2
+        assert sent.goal.header.stamp.nanosec == 500_000_000
+
+        std.sys.Clock.Test.advance(std.time.nanos(2_147_483_648_000_000_000))
+        std.sys.Clock.Test.set_step(std.time.nanos(1))
+        let before = std.sys.Clock.Test.reading()
+        assert service_request_payload(prepare_service_request(explicit)?)? == service_request_payload(explicit)?
+        assert std.sys.Clock.Test.reading() == before
+        assert (try prepare_service_request(request)).is_err()
+    }
 }
 
 test "GetPlan formats all Path poses and rejects a truncated or extended reply" {

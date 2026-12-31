@@ -76,13 +76,22 @@ test "service call formats the complete GetMap response with signed cells" {
     assert (try service_response_repr(.GetMap, stock)).is_err()
 }
 
-test "service call times out without a peer and closes both paired client slots" {
-    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let command = parse_service_command(["service", "call", "/absent", "std_srvs/srv/Trigger", "--blood-peer"])?
-        let result = query_service(216, command) catch { ServiceCallError { message } => message, _ => ? }
-        assert result == "timed out waiting for service (/absent)"
-        assert std.sys.Clock.Test.reading() == SERVICE_TIMEOUT_NS
-        let client = bros.services.SerializedClient.open(216, 13, 5, 6, command.name, command.type_name, 1)?
-        client.close()
+test "service calls time out without a peer before expanding stamps and close both client slots" {
+    for (type_name, input) in [
+        ("std_srvs/srv/Trigger", "{}"),
+        ("nav_msgs/srv/GetPlan", "{start: {header: auto}}"),
+    ] {
+        provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let command = parse_service_command(["service", "call", "/absent", type_name.clone(), input.clone(), "--blood-peer"])?
+            // A wall stamp at this time would overflow ROS Time. Discovery must time out first.
+            std.sys.Clock.Test.advance(std.time.nanos(2_147_483_648_000_000_000))
+            let start = std.sys.Clock.Test.reading()
+            let result = query_service(216, command) catch { ServiceCallError { message } => message, _ => ? }
+            assert result == "timed out waiting for service (/absent)"
+            assert std.sys.Clock.Test.reading() - start == SERVICE_TIMEOUT_NS
+            let peer = command.peer_request_slot
+            let client = bros.services.SerializedClient.open(216, 13, peer, peer + 1, command.name, command.type_name, 1)?
+            client.close()
+        }
     }
 }

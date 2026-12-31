@@ -7,7 +7,7 @@ priv enum ServiceRequest {
     Trigger,
     SetBool(bool),
     GetMap,
-    GetPlan(bros.nav_msgs.srv.GetPlanRequest, f64),
+    GetPlan(GetPlanCall),
 }
 
 priv struct ServiceCommand {
@@ -78,7 +78,7 @@ priv fn service_request_payload(request: ServiceRequest) -> Vec<u8> fails { std.
         .Trigger => bros.std_srvs.srv.TriggerRequest {}.encode(),
         .SetBool(data) => bros.std_srvs.srv.SetBoolRequest { data }.encode(),
         .GetMap => bros.nav_msgs.srv.GetMapRequest {}.encode(),
-        .GetPlan(plan, _) => plan.encode()?,
+        .GetPlan(plan) => plan.request.encode()?,
     }
 }
 
@@ -88,8 +88,8 @@ priv fn service_request_repr(request: ServiceRequest) -> str {
         .Trigger => "std_srvs.srv.Trigger_Request()",
         .SetBool(data) => "std_srvs.srv.SetBool_Request(data=${format_parameter_bool(data)})",
         .GetMap => "nav_msgs.srv.GetMap_Request()",
-        .GetPlan(plan, tolerance) =>
-            "nav_msgs.srv.GetPlan_Request(start=${format_service_pose_stamped(plan.start)}, goal=${format_service_pose_stamped(plan.goal)}, tolerance=${format_parameter_double(tolerance)})",
+        .GetPlan(plan) =>
+            "nav_msgs.srv.GetPlan_Request(start=${format_service_pose_stamped(plan.request.start)}, goal=${format_service_pose_stamped(plan.request.goal)}, tolerance=${format_parameter_double(plan.display_tolerance)})",
     }
 }
 
@@ -111,7 +111,7 @@ priv fn service_response_repr(request: ServiceRequest, payload: [u8]) -> str fai
             let response = decode_get_map_reply(payload)?
             format_get_map_response(response.map)
         },
-        .GetPlan(_, _) => {
+        .GetPlan(_) => {
             let response = bros.nav_msgs.srv.GetPlanResponse.decode(payload)?
             format_get_plan_response(response.plan)
         },
@@ -179,23 +179,23 @@ priv fn format_service_time(stamp: bros.builtin_interfaces.msg.Time) -> str {
 
 priv fn query_service(domain: u32, command: ServiceCommand) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError, ServiceCallError } {
-    let request = service_request_payload(command.request) catch {
-        _ => fail ServiceCallError { message: "invalid service request (${command.name})" },
-    }
     let timer = std.time.Timer.start()
     let peer = command.peer_request_slot
     let (local, peer_reply) = if peer == 0 { (1u64, 0u64) } else { (13u64, peer + 1) }
     let client = bros.services.SerializedClient.open(domain, local, peer, peer_reply, command.name, command.type_name, 1)?
     defer client.close()
 
-    let reply = call_cli_service(mut client, timer, request) catch {
-        _ => fail ServiceCallError { message: "service call failed (${command.name})" },
-    }
-    let .Some(payload) = reply else {
-        fail ServiceCallError { message: "timed out waiting for service (${command.name})" }
-    }
-    let response = service_response_repr(command.request, payload) catch {
+    let call_error = ServiceCallError { message: "service call failed (${command.name})" }
+    let timeout = ServiceCallError { message: "timed out waiting for service (${command.name})" }
+    let invalid = ServiceCallError { message: "invalid service request (${command.name})" }
+    let ready = wait_service_discovery(timer) { client.poll()? } catch { _ => fail call_error }
+    if !ready { fail timeout }
+    let request = prepare_service_request(command.request) catch { _ => fail invalid }
+    let bytes = service_request_payload(request) catch { _ => fail invalid }
+    let reply = dispatch_cli_service(mut client, timer, bytes) catch { _ => fail call_error }
+    let .Some(payload) = reply else { fail timeout }
+    let response = service_response_repr(request, payload) catch {
         _ => fail ServiceCallError { message: "invalid service response (${command.name})" },
     }
-    "requester: making request: ${service_request_repr(command.request)}\n\nresponse:\n$response\n\n"
+    "requester: making request: ${service_request_repr(request)}\n\nresponse:\n$response\n\n"
 }
