@@ -304,6 +304,11 @@ without publishing them. The loader supports fixed, continuous, revolute
 and prismatic joints. It rejects mimic joints and skips visuals, dynamics
 and limits.
 
+`burger_sim --urdf` writes the simulator's robot description to stdout.
+The [robot state publisher](tools/robot_state_publisher/README.md) loads
+this file, publishes fixed frames and updates the wheels from `joint_states`.
+The [library](robot_state_publisher.md) also works with an injected transport.
+
 The `burger_sim` example runs entirely in memory. With no arguments it prints
 the smoke-test report. `--mcap` runs the same checks and writes a standalone
 MCAP to stdout containing 200 `/clock`, 200 `/odom` and 20 `/scan` samples,

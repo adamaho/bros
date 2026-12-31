@@ -34,14 +34,16 @@ and topic remaps:
 
 ## Stock ROS 2 Lyrical smoke test
 
-For a Burger URDF with movable `wheel_left_joint` and `wheel_right_joint`
-and fixed `base_scan` and `imu_link` frames, run from the workspace root:
+Export the simulator's Burger URDF from the workspace root. This writes
+the same XML as `/robot_description` without starting the simulation.
 
 ```sh
+blood build burger_sim.main -o .blood/burger_sim
+.blood/burger_sim --urdf > .blood/burger.urdf
 docker run --rm -it --network none \
   -e ROS_DOMAIN_ID=17 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
   -v "$PWD/.blood/robot_state_publisher:/robot_state_publisher:ro" \
-  -v "/path/to/burger.urdf:/burger.urdf:ro" \
+  -v "$PWD/.blood/burger.urdf:/burger.urdf:ro" \
   ros:lyrical-ros-base bash
 ```
 
