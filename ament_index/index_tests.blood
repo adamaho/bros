@@ -1,0 +1,167 @@
+namespace bros.ament_index
+
+test "ament index resolves resources and packages in overlay order" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", ":/missing:/file:/overlay/:/underlay::")
+        std.sys.write_text("/file", "not a prefix")?
+        let overlay = "/overlay/share/ament_index/resource_index"
+        let underlay = "/underlay/share/ament_index/resource_index"
+        std.sys.Fs.make_dir_all("$overlay/plugins/from_underlay")?
+        std.sys.Fs.make_dir_all("$underlay/plugins")?
+        std.sys.Fs.make_dir_all("$overlay/packages")?
+        std.sys.Fs.make_dir_all("$underlay/packages")?
+        std.sys.write_text("$overlay/plugins/shared", "overlay\nsecond line\n")?
+        std.sys.write_text("$underlay/plugins/shared", "underlay")?
+        std.sys.write_text("$underlay/plugins/from_underlay", "fallback")?
+        std.sys.write_text("$overlay/plugins/.hidden", "hidden")?
+        std.sys.write_text("$overlay/packages/Demo-Pkg", "")?
+        std.sys.write_text("$underlay/packages/Demo-Pkg", "underlay")?
+        std.sys.write_text("$underlay/packages/other_pkg", "")?
+
+        let paths = get_search_paths()?
+        assert paths == ["/overlay/", "/underlay"]
+        let shared = get_resource("plugins", "shared")?
+        assert shared.prefix == "/overlay/"
+        assert shared.content == "overlay\nsecond line\n"
+        let fallback = get_resource("plugins", "from_underlay")?
+        assert fallback.prefix == "/underlay"
+        assert fallback.content == "fallback"
+        assert get_resource("plugins", ".hidden")?.content == "hidden"
+        assert get_resource("packages", "Demo-Pkg")?.content == ""
+
+        let resources = get_resources("plugins")?
+        assert resources.len() == 2
+        assert resources.get("shared")? == "/overlay/"
+        assert resources.get("from_underlay")? == "/underlay"
+        assert get_resources("absent")?.is_empty()
+        let packages = get_packages_with_prefixes()?
+        assert packages.len() == 2
+        assert packages.get("Demo-Pkg")? == "/overlay/"
+        assert packages.get("other_pkg")? == "/underlay"
+        assert get_package_prefix("Demo-Pkg")? == "/overlay/"
+        assert get_package_share_directory("Demo-Pkg")? == "/overlay/share/Demo-Pkg"
+    }
+}
+
+test "ament index follows linked markers and skips linked directories in listings" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/prefix")
+        let resources = "/prefix/share/ament_index/resource_index/plugins"
+        std.sys.Fs.make_dir_all(resources)?
+        std.sys.Fs.make_dir_all("/markers/directory")?
+        std.sys.write_text("/markers/marker", "linked")?
+        std.sys.Fs.symlink("/markers/marker", "$resources/linked")?
+        std.sys.Fs.symlink("/markers/directory", "$resources/directory_link")?
+        std.sys.Fs.symlink("/missing", "$resources/dangling")?
+        std.sys.Fs.symlink(resources, "/prefix/share/ament_index/resource_index/linked_plugins")?
+
+        assert get_resource("plugins", "linked")?.content == "linked"
+        let listed = get_resources("linked_plugins")?
+        assert listed.len() == 2
+        assert listed.get("linked")? == "/prefix"
+        assert listed.get("dangling")? == "/prefix"
+        let missing = try {
+            let _ = get_resource("plugins", "dangling")?
+            false
+        } catch {
+            Error.ResourceNotFound { resource_type, name } => resource_type == "plugins" && name == "dangling",
+            _ => ?,
+        }
+        assert missing
+    }
+}
+
+test "ament index distinguishes invalid names, missing environment, and missing packages" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let nul = std.text.from_utf8_slice([97, 0, 98])?
+        for name in ["", ".", "..", "nested/name", "nested\\name", nul] {
+            let invalid_type = try {
+                let _ = get_resources(name)?
+                false
+            } catch {
+                Error.InvalidResourceType { .. } => true,
+                _ => ?,
+            }
+            assert invalid_type
+            let invalid_name = try {
+                let _ = get_resource("packages", name)?
+                false
+            } catch {
+                Error.InvalidResourceName { .. } => true,
+                _ => ?,
+            }
+            assert invalid_name
+        }
+        for name in ["", "x", "_leading", "foo.bar", "éclair"] {
+            let invalid_package = try {
+                let _ = get_package_prefix(name)?
+                false
+            } catch {
+                Error.InvalidPackageName { .. } => true,
+                _ => ?,
+            }
+            assert invalid_package
+        }
+        for empty in [false, true] {
+            if empty { std.sys.Env.Test.set("AMENT_PREFIX_PATH", "") }
+            let missing_env = try {
+                let _ = get_search_paths()?
+                false
+            } catch {
+                Error.MissingPrefixPath => true,
+                _ => ?,
+            }
+            assert missing_env
+        }
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/missing")
+        assert get_search_paths()?.is_empty()
+        let missing = try {
+            let _ = get_package_prefix("missing_pkg")?
+            false
+        } catch {
+            Error.PackageNotFound { name } => name == "missing_pkg",
+            _ => ?,
+        }
+        assert missing
+    }
+}
+
+test "ament index does not fall back after finding an unreadable marker" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay:/underlay")
+        let overlay = "/overlay/share/ament_index/resource_index/plugins"
+        let underlay = "/underlay/share/ament_index/resource_index/plugins"
+        std.sys.Fs.make_dir_all(overlay)?
+        std.sys.Fs.make_dir_all(underlay)?
+        std.sys.Fs.write("$overlay/resource", [255])?
+        std.sys.write_text("$underlay/resource", "underlay")?
+        let malformed = try {
+            let _ = get_resource("plugins", "resource")?
+            false
+        } catch {
+            std.Malformed { at } => at == 0,
+            _ => ?,
+        }
+        assert malformed
+    }
+}
+
+// Set BROS_LYRICAL_PREFIX to /opt/ros/lyrical or a copy of that install prefix.
+test "ament index reads stock ROS Lyrical markers when enabled" {
+    provide { std.sys.Host } {
+        let .Some(prefix) = std.sys.Env.var_non_empty("BROS_LYRICAL_PREFIX") else {
+            std.r#test.skip("BROS_LYRICAL_PREFIX is not set")
+            return
+        }
+        let env = std.sys.EnvMap.from([("AMENT_PREFIX_PATH", prefix.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert get_package_prefix("ament_index_cpp")? == prefix
+            assert get_package_share_directory("std_msgs")? == "$prefix/share/std_msgs"
+            let rosidl = get_resource("rosidl_interfaces", "std_msgs")?
+            assert rosidl.prefix == prefix
+            assert rosidl.content.lines().contains("msg/String.msg")
+            assert get_packages_with_prefixes()?.get("rclcpp")? == prefix
+            assert get_resources("rosidl_interfaces")?.get("geometry_msgs")? == prefix
+        }
+    }
+}
