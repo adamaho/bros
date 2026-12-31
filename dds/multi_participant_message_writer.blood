@@ -1,0 +1,87 @@
+namespace bros.dds
+
+@derive(Copy)
+priv struct MultiParticipantMessageReader {
+    guid: [u8; 16]
+    reliable: bool
+    assertion_pending: bool = false
+    last_assertion: Option<u64> = .None
+}
+
+priv fn refresh_multi_participant_message_lease(mut state: MultiParticipant) {
+    let shortest: Option<u64> = .None
+    for endpoint in state.endpoints {
+        shortest = shortest_participant_message_lease(endpoint.session, shortest)
+    }
+    let was_enabled = state.participant_message_interval.is_some()
+    state.participant_message_interval = participant_message_interval(shortest)
+    if was_enabled == shortest.is_some() { return }
+    state.next_spdp_multicast = 0
+    for peer in mut state.peers {
+        peer.next_spdp = 0
+        peer.participant_message_writer_announced = false
+        reconcile_multi_participant_message_reader(mut state.participant_messages, mut peer, shortest.is_some())
+    }
+}
+
+priv fn reconcile_multi_participant_message_reader(mut writer: SessionWriter, mut peer: MultiPeer, enabled: bool) {
+    let desired: Option<([u8; 16], bool)> =
+        if enabled && shared_remote_prefix(peer.remote) is .Some(prefix)
+            && peer.remote.participant_message_reader is .Some(reliability) {
+            .Some((packet_guid(prefix, bros.rtps.PARTICIPANT_MESSAGE_READER_ID), reliability is .Reliable))
+        } else { .None }
+    if peer.participant_message_reader is .Some(current) {
+        if desired == .Some((current.guid, current.reliable)) { return }
+        writer.history.unmatch_reader(current.guid)
+        writer.readers.retain { route => route.guid != current.guid }
+        peer.participant_message_reader = .None
+    }
+    let .Some((guid, reliable)) = desired else { return }
+    if writer.history.match_reader(guid) {
+        peer.participant_message_reader = .Some(MultiParticipantMessageReader { guid, reliable })
+        if reliable {
+            writer.readers.push(SessionReaderRoute { guid, port: peer.meta.port(), next_heartbeat: 0, prefer_whole_repair: false })
+        }
+    }
+}
+
+priv fn progress_multi_participant_messages(mut state: MultiParticipant, meta: std.os.Fd, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let .Some(interval) = state.participant_message_interval else { return }
+    let due = state.peers.any { peer =>
+        peer.participant_message_writer_announced
+            && peer.participant_message_reader is .Some(reader) && !reader.assertion_pending
+            && (reader.last_assertion.is_none() || now.saturating_sub(reader.last_assertion ?? now) >= interval)
+    }
+    // A new assertion supersedes the retained change for every peer. A peer
+    // that would block retries it until a healthy peer needs the next change.
+    if due {
+        record_participant_message(mut state.participant_messages.history)?
+        for peer in mut state.peers {
+            if !peer.participant_message_writer_announced { continue }
+            if peer.participant_message_reader is .Some(current) {
+                let reader = current
+                reader.assertion_pending = true
+                peer.participant_message_reader = .Some(reader)
+            }
+        }
+    }
+    let reliable: Vec<[u8; 16]> = []
+    for peer in mut state.peers {
+        if !peer.participant_message_writer_announced { continue }
+        let .Some(current) = peer.participant_message_reader else { continue }
+        let reader = current
+        if reader.assertion_pending {
+            let .Some(packet) = state.participant_messages.history.data(reader.guid, state.participant_messages.history.last_sn)? else { continue }
+            if !send_session_packet(meta, peer.meta, packet)? { continue }
+            reader.assertion_pending = false
+            reader.last_assertion = .Some(now)
+            peer.participant_message_reader = .Some(reader)
+            if (state.participant_messages.readers.find_index { route => route.guid == reader.guid }) is .Some(index) {
+                state.participant_messages.readers[index].next_heartbeat = 0
+            }
+        }
+        if reader.reliable { reliable.push(reader.guid) }
+    }
+    progress_writer_routes(mut state.participant_messages, meta, now) { guid => reliable.contains(guid) }?
+}

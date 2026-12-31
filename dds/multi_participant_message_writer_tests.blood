@@ -1,0 +1,169 @@
+namespace bros.dds
+
+priv layer BlockMultiMessageSend(target: std.sys.SocketAddr, spdp_only: bool): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if addr == target && (!spdp_only || (contains_spdp(bytes) ?? false)) {
+            fail std.sys.IoError { kind: .WouldBlock, path: "blocked multi peer" }
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+test "MultiLoopback shares one automatic message stream at the shortest finite publisher lease" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let state = new_multi_participant(WLP_LOCAL, 0, 0, new_peer_slots(0, 0, [1, 2])?)?
+        let sockets = bind_loopback_primary(state.slots.local)?
+        defer close_loopback_sockets(move sockets)
+        let first = bros.udp.bind(state.peers[0].meta)?
+        defer std.sys.Net.close_quiet(move first)
+        let second = bros.udp.bind(state.peers[1].meta)?
+        defer std.sys.Net.close_quiet(move second)
+        let local = std.sys.SocketAddr.localhost(state.slots.local.discovery)
+        let slow_qos = bros.QoS { liveliness_lease_duration_ns: .Some(100), ..bros.QoS.default() }
+        let fast_qos = bros.QoS { liveliness_lease_duration_ns: .Some(40), ..slow_qos }
+        let manual = bros.QoS { liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(1), ..slow_qos }
+        let _ = add_multi_endpoint(mut state, shared_string_config("/manual", manual), true, .None)?
+        let _ = add_multi_endpoint(mut state, shared_string_config("/infinite", bros.QoS.default()), true, .None)?
+        let _ = add_multi_endpoint(mut state, shared_string_config("/reader", fast_qos), false, .None)?
+        bros.udp.send(first, local, best_effort_participant_reader(1)?)?
+        bros.udp.send(second, local, topic_participant_packet(WLP_OTHER, 0, 2, false, 1, bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?)?
+        poll_multi_sockets(mut state, sockets)?
+        let first_disabled = shared_message_traffic(first, WLP_REMOTE)?
+        let second_disabled = shared_message_traffic(second, WLP_OTHER)?
+        assert first_disabled.writer_announced == [false] && first_disabled.assertions.is_empty()
+        assert second_disabled.writer_announced == [false] && second_disabled.assertions.is_empty()
+
+        let slow = add_multi_endpoint(mut state, shared_string_config("/slow", slow_qos), true, .None)?
+        poll_multi_sockets(mut state, sockets)?
+        let first_enabled = shared_message_traffic(first, WLP_REMOTE)?
+        let second_enabled = shared_message_traffic(second, WLP_OTHER)?
+        assert first_enabled.writer_announced == [true] && first_enabled.assertions == [1] && first_enabled.heartbeats.is_empty()
+        assert second_enabled.writer_announced == [true] && second_enabled.assertions == [1] && second_enabled.heartbeats.len() == 1
+
+        std.sim.ClockCtrl.advance(20)
+        let fast = add_multi_endpoint(mut state, shared_string_config("/fast", fast_qos), true, .None)?
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_message_traffic(first, WLP_REMOTE)?.assertions == [2]
+        assert shared_message_traffic(second, WLP_OTHER)?.assertions == [2]
+        remove_multi_endpoint(mut state, fast, true)?
+        std.sim.ClockCtrl.advance(49)
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_message_traffic(first, WLP_REMOTE)?.assertions.is_empty()
+        assert shared_message_traffic(second, WLP_OTHER)?.assertions.is_empty()
+        std.sim.ClockCtrl.advance(1)
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_message_traffic(first, WLP_REMOTE)?.assertions == [3]
+        assert shared_message_traffic(second, WLP_OTHER)?.assertions == [3]
+
+        remove_multi_endpoint(mut state, slow, true)?
+        std.sim.ClockCtrl.advance(100)
+        poll_multi_sockets(mut state, sockets)?
+        let first_removed = shared_message_traffic(first, WLP_REMOTE)?
+        let second_removed = shared_message_traffic(second, WLP_OTHER)?
+        assert first_removed.writer_announced == [false] && first_removed.assertions.is_empty()
+        assert second_removed.writer_announced == [false] && second_removed.assertions.is_empty() && second_removed.heartbeats.is_empty()
+        let _ = add_multi_endpoint(mut state, shared_string_config("/again", slow_qos), true, .None)?
+        poll_multi_sockets(mut state, sockets)?
+        let first_reenabled = shared_message_traffic(first, WLP_REMOTE)?
+        let second_reenabled = shared_message_traffic(second, WLP_OTHER)?
+        assert first_reenabled.writer_announced == [true] && first_reenabled.assertions == [4]
+        assert second_reenabled.writer_announced == [true] && second_reenabled.assertions == [4]
+    }
+}
+
+test "discovered multi automatic writer gates each route on SPDP and isolates retries ACKs and replacement" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let state = new_dynamic_multi_participant(WLP_LOCAL, 0, 0)?
+        let sockets = bind_loopback_primary(state.slots.local)?
+        defer close_loopback_sockets(move sockets)
+        let first_addr = std.sys.SocketAddr.localhost(7412)
+        let second_addr = std.sys.SocketAddr.localhost(7414)
+        let first = bros.udp.bind(first_addr)?
+        defer std.sys.Net.close_quiet(move first)
+        let second = bros.udp.bind(second_addr)?
+        defer std.sys.Net.close_quiet(move second)
+        let local = std.sys.SocketAddr.localhost(state.slots.local.discovery)
+        let qos = bros.QoS { liveliness_lease_duration_ns: .Some(1_000_000_000), ..bros.QoS.default() }
+        let _ = add_multi_endpoint(mut state, shared_string_config("/auto", qos), true, .None)?
+        let bit = bros.rtps.PARTICIPANT_MESSAGE_READER_BIT
+        let a = topic_participant_packet(WLP_REMOTE, 0, 1, false, 1, bit)?
+        let b = topic_participant_packet(WLP_OTHER, 0, 2, false, 1, bit)?
+
+        provide { BlockMultiMessageSend(first_addr, true) } {
+            let now = std.sys.Clock.now()
+            assert observe_discovered_peer(mut state, sockets.meta, 1, WLP_REMOTE, a, now)?
+            assert observe_discovered_peer(mut state, sockets.meta, 2, WLP_OTHER, b, now)?
+            poll_multi_sockets(mut state, sockets)?
+        }
+        let waiting = shared_message_traffic(first, WLP_REMOTE)?
+        assert waiting.writer_announced.is_empty() && waiting.assertions.is_empty() && waiting.heartbeats.is_empty()
+        let active = shared_message_traffic(second, WLP_OTHER)?
+        assert active.writer_announced == [true] && active.assertions == [1]
+
+        poll_multi_sockets(mut state, sockets)?
+        let admitted = shared_message_traffic(first, WLP_REMOTE)?
+        assert admitted.writer_announced == [true] && admitted.assertions == [2]
+        assert shared_message_traffic(second, WLP_OTHER)?.assertions == [2]
+        std.sim.ClockCtrl.advance(500_000_000)
+        provide { BlockMultiMessageSend(first_addr, false) } {
+            poll_multi_sockets(mut state, sockets)?
+            poll_multi_sockets(mut state, sockets)?
+        }
+        assert shared_message_traffic(second, WLP_OTHER)?.assertions == [3]
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_message_traffic(first, WLP_REMOTE)?.assertions == [3]
+        assert shared_message_traffic(second, WLP_OTHER)?.assertions.is_empty()
+
+        let nack = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        nack.push_bytes(match_ack(WLP_READER, WLP_WRITER, 1, [1, 3])?)
+        let ack = directed_discovery_packet(WLP_OTHER, WLP_LOCAL)
+        ack.push_bytes(bros.rtps.encode_acknack(bros.rtps.AckNack {
+            reader_id: WLP_READER, writer_id: WLP_WRITER, reader_sn_state: bros.rtps.SequenceNumberSet.new(4, [])?,
+            count: 1, final_flag: true,
+        }, true))
+        bros.udp.send(first, local, nack)?
+        bros.udp.send(second, local, ack)?
+        std.sim.ClockCtrl.advance(USER_HEARTBEAT_NS)
+        poll_multi_sockets(mut state, sockets)?
+        let repaired = shared_message_traffic(first, WLP_REMOTE)?
+        assert repaired.assertions == [3] && repaired.gaps.len() == 1
+        let settled = shared_message_traffic(second, WLP_OTHER)?
+        assert settled.assertions.is_empty() && settled.gaps.is_empty()
+        assert settled.heartbeats.len() == 1 && settled.heartbeats[0].final_flag
+
+        // Expire only the first peer, then replace it while the second stays
+        // matched. Its old ACKNACK must not reach either reader's state.
+        std.sim.ClockCtrl.advance(PEER_IDLE_NS - USER_HEARTBEAT_NS - 500_000_000 - 1)
+        let refresh = topic_participant_packet(WLP_OTHER, 0, 2, false, 2, bit)?
+        bros.udp.send(second, local, refresh)?
+        poll_multi_sockets(mut state, sockets)?
+        let _ = shared_message_traffic(first, WLP_REMOTE)?
+        let _ = shared_message_traffic(second, WLP_OTHER)?
+        let guid = packet_guid(WLP_REMOTE, WLP_READER)
+        let pending = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        pending.push_bytes(bros.rtps.encode_acknack(bros.rtps.AckNack {
+            reader_id: WLP_READER, writer_id: WLP_WRITER, reader_sn_state: bros.rtps.SequenceNumberSet.new(4, [4])?,
+            count: 2, final_flag: true,
+        }, true))
+        observe_multi_meta(mut state, sockets.meta, 0, WLP_REMOTE, pending, std.sys.Clock.now())?
+        assert state.participant_messages.history.repair(guid)?.is_some()
+        std.sim.ClockCtrl.advance(1)
+        expire_multi_peers(mut state, std.sys.Clock.now())
+        assert state.participant_messages.history.repair(guid)?.is_none()
+        let replacement: [u8; 12] = [9; 12]
+        let c = topic_participant_packet(replacement, 0, 1, false, 1, bit)?
+        bros.udp.send(first, local, nack)?
+        provide { BlockMultiMessageSend(first_addr, true) } {
+            assert observe_discovered_peer(mut state, sockets.meta, 1, replacement, c, std.sys.Clock.now())?
+            poll_multi_sockets(mut state, sockets)?
+        }
+        let gated = shared_message_traffic(first, replacement)?
+        assert gated.writer_announced.is_empty() && gated.assertions.is_empty() && gated.heartbeats.is_empty()
+        poll_multi_sockets(mut state, sockets)?
+        let resumed = shared_message_traffic(first, replacement)?
+        assert resumed.writer_announced == [true] && resumed.assertions == [5] && resumed.gaps.is_empty()
+        assert resumed.heartbeats.len() == 1 && !resumed.heartbeats[0].final_flag
+        assert shared_message_traffic(second, WLP_OTHER)?.assertions == [5]
+    }
+}

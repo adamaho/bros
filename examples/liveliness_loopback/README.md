@@ -108,7 +108,11 @@ SH
 
 The Blood writer uses `SharedLoopback` (domain 0, slot 1) with a one-second
 automatic lease. Use `writer-automatic` to run the same check with configured
-`Loopback`. The writer matches a stock Fast DDS subscription on slot 0 and polls
+`Loopback`, `writer-automatic-multi` with configured `MultiLoopback`, or
+`writer-automatic-discovered` with multicast-discovered `MultiLoopback`.
+For the discovered mode, set `ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET` in the
+container command below so the stock peer announces over multicast.
+The writer matches a stock Fast DDS subscription on slot 0 and polls
 for another three seconds without calling `publish()` or `assert_liveliness()`.
 The loopback capture checks for automatic participant messages and advancing
 built-in ACKNACK bases from the stock reader. This checks DDS wire receipt;
@@ -127,7 +131,7 @@ docker run --init --rm --pull never --network none -i \
   timeout -k 2s 20s bash -se <<'SH'
 /capture >/tmp/wire.log &
 capture=$!
-ros2 topic echo /liveliness_chatter std_msgs/msg/String \
+ros2 topic echo --no-daemon /liveliness_chatter std_msgs/msg/String \
   --qos-reliability reliable --qos-liveliness automatic \
   --qos-liveliness-lease-duration-seconds 1 >/tmp/reader.log 2>&1 &
 reader=$!

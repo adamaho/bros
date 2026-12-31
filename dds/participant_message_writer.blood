@@ -10,16 +10,41 @@ priv struct ParticipantMessageWriter {
 
 priv fn new_participant_message_writer(local: [u8; 12])
     -> ParticipantMessageWriter fails { std.Malformed, std.Overflow } {
+    ParticipantMessageWriter { writer: new_participant_message_history(local)? }
+}
+
+priv fn new_participant_message_history(local: [u8; 12])
+    -> SessionWriter fails { std.Malformed, std.Overflow } {
     // Every assertion supersedes the last. The generic writer repairs only
     // the retained change and answers requests for evicted changes with GAP.
     let history = writer_with_entity(local, bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID, 1)?
-    ParticipantMessageWriter {
-        writer: SessionWriter { history: move history, readers: [], next_repair: 0 },
-    }
+    SessionWriter { history: move history, readers: [], next_repair: 0 }
 }
 
 priv fn set_participant_message_lease(mut messages: ParticipantMessageWriter, lease: Option<u64>) {
-    messages.interval = if lease is .Some(duration) { .Some(std.num.max(1, duration / 2)) } else { .None }
+    messages.interval = participant_message_interval(lease)
+}
+
+priv fn participant_message_interval(lease: Option<u64>) -> Option<u64> {
+    if lease is .Some(duration) { .Some(std.num.max(1, duration / 2)) } else { .None }
+}
+
+priv fn shortest_participant_message_lease(session: Session, shortest: Option<u64>) -> Option<u64> {
+    let qos = session.config.qos
+    if session.publisher && qos.liveliness is .Automatic && qos.liveliness_lease_duration_ns is .Some(lease) {
+        return .Some(std.num.min(lease, shortest ?? lease))
+    }
+    shortest
+}
+
+priv fn participant_message_endpoint_bits(writer_enabled: bool) -> u32 {
+    let writer_bit = if writer_enabled { bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT } else { 0 }
+    bros.rtps.PARTICIPANT_MESSAGE_READER_BIT | writer_bit
+}
+
+priv fn record_participant_message(mut history: Writer) fails { std.Malformed, std.Overflow } {
+    let payload = bros.rtps.participant_liveliness_payload(history.local, .Automatic)?
+    let _ = history.record(payload)?
 }
 
 priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWriter, remote: Option<[u8; 12]>,
@@ -50,8 +75,7 @@ priv fn progress_participant_message_writer(mut messages: ParticipantMessageWrit
     let .Some(reader) = messages.writer.readers.get_cloned(0) else { return }
     let due = messages.last_assertion.is_none() || now.saturating_sub(messages.last_assertion ?? now) >= interval
     if !messages.assertion_pending && due {
-        let payload = bros.rtps.participant_liveliness_payload(messages.writer.history.local, .Automatic)?
-        let _ = messages.writer.history.record(payload)?
+        record_participant_message(mut messages.writer.history)?
         messages.assertion_pending = true
     }
     if messages.assertion_pending {
