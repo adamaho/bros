@@ -1,5 +1,11 @@
 # ROS 2 GetPlan server
 
+For the [live Burger follower](../burger_follow/README.md#request-a-path-from-a-separate-blood-process),
+use `plan_server --follower` on its own. This mode enables the obstacle,
+uses a 0.12 m planning radius to leave tracking clearance, and serves
+from slots 3 and 4 to client slots 13 and 14. This leaves slots 0–2
+available for the controller, simulator and observer.
+
 This example serves `nav_msgs/srv/GetPlan` on `/make_plan` for 30 seconds.
 It uses the simulated room map, a 0.10 m circular footprint radius, and
 the [grid planner](../../navigation/README.md). Send planar poses in `odom`

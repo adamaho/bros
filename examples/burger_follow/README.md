@@ -33,3 +33,37 @@ while following triggers repeated zero commands. Success requires reaching
 `(0.50, 0)` in `odom` within 0.015 m, facing +X within 0.05 rad, and
 observing stationary odometry with zero twist for at least 100 ms of
 advancing simulator time.
+
+## Request a path from a separate Blood process
+
+`--plan-service` asks `/make_plan` for a path instead of running the local
+planner. The follower checks cell centers, cardinal steps, endpoints and
+clearance against its retained map, then refreshes clock and odometry.
+If discovery or planning exceeds two seconds, the follower exits without
+creating a velocity publisher. It does not fall back to local planning.
+
+Run this from the workspace root. The four processes share only the
+isolated container's loopback network. The observer must see a stationary
+robot before the first turn.
+
+```sh
+mkdir -p .blood/detour
+for target in burger_udp burger_follow burger_observer plan_server; do
+  blood build "$target.main" -o ".blood/detour/$target"
+done
+docker run --init --rm --network none -v "$PWD/.blood/detour:/demo:ro" \
+  ubuntu:26.04 sh -ec '
+    cd /demo
+    ./plan_server --follower & server=$!
+    trap "kill $server 2>/dev/null || true" EXIT
+    ./burger_observer --verify-detour & observer=$!
+    ./burger_udp --multi-peer --map --obstacle & sim=$!
+    sleep 0.5
+    ./burger_follow --plan-service --simulate
+    wait "$observer"
+    wait "$sim"
+  '
+```
+
+For a dry run, omit `--simulate` and remove the observer and its `wait`
+line. The observer requires motion to verify the detour.
