@@ -1,0 +1,103 @@
+namespace bros.dds
+
+priv fn service_session_config() -> bros.EndpointConfig {
+    bros.EndpointConfig { topic: "/trigger", type_name: "std_srvs/srv/Trigger", qos: bros.QoS.default() }
+}
+
+test "DDS service sessions require reliable volatile QoS" {
+    let config = service_session_config()
+    config.qos.durability = .TransientLocal
+    assert (try Session.new_service([1; 12], 100, 0, 1, config, true, true)) is .Err(bros.TransportError.UnsupportedDurability)
+    config.qos = bros.QoS.sensor_data()
+    assert (try Session.new_service([1; 12], 100, 0, 1, config, false, false)) is .Err(bros.TransportError.Backend { .. })
+}
+
+priv fn poll_service_pair(mut writer: Session, writer_meta: std.os.Fd, writer_user: std.os.Fd,
+    mut reader: Session, reader_meta: std.os.Fd, reader_user: std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    for _ in 0..8 {
+        writer.poll(writer_meta, writer_user)?
+        reader.poll(reader_meta, reader_user)?
+        if writer.matched() && reader.matched() { break }
+    }
+}
+
+test "DDS service sessions exchange correlated requests and replies through discovery and rematch" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let domain: u32 = 58
+        let config = service_session_config()
+        let request_out_ports = bros.addressing.unicast_ports(domain.to_u64(), 20)?
+        let request_in_ports = bros.addressing.unicast_ports(domain.to_u64(), 21)?
+        let reply_out_ports = bros.addressing.unicast_ports(domain.to_u64(), 22)?
+        let reply_in_ports = bros.addressing.unicast_ports(domain.to_u64(), 23)?
+        let request_out_meta = bros.udp.bind(std.sys.SocketAddr.localhost(request_out_ports.discovery))?
+        defer std.sys.Net.close_quiet(move request_out_meta)
+        let request_out_user = bros.udp.bind(std.sys.SocketAddr.localhost(request_out_ports.user))?
+        defer std.sys.Net.close_quiet(move request_out_user)
+        let request_in_meta = bros.udp.bind(std.sys.SocketAddr.localhost(request_in_ports.discovery))?
+        defer std.sys.Net.close_quiet(move request_in_meta)
+        let request_in_user = bros.udp.bind(std.sys.SocketAddr.localhost(request_in_ports.user))?
+        defer std.sys.Net.close_quiet(move request_in_user)
+        let reply_out_meta = bros.udp.bind(std.sys.SocketAddr.localhost(reply_out_ports.discovery))?
+        defer std.sys.Net.close_quiet(move reply_out_meta)
+        let reply_out_user = bros.udp.bind(std.sys.SocketAddr.localhost(reply_out_ports.user))?
+        defer std.sys.Net.close_quiet(move reply_out_user)
+        let reply_in_meta = bros.udp.bind(std.sys.SocketAddr.localhost(reply_in_ports.discovery))?
+        defer std.sys.Net.close_quiet(move reply_in_meta)
+        let reply_in_user = bros.udp.bind(std.sys.SocketAddr.localhost(reply_in_ports.user))?
+        defer std.sys.Net.close_quiet(move reply_in_user)
+
+        let request_out = Session.new_service([10; 12], domain, 20, 21, config, true, true)?
+        let request_in = Session.new_service([11; 12], domain, 21, 20, config, false, true)?
+        let reply_out = Session.new_service([12; 12], domain, 22, 23, config, true, false)?
+        let reply_in = Session.new_service([13; 12], domain, 23, 22, config, false, false)?
+        assert !request_out.matched() && !request_in.matched()
+        poll_service_pair(mut request_out, request_out_meta, request_out_user, mut request_in, request_in_meta, request_in_user)?
+        poll_service_pair(mut reply_out, reply_out_meta, reply_out_user, mut reply_in, reply_in_meta, reply_in_user)?
+        assert request_out.matched() && request_in.matched()
+        assert reply_out.matched() && reply_in.matched()
+
+        let payload: [u8; 5] = [0, 1, 0, 0, 0]
+        assert (try request_out.publish(request_out_meta, request_out_user, payload)) is .Err(bros.TransportError.Backend { .. })
+        let related = bros.services.request_related_identity(reply_in.endpoint_guid())
+        let sent = request_out.publish_related(request_out_meta, request_out_user, payload, related)?
+        assert sent.sequence_number == 1 && sent.writer_guid == request_out.endpoint_guid()
+        let .Some(request) = request_in.take_sample(request_in_meta, request_in_user)? else {
+            fail std.Malformed { at: 0 }
+        }
+        assert request.identity.writer_guid == sent.writer_guid && request.identity.sequence_number == sent.sequence_number
+        assert request.related is .Some(id) && id.writer_guid == related.writer_guid && id.sequence_number == related.sequence_number
+        assert std.bytes.eq(request.payload, payload)
+        assert request_in.take_sample(request_in_meta, request_in_user)?.is_none()
+
+        let reply_payload: [u8; 14] = [0, 1, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 65, 0]
+        let response_to = bros.rtps.SampleIdentity {
+            writer_guid: reply_in.endpoint_guid(), sequence_number: request.identity.sequence_number,
+        }
+        let sent = reply_out.publish_related(reply_out_meta, reply_out_user, reply_payload, response_to)?
+        let .Some(reply) = reply_in.take_sample(reply_in_meta, reply_in_user)? else {
+            fail std.Malformed { at: 0 }
+        }
+        assert sent.writer_guid == reply_out.endpoint_guid()
+        assert reply.identity.writer_guid == sent.writer_guid && reply.identity.sequence_number == sent.sequence_number
+        assert reply.related is .Some(id) && id.writer_guid == response_to.writer_guid && id.sequence_number == response_to.sequence_number
+        assert std.bytes.eq(reply.payload, reply_payload)
+
+        let wrong_leg = Session.new_service([14; 12], domain, 21, 20, config, false, false)?
+        poll_service_pair(mut request_out, request_out_meta, request_out_user, mut wrong_leg, request_in_meta, request_in_user)?
+        assert request_out.peer.remote() == .Some([14; 12])
+        assert !request_out.matched() && !wrong_leg.matched()
+
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        request_out.poll(request_out_meta, request_out_user)?
+        assert request_out.peer.remote().is_none() && !request_out.matched()
+        let replacement = Session.new_service([15; 12], domain, 21, 20, config, false, true)?
+        poll_service_pair(mut request_out, request_out_meta, request_out_user, mut replacement, request_in_meta, request_in_user)?
+        assert request_out.matched() && replacement.matched()
+        let resent = request_out.publish_related(request_out_meta, request_out_user, payload, related)?
+        let .Some(request) = replacement.take_sample(request_in_meta, request_in_user)? else {
+            fail std.Malformed { at: 0 }
+        }
+        assert request.identity.sequence_number == resent.sequence_number && resent.sequence_number == 2
+    }
+}
