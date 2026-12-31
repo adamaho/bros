@@ -9,21 +9,34 @@ pub linear struct OwnedService {
 pub fn OwnedService.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
     name: str, type_name: str, depth: u64, owner: bros.EndpointOwner,
 ) -> OwnedService from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
-    let peer_slots: Vec<u64> = if peer_request_slot == peer_reply_slot { [peer_request_slot] } else { [peer_request_slot, peer_reply_slot] }
-    let reply_peer: u64 = peer_slots.len() - 1
-    open_owned_service(domain, slot, peer_slots, .Some((0, reply_peer)), name, type_name, depth, owner)?
+    let state = new_fixed_owned_service_participant(domain, slot, peer_request_slot, peer_reply_slot, name, type_name, depth, owner, false)?
+    bind_owned_service(move state)?
 }
 
 /// Match both service endpoints on each configured client participant.
 pub fn OwnedService.open_many(domain: u32, slot: u64, peer_slots: [u64],
     name: str, type_name: str, depth: u64, owner: bros.EndpointOwner,
 ) -> OwnedService from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
-    open_owned_service(domain, slot, peer_slots, .None, name, type_name, depth, owner)?
+    let state = new_owned_service_participant(domain, slot, peer_slots, name, type_name, depth, owner, false, false)?
+    bind_owned_service(move state)?
 }
 
-priv fn open_owned_service(domain: u32, slot: u64, peer_slots: [u64], fixed_legs: Option<(u64, u64)>,
-    name: str, type_name: str, depth: u64, owner: bros.EndpointOwner,
-) -> OwnedService from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+priv fn bind_owned_service(move state: MultiParticipant) -> OwnedService from {}
+    needs { std.sys.Net } fails { bros.TransportError } {
+    let sockets = bind_multi_sockets(state.slots)?
+    OwnedService { state: move state, sockets: move sockets }
+}
+
+priv fn new_fixed_owned_service_participant(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    name: str, type_name: str, depth: u64, owner: bros.EndpointOwner, client: bool,
+) -> MultiParticipant needs { std.sys.Random } fails { bros.TransportError } {
+    let peer_slots: Vec<u64> = if peer_request_slot == peer_reply_slot { [peer_request_slot] } else { [peer_request_slot, peer_reply_slot] }
+    new_owned_service_participant(domain, slot, peer_slots, name, type_name, depth, owner, client, true)?
+}
+
+priv fn new_owned_service_participant(domain: u32, slot: u64, peer_slots: [u64],
+    name: str, type_name: str, depth: u64, owner: bros.EndpointOwner, client: bool, fixed_peers: bool,
+) -> MultiParticipant needs { std.sys.Random } fails { bros.TransportError } {
     if depth == 0 || depth > SERVICE_MAX_DEPTH { fail .InvalidDepth }
     bros.validate_node_name(owner.name) catch { _ => fail .Backend { message: "invalid service graph node name" } }
     bros.validate_namespace(owner.node_namespace) catch { _ => fail .Backend { message: "invalid service graph node namespace" } }
@@ -35,18 +48,22 @@ priv fn open_owned_service(domain: u32, slot: u64, peer_slots: [u64], fixed_legs
         std.Overflow { .. } => fail .Backend { message: "service participant is out of range" },
     }
     let config = bros.EndpointConfig { topic: name.clone(), type_name: type_name.clone(), qos: bros.QoS.keep_last(depth) }
-    let (request_peer, reply_peer): (Option<u64>, Option<u64>) =
-        if fixed_legs is .Some((request, reply)) { (.Some(request), .Some(reply)) } else { (.None, .None) }
+    let request_peer: Option<u64> = if fixed_peers { .Some(0) } else { .None }
+    let reply_peer: Option<u64> = if fixed_peers { .Some(peer_slots.len() - 1) } else { .None }
+    let reader_direction: ServiceDirection = if client { .Response } else { .Request }
+    let writer_direction: ServiceDirection = if client { .Request } else { .Response }
+    let reader_peer = if client { reply_peer } else { request_peer }
+    let writer_peer = if client { request_peer } else { reply_peer }
     try {
-        let _ = add_multi_endpoint(mut state, config, false, .Some(owner.clone()), .Some(.Request), request_peer)?
-        let _ = add_multi_endpoint(mut state, config, true, .Some(owner.clone()), .Some(.Response), reply_peer)?
+        let _ = add_multi_endpoint(mut state, config, false, .Some(owner.clone()), .Some(reader_direction), reader_peer)?
+        let _ = add_multi_endpoint(mut state, config, true, .Some(owner.clone()), .Some(writer_direction), writer_peer)?
     } catch {
         std.Malformed { at } => fail .Backend { message: "service endpoint is invalid at byte $at" },
         std.Overflow { .. } => fail .Backend { message: "service endpoint is out of range" },
         err => fail err,
     }
-    let sockets = bind_multi_sockets(slots)?
-    OwnedService { state: move state, sockets: move sockets }
+    if client { state.endpoints[0].session.use_reply_history() }
+    move state
 }
 
 pub fn OwnedService.close(move service: OwnedService) needs { std.sys.Net } {
@@ -57,17 +74,20 @@ pub fn OwnedService.close(move service: OwnedService) needs { std.sys.Net } {
 pub fn OwnedService.poll(mut service: OwnedService) -> bool
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     poll_multi_participant(mut service.state, service.sockets)?
-    let requests: view MultiEndpoint = service.state.endpoints[0]
-    let reply: view Session = service.state.endpoints[1].session
-    let .Some(writer) = reply.writer else { return false }
-    if requests.service_peer is .Some(index) {
-        let request = requests.matches[index]
-        return request.acked() && !request.endpoints().is_empty() && !writer.readers.is_empty()
+    owned_service_matched(service.state)
+}
+
+priv fn owned_service_matched(state: MultiParticipant) -> bool {
+    let reader: view MultiEndpoint = state.endpoints[0]
+    let .Some(writer) = state.endpoints[1].session.writer else { return false }
+    if reader.service_peer is .Some(index) {
+        let peer = reader.matches[index]
+        return peer.acked() && !peer.endpoints().is_empty() && !writer.readers.is_empty()
     }
-    for request in requests.matches {
-        if !request.acked() || request.endpoints().is_empty() { continue }
-        if request.remote() is .Some(prefix)
-            && (writer.readers.any { reader => std.bytes.eq(reader.guid[..12], prefix) }) { return true }
+    for peer in reader.matches {
+        if !peer.acked() || peer.endpoints().is_empty() { continue }
+        if peer.remote() is .Some(prefix)
+            && (writer.readers.any { remote_reader => std.bytes.eq(remote_reader.guid[..12], prefix) }) { return true }
     }
     false
 }

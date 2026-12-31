@@ -3,11 +3,16 @@ namespace bros.services
 /// An independently owned loopback UDP client with bounded in-flight requests.
 pub linear struct SerializedClient {
     priv client: Client
-    priv sessions: ServiceSessions
+    priv transport: Option<ClientTransport>
     priv calls: ClientCorrelation
     priv writer: ServiceSockets
-    priv reader: ServiceSockets
+    priv reader: Option<ServiceSockets>
     priv last_request_sequence: i64
+}
+
+priv enum ClientTransport {
+    Split(ServiceSessions),
+    Owned(bros.dds.OwnedServiceClient),
 }
 
 /// Bind the request leg at `slot` and the reply leg at `slot + 1`.
@@ -24,22 +29,52 @@ pub fn SerializedClient.open(domain: u32, slot: u64, peer_request_slot: u64, pee
     errdefer close_service_sockets(move writer)
     let reader = bind_service_leg(config, false)?
     SerializedClient {
-        client, sessions: move sessions, calls: ClientCorrelation.new(max_pending),
-        writer: move writer, reader: move reader, last_request_sequence: 0,
+        client, transport: .Some(.Split(move sessions)), calls: ClientCorrelation.new(max_pending),
+        writer: move writer, reader: .Some(move reader), last_request_sequence: 0,
     }
 }
 
-/// Release both socket pairs and discard all outstanding calls.
+/// Advertise the client under one ROS node on a single DDS participant.
+/// Only `slot` is bound locally; peer slots can be equal for a remote server
+/// or graph observer using a single participant.
+pub fn SerializedClient.open_owned(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    name: str, type_name: str, max_pending: u64, owner: bros.EndpointOwner,
+) -> SerializedClient from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let wire = bros.dds.OwnedServiceClient.new(domain, slot, peer_request_slot, peer_reply_slot, name, type_name, max_pending, owner)?
+    let writer = bind_service_sockets(wire.local_ports())?
+    SerializedClient {
+        client: Client { id: std.sync.next_unique_id() },
+        transport: .Some(.Owned(move wire)),
+        calls: ClientCorrelation.new(max_pending),
+        writer: move writer,
+        reader: .None,
+        last_request_sequence: 0,
+    }
+}
+
+/// Release the socket pairs and discard all outstanding calls.
 pub fn SerializedClient.close(move client: SerializedClient) needs { std.sys.Net } {
-    let SerializedClient { client: _, sessions: _, calls: _, writer, reader, last_request_sequence: _ } = move client
-    close_service_sockets(move reader)
+    let SerializedClient { writer, reader, .. } = move client
+    if move reader is .Some(split_reader) { close_service_sockets(move split_reader) }
     close_service_sockets(move writer)
 }
 
 /// Pump discovery and reliable traffic on both legs. Returns true when both
 /// endpoints are matched. Any received responses are retained for their calls.
 pub fn SerializedClient.poll(mut client: SerializedClient) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    poll_service(mut client.sessions, client.writer, client.reader)?
+    let .Some(active) = move std.mem.take(mut client.transport) else { fail .Unavailable }
+    match move active {
+        .Split(sessions) => {
+            defer { client.transport = .Some(.Split(move sessions)) }
+            if client.reader is .Some(reader) {
+                poll_service(mut sessions, client.writer, reader)?
+            } else { fail .Unavailable }
+        },
+        .Owned(wire) => {
+            defer { client.transport = .Some(.Owned(move wire)) }
+            wire.poll(client.writer.meta, client.writer.user) catch { _ => fail .Unavailable }
+        },
+    }
 }
 
 /// Send a CDR payload including encapsulation. A call occupies one pending
@@ -65,28 +100,57 @@ priv fn send_serialized_request(mut client: SerializedClient, payload: [u8],
     let matched = client.poll()?
     if deadline is .Some((timer, timeout_ns)) && timer.elapsed_ns() >= timeout_ns { return .None }
     if !matched { fail .Unavailable }
-    let related = request_related_identity(client.sessions.reader.endpoint_guid())
-    let published: Option<bros.rtps.SampleIdentity> = try {
+    let .Some(active) = move std.mem.take(mut client.transport) else { fail .Unavailable }
+    match move active {
+        .Split(sessions) => {
+            defer { client.transport = .Some(.Split(move sessions)) }
+            let related = request_related_identity(sessions.reader.endpoint_guid())
+            let .Some(identity) = send_split_request(mut sessions.writer, client.writer, payload, related, deadline)? else { return .None }
+            client.last_request_sequence = identity.sequence_number
+            let id = track_serialized_request(mut client.calls, client.client, identity, related.writer_guid)?
+            if !sessions.reader.expect_reply(identity) {
+                let _ = client.calls.remove_request(client.client, id)
+                fail .Unavailable
+            }
+            .Some(id)
+        },
+        .Owned(wire) => {
+            defer { client.transport = .Some(.Owned(move wire)) }
+            let related = request_related_identity(wire.response_reader_guid())
+            let published = wire.send_request(client.writer.meta, client.writer.user, payload, related, deadline) catch { _ => fail .Unavailable }
+            let .Some(identity) = published else { return .None }
+            client.last_request_sequence = identity.sequence_number
+            let id = track_serialized_request(mut client.calls, client.client, identity, related.writer_guid)?
+            if !wire.expect_reply(identity) {
+                let _ = client.calls.remove_request(client.client, id)
+                fail .Unavailable
+            }
+            .Some(id)
+        },
+    }
+}
+
+priv fn send_split_request(mut session: bros.dds.Session, writer: ServiceSockets, payload: [u8], related: bros.rtps.SampleIdentity,
+    deadline: Option<(std.time.Timer, u64)>) -> Option<bros.rtps.SampleIdentity>
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    try {
         if deadline is .Some((timer, timeout_ns)) {
-            client.sessions.writer.publish_related_before(client.writer.meta, client.writer.user, payload, related, timer, timeout_ns)?
+            session.publish_related_before(writer.meta, writer.user, payload, related, timer, timeout_ns)?
         } else {
-            .Some(client.sessions.writer.publish_related(client.writer.meta, client.writer.user, payload, related)?)
+            .Some(session.publish_related(writer.meta, writer.user, payload, related)?)
         }
     } catch {
         _ => fail .Unavailable,
     }
-    let .Some(identity) = published else { return .None }
-    client.last_request_sequence = identity.sequence_number
-    let tracked = client.calls.track_request(client.client, identity, related.writer_guid) catch {
+}
+
+priv fn track_serialized_request(mut calls: ClientCorrelation, client: Client, identity: bros.rtps.SampleIdentity, reader_guid: [u8; 16])
+    -> RequestId fails { Error } {
+    let tracked = calls.track_request(client, identity, reader_guid) catch {
         std.Malformed { .. } => fail .Unavailable,
         err => fail err,
     }
-    let .Some(id) = tracked else { fail .Unavailable }
-    if !client.sessions.reader.expect_reply(identity) {
-        let _ = client.calls.remove_request(client.client, id)
-        fail .Unavailable
-    }
-    .Some(id)
+    tracked ?? fail .Unavailable
 }
 
 /// Take the reply for one pending request, as CDR bytes including encapsulation.
@@ -95,20 +159,46 @@ priv fn send_serialized_request(mut client: SerializedClient, payload: [u8],
 pub fn SerializedClient.take_response(mut client: SerializedClient, id: RequestId) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Clock } fails { Error } {
     if (client.calls.requests.find_index { call => call.id == id }).is_none() { fail .UnknownRequest }
-    client.sessions.writer.poll(client.writer.meta, client.writer.user) catch { _ => fail .Unavailable }
-    let incoming = client.sessions.reader.take_reply(client.reader.meta, client.reader.user, id.sequence.to_i64()) catch {
-        _ => fail .Unavailable,
-    }
+    let incoming = take_serialized_reply(mut client, id.sequence.to_i64())?
     let .Some(sample) = move incoming else { return .None }
     if client.calls.match_response(client.client, sample.related) != .Some(id) { return .None }
     let _ = client.remove_pending_request(id)
     .Some(move sample.payload)
 }
 
+priv fn take_serialized_reply(mut client: SerializedClient, sequence: i64) -> Option<bros.dds.ReceivedSample>
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let .Some(active) = move std.mem.take(mut client.transport) else { fail .Unavailable }
+    match move active {
+        .Split(sessions) => {
+            defer { client.transport = .Some(.Split(move sessions)) }
+            if client.reader is .Some(reader) {
+                sessions.writer.poll(client.writer.meta, client.writer.user) catch { _ => fail .Unavailable }
+                sessions.reader.take_reply(reader.meta, reader.user, sequence) catch { _ => fail .Unavailable }
+            } else { fail .Unavailable }
+        },
+        .Owned(wire) => {
+            defer { client.transport = .Some(.Owned(move wire)) }
+            wire.take_reply(client.writer.meta, client.writer.user, sequence) catch { _ => fail .Unavailable }
+        },
+    }
+}
+
 /// Cancel a call locally, releasing its entry and discarding its reply even
 /// if the server has already replied. The server may still process the request.
 pub fn SerializedClient.remove_pending_request(mut client: SerializedClient, id: RequestId) -> bool {
     if !client.calls.remove_request(client.client, id) { return false }
-    client.sessions.reader.forget_reply(id.sequence.to_i64())
+    let .Some(active) = move std.mem.take(mut client.transport) else { return true }
+    let sequence = id.sequence.to_i64()
+    match move active {
+        .Split(sessions) => {
+            sessions.reader.forget_reply(sequence)
+            client.transport = .Some(.Split(move sessions))
+        },
+        .Owned(wire) => {
+            wire.forget_reply(sequence)
+            client.transport = .Some(.Owned(move wire))
+        },
+    }
     true
 }

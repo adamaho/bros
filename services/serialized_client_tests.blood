@@ -18,75 +18,100 @@ priv fn take_serialized_bool(mut client: SerializedClient, id: RequestId) -> boo
     response.values[0].bool_value
 }
 
+priv fn open_test_serialized_client(domain: u32, client_slot: u64, server_slot: u64, depth: u64, owned: bool)
+    -> SerializedClient from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let name = SERIALIZED_CLIENT_TEST_SERVICE
+    let type_name = SERIALIZED_CLIENT_TEST_TYPE
+    if owned {
+        SerializedClient.open_owned(domain, client_slot, server_slot, server_slot + 1, name, type_name, depth,
+            bros.EndpointOwner { name: "serialized_client", node_namespace: "/" })?
+    } else {
+        SerializedClient.open(domain, client_slot, server_slot, server_slot + 1, name, type_name, depth)?
+    }
+}
+
+priv fn correlate_serialized_replies(owned: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random }
+    fails { bros.TransportError, bros.NameError, bros.parameters.Error, Error, std.Malformed, std.Overflow } {
+    let domain: u32 = 182
+    let client_slot: u64 = 116
+    let server_slot = client_slot + 2
+    let name = SERIALIZED_CLIENT_TEST_SERVICE
+    let type_name = SERIALIZED_CLIENT_TEST_TYPE
+    let node = bros.Node.new("serialized_client", "/")?
+    let _ = node.declare_parameter("enabled", .Bool(true), bros.parameters.Descriptor {})?
+    let _ = node.declare_parameter("disabled", .Bool(false), bros.parameters.Descriptor {})?
+    let enabled = bros.rcl_interfaces.srv.GetParametersRequest { names: ["enabled"] }.encode()?
+    let disabled = bros.rcl_interfaces.srv.GetParametersRequest { names: ["disabled"] }.encode()?
+    let original = {
+        let client = open_test_serialized_client(domain, client_slot, server_slot, 2, owned)?
+        defer client.close()
+        assert (try client.send_request(enabled)) is .Err(.Unavailable)
+        let reply_slot = if owned { client_slot } else { client_slot + 1 }
+        let server = SerializedServer.open(domain, server_slot, client_slot, reply_slot, name, type_name, 2)?
+        defer server.close()
+        for _ in 0..8 {
+            let ready = server.poll()?
+            if client.poll()? && ready { break }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+        assert (try client.send_request([])) is .Err(.Unavailable)
+        let first = client.send_request(enabled)?
+        let second = client.send_request(disabled)?
+        assert first.sequence < second.sequence
+        assert (try client.send_request(enabled)) is .Err(.PendingLimit)
+        let .Some(first_request) = server.take_request()? else { fail Error.UnknownRequest }
+        let .Some(second_request) = server.take_request()? else { fail Error.UnknownRequest }
+        assert first_request.id.sequence == first.sequence
+        assert second_request.id.sequence == second.sequence
+        assert client.take_response(first)?.is_none()
+        reply_to_serialized_get(mut server, node, second_request)?
+        assert client.take_response(first)?.is_none()
+        assert (try client.send_request(enabled)) is .Err(.PendingLimit)
+        reply_to_serialized_get(mut server, node, first_request)?
+        assert take_serialized_bool(mut client, first)?
+        assert !take_serialized_bool(mut client, second)?
+        assert (try client.take_response(first)) is .Err(.UnknownRequest)
+
+        let buffered = client.send_request(enabled)?
+        let late = client.send_request(enabled)?
+        let .Some(buffered_request) = server.take_request()? else { fail Error.UnknownRequest }
+        let .Some(late_request) = server.take_request()? else { fail Error.UnknownRequest }
+        reply_to_serialized_get(mut server, node, buffered_request)?
+        assert client.poll()?
+        assert client.remove_pending_request(buffered)
+        assert client.remove_pending_request(late)
+        assert !client.remove_pending_request(late)
+        assert (try client.take_response(buffered)) is .Err(.UnknownRequest)
+        assert (try client.take_response(late)) is .Err(.UnknownRequest)
+        let replacement = client.send_request(disabled)?
+        let next = client.send_request(enabled)?
+        let .Some(replacement_request) = server.take_request()? else { fail Error.UnknownRequest }
+        reply_to_serialized_get(mut server, node, late_request)?
+        let .Some(next_request) = server.take_request()? else { fail Error.UnknownRequest }
+        reply_to_serialized_get(mut server, node, replacement_request)?
+        reply_to_serialized_get(mut server, node, next_request)?
+        assert take_serialized_bool(mut client, next)?
+        assert !take_serialized_bool(mut client, replacement)?
+        // Closing also releases a call that the server has yet to answer.
+        let _ = client.send_request(enabled)?
+        first
+    }
+    let reopened = open_test_serialized_client(domain, client_slot, server_slot, 2, owned)?
+    defer reopened.close()
+    assert (try reopened.take_response(original)) is .Err(.UnknownRequest)
+    assert !reopened.remove_pending_request(original)
+}
+
 test "serialized client correlates overlapping GetParameters replies and releases pending capacity" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
-        let domain: u32 = 182
-        let client_slot: u64 = 116
-        let server_slot = client_slot + 2
-        let name = SERIALIZED_CLIENT_TEST_SERVICE
-        let type_name = SERIALIZED_CLIENT_TEST_TYPE
-        let node = bros.Node.new("serialized_client", "/")?
-        let _ = node.declare_parameter("enabled", .Bool(true), bros.parameters.Descriptor {})?
-        let _ = node.declare_parameter("disabled", .Bool(false), bros.parameters.Descriptor {})?
-        let enabled = bros.rcl_interfaces.srv.GetParametersRequest { names: ["enabled"] }.encode()?
-        let disabled = bros.rcl_interfaces.srv.GetParametersRequest { names: ["disabled"] }.encode()?
-        let original = {
-            let client = SerializedClient.open(domain, client_slot, server_slot, server_slot + 1, name, type_name, 2)?
-            defer client.close()
-            assert (try client.send_request(enabled)) is .Err(.Unavailable)
-            let server = SerializedServer.open(domain, server_slot, client_slot, client_slot + 1, name, type_name, 2)?
-            defer server.close()
-            for _ in 0..8 {
-                let ready = server.poll()?
-                if client.poll()? && ready { break }
-                std.sys.Clock.Test.advance(std.time.millis(250))
-            }
-            assert (try client.send_request([])) is .Err(.Unavailable)
-            let first = client.send_request(enabled)?
-            let second = client.send_request(disabled)?
-            assert first.sequence < second.sequence
-            assert (try client.send_request(enabled)) is .Err(.PendingLimit)
-            let .Some(first_request) = server.take_request()? else { fail Error.UnknownRequest }
-            let .Some(second_request) = server.take_request()? else { fail Error.UnknownRequest }
-            assert first_request.id.sequence == first.sequence
-            assert second_request.id.sequence == second.sequence
-            assert client.take_response(first)?.is_none()
-            reply_to_serialized_get(mut server, node, second_request)?
-            assert client.take_response(first)?.is_none()
-            assert (try client.send_request(enabled)) is .Err(.PendingLimit)
-            reply_to_serialized_get(mut server, node, first_request)?
-            assert take_serialized_bool(mut client, first)?
-            assert !take_serialized_bool(mut client, second)?
-            assert (try client.take_response(first)) is .Err(.UnknownRequest)
+        correlate_serialized_replies(false)?
+    }
+}
 
-            let buffered = client.send_request(enabled)?
-            let late = client.send_request(enabled)?
-            let .Some(buffered_request) = server.take_request()? else { fail Error.UnknownRequest }
-            let .Some(late_request) = server.take_request()? else { fail Error.UnknownRequest }
-            reply_to_serialized_get(mut server, node, buffered_request)?
-            assert client.poll()?
-            assert client.remove_pending_request(buffered)
-            assert client.remove_pending_request(late)
-            assert !client.remove_pending_request(late)
-            assert (try client.take_response(buffered)) is .Err(.UnknownRequest)
-            assert (try client.take_response(late)) is .Err(.UnknownRequest)
-            let replacement = client.send_request(disabled)?
-            let next = client.send_request(enabled)?
-            let .Some(replacement_request) = server.take_request()? else { fail Error.UnknownRequest }
-            reply_to_serialized_get(mut server, node, late_request)?
-            let .Some(next_request) = server.take_request()? else { fail Error.UnknownRequest }
-            reply_to_serialized_get(mut server, node, replacement_request)?
-            reply_to_serialized_get(mut server, node, next_request)?
-            assert take_serialized_bool(mut client, next)?
-            assert !take_serialized_bool(mut client, replacement)?
-            // Closing also releases a call that the server has yet to answer.
-            let _ = client.send_request(enabled)?
-            first
-        }
-        let reopened = SerializedClient.open(domain, client_slot, server_slot, server_slot + 1, name, type_name, 2)?
-        defer reopened.close()
-        assert (try reopened.take_response(original)) is .Err(.UnknownRequest)
-        assert !reopened.remove_pending_request(original)
+test "graph-owned serialized client correlates replies from a server using split peer slots" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        correlate_serialized_replies(true)?
     }
 }
 
@@ -107,40 +132,52 @@ priv layer TickOnClockRead: std.sys.Clock needs { std.sys.Clock.TestControl } {
     fn sleep(duration: std.time.Duration) { std.sys.Clock.Test.advance(duration) }
 }
 
+priv fn expire_during_serialized_publish(owned: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random }
+    fails { bros.TransportError, Error, std.Malformed, std.Overflow } {
+    let domain: u32 = 182
+    let client_slot: u64 = 124
+    let server_slot = client_slot + 2
+    let name = SERIALIZED_CLIENT_TEST_SERVICE
+    let type_name = SERIALIZED_CLIENT_TEST_TYPE
+    let client = open_test_serialized_client(domain, client_slot, server_slot, 1, owned)?
+    defer client.close()
+    let reply_slot = if owned { client_slot } else { client_slot + 1 }
+    let server = SerializedServer.open(domain, server_slot, client_slot, reply_slot, name, type_name, 1)?
+    defer server.close()
+    for _ in 0..8 {
+        let ready = server.poll()?
+        if client.poll()? && ready { break }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+    }
+    assert client.poll()?
+    assert server.poll()?
+
+    let payload = bros.rcl_interfaces.srv.GetParametersRequest { names: ["enabled"] }.encode()?
+    let timer = std.time.Timer.start()
+    let expired = provide { TickOnClockRead } {
+        // Polls of the split client read the clock once per participant.
+        // Expire at the final deadline check, immediately before recording.
+        client.send_request_before(payload, timer, if owned { 3 } else { 4 })?
+    }
+    assert expired.is_none()
+    assert server.take_request()?.is_none()
+
+    let next_timer = std.time.Timer.start()
+    let .Some(id) = client.send_request_before(payload, next_timer, 1)? else { fail Error.Unavailable }
+    assert id.sequence == 1
+    let .Some(request) = server.take_request()? else { fail Error.UnknownRequest }
+    assert request.id.sequence == id.sequence
+}
+
 test "serialized client deadline during the DDS pump consumes no request sequence or pending entry" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
-        let domain: u32 = 182
-        let client_slot: u64 = 124
-        let server_slot = client_slot + 2
-        let name = SERIALIZED_CLIENT_TEST_SERVICE
-        let type_name = SERIALIZED_CLIENT_TEST_TYPE
-        let client = SerializedClient.open(domain, client_slot, server_slot, server_slot + 1, name, type_name, 1)?
-        defer client.close()
-        let server = SerializedServer.open(domain, server_slot, client_slot, client_slot + 1, name, type_name, 1)?
-        defer server.close()
-        for _ in 0..8 {
-            let ready = server.poll()?
-            if client.poll()? && ready { break }
-            std.sys.Clock.Test.advance(std.time.millis(250))
-        }
-        assert client.poll()?
-        assert server.poll()?
+        expire_during_serialized_publish(false)?
+    }
+}
 
-        let payload = bros.rcl_interfaces.srv.GetParametersRequest { names: ["enabled"] }.encode()?
-        let timer = std.time.Timer.start()
-        let expired = provide { TickOnClockRead } {
-            // Two client polls and the client deadline check leave one tick
-            // for the writer pump, reaching the exact deadline before recording.
-            client.send_request_before(payload, timer, 4)?
-        }
-        assert expired.is_none()
-        assert server.take_request()?.is_none()
-
-        let next_timer = std.time.Timer.start()
-        let .Some(id) = client.send_request_before(payload, next_timer, 1)? else { fail Error.Unavailable }
-        assert id.sequence == 1
-        let .Some(request) = server.take_request()? else { fail Error.UnknownRequest }
-        assert request.id.sequence == id.sequence
+test "graph-owned serialized client deadline during the DDS pump consumes no request sequence or pending entry" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        expire_during_serialized_publish(true)?
     }
 }
 
