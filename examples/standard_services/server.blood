@@ -73,31 +73,37 @@ priv fn Endpoint.close(move endpoint: Endpoint) needs { std.sys.Net } {
     wire.close()
 }
 
-priv fn Endpoint.poll(mut endpoint: Endpoint, service: Service) -> u64
+priv fn Endpoint.poll(mut endpoint: Endpoint, service: Service, ignore_unavailable_reply: bool) -> u64
     needs { std.sys.Net, std.sys.Clock, Handlers } fails { bros.services.Error } {
-    if endpoint.reply.is_pending() { return endpoint.reply.flush(mut endpoint.wire)? }
-    let request = endpoint.wire.take_request() catch {
-        std.Malformed { .. } => return 0,
-        error => fail error,
-    }
-    let .Some(call) = move request else { return 0 }
-    let payload = service.respond(call.payload) catch {
-        std.Malformed { .. } | std.Overflow { .. } => {
+    let delivery = if endpoint.reply.is_pending() {
+        try endpoint.reply.flush(mut endpoint.wire)
+    } else {
+        let request = endpoint.wire.take_request() catch {
+            std.Malformed { .. } => return 0,
+            error => fail error,
+        }
+        let .Some(call) = move request else { return 0 }
+        let payload = service.respond(call.payload) catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                let _ = endpoint.wire.discard_request(call.id)
+                return 0
+            },
+        }
+        if payload.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES {
             let _ = endpoint.wire.discard_request(call.id)
             return 0
-        },
+        }
+        try endpoint.reply.send(mut endpoint.wire, call.id, move payload)
     }
-    if payload.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES {
-        let _ = endpoint.wire.discard_request(call.id)
-        return 0
-    }
-    endpoint.reply.send(mut endpoint.wire, call.id, move payload)?
+    if ignore_unavailable_reply && delivery is .Err(bros.services.Error.Unavailable) { return 0 }
+    delivery?
 }
 
 pub linear struct Server {
     priv reset: Endpoint
     priv enable: Endpoint
     priv status: Endpoint
+    priv ignore_unavailable_reply: bool = false
 }
 
 pub fn Server.open(domain: u32, blood_peer: bool) -> Server from {}
@@ -111,8 +117,15 @@ pub fn Server.open(domain: u32, blood_peer: bool) -> Server from {}
     Server { reset: move reset, enable: move enable, status: move status }
 }
 
+priv fn open_serving(domain: u32, blood_peer: bool) -> Server from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let server = Server.open(domain, blood_peer)?
+    server.ignore_unavailable_reply = true
+    move server
+}
+
 pub fn Server.close(move server: Server) needs { std.sys.Net } {
-    let Server { reset, enable, status } = move server
+    let Server { reset, enable, status, ignore_unavailable_reply: _ } = move server
     status.close()
     enable.close()
     reset.close()
@@ -120,8 +133,9 @@ pub fn Server.close(move server: Server) needs { std.sys.Net } {
 
 pub fn Server.poll(mut server: Server) -> u64
     needs { std.sys.Net, std.sys.Clock, Handlers } fails { bros.services.Error } {
-    let reset = try server.reset.poll(.Reset)
-    let enable = try server.enable.poll(.Enable)
-    let status = try server.status.poll(.Status)
+    let ignore_unavailable_reply = server.ignore_unavailable_reply
+    let reset = try server.reset.poll(.Reset, ignore_unavailable_reply)
+    let enable = try server.enable.poll(.Enable, ignore_unavailable_reply)
+    let status = try server.status.poll(.Status, ignore_unavailable_reply)
     reset? + enable? + status?
 }

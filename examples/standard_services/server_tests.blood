@@ -107,10 +107,27 @@ priv layer RejectReply(port: u16): std.sys.Net needs { std.sys.Net } {
     ..
 }
 
+priv layer FailReceive: std.sys.Net needs { std.sys.Net } {
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "test request poll failure")
+    }
+    ..
+}
+
+test "standard services surface socket failures while polling for requests" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test, Handlers.Demo } {
+        let server = open_serving(TEST_DOMAIN + 3, true)?
+        defer server.close()
+        provide { FailReceive } {
+            assert (try server.poll()) is .Err(bros.services.Error.Unavailable)
+        }
+    }
+}
+
 test "standard services keep serving after abandoning an Empty response without calling reset again" {
     provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test, CountResets } {
         let domain = TEST_DOMAIN + 1
-        let server = Server.open(domain, true)?
+        let server = open_serving(domain, true)?
         defer server.close()
         let reset = open_client(.Reset, domain)?
         defer reset.close()
@@ -119,18 +136,18 @@ test "standard services keep serving after abandoning an Empty response without 
         let request = bros.std_srvs.srv.EmptyRequest {}.encode()
         let id = reset.send_request(request)?
         provide { RejectReply(ports.user) } {
-            assert poll_serving(mut server)? == 0
+            assert server.poll()? == 0
             assert InvocationCount.resets() == 1
-            assert poll_serving(mut server)? == 0
-            assert poll_serving(mut server)? == 0
+            assert server.poll()? == 0
+            assert server.poll()? == 0
         }
-        assert poll_serving(mut server)? == 0
+        assert server.poll()? == 0
         assert InvocationCount.resets() == 1
         assert reset.take_response(id)?.is_none()
         assert reset.remove_pending_request(id)
 
         let next = reset.send_request(request)?
-        assert poll_serving(mut server)? == 1
+        assert server.poll()? == 1
         assert InvocationCount.resets() == 2
         for _ in 0..8 {
             if reset.take_response(next)? is .Some(payload) {
@@ -138,7 +155,7 @@ test "standard services keep serving after abandoning an Empty response without 
                 return
             }
             std.sys.Clock.Test.advance(std.time.millis(250))
-            let _ = poll_serving(mut server)?
+            let _ = server.poll()?
         }
         fail bros.services.Error.Unavailable
     }
