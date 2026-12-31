@@ -314,3 +314,63 @@ Replanning completed 11 of 12 trials with the original obstacle and 5 of
 Reaching a frontier alone does not count as completion: the map must also gain
 both free and occupied cells. All 72 runs ended at zero twist. The command
 exited 1 because some replanning trials remained incomplete.
+
+The route trace counts ticks turning toward a waypoint before the first
+translation, translating, realigning after translation has begun, and facing
+the frontier observation direction. Waypoint totals include the starting
+cell center. The counts below sum across all routes in each failed run;
+`*` marks a route invalidated by a scan.
+
+| Placement | Left/right error | Stationary seed | Waypoints by route | Turn | Translate | Realign | Face |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Original | −0.5% / −1.5% | 8191 | 10/11 | 194 | 144 | 847 | 15 |
+| Moved | +0.5% / +1.5% | 101 | 3/17*, 65/65, 13/20 | 167 | 945 | 56 | 32 |
+| Moved | −1.0% / +3.0% | 101 | 3/17*, 64/64, 11/20 | 157 | 915 | 92 | 36 |
+| Moved | +0.5% / +1.5% | 2027 | 3/17*, 64/64, 18/19 | 133 | 989 | 47 | 31 |
+| Moved | +3.0% / −1.0% | 2027 | 3/17*, 63/64 | 81 | 792 | 267 | 60 |
+| Moved | −1.0% / +3.0% | 2027 | 3/17*, 64/64, 15/18 | 119 | 957 | 89 | 35 |
+| Moved | +0.5% / +1.5% | 8191 | 3/17*, 64/64, 15/18 | 137 | 965 | 64 | 34 |
+| Moved | −1.0% / +3.0% | 8191 | 3/17*, 64/64, 15/18 | 126 | 957 | 82 | 35 |
+
+Two failures ended 0.154 mm and 0.091 mm from their final waypoint. Tiny
+errors can send the original controller back into realignment: it aims
+alternately at the waypoint position and the required final heading, using
+the same `1e-8` tolerance for meters and radians. The other six failures
+spent 915–989 ticks on translation (76–82% of the budget). They all reached
+one frontier with 6,384–6,396 free cells (up from 6,159), but only 196–245
+occupied cells (down from 298), forcing a third route. At the limit they
+still had 1–9 waypoints to finish, including the active waypoint.
+
+### Experimental waypoint deadbands
+
+```sh
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-held-out --replan --waypoint-deadbands
+```
+
+This adds a fourth controller to each paired trial. It accepts estimated
+position within 0.25 mm and estimated heading within 1 mrad while keeping
+the translation feedback and stop-turn-go control. Scans use the measured
+pose without snapping it to the waypoint. The tick budget, speed limits,
+map clearance checks, simulator collision guard, and coverage gate are
+the same. All runs must report and stop; only the added controller must
+complete every trial for this command to return success.
+
+| Placement | Replanning | Replanning with deadbands |
+| --- | ---: | ---: |
+| Original | 11/12 | 12/12 |
+| Moved | 5/12 | 3/12 |
+| Total | 16/24 | 15/24 |
+
+The original-placement timeout recovered in 325 ticks. Nine other
+original-placement cases were faster; two +3% / −1% cases became slower
+(657 and 656 ticks both rose to 987). On the moved obstacle, the three
+completions were faster (439–441 down to 320–326 ticks), but the +3% / −1%
+cases at seeds 101 and 8191 regressed from completion to `TickLimit`.
+The first route invalidated at a different waypoint, and the replacement
+grew from 36 waypoints to 66 and 63, respectively. Neither replacement
+frontier satisfied occupied-cell growth. The pre-existing moved-obstacle
+timeout 0.091 mm from a waypoint was not recovered; the deadbands produced
+a different route, again timing out during final-waypoint corrections.
+All 96 runs stopped at zero twist, none reported a collision veto, and the
+command exited 1. The deadbands are an experiment: less time spent on
+corrections did not reliably improve end-to-end completion.

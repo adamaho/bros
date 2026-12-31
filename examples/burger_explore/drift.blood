@@ -211,8 +211,16 @@ priv fn imu_calibration_stress_feedback_benchmark() -> u8 needs { std.sys.Stdio 
     if passed { 0 } else { 1 }
 }
 
-priv fn imu_calibration_held_out_benchmark(replan: bool) -> u8 needs { std.sys.Stdio } {
+@derive(Copy)
+priv enum HeldOutMode {
+    Feedback
+    Replan
+    WaypointDeadbands
+}
+
+priv fn imu_calibration_held_out_benchmark(mode: HeldOutMode) -> u8 needs { std.sys.Stdio } {
     try {
+        let replan = !(mode is .Feedback)
         let passed = true
         for obstacle in HELD_OUT_OBSTACLES {
             for seed in HELD_OUT_STATIONARY_SEEDS {
@@ -227,8 +235,14 @@ priv fn imu_calibration_held_out_benchmark(replan: bool) -> u8 needs { std.sys.S
                     if replan {
                         let replanned_ok = report_calibration(calibration, .Noisy, .WheelAssisted,
                             "wheel-assisted + translation feedback + replanning", GYRO_SEED, .MeasuredTranslation,
-                            fixture, true, .Replan)
+                             fixture, mode is .Replan, .Replan)
                         passed = passed && replanned_ok
+                    }
+                    if mode is .WaypointDeadbands {
+                        let refined_ok = report_calibration(calibration, .Noisy, .WheelAssisted,
+                            "wheel-assisted + waypoint deadbands + replanning", GYRO_SEED, .WaypointDeadbands,
+                            fixture, true, .Replan)
+                        passed = passed && refined_ok
                     }
                 }
             }
@@ -256,6 +270,19 @@ priv fn report_calibration(calibration: WheelCalibration, imu: BenchmarkImu, cor
             std.sys.Stdio.write_out("  Stationary IMU: $CALIBRATION_TICKS samples, bias ${gyro.bias} rad/s, noise band ±${gyro.noise_band} rad/s\n")?
         }
         std.sys.Stdio.write_out("  Coverage: free ${report.before.free} -> ${report.after.free} cells, occupied ${report.before.occupied} -> ${report.after.occupied} cells\n")?
+        if route_policy is .Replan {
+            for index in 0..report.routes.len() {
+                let route = report.routes[index]
+                let motion = route.motion
+                let counts = "turn ${motion.turning}, translate ${motion.translating}, realign ${motion.realigning}, face ${motion.facing}"
+                std.sys.Stdio.write_out("  Route ${index + 1}: ${route.reached}/${route.waypoints} waypoints, blocked after scan: ${route.blocked}; ticks: $counts\n")?
+                if route.coverage is .Some(after) {
+                    std.sys.Stdio.write_out("    At frontier: free ${after.free}, occupied ${after.occupied} cells\n")?
+                } else if !route.blocked {
+                    std.sys.Stdio.write_out("    Remaining waypoint error: ${motion.last_distance} m, ${motion.last_turn} rad\n")?
+                }
+            }
+        }
         if report.drift is .Some(score) { write_drift_score(score)? }
         stopped && (!require_completion || !(correction is .WheelAssisted) || report.outcome.is_ok())
     } catch {
