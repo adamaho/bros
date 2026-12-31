@@ -1,0 +1,131 @@
+namespace bros_cli
+
+test "node info accepts graph options around its name and rejects list flags" {
+    let (options, name) = parse_graph_args([
+        "--include-hidden", "--peer-slot", "2", "/robot/_camera", "--spin-time", "0.5",
+        "--peer-slot", "3", "--local-slot", "1",
+    ], .NodeInfo)?
+    assert name == .Some("/robot/_camera")
+    assert options.include_hidden && options.spin_ns == 500_000_000
+    assert options.peer_slots == [2, 3] && options.local_slot == 1
+    assert (try parse_graph_args(["/camera", "/other"], .NodeInfo)).is_err()
+    assert (try parse_graph_args(["--include-hidden", "/camera", "--include-hidden"], .NodeInfo)).is_err()
+    for flag in ["--all", "-a", "-c", "--count-nodes", "-t", "--include-hidden-topics"] {
+        assert (try parse_graph_args(["/camera", flag.clone()], .NodeInfo)).is_err()
+    }
+}
+
+priv fn add_node_info_fixture(mut cache: bros.graph.Cache, participant: u8, name: str, node_namespace: str,
+    entries: [(bool, str, str)]) fails { bros.NameError, std.Overflow } {
+    let readers: Vec<bros.rmw_dds_common.msg.Gid> = []
+    let writers: Vec<bros.rmw_dds_common.msg.Gid> = []
+    for at in 0..entries.len() {
+        let (reader, topic_name, type_name) = entries[at]
+        let kind: u8 = if reader { 4 } else { 3 }
+        let guid: [u8; 16] = [participant, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, at.to_u8(), kind]
+        let gid = bros.rmw_dds_common.msg.Gid { data: guid }
+        if reader { readers.push(gid) } else { writers.push(gid) }
+        cache.update_endpoint(if reader { .Subscription } else { .Publication }, bros.rtps.SedpEndpoint {
+            endpoint_guid: guid, topic_name: topic_name.clone(), type_name: type_name.clone(),
+            reliability: .Reliable, durability: .Volatile, unicast: [],
+        })?
+    }
+    cache.update_participant(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: bros.rmw_dds_common.msg.Gid { data: [participant, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xc1] },
+        node_entities_info_seq: [bros.rmw_dds_common.msg.NodeEntitiesInfo {
+            node_name: name.clone(), node_namespace: node_namespace.clone(),
+            reader_gid_seq: move readers, writer_gid_seq: move writers,
+        }],
+    })?
+}
+
+test "node info prints sorted unique topics services and feedback-derived actions by direction" {
+    let cache = bros.graph.Cache.new()
+    let message_type = "std_msgs::msg::dds_::String_"
+    let feedback = "tf2_msgs::action::dds_::LookupTransform_FeedbackMessage_"
+    add_node_info_fixture(mut cache, 1, "camera", "/robot", [
+        (false, "rt/zulu", message_type.clone()),
+        (false, "rt/alpha", message_type.clone()),
+        (false, "rt/alpha", message_type.clone()),
+        (false, "rt/alpha", "std_msgs::msg::dds_::Bool_"),
+        (true, "rt/input", message_type.clone()),
+        (false, "rt/scan/_action/feedback", feedback.clone()),
+        (true, "rt/track/_action/feedback", feedback.clone()),
+        (true, "rt/robot/_internal/track/_action/feedback", feedback.clone()),
+        (true, "rt/status_only/_action/status", "action_msgs::msg::dds_::GoalStatusArray_"),
+        (true, "rq/resetRequest", "std_srvs::srv::dds_::Trigger_Request_"),
+        (true, "rr/mapReply", "nav_msgs::srv::dds_::GetMap_Response_"),
+        (true, "rq/scan/_action/cancel_goalRequest", "action_msgs::srv::dds_::CancelGoal_Request_"),
+    ])?
+    add_node_info_fixture(mut cache, 2, "camera", "/", [(false, "rt/other", message_type.clone())])?
+    provide { std.sys.Stdio.Capture } {
+        assert write_node_info(cache, "/robot/camera", false)? == 0
+        let expected = """
+        /robot/camera
+          Subscribers:
+            /input: std_msgs/msg/String
+          Publishers:
+            /alpha: std_msgs/msg/Bool, std_msgs/msg/String
+            /zulu: std_msgs/msg/String
+          Service Servers:
+            /reset: std_srvs/srv/Trigger
+          Service Clients:
+            /map: nav_msgs/srv/GetMap
+          Action Servers:
+            /scan: tf2_msgs/action/LookupTransform
+          Action Clients:
+            /track: tf2_msgs/action/LookupTransform
+        """
+        assert std.sys.Stdio.Capture.stdout_text()? == "$expected\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+    provide { std.sys.Stdio.Capture } {
+        assert write_node_info(cache, "/robot/camera", true)? == 0
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("    /scan/_action/feedback: tf2_msgs/action/LookupTransform_FeedbackMessage\n")
+        assert output.contains("    /scan/_action/cancel_goal: action_msgs/srv/CancelGoal\n")
+        assert output.contains("    /robot/_internal/track: tf2_msgs/action/LookupTransform\n")
+        assert !output.contains("    /status_only: ")
+    }
+}
+
+test "node info distinguishes missing, hidden and duplicate nodes" {
+    let cache = bros.graph.Cache.new()
+    add_node_info_fixture(mut cache, 1, "_camera", "/", [])?
+    add_node_info_fixture(mut cache, 2, "camera", "/_robot", [])?
+    add_node_info_fixture(mut cache, 3, "camera", "/_robot", [
+        (false, "rt/duplicate", "std_msgs::msg::dds_::String_"),
+    ])?
+    provide { std.sys.Stdio.Capture } {
+        assert write_node_info(cache, "/_camera", false)? == 1
+        assert write_node_info(cache, "_camera", true)? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "Unable to find node '/_camera'\nUnable to find node '_camera'\n"
+    }
+    provide { std.sys.Stdio.Capture } {
+        assert write_node_info(cache, "/_camera", true)? == 0
+        let expected = """
+        /_camera
+          Subscribers:
+
+          Publishers:
+
+          Service Servers:
+
+          Service Clients:
+
+          Action Servers:
+
+          Action Clients:
+        """
+        assert std.sys.Stdio.Capture.stdout_text()? == "$expected\n\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+    provide { std.sys.Stdio.Capture } {
+        assert write_node_info(cache, "/_robot/camera", false)? == 0
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("/duplicate")
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "There are 2 nodes in the graph with the exact name \"/_robot/camera\". You are seeing information about only one of them.\n"
+    }
+}

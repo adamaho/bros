@@ -319,6 +319,39 @@ docker run --rm --network none \
   '
 ```
 
+## Inspect a node
+
+```sh
+.blood/bros node info /robot/camera
+.blood/bros node info /robot/_camera --include-hidden --peer-slot 1
+```
+
+`node info` matches a fully qualified node name and uses the same discovery
+window and slot options as `node list`. It prints the node's subscribers,
+publishers, service servers, service clients, action servers and action clients
+in that order. Each section lists fully qualified names and their distinct ROS
+types in lexical order. Action servers are identified by their feedback
+publishers and action clients by their feedback subscribers.
+
+By default, the command hides nodes with an underscore-prefixed basename
+and topics, services and actions with any underscore-prefixed name component.
+`--include-hidden` includes these names, including underlying action topics
+and services. An unknown or hidden node prints `Unable to find node 'NAME'`
+to stderr and exits 1. Missing arguments and invalid options exit 2.
+
+To compare against stock ROS 2 Lyrical, run both commands in a fresh
+`ros:lyrical-ros-base` container with `--network none`, `bros` mounted at
+`/bros`, and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`:
+
+```sh
+ros2 run tf2_ros buffer_server &
+/bros node info /tf_buffer --include-hidden
+ros2 node info /tf_buffer --no-daemon --include-hidden
+```
+
+Both report the `/tf2_buffer_server` action, and `--include-hidden` exposes
+its `/_action/feedback` topic and its goal, result, and cancel services.
+
 ## Read and set node parameters
 
 ```sh

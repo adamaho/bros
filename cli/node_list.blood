@@ -15,11 +15,11 @@ priv struct GraphListOptions {
 }
 
 @derive(Copy, Eq)
-priv enum GraphListKind { Node, Topic, Service, Action, TopicQuery, TopicFind, ServiceInfo, ServiceType, ServiceFind }
+priv enum GraphListKind { Node, NodeInfo, Topic, Service, Action, TopicQuery, TopicFind, ServiceInfo, ServiceType, ServiceFind }
 
 priv fn parse_node_list(args: [str]) -> GraphListOptions fails { UsageError } {
     if args.len() < 2 || args[1] != "list" {
-        fail UsageError { message: "expected node list" }
+        fail UsageError { message: "expected node list or node info NAME" }
     }
     parse_graph_list(args[2..args.len()], .Node)?
 }
@@ -36,7 +36,8 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
     let include_hidden = false
     let show_types = false
     let operand: Option<str> = .None
-    let takes_operand = kind == .TopicFind || kind == .ServiceInfo || kind == .ServiceType || kind == .ServiceFind
+    let takes_operand = kind == .NodeInfo || kind == .TopicFind || kind == .ServiceInfo ||
+        kind == .ServiceType || kind == .ServiceFind
     let count = false
     let at: u64 = 0
     while at < args.len() {
@@ -44,11 +45,13 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
         at += 1
         match flag {
             "-a" | "--all" if kind == .Node && !include_hidden => include_hidden = true,
+            "--include-hidden" if kind == .NodeInfo && !include_hidden => include_hidden = true,
             "--include-hidden-topics" if (kind == .Topic || kind == .TopicFind) && !include_hidden => include_hidden = true,
             "--include-hidden-services" if (kind == .Service || kind == .ServiceType ||
                 kind == .ServiceFind) && !include_hidden => include_hidden = true,
             "-t" | "--show-types" if (kind == .Topic || kind == .Service || kind == .Action) && !show_types => show_types = true,
-            "-c" if kind != .TopicQuery && kind != .ServiceInfo && kind != .ServiceType && !count => count = true,
+            "-c" if (kind == .Node || kind == .Topic || kind == .TopicFind || kind == .Service ||
+                kind == .Action || kind == .ServiceFind) && !count => count = true,
             "--count-topics" if (kind == .Topic || kind == .TopicFind) && !count => count = true,
             "--count-services" if (kind == .Service || kind == .ServiceFind) && !count => count = true,
             "--count-actions" if kind == .Action && !count => count = true,
@@ -108,11 +111,15 @@ priv fn visible_node_names(nodes: [bros.graph.NodeInfo], include_hidden: bool) -
     let names: Vec<str> = []
     for node in nodes {
         if !include_hidden && node.name.starts_with("_") { continue }
-        let separator = if node.node_namespace == "/" { "" } else { "/" }
-        names.push("${node.node_namespace}$separator${node.name}")
+        names.push(full_node_name(node))
     }
     names.sort()
     names
+}
+
+priv fn full_node_name(node: bros.graph.NodeInfo) -> str {
+    let separator = if node.node_namespace == "/" { "" } else { "/" }
+    "${node.node_namespace}$separator${node.name}"
 }
 
 priv fn discover_node_names(domain: u32, options: GraphListOptions) -> Vec<str>
@@ -165,12 +172,19 @@ priv fn format_graph_names_and_types(entries: Map<str, Vec<str>>, options: Graph
     output
 }
 
-priv fn node_command(args: [str])
+priv fn node_command(args: [str]) -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { UsageError, bros.TransportError, std.sys.IoError } {
+    if args.len() > 1 && args[1] == "info" {
+        let (options, name) = parse_graph_args(args[2..args.len()], .NodeInfo)?
+        let .Some(full_name) = name else { fail UsageError { message: "node info requires NAME" } }
+        let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), options)?
+        return node_info(domain, full_name, options)?
+    }
     let options = parse_node_list(args)?
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), options)?
     write_node_list(discover_node_names(domain, options)?, options)?
+    0
 }
 
 priv fn write_node_list(names: Vec<str>, options: GraphListOptions)
