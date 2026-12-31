@@ -1,0 +1,135 @@
+namespace bros.rviz.occupancy
+
+@derive(Copy)
+pub enum Error {
+    InvalidDimensions,
+    DataLength,
+    UpdateBounds,
+    /// Index in the supplied map or update cells.
+    InvalidCell { index: u64 },
+}
+
+/// Tightly packed RGBA8 in ROS row-major order. Row 0 is the map's bottom
+/// row, with (0, 0) first; a renderer must map that row to the map origin.
+pub struct Texture {
+    priv width: u32,
+    priv height: u32,
+    priv pixels: Vec<u8>,
+}
+
+/// Converts the RViz map convention: -1 is unknown and 0..100 runs from
+/// free (white) to occupied (black). Other values are rejected. All pixels
+/// are opaque.
+pub fn Texture.from_cells(width: u32, height: u32, cells: [i8]) -> Texture fails { Error } {
+    let count = width.to_u64() * height.to_u64()
+    if count == 0 || count > std.i64.MAX.to_u64() / 4 { fail .InvalidDimensions }
+    if cells.len() != count { fail .DataLength }
+    validate_cells(cells)?
+
+    let texture = Texture { width, height, pixels: Vec.filled(count * 4, 255) }
+    texture.write_cells(0, 0, width.to_u64(), height.to_u64(), cells)
+    move texture
+}
+
+pub fn Texture.width(texture: Texture) -> u32 { texture.width }
+
+pub fn Texture.height(texture: Texture) -> u32 { texture.height }
+
+pub fn Texture.rgba(texture: Texture) -> [u8] { texture.pixels.view_of() }
+
+/// Replaces a nonempty rectangle in ROS cell coordinates. Invalid bounds,
+/// length or cell values leave the texture unchanged.
+pub fn Texture.apply_update(
+    mut texture: Texture, x: i32, y: i32, width: u32, height: u32, cells: [i8],
+) fails { Error } {
+    if x < 0 || y < 0 || width == 0 || height == 0 { fail .UpdateBounds }
+    let left = x.to_u64()
+    let bottom = y.to_u64()
+    let columns = width.to_u64()
+    let rows = height.to_u64()
+    if left + columns > texture.width.to_u64() || bottom + rows > texture.height.to_u64() {
+        fail .UpdateBounds
+    }
+    if cells.len() != columns * rows { fail .DataLength }
+    validate_cells(cells)?
+    texture.write_cells(left, bottom, columns, rows, cells)
+}
+
+priv fn validate_cells(cells: [i8]) fails { Error } {
+    for index in 0..cells.len() {
+        let cell = cells[index]
+        if cell < -1 || cell > 100 { fail .InvalidCell { index } }
+    }
+}
+
+priv fn Texture.write_cells(
+    mut texture: Texture, x: u64, y: u64, columns: u64, rows: u64, cells: [i8],
+) {
+    let stride = texture.width.to_u64()
+    for row in 0..rows {
+        let src = row * columns
+        let dst = ((y + row) * stride + x) * 4
+        for col in 0..columns {
+            let cell = cells[src + col]
+            let at = dst + col * 4
+            if cell == -1 {
+                texture.pixels[at] = 0x70
+                texture.pixels[at + 1] = 0x89
+                texture.pixels[at + 2] = 0x86
+            } else {
+                let gray = (255 - 255 * cell.to_u32() / 100).to_u8()
+                texture.pixels[at] = gray
+                texture.pixels[at + 1] = gray
+                texture.pixels[at + 2] = gray
+            }
+        }
+    }
+}
+
+test "occupancy colors and ROS row orientation" {
+    let cells: [i8; 6] = [-1, 0, 100, 50, 20, 80]
+    let texture = Texture.from_cells(3, 2, cells)?
+    assert texture.width() == 3 && texture.height() == 2
+    let expected: [u8; 24] = [
+        0x70, 0x89, 0x86, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+        128, 128, 128, 255, 204, 204, 204, 255, 51, 51, 51, 255,
+    ]
+    assert texture.rgba() == expected
+}
+
+test "occupancy rectangle updates use both row strides and accept map edges" {
+    let cells: [i8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let texture = Texture.from_cells(4, 3, cells)?
+    let patch: [i8; 4] = [100, -1, 50, 100]
+    texture.apply_update(2, 1, 2, 2, patch)?
+    let expected: [i8; 12] = [0, 0, 0, 0, 0, 0, 100, -1, 0, 0, 50, 100]
+    let rebuilt = Texture.from_cells(4, 3, expected)?
+    assert texture.rgba() == rebuilt.rgba()
+}
+
+test "occupancy conversion rejects invalid dimensions, lengths and cells" {
+    let empty: [i8; 0] = []
+    let invalid: [i8; 2] = [0, -2]
+    assert (try Texture.from_cells(0, 1, empty)) is .Err(Error.InvalidDimensions)
+    assert (try Texture.from_cells(std.u32.MAX, std.u32.MAX, empty)) is .Err(Error.InvalidDimensions)
+    assert (try Texture.from_cells(1, 1, empty)) is .Err(Error.DataLength)
+    assert (try Texture.from_cells(2, 1, invalid)) is .Err(Error.InvalidCell { index: 1 })
+}
+
+test "malformed occupancy updates never change pixels" {
+    let cells: [i8; 6] = [0, 20, 40, 60, 80, 100]
+    let texture = Texture.from_cells(3, 2, cells)?
+    let before = texture.rgba().to_vec()
+    let patch: [i8; 2] = [-1, 0]
+    let invalid: [i8; 2] = [-1, 101]
+    assert (try texture.apply_update(-1, 0, 2, 1, patch)) is .Err(Error.UpdateBounds)
+    assert (try texture.apply_update(0, -1, 2, 1, patch)) is .Err(Error.UpdateBounds)
+    assert (try texture.apply_update(2, 0, 2, 1, patch)) is .Err(Error.UpdateBounds)
+    assert (try texture.apply_update(0, 1, 1, 2, patch)) is .Err(Error.UpdateBounds)
+    assert (try texture.apply_update(1, 0, std.u32.MAX, 1, patch)) is .Err(Error.UpdateBounds)
+    assert (try texture.apply_update(0, 0, 0, 1, patch)) is .Err(Error.UpdateBounds)
+    assert (try texture.apply_update(0, 0, 1, 1, patch)) is .Err(Error.DataLength)
+    assert (try texture.apply_update(0, 0, 3, 1, patch)) is .Err(Error.DataLength)
+    assert (try texture.apply_update(0, 0, 2, 1, invalid)) is .Err(Error.InvalidCell { index: 1 })
+    assert texture.rgba() == before.view_of()
+}
