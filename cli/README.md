@@ -670,8 +670,9 @@ on the configured DDS loopback peers. It uses `ROS_DOMAIN_ID`, repeatable
 `--peer-slot`, `--local-slot`, and `--spin-time` like `topic list` (peer slot 0
 and a five-second discovery window by default). Every selected topic needs a
 publisher during startup discovery. Conflicting or unsupported types fail
-before creating output. Supported types are `std_msgs/msg/String` and
-`rosgraph_msgs/msg/Clock`, regardless of topic name. There is no late type
+before creating output. Supported types are `std_msgs/msg/String`,
+`rosgraph_msgs/msg/Clock`, `nav_msgs/msg/Odometry`, and
+`sensor_msgs/msg/LaserScan`, regardless of topic name. There is no late type
 discovery. Subscriptions use volatile KeepLast depth 5, requesting reliable
 delivery unless a discovered publisher for the topic offers best effort.
 Queues may drop samples when the recorder cannot keep up.
@@ -699,6 +700,19 @@ takes each sample; publish times use the DDS source timestamp when available
 and fall back to the log time. Offered QoS and type hashes are not included
 in metadata. There is no signal-triggered finalization, split rotation,
 snapshotting, or simulation-time timestamping.
+
+To capture the Burger simulator in an isolated container, start
+`burger_udp --multi-peer` on slot 1 and run the recorder on slot 0:
+
+```sh
+bros bag record -o burger_capture --topics /clock /odom /scan \
+  --duration 3 --peer-slot 1 --local-slot 0 --spin-time 1
+ros2 bag info burger_capture
+```
+
+Use a separate DDS domain for playback so subscribers receive only recorded
+data. For example, set `ROS_DOMAIN_ID=42` for both `ros2 bag play burger_capture`
+and the observing `ros2 topic echo` commands.
 
 ## Inspect an MCAP bag
 
