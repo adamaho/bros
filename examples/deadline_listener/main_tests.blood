@@ -1,0 +1,55 @@
+namespace deadline_listener
+
+priv layer RecoveryClock(): std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_duration: std.time.Duration) {
+        let now = std.sys.Clock.Test.reading()
+        if now == 0 {
+            std.sys.Clock.Test.advance(std.time.millis(1))
+        } else if now == 1_000_000 {
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        } else {
+            // Wake just past the overall timeout with a sample ready for the final poll.
+            std.sys.Clock.Test.advance(std.time.nanos(TIMEOUT_NS + 1 - now))
+        }
+    }
+}
+
+priv layer RecoveryPublisher(publisher: bros.Publisher<bros.std_msgs.msg.String>): bros.Transport
+    needs { bros.Transport, std.sys.Clock.TestControl } {
+    let sent_first: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn poll() fails { bros.TransportError } {
+        let now = std.sys.Clock.Test.reading()
+        if now == 1_000_000 && !sent_first.swap(true, .Relaxed) {
+            publisher.publish(bros.std_msgs.msg.String { data: "first" }) catch { _ => assert false }
+        } else if now > TIMEOUT_NS {
+            publisher.publish(bros.std_msgs.msg.String { data: "late" }) catch { _ => assert false }
+        }
+        bros.Transport.poll()?
+    }
+    ..
+}
+
+test "deadline listener rejects recovery dispatched after the overall timeout" {
+    provide { std.sys.Clock.Test, bros.Transport.TimedMemory, std.sys.Stdio.Capture } {
+        let node = bros.Node.new("deadline_talker", "/")?
+        let qos = bros.QoS { deadline_ns: .Some(250_000_000), ..bros.QoS.sensor_data() }
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>(TOPIC, qos)?
+        defer publisher.destroy()?
+
+        let timed_out = try {
+            provide { RecoveryClock, RecoveryPublisher(publisher) } { listen()? }
+            false
+        } catch {
+            std.sys.IoError { kind: .TimedOut, path } => path == TOPIC,
+            _ => ?,
+        }
+        assert timed_out
+        assert std.sys.Clock.Test.reading() == TIMEOUT_NS + 1
+        assert std.sys.Stdio.Capture.stdout_text()? ==
+            "Received: first\nRequested deadline missed: total_count=1, total_count_change=1\n"
+    }
+}
