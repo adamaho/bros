@@ -19,9 +19,10 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
-Both commands accept fully qualified topic names and `std_msgs/msg/String`.
-`echo` also accepts `nav_msgs/msg/Odometry`, `geometry_msgs/msg/Twist`,
-`geometry_msgs/msg/TwistStamped`, `sensor_msgs/msg/LaserScan`,
+Both commands require a fully qualified topic name and accept
+`std_msgs/msg/String`, `geometry_msgs/msg/Twist`, and
+`geometry_msgs/msg/TwistStamped`. `echo` also accepts
+`nav_msgs/msg/Odometry`, `sensor_msgs/msg/LaserScan`,
 `rosgraph_msgs/msg/Clock`, and `sensor_msgs/msg/JointState`. Both commands use
 volatile, best-effort KeepLast QoS with depth 5 by default:
 
@@ -84,6 +85,54 @@ reader=$!
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --times 1 \
   --qos-reliability reliable --qos-durability transient_local \
   --local-slot 3 --peer-slot 2
+wait "$reader"
+```
+
+## Publish Twist messages
+
+Pass one YAML mapping as the message argument. A `Twist` has `linear` and
+`angular` mappings with finite numeric `x`, `y`, and `z` fields. A `TwistStamped`
+has a `twist` mapping and a `header`. Set the header with one of:
+
+- `header: {stamp: {sec: 12, nanosec: 345}, frame_id: probe}` for a fixed stamp.
+  `sec` is a signed 32-bit integer; `nanosec` is in `0`–`999999999`.
+- `header: {stamp: now, frame_id: probe}` to set the stamp from wall time at
+  each write.
+- `header: auto` to set the stamp from wall time at each write and leave
+  `frame_id` empty.
+
+Omitted fields keep their ROS defaults (zero numbers and empty strings).
+Flow and block mappings are accepted in a single document up to 4096 bytes;
+unknown or duplicate fields, aliases, anchors, and explicit YAML tags are rejected.
+
+To check with stock ROS 2 Lyrical, run the publisher and echo peer in the
+same fresh Docker container with `--network none`. This keeps DDS on the
+container's private loopback. Use the probe topics below and keep the
+container disconnected from robots and the host network.
+
+```sh
+docker run --rm --init -it --pull never --network none \
+  -e ROS_DOMAIN_ID=0 -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/bros:/bros:ro" ros:lyrical-ros-base bash
+```
+
+Inside the container:
+
+```sh
+ros2 topic echo /probe/twist geometry_msgs/msg/Twist --once --no-daemon --timeout 10 \
+  --qos-reliability reliable &
+reader=$!
+/bros topic pub /probe/twist geometry_msgs/msg/Twist \
+  '{linear: {x: 0.25}, angular: {z: -0.5}}' --times 1 --qos-reliability reliable
+wait "$reader"
+
+ros2 topic echo /probe/twist_stamped geometry_msgs/msg/TwistStamped --once --no-daemon --timeout 10 \
+  --qos-reliability reliable &
+reader=$!
+/bros topic pub /probe/twist_stamped geometry_msgs/msg/TwistStamped \
+  '{header: {stamp: now, frame_id: probe}, twist: {linear: {x: 0.25}}}' \
+  --times 1 --qos-reliability reliable
 wait "$reader"
 ```
 

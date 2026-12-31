@@ -57,20 +57,49 @@ priv fn poll_until(timer: std.time.Timer, deadline_ns: u64)
     }
 }
 
-priv fn publish(node: bros.Node, topic: str, publication: Publication, qos: bros.QoS)
+priv fn publish_samples<M: bros.Message>(node: bros.Node, topic: str, qos: bros.QoS, rate: u64, times: u64,
+    message: M, stamp: Option<fn(M, bros.builtin_interfaces.msg.Time) -> M> = .None)
     needs { bros.Transport, std.sys.Clock }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
-    let publisher = node.create_publisher<bros.std_msgs.msg.String>(topic, qos)?
+    let publisher = node.create_publisher<M>(topic, qos)?
     defer publisher.destroy()?
 
     if qos.reliability is .Reliable { poll_until(std.time.Timer.start(), PUB_WARMUP_NS)? }
     let timer = std.time.Timer.start()
-    for index in 0..publication.times {
-        let scheduled = index * 1_000_000_000 / publication.rate
+    for index in 0..times {
+        let scheduled = index * 1_000_000_000 / rate
         poll_until(timer, scheduled)?
-        publisher.publish(publication.message)?
+        if stamp is .Some(with_stamp) {
+            let now = bros.builtin_interfaces.msg.Time.from_ns(std.sys.Clock.wall().ns)?
+            publisher.publish(with_stamp(message, now))?
+        } else {
+            publisher.publish(message)?
+        }
     }
     if qos.reliability is .Reliable { poll_until(std.time.Timer.start(), PUB_DRAIN_NS)? }
+}
+
+priv fn with_twist_stamp(message: bros.geometry_msgs.msg.TwistStamped, stamp: bros.builtin_interfaces.msg.Time)
+    -> bros.geometry_msgs.msg.TwistStamped {
+    let sample = message.clone()
+    sample.header.stamp = stamp
+    sample
+}
+
+priv fn publish(node: bros.Node, topic: str, publication: Publication, qos: bros.QoS)
+    needs { bros.Transport, std.sys.Clock }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
+    let rate = publication.rate
+    let times = publication.times
+    match publication.message {
+        .String(message) => publish_samples(node, topic, qos, rate, times, message)?,
+        .Twist(message) => publish_samples(node, topic, qos, rate, times, message)?,
+        .TwistStamped(message, stamp_now) => {
+            let stamp: Option<fn(bros.geometry_msgs.msg.TwistStamped, bros.builtin_interfaces.msg.Time) -> bros.geometry_msgs.msg.TwistStamped> =
+                if stamp_now { .Some(with_twist_stamp) } else { .None }
+            publish_samples(node, topic, qos, rate, times, message, stamp)?
+        },
+    }
 }
 
 pub fn main() -> u8 {

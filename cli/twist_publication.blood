@@ -1,0 +1,131 @@
+namespace bros_cli
+
+priv enum PublishMessage {
+    String(bros.std_msgs.msg.String),
+    Twist(bros.geometry_msgs.msg.Twist),
+    TwistStamped(bros.geometry_msgs.msg.TwistStamped, bool),
+}
+
+priv const TWIST_YAML_OPTIONS: yaml.Options = yaml.Options {
+    max_input_bytes: 4096,
+    max_decoded_bytes: 4096,
+    max_nodes: 64,
+    max_depth: 8,
+    allow_duplicate_keys: false,
+    max_alias_expansions: 0,
+    validate_aliases: true,
+}
+
+priv fn parse_twist_document(input: str) -> yaml.Doc fails { UsageError } {
+    yaml.Doc.parse_with(input, TWIST_YAML_OPTIONS) catch {
+        yaml.Error { line, col, msg, .. } => fail UsageError { message: "invalid Twist YAML at $line:$col: $msg" },
+    }
+}
+
+priv fn validate_twist_mapping(doc: yaml.Doc, node: yaml.NodeId, fields: [str], path: str) fails { UsageError } {
+    if doc.kind(node) != .Map || doc.tag(node).is_some() || doc.anchor(node).is_some() {
+        fail UsageError { message: "$path must be a YAML mapping" }
+    }
+    for index in 0..doc.pair_count(node) {
+        let .Some(key) = doc.at(node, index * 2) else {
+            fail UsageError { message: "invalid field in $path" }
+        }
+        let name = twist_scalar(doc, key) ?? ""
+        if !std.slice.any(fields, { field => field == name }) {
+            fail UsageError { message: "unknown field in $path: ${std.json.encode(name)}" }
+        }
+    }
+}
+
+priv fn twist_scalar(doc: yaml.Doc, node: yaml.NodeId) -> Option<str> {
+    if doc.kind(node) != .Scalar || doc.tag(node).is_some() || doc.anchor(node).is_some() { return .None }
+    doc.as_str(node)
+}
+
+priv fn parse_twist_publication(input: str) -> bros.geometry_msgs.msg.Twist fails { UsageError } {
+    let doc = parse_twist_document(input)?
+    let .Some(root) = doc.root_id() else { fail UsageError { message: "Twist requires a YAML mapping" } }
+    parse_twist_fields(doc, .Some(root))?
+}
+
+priv fn parse_twist_fields(doc: yaml.Doc, node: Option<yaml.NodeId>) -> bros.geometry_msgs.msg.Twist fails { UsageError } {
+    let linear: Option<yaml.NodeId> = .None
+    let angular: Option<yaml.NodeId> = .None
+    if node is .Some(root) {
+        validate_twist_mapping(doc, root, ["linear", "angular"], "Twist")?
+        linear = doc.get(root, "linear")
+        angular = doc.get(root, "angular")
+    }
+    bros.geometry_msgs.msg.Twist {
+        linear: parse_twist_vector(doc, linear, "linear")?,
+        angular: parse_twist_vector(doc, angular, "angular")?,
+    }
+}
+
+priv fn parse_twist_vector(doc: yaml.Doc, node: Option<yaml.NodeId>, path: str)
+    -> bros.geometry_msgs.msg.Vector3 fails { UsageError } {
+    let .Some(root) = node else { return bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: 0.0 } }
+    validate_twist_mapping(doc, root, ["x", "y", "z"], path)?
+    bros.geometry_msgs.msg.Vector3 {
+        x: parse_twist_component(doc, root, "x", path)?,
+        y: parse_twist_component(doc, root, "y", path)?,
+        z: parse_twist_component(doc, root, "z", path)?,
+    }
+}
+
+priv fn parse_twist_component(doc: yaml.Doc, root: yaml.NodeId, axis: str, path: str) -> f64 fails { UsageError } {
+    let .Some(node) = doc.get(root, axis) else { return 0.0 }
+    let invalid = UsageError { message: "$path.$axis must be a finite number" }
+    if doc.kind(node) != .Scalar || doc.tag(node).is_some() || doc.anchor(node).is_some() { fail invalid }
+    if doc.as_i64(node) is .Some(value) { return value.to_f64() }
+    if doc.as_u64(node) is .Some(value) { return value.to_f64() }
+    let .Some(value) = doc.as_f64(node) else { fail invalid }
+    if !value.is_finite() { fail invalid }
+    value
+}
+
+priv fn parse_stamped_twist_publication(input: str) -> PublishMessage fails { UsageError } {
+    let doc = parse_twist_document(input)?
+    let .Some(root) = doc.root_id() else { fail UsageError { message: "TwistStamped requires a YAML mapping" } }
+    validate_twist_mapping(doc, root, ["header", "twist"], "TwistStamped")?
+    let (header, stamp_now) = parse_twist_header(doc, doc.get(root, "header"))?
+    let twist = parse_twist_fields(doc, doc.get(root, "twist"))?
+    .TwistStamped(bros.geometry_msgs.msg.TwistStamped { header, twist }, stamp_now)
+}
+
+priv fn parse_twist_header(doc: yaml.Doc, node: Option<yaml.NodeId>) -> (bros.std_msgs.msg.Header, bool) fails { UsageError } {
+    let header = bros.std_msgs.msg.Header {
+        stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+        frame_id: "",
+    }
+    let .Some(root) = node else { return (header, false) }
+    if twist_scalar(doc, root) is .Some("auto") { return (header, true) }
+    validate_twist_mapping(doc, root, ["frame_id", "stamp"], "header")?
+    if doc.get(root, "frame_id") is .Some(frame) {
+        let error = UsageError { message: "header.frame_id must be a string without NUL" }
+        let .Some(frame_id) = twist_scalar(doc, frame) else { fail error }
+        if frame_id.contains("\0") || doc.is_null(frame) || doc.as_bool(frame).is_some() ||
+            doc.as_i64(frame).is_some() || doc.as_u64(frame).is_some() || doc.as_f64(frame).is_some() {
+            fail error
+        }
+        header.frame_id = frame_id
+    }
+    let .Some(stamp) = doc.get(root, "stamp") else { return (header, false) }
+    if twist_scalar(doc, stamp) is .Some("now") { return (header, true) }
+    validate_twist_mapping(doc, stamp, ["sec", "nanosec"], "header.stamp")?
+    if doc.get(stamp, "sec") is .Some(node) {
+        let error = UsageError { message: "header.stamp.sec must be a signed 32-bit integer" }
+        if twist_scalar(doc, node).is_none() { fail error }
+        let .Some(sec) = doc.as_i64(node) else { fail error }
+        if sec < std.i32.MIN.to_i64() || sec > std.i32.MAX.to_i64() { fail error }
+        header.stamp.sec = sec.to_i32()
+    }
+    if doc.get(stamp, "nanosec") is .Some(node) {
+        let error = UsageError { message: "header.stamp.nanosec must be an integer from 0 to 999999999" }
+        if twist_scalar(doc, node).is_none() { fail error }
+        let .Some(nanosec) = doc.as_u64(node) else { fail error }
+        if nanosec >= 1_000_000_000 { fail error }
+        header.stamp.nanosec = nanosec.to_u32()
+    }
+    (header, false)
+}
