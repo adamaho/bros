@@ -26,13 +26,49 @@ priv fn parse_scalar_echo_type(name: str) -> Option<ScalarEchoType> {
     }
 }
 
-priv fn validate_scalar_echo_field(kind: ScalarEchoType, type_name: str, path: str) fails { UsageError } {
-    if kind is .Empty {
-        fail UsageError { message: "Invalid field '$path': 'Empty' object has no attribute '$path'" }
+priv fn validate_scalar_echo_field(kind: ScalarEchoType, type_name: str, path: str) fails { TopicFieldError } {
+    let parts = path.split(".").filter { part => !part.is_empty() }
+    if parts.is_empty() { fail TopicFieldError { message: "Invalid field value '$path'" } }
+    let has_data = !(kind is .Empty) && parts[0] == "data"
+    if has_data && parts.len() == 1 { return }
+
+    let field = std.text.join(parts, ".")
+    let object = type_name["std_msgs/msg/".len()..].clone()
+    let start: u64 = 0
+    if has_data {
+        start = 1
+        object = match kind {
+            .Bool => "bool",
+            .Byte => "bytes",
+            .Float32 | .Float64 => "float",
+            _ => "int",
+        }
     }
-    if path != "data" {
-        fail UsageError { message: "invalid field for $type_name: ${std.json.encode(path)} (expected data)" }
+    for at in start..parts.len() {
+        let part = parts[at]
+        if scalar_field_index(part) is .Some(index) {
+            if object != "bytes" {
+                fail TopicFieldError { message: "Invalid field '$field': '$object' object is not subscriptable" }
+            }
+            if index > std.i64.MAX.to_u64() {
+                fail TopicFieldError { message: "Invalid field '$field': cannot fit 'int' into an index-sized integer" }
+            }
+            if index != 0 { fail TopicFieldError { message: "Invalid field '$field': index out of range" } }
+            object = "int"
+        } else {
+            fail TopicFieldError { message: "Invalid field '$field': '$object' object has no attribute '$part'" }
+        }
     }
+    fail TopicFieldError { message: "Unsupported field '$field': scalar echo selects only data" }
+}
+
+priv fn scalar_field_index(part: str) -> Option<u64> {
+    if part.len() < 3 || !part.starts_with("[") || !part.ends_with("]") { return .None }
+    let index = decimal(part[1..(part.len() - 1)]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => std.u64.MAX,
+    }
+    .Some(index)
 }
 
 priv fn echo_scalar(topic: str, qos: bros.QoS, kind: ScalarEchoType, field: bool)

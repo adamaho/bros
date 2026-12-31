@@ -838,6 +838,33 @@ kill "$peer" 2>/dev/null || true
 Expect `0.10000000149011612` followed by `---`, the stored 32-bit float
 value displayed at 64-bit precision.
 
+Invalid scalar field paths report the first failing component and exit 1.
+`bros` checks the path before subscribing; stock echo waits for a sample to
+resolve a nonempty path. In the same `--network none` container, compare:
+
+```sh
+timeout 15s ros2 topic pub /reading std_msgs/msg/Float32 '{data: 0.1}' \
+  --rate 10 --qos-reliability best_effort >/dev/null &
+peer=$!
+ros2 topic echo /reading std_msgs/msg/Float32 --once --no-daemon --timeout 10 --field other
+/bros topic echo /reading std_msgs/msg/Float32 --once --field other
+kill "$peer" 2>/dev/null || true
+
+timeout 15s ros2 topic pub /signal std_msgs/msg/Empty '{}' \
+  --rate 10 --qos-reliability best_effort >/dev/null &
+peer=$!
+ros2 topic echo /signal std_msgs/msg/Empty --once --no-daemon --timeout 10 --field missing.tail
+/bros topic echo /signal std_msgs/msg/Empty --once --field missing.tail
+kill "$peer" 2>/dev/null || true
+```
+
+Both commands print `Invalid field 'other': 'Float32' object has no attribute
+'other'` for the first topic and `Invalid field 'missing.tail': 'Empty' object
+has no attribute 'missing'` for the second. Scalar field output selects only
+`data`; stock echo can also traverse Python object attributes and select
+individual bytes. Missing `--field` arguments and repeated `--field` options
+remain usage errors in `bros` (exit 2).
+
 `bros topic pub` → stock ROS subscriber, inside the second container:
 
 ```sh
