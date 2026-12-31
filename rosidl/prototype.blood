@@ -30,7 +30,7 @@ pub fn parse_prototype(package: str, name: str, source: str, separators: u64)
             if sections > separators { fail .InvalidField { line, detail: "unexpected section separator" } }
         }
         if sections != 0 { continue }
-        let declaration = raw[..prototype_comment_at(raw)].trim()
+        let declaration = raw[..declaration_comment_at(raw)].trim()
         let text = if declaration.starts_with("@optional") { declaration[9..].trim() } else { declaration.clone() }
         if text.is_empty() { continue }
         let type_end = token_end(text)
@@ -81,7 +81,7 @@ pub fn parse_prototype(package: str, name: str, source: str, separators: u64)
     fields
 }
 
-priv fn prototype_quote_end(text: str, start: u64, limit: u64) -> u64 {
+priv fn string_quote_end(text: str, start: u64, limit: u64) -> u64 {
     let quote = text.byte(start)
     let at = start + 1
     while at < limit && (text.byte(at) != quote || text.byte(at - 1) == '\\') {
@@ -90,7 +90,7 @@ priv fn prototype_quote_end(text: str, start: u64, limit: u64) -> u64 {
     at
 }
 
-priv fn prototype_comment_at(text: str) -> u64 {
+priv fn declaration_comment_at(text: str) -> u64 {
     let at: u64 = 0
     while at < text.len() {
         let byte = text.byte(at)
@@ -98,7 +98,7 @@ priv fn prototype_comment_at(text: str) -> u64 {
         if byte == '"' || byte == '\'' {
             let previous = if at == 0 { ' ' } else { text.byte(at - 1) }
             if std.text.is_ascii_space(previous) || previous == '=' || previous == '[' || previous == ',' {
-                at = prototype_quote_end(text, at, text.len())
+                at = string_quote_end(text, at, text.len())
             }
         }
         at += 1
@@ -121,7 +121,7 @@ priv fn prototype_defaults(kind: Primitive, size: Cardinality, text: str, bound:
         let quote = text.byte(at)
         let quoted = strings && (quote == '"' || quote == '\'')
         let next = if quoted {
-            let closing = prototype_quote_end(text, at, end)
+            let closing = string_quote_end(text, at, end)
             if closing == end { fail invalid }
             closing + 1
         } else {
@@ -147,16 +147,7 @@ priv fn prototype_defaults(kind: Primitive, size: Cardinality, text: str, bound:
 priv fn prototype_scalar(kind: Primitive, text: str, bound: u64, line: u64, array: bool)
     -> str fails { MsgError } {
     if kind is .String || kind is .WString {
-        let value = text.clone()
-        if text.len() >= 2 && (text.byte(0) == '\'' || text.byte(0) == '"') && text.byte(0) == text.byte(text.len() - 1) {
-            let inner = text[1..text.len() - 1].clone()
-            let quote = text[..1]
-            let escaped = "\\$quote"
-            if inner.replace(escaped, "").contains(quote) {
-                fail .InvalidField { line, detail: "unescaped quote in string default" }
-            }
-            value = inner.replace(escaped, quote)
-        }
+        let value = unquote_string_default(text, line)?
         if bound != std.u64.MAX {
             let count: u64 = 0
             for _ in value.chars() { count += 1 }
@@ -188,6 +179,21 @@ priv fn prototype_scalar(kind: Primitive, text: str, bound: u64, line: u64, arra
         return prototype_yaml_string(data)
     }
     blood_default(value)
+}
+
+// The .msg parser only unescapes the delimiter; other backslashes are text.
+priv fn unquote_string_default(text: str, line: u64) -> str fails { MsgError } {
+    if text.len() < 2 || (text.byte(0) != '\'' && text.byte(0) != '"')
+        || text.byte(0) != text.byte(text.len() - 1) {
+        return text.clone()
+    }
+    let inner = text[1..text.len() - 1].clone()
+    let quote = text[..1]
+    let escaped = "\\$quote"
+    if inner.replace(escaped, "").contains(quote) {
+        fail .InvalidField { line, detail: "unescaped quote in string default" }
+    }
+    inner.replace(escaped, quote)
 }
 
 priv fn prototype_yaml_string(value: str) -> str {

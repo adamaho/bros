@@ -65,6 +65,62 @@ uint8 plain
     }
 }
 
+test "string scalar defaults retain their values in generated bindings and type descriptions" {
+    let source = r#"
+string bare hello world # trailing comment
+string empty ''
+string single ' a=\'b#c '
+string double "a=\"b#c=d" # trailing comment
+string literal 'C:\temp\file $name ${value}'
+string<=4 bounded '🤖'
+string plain
+"#
+    let message = parse_message("test_msgs", "StringDefaults", source)?
+    let expected = ["hello world", "", " a='b#c ", "a=\"b#c=d", r"C:\temp\file $name ${value}", "🤖"]
+    let description = message_type_description(message, [])?
+    for index in 0..expected.len() {
+        let field = description.type_description.fields[index]
+        assert message.field_default(field.name) is .Some(ScalarDefault.String { value }) && value == expected[index]
+        assert field.default_value == expected[index]
+    }
+    assert message.field_default("plain").is_none()
+    let generated = generate_message(message)?
+    assert generated.contains("pub empty: str = \"\",")
+    assert generated.contains(r#"pub single: str = " a='b#c ","#)
+    assert generated.contains(r#"pub double: str = "a=\"b#c=d","#)
+    assert generated.contains(r#"pub literal: str = "C:\\temp\\file $$name $${value}","#)
+    assert generated.contains(r#"pub bounded: str = "🤖","#)
+    assert generated.contains("writer.write_bounded_string(message.bounded, 4)?")
+
+    let plain = parse_message("test_msgs", "StringDefaults",
+        "string bare\nstring empty\nstring single\nstring double\nstring literal\nstring<=4 bounded\nstring plain")?
+    let hash_only = parse_message_for_type_hash("test_msgs", "StringDefaults", source)?
+    assert hash_only.field_default("bounded").is_none()
+    assert message_type_hash(message, [])? == message_type_hash(plain, [])?
+    assert message_type_hash(hash_only, [])? == message_type_hash(plain, [])?
+}
+
+test "string scalar defaults validate quotes and decoded UTF-8 bytes even when discarded" {
+    assert generate_struct(parse_message("test_msgs", "Bounded", r#"string<=2 data "é""#)?)?
+        .contains(r#"pub data: str = "é","#)
+    assert generate_struct(parse_message("test_msgs", "Bounded", r#"string<=1 data '\''"#)?)?
+        .contains(r#"pub data: str = "'","#)
+    for field in [
+        r#"string<=1 data "é""#, r#"string<=3 data '🤖'"#, r#"string<=2 data ' a '"#,
+    ] {
+        assert_invalid_field(field, 1, "UTF-8 byte bound")
+    }
+    for field in [
+        r#"string data "unterminated"#, r#"string data 'mismatched""#,
+        r#"string data "first" "second""#, r#"string data "escaped\""#,
+        r#"string data 'unescaped'quote'"#, r#"string<=3 data 'éé'"#,
+        "string data a\0b",
+    ] {
+        let rejected = try parse_message_for_type_hash("test_msgs", "Defaults", "# comment\n$field")
+        assert rejected is .Err(MsgError.InvalidField { line: 2, .. })
+    }
+}
+
 test "scalar defaults reject out-of-range values and unsupported field defaults" {
     for field in [
         "byte data 256", "char data -1", "int8 data -129", "uint8 data -1",
@@ -76,8 +132,8 @@ test "scalar defaults reject out-of-range values and unsupported field defaults"
     assert_invalid_field("uint16 data 1 extra", 1, "invalid integer literal")
     assert_invalid_field("bool data 2", 1, "bool field default")
     assert_invalid_field("float32 data 3.5e38", 1, "finite decimal float32")
-    for field in ["string data text", "wstring data text", "Child data 0", "float32[2] data [1,2]",
-        "uint8[] data [1]", "bool[<=2] data [true]"] {
+    for field in ["wstring data text", "Child data 0", "float32[2] data [1,2]",
+        "uint8[] data [1]", "bool[<=2] data [true]", "string[] data ['x']", "string<=2[1] data ['x']"] {
         assert_invalid_field(field, 1, "field defaults and extra tokens are unsupported")
     }
 }
@@ -177,7 +233,6 @@ test "invalid and unsupported message declarations report their source line and 
     assert_invalid_field("uint8 bad__name", 1, "invalid ROS field name")
     assert_invalid_field("uint8 bad_", 1, "invalid ROS field name")
     assert_invalid_field("uint8 Bad", 1, "invalid ROS field name")
-    assert_invalid_field("string data \"a=b\"", 1, "field defaults")
     assert_invalid_field("float64[<=] data", 1, "bounded sequence maximum")
     assert_invalid_field("float64[<=0] data", 1, "bounded sequence maximum")
     assert_invalid_field("float64[<=-1] data", 1, "bounded sequence maximum")
