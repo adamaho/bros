@@ -7,6 +7,21 @@ The first compatibility target is Linux x86-64 and
 [ROS 2 Lyrical Luth](https://docs.ros.org/en/rolling/Releases.html) (supported
 through May 2031). This is a proposed baseline, not a support claim.
 
+## Definition of done
+
+Completion requires both the ROS 2 stack below and a **ground-up replacement
+for RViz**. Build the visualization application in Blood with
+[anomalyco/blood-web](https://github.com/anomalyco/blood-web). Give it an
+original visual identity and interaction design, with the robot scene taking
+priority. Preserve existing RViz workflows, configuration and extension
+contracts. Track each compatibility gap until it has a passing test.
+
+Verify both products together: connect to a live robot and replay recorded
+data, inspect transforms and sensor displays, diagnose stale or missing
+data, and verify published interactions against a simulated robot.
+The visualization requirement remains open until the full Lyrical feature
+inventory and the redesigned experience pass review.
+
 ## What works
 
 Run `blood test --engine native` with Blood 0.0.28. Two Blood nodes can
