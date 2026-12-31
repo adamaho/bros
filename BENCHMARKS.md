@@ -1,0 +1,71 @@
+# ROS 2 Lyrical baseline
+
+At `6b00813`, the specialized Blood String codec was faster on small
+messages than direct Fast CDR on this machine. At 4,096 bytes, fresh
+decode times were close. These results compare specific implementations
+and APIs. They do not establish a general language speedup.
+
+## String codec
+
+Median nanoseconds per operation, lower is better. Sizes are ASCII input
+bytes before the nine bytes of CDR1 overhead.
+
+| Operation | Input bytes | bros | Direct Fast CDR | rclcpp Serialization |
+| --- | ---: | ---: | ---: | ---: |
+| Encode, fresh | 16 | 23.0 | 48.5 | 846.5 |
+| Encode, reused | 16 | 13.6 | 39.9 | 771.5 |
+| Decode, fresh | 16 | 11.0 | 53.9 | 813.1 |
+| Decode, reused | 16 | — | 44.0 | 778.5 |
+| Encode, fresh | 4,096 | 115.1 | 126.4 | 947.5 |
+| Encode, reused | 4,096 | 73.7 | 87.2 | 835.0 |
+| Decode, fresh | 4,096 | 105.9 | 109.0 | 893.2 |
+| Decode, reused | 4,096 | — | 75.3 | 850.9 |
+
+Inputs repeat `0123456789abcdef`. The harnesses check little-endian CDR1
+bytes and decoded text outside timing, then consume lengths and a byte
+from each result. Fresh encoding includes allocating exact-sized output.
+Fresh C++ decoding starts with a default-constructed destination. Reuse
+starts with a warmed destination. Blood's `encode_string_into` recorded
+zero heap allocations per iteration at both sizes. C++ allocations were
+not instrumented. Blood currently only offers owned, fresh String decode.
+
+Fast CDR constructs `FastBuffer` and `Cdr` per operation. The `rclcpp`
+column uses `rclcpp::Serialization<std_msgs::msg::String>` through RMW.
+Blood has a specialized codec with explicit UTF-8 and embedded-NUL checks.
+Storage, validation, and dispatch differ. The direct codec comparison
+is the closer one.
+
+## One publisher and one subscriber
+
+These are **different delivery paths**. Treat each as its own baseline.
+Times are nanoseconds for one publish and one successful take. Serialized
+sizes include the nine bytes of overhead.
+
+| Path | 16 bytes | 4,096 bytes |
+| --- | ---: | ---: |
+| bros typed nodes, `Transport.Memory` | 100.2 | 292.3 |
+| rclcpp nodes, `rmw_fastrtps_cpp` | 3,020.3 | 3,434.2 |
+
+Both use one process, depth 10, and a drained queue each iteration.
+The C++ run disabled rclcpp intra-process communication and called
+`Subscription::take` without an executor. Fast DDS may still optimize
+same-process delivery. Polling retries were included but none occurred.
+Blood uses a local queue with no DDS reliability or discovery work.
+Neither row measures network latency, worst-case behavior or robot control
+loop deadlines.
+
+## Measurement conditions
+
+- Intel Core i7-7700K, Linux x86-64, logical CPU 3. Three rounds, C++ then
+  Blood in each. Each cell is the median of three run medians, each based on
+  15 timed batches after 100 ms warmup. Batch calibration differs between
+  harnesses. The host was shared: for example, fresh 16-byte rclcpp encode
+  run medians ranged from 813 to 1,236 ns.
+- Blood 0.0.28 on the host:
+  `taskset -c 3 blood bench --samples 15 --warmup-ms 100 --min-ms 300 --save local`.
+- External C++20 harness, GCC 15.2.0 `-O3`, approximately 20 ms per batch.
+  ROS Lyrical `ros-base` container, `--network none --cpuset-cpus=3`,
+  image `ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5`.
+  rclcpp 32.0.7, rmw_fastrtps_cpp 9.4.12, Fast DDS 3.6.3, Fast CDR 2.3.8.
+  The C++ harness is external to the Blood repository; `blood bench`
+  reproduces only the Blood side.

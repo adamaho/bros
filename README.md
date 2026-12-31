@@ -48,6 +48,9 @@ test "two nodes exchange String on /chatter" {
 
 ## Benchmarks
 
+See the [ROS 2 Lyrical C++ baseline](BENCHMARKS.md) for matched String
+workloads and the limits of the in-memory comparison.
+
 Run `blood bench` for a quick check. For a change to a hot path, run the
 first command before editing and the second after editing on the same machine:
 
