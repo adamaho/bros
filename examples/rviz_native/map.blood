@@ -1,0 +1,162 @@
+namespace rviz_native
+
+priv const COLUMNS: u32 = 64
+priv const ROWS: u32 = 48
+priv const METERS_PER_CELL: f32 = 0.25
+priv const SCALE_LEFT: f32 = 24.0
+/// Keep cell boundaries legible under the UI image renderer's linear filter.
+priv const IMAGE_TEXELS_PER_CELL: u64 = 8
+
+/// A small synthetic warehouse. Cell (0, 0) is the southwest corner.
+priv fn warehouse_cell(x: u64, y: u64) -> i8 {
+    if x < 3 || x >= 61 || y < 3 || y >= 45 { return -1 }
+    if x < 5 || x >= 59 || y >= 43 { return 100 }
+    if y < 5 && (x < 28 || x >= 36) { return 100 }
+    if y < 5 { return -1 }
+    if x >= 39 && y >= 28 && (y < 30 || x < 41) && (x < 46 || x >= 51 || y >= 30) {
+        return 100
+    }
+    if x >= 47 && y >= 11 && y < 23 && (x < 49 || y < 13 || y >= 21) {
+        return 100
+    }
+    let rack = (x >= 10 && x < 14) || (x >= 19 && x < 23) || (x >= 28 && x < 32)
+    if rack && y >= 13 && y < 37 {
+        if y == 24 || y == 25 { return 60 }
+        return 100
+    }
+    0
+}
+
+priv fn fixture_map() -> bros.rviz.occupancy.Texture fails { bros.rviz.occupancy.Error } {
+    let cells: Vec<i8> = Vec.with_capacity(COLUMNS.to_u64() * ROWS.to_u64())
+    for y in 0..ROWS.to_u64() {
+        for x in 0..COLUMNS.to_u64() {
+            cells.push(warehouse_cell(x, y))
+        }
+    }
+    bros.rviz.occupancy.Texture.from_cells(COLUMNS, ROWS, cells.view_of())?
+}
+
+priv const FREE: u32 = bros.rviz.theme.MAP
+priv const OCCUPIED: u32 = 0x554c42
+priv const UNKNOWN: u32 = 0x454a4c
+
+priv fn warm_channel(gray: u32, shift: u32) -> u8 {
+    let dark = (OCCUPIED >> shift) & 255
+    let light = (FREE >> shift) & 255
+    (dark + (light - dark) * gray / 255).to_u8()
+}
+
+/// Reorients ROS bottom-first rows for the image host. Warms the occupancy
+/// ramp and unknown swatch while preserving the core RViz diagnostic colors.
+priv fn display_pixels(texture: bros.rviz.occupancy.Texture, texels_per_cell: u64) -> Vec<u8> {
+    let pixels = texture.rgba()
+    let width = texture.width().to_u64()
+    let height = texture.height().to_u64()
+    let display: Vec<u8> = Vec.with_capacity(pixels.len() * texels_per_cell * texels_per_cell)
+    for row in 0..height * texels_per_cell {
+        let src_row = height - 1 - row / texels_per_cell
+        for col in 0..width * texels_per_cell {
+            let at = (src_row * width + col / texels_per_cell) * 4
+            let red = pixels[at]
+            let green = pixels[at + 1]
+            let blue = pixels[at + 2]
+            if red == green && green == blue {
+                let gray = red.to_u32()
+                display.push(warm_channel(gray, 16))
+                display.push(warm_channel(gray, 8))
+                display.push(warm_channel(gray, 0))
+            } else if red == 0x70 && green == 0x89 && blue == 0x86 {
+                display.push((UNKNOWN >> 16).to_u8())
+                display.push(((UNKNOWN >> 8) & 255).to_u8())
+                display.push((UNKNOWN & 255).to_u8())
+            } else {
+                display.push(red)
+                display.push(green)
+                display.push(blue)
+            }
+            display.push(pixels[at + 3])
+        }
+    }
+    move display
+}
+
+priv const FIT: u8 = 1
+priv const LAST_ZOOM: u8 = 4
+
+priv fn zoom_ratio(zoom: u8) -> f32 {
+    let ratios: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    ratios[zoom.to_u64()]
+}
+
+priv fn map_rect(scene: ui.Size, zoom: u8) -> ui.Rect {
+    let cols = COLUMNS.to_f32()
+    let rows = ROWS.to_f32()
+    let fit = std.num.min(
+        std.num.max(scene.w - 80.0, 0.0) / cols,
+        std.num.max(scene.h - 72.0, 0.0) / rows,
+    )
+    let cell = fit * zoom_ratio(zoom)
+    let w = cols * cell
+    let h = rows * cell
+    ui.Rect.new((scene.w - w) / 2.0, (scene.h - h) / 2.0, w, h)
+}
+
+priv fn points_per_meter(map: ui.Rect) -> f32 {
+    map.w / (COLUMNS.to_f32() * METERS_PER_CELL)
+}
+
+priv fn paint_scale(mut c: ui.canvas.Ctx, meter: f32, style: ui.canvas.StrokeStyle) {
+    let y = c.bounds.h - 19.0
+    let end = SCALE_LEFT + meter
+    c.line(ui.canvas.Pt.new(SCALE_LEFT, y), ui.canvas.Pt.new(end, y), style)
+    c.line(ui.canvas.Pt.new(SCALE_LEFT, y - 4.0), ui.canvas.Pt.new(SCALE_LEFT, y + 4.0), style)
+    c.line(ui.canvas.Pt.new(end, y - 4.0), ui.canvas.Pt.new(end, y + 4.0), style)
+}
+
+priv fn paint_map(mut c: ui.canvas.Ctx, map: ui.Rect, grid: bool, robot: bool) {
+    let meter = points_per_meter(map)
+    c.set_clip(c.bounds)
+    let frame = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0x747d80, 1.0) }
+    let top_left = ui.canvas.Pt.new(map.x, map.y)
+    let top_right = ui.canvas.Pt.new(map.x + map.w, map.y)
+    let bottom_left = ui.canvas.Pt.new(map.x, map.y + map.h)
+    let bottom_right = ui.canvas.Pt.new(map.x + map.w, map.y + map.h)
+    c.line(top_left, top_right, frame)
+    c.line(top_right, bottom_right, frame)
+    c.line(bottom_right, bottom_left, frame)
+    c.line(bottom_left, top_left, frame)
+
+    if grid {
+        let minor = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(bros.rviz.theme.GRID, 0.23) }
+        let major = ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(bros.rviz.theme.GRID, 0.46) }
+        for i in 1..16 {
+            let x = map.x + i.to_f32() * meter
+            let ink = if i % 4 == 0 { major } else { minor }
+            c.line(ui.canvas.Pt.new(x, map.y), ui.canvas.Pt.new(x, map.y + map.h), ink)
+        }
+        for i in 1..12 {
+            let y = map.y + map.h - i.to_f32() * meter
+            let ink = if i % 4 == 0 { major } else { minor }
+            c.line(ui.canvas.Pt.new(map.x, y), ui.canvas.Pt.new(map.x + map.w, y), ink)
+        }
+    }
+
+    paint_scale(mut c, meter, ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.from_rgb(0x14181c, 1.0) })
+    paint_scale(mut c, meter, ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(bros.rviz.theme.TEXT, 1.0) })
+
+    if robot {
+        let center = ui.canvas.Pt.new(map.x + 9.1 * meter, map.y + map.h - 5.25 * meter)
+        let tip = center.translate(17.0, -12.0)
+        let dark = ui.canvas.StrokeStyle { width: 6.0, ink: ui.Color.from_rgb(0x123238, 1.0) }
+        let cyan = ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(bros.rviz.theme.LIVE, 1.0) }
+        c.arc(center, 11.0, 0.0, 6.2831853, dark)
+        c.line(center, tip, dark)
+        c.line(tip, tip.translate(-10.0, 0.0), dark)
+        c.line(tip, tip.translate(-3.0, 9.0), dark)
+        c.arc(center, 11.0, 0.0, 6.2831853, cyan)
+        c.line(center, tip, cyan)
+        c.line(tip, tip.translate(-10.0, 0.0), cyan)
+        c.line(tip, tip.translate(-3.0, 9.0), cyan)
+    }
+}

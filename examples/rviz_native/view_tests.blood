@@ -1,0 +1,132 @@
+namespace rviz_native
+
+priv fn input(mut scene: ui.Scene<Msg>, mut state: State, event: ui.Input) {
+    scene.input_with(mut state, event, draw, { mut state, move msg, move cmds =>
+        on(mut state, move msg, mut cmds)
+        move cmds
+    })
+}
+
+priv fn same_center(a: ui.Rect, b: ui.Rect) -> bool {
+    std.f32.abs(a.x + a.w / 2.0 - b.x - b.w / 2.0) < 0.01 &&
+        std.f32.abs(a.y + a.h / 2.0 - b.y - b.h / 2.0) < 0.01
+}
+
+test "native map paints ROS north at the top and preserves the occupancy ramp" {
+    let cells: [i8; 4] = [0, -1, 100, 50]
+    let texture = bros.rviz.occupancy.Texture.from_cells(2, 2, cells)?
+    let pixels = display_pixels(texture, 1)
+    let expected: [u8; 16] = [
+        0x55, 0x4c, 0x42, 255, 0x7d, 0x73, 0x65, 255,
+        0xa6, 0x9b, 0x89, 255, 0x45, 0x4a, 0x4c, 255,
+    ]
+    assert pixels.view_of() == expected
+    let doubled = display_pixels(texture, 2)
+    assert doubled.len() == 64
+    assert doubled.view_of()[0..4] == expected[0..4]
+    assert doubled.view_of()[20..24] == expected[0..4]
+    assert doubled.view_of()[40..44] == expected[12..16]
+}
+
+test "native map retains the ROS occupancy diagnostic colors" {
+    let cells: [i8; 4] = [101, -128, -65, -2]
+    let texture = bros.rviz.occupancy.Texture.from_cells(4, 1, cells)?
+    let pixels = display_pixels(texture, 1)
+    assert pixels.view_of() == texture.rgba()
+}
+
+test "native map pointer zoom and keyboard fit keep the texture centered" {
+    let state = State { image: ui.ImageId { raw: 1 } }
+    let scene = ui.Scene.open<Msg>(128, 1100.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    let root = ui.key("workspace")
+    let controls = root.child("header").child("controls")
+    let scene_id = root.child("main").child("scene")
+    let texture = scene_id.child("map-x").child("map-y").child("occupancy")
+    let .Some(bounds) = scene.rect_of(scene_id) else { assert false; return }
+    let .Some(fitted) = scene.rect_of(texture) else { assert false; return }
+    let .Some(button) = scene.rect_of(controls.child("in")) else { assert false; return }
+    assert same_center(bounds, fitted)
+    assert fitted.w < bounds.w && fitted.h < bounds.h
+
+    let x = button.x + button.w / 2.0
+    let y = button.y + button.h / 2.0
+    for _ in 0..5 {
+        input(mut scene, mut state, .Down { x, y })
+        input(mut scene, mut state, .Up { x, y })
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    }
+    let .Some(zoomed) = scene.rect_of(texture) else { assert false; return }
+    assert state.zoom == LAST_ZOOM
+    assert std.f32.abs(zoomed.w - 2.0 * fitted.w) < 0.01
+    assert same_center(bounds, zoomed)
+
+    input(mut scene, mut state, .Focus { id: controls.child("fit") })
+    input(mut scene, mut state, .Key { key: .Enter })
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    let .Some(reset) = scene.rect_of(texture) else { assert false; return }
+    assert reset == fitted
+    assert state.zoom == FIT
+}
+
+test "native map switches toggle only fixture overlays and survive a narrow resize" {
+    let state = State {}
+    let scene = ui.Scene.open<Msg>(128, 1100.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    let root = ui.key("workspace")
+    let controls = root.child("header").child("controls")
+    let inspector = root.child("main").child("inspector")
+    let scene_id = root.child("main").child("scene")
+
+    input(mut scene, mut state, .Activate { id: controls.child("grid") })
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert !state.grid && state.robot
+    input(mut scene, mut state, .Activate { id: controls.child("robot") })
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert !state.grid && !state.robot
+    assert state.zoom == FIT
+    assert scene.rect_of(inspector).is_some()
+
+    input(mut scene, mut state, .Resize { width: 660.0, height: 480.0 })
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(inspector).is_none()
+    assert scene.rect_of(root.child("status").child("source")).is_some()
+    let .Some(bounds) = scene.rect_of(scene_id) else { assert false; return }
+    let .Some(overlay) = scene.rect_of(scene_id.child("overlay")) else { assert false; return }
+    assert bounds == overlay
+
+    let rect = map_rect(ui.Size.new(bounds.w, bounds.h), state.zoom)
+    let without_layers = ui.canvas.Ctx.new(overlay, 0)
+    let with_layers = ui.canvas.Ctx.new(overlay, 0)
+    paint_map(mut without_layers, rect, state.grid, state.robot)
+    paint_map(mut with_layers, rect, true, true)
+    assert with_layers.len() > without_layers.len()
+    assert with_layers.dropped() == 0
+}
+
+test "native map inspector scrolls to its last detail after a wide short resize" {
+    let state = State {}
+    let scene = ui.Scene.open<Msg>(128, 1100.0, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    let root = ui.key("workspace")
+    let inspector = root.child("main").child("inspector")
+
+    input(mut scene, mut state, .Resize { width: 880.0, height: 480.0 })
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    let .Some(bounds) = scene.rect_of(inspector) else { assert false; return }
+    assert scene.scroll_of(inspector) == 0.0
+    assert scene.scroll_range_of(inspector).is_some()
+
+    input(mut scene, mut state, .Wheel { x: bounds.x + 20.0, y: bounds.y + 20.0, dy: 400.0 })
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+    assert scene.scroll_of(inspector) > 0.0
+    let .Some(origin) = scene.rect_of(inspector.child("origin")) else { assert false; return }
+    assert origin.y >= bounds.y
+    assert origin.y + origin.h <= bounds.y + bounds.h
+}
