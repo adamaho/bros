@@ -77,13 +77,34 @@ pub service MultiDiscovery {
     fn poll_peers(mut listener: bros.rtps.LoopbackSpdpListener) fails { bros.TransportError }
 }
 
+/// Snapshot live topic offers without replacing the participant that will subscribe.
+pub service TopicOffers {
+    fn publishers() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError }
+}
+
+priv fn multi_topic_offers(state: MultiParticipant) -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
+    let offers: Vec<bros.rtps.SedpEndpoint> = []
+    for peer in state.peers {
+        if peer.last_spdp.is_none() { continue }
+        let cursor = graph_reader_cursor(state.local, peer.remote.publications.peer_port, .Topics, false)
+        let events = TopicEvents {}
+        seed_shared_remote(peer.remote, mut cursor, mut events) catch {
+            std.Malformed { at } => fail .Backend { message: "invalid cached publisher at byte $at" },
+        }
+        for endpoint in cursor.endpoints() {
+            if endpoint.topic_name != GRAPH_TOPIC { offers.push(endpoint.clone()) }
+        }
+    }
+    move offers
+}
+
 /// Direct UDPv4 loopback with one local participant and up to sixteen topic
 /// endpoints. Supply one to eight fixed slots, or [] with MultiDiscovery.poll_peers.
 /// With [], use enable_shared_spdp_multicast to announce this participant even
 /// before any peers have been discovered.
 pub layer MultiLoopback(domain: u32, slot: u64, peer_slots: [u64]):
     bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
-    bros.LivelinessEvents, bros.PublicationMatches, MultiDiscovery, SharedSpdp
+    bros.LivelinessEvents, bros.PublicationMatches, MultiDiscovery, SharedSpdp, TopicOffers
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let slots: PeerSlots = multi_topic_slots(domain, slot, peer_slots)?
     let sockets: LoopbackSockets = bind_multi_sockets(slots)?
@@ -108,6 +129,12 @@ pub layer MultiLoopback(domain: u32, slot: u64, peer_slots: [u64]):
                     }
                 }
             }
+        })?
+    }
+
+    fn publishers() -> Vec<bros.rtps.SedpEndpoint> fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try multi_topic_offers(active)
         })?
     }
 

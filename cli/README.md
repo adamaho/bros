@@ -1016,6 +1016,13 @@ publishers during that window. An empty window fails before creating the bag.
 The default local slot is 9 in this mode. `--peer-slot` and `--discover-peers`
 cannot be combined.
 
+Add `--announce` to `--discover-peers` when the publisher also needs to
+discover the recorder. The recorder announces itself on Linux loopback and
+keeps the same participant for discovery and recording. It admits up to eight
+peers during the first half of `--spin-time`, then spends the remaining time
+collecting endpoint metadata over unicast. The shared participant caches up
+to 64 live publishers per peer. Recording uses this initial snapshot.
+
 Each MCAP schema includes its nested `.msg` definitions. There is no late type
 discovery. Subscriptions use KeepLast depth 5, requesting reliable delivery
 unless a discovered publisher for the topic offers best effort. If every
@@ -1089,6 +1096,11 @@ bros bag record -o room_capture --topics /clock /odom /scan /imu /joint_states \
 The simulator publishes the map, static transforms and robot description
 once at startup. It must still be running when the recorder subscribes so
 its reliable writers can deliver those samples.
+
+To run the same ten-topic capture without configured peers, start
+`burger_udp --discover-peers --points --map --obstacle` and replace
+`--peer-slot 1 --local-slot 0` with `--discover-peers --announce` in the
+recorder command. Keep both processes in the same isolated container.
 
 Use a separate DDS domain for playback so subscribers receive only recorded
 data. For example, run the first line in a separate terminal, then start
