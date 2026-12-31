@@ -1,0 +1,82 @@
+namespace bros.lifecycle
+
+priv layer TransitionCallbacks.ConfigureOutcome(configure: CallbackOutcome, recovery: CallbackOutcome): TransitionCallbacks {
+    fn run(state: State, previous: State) -> CallbackOutcome {
+        assert previous == .Unconfigured
+        if state == .ErrorProcessing { return recovery }
+        assert state == .Configuring
+        configure
+    }
+}
+
+test "ChangeState prioritizes a label and resolves shutdown for the current state" {
+    provide { TransitionCallbacks.Noop } {
+        let machine = StateMachine.new()
+        let configure = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 3, label: "configure" },
+        }
+        assert machine.handle_change_state(configure).success
+        assert machine.state() == .Inactive
+
+        let shutdown = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 5, label: "shutdown" },
+        }
+        assert machine.handle_change_state(shutdown).success
+        let response = machine.handle_get_state(bros.lifecycle_msgs.srv.GetStateRequest {})
+        assert response.current_state.id == bros.lifecycle_msgs.msg.PRIMARY_STATE_FINALIZED
+        assert response.current_state.label == "finalized"
+        assert !machine.handle_change_state(shutdown).success
+    }
+}
+
+test "ChangeState rejects invalid requests without starting or finishing a transition" {
+    provide { TransitionCallbacks.Noop } {
+        let machine = StateMachine.new()
+        let invalid_ids: [u8; 5] = [0, 3, 8, 10, 255]
+        for id in invalid_ids {
+            let invalid = bros.lifecycle_msgs.srv.ChangeStateRequest {
+                transition: bros.lifecycle_msgs.msg.Transition { id },
+            }
+            assert !machine.handle_change_state(invalid).success
+            assert machine.state() == .Unconfigured
+            assert machine.callback_previous_state().is_none()
+        }
+        let unknown_label = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 1, label: "invalid" },
+        }
+        assert !machine.handle_change_state(unknown_label).success
+        assert machine.state() == .Unconfigured
+
+        machine.start(1)?
+        let private_edge = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 10, label: "transition_success" },
+        }
+        assert !machine.handle_change_state(private_edge).success
+        let response = machine.handle_get_state(bros.lifecycle_msgs.srv.GetStateRequest {})
+        assert response.current_state.id == bros.lifecycle_msgs.msg.TRANSITION_STATE_CONFIGURING
+        assert response.current_state.label == "configuring"
+        assert machine.callback_previous_state() == .Some(.Unconfigured)
+    }
+}
+
+test "ChangeState reports callback failure and finishes error recovery" {
+    let configure = bros.lifecycle_msgs.srv.ChangeStateRequest {
+        transition: bros.lifecycle_msgs.msg.Transition { id: 1 },
+    }
+    let machine = StateMachine.new()
+    provide { TransitionCallbacks.ConfigureOutcome(.Failure, .Error) } {
+        assert !machine.handle_change_state(configure).success
+        assert machine.state() == .Unconfigured
+        assert machine.callback_previous_state().is_none()
+    }
+    provide { TransitionCallbacks.ConfigureOutcome(.Error, .Success) } {
+        assert !machine.handle_change_state(configure).success
+        assert machine.state() == .Unconfigured
+        assert machine.callback_previous_state().is_none()
+    }
+    provide { TransitionCallbacks.ConfigureOutcome(.Error, .Failure) } {
+        assert !machine.handle_change_state(configure).success
+        assert machine.state() == .Finalized
+        assert machine.callback_previous_state().is_none()
+    }
+}

@@ -1,0 +1,78 @@
+namespace bros.lifecycle_msgs.srv
+
+/// Request for `lifecycle_msgs/srv/ChangeState`.
+pub struct ChangeStateRequest {
+    pub transition: bros.lifecycle_msgs.msg.Transition
+}
+
+/// Response for `lifecycle_msgs/srv/ChangeState`.
+@derive(Copy)
+pub struct ChangeStateResponse {
+    pub success: bool = false
+}
+
+pub fn ChangeStateRequest.encode(request: ChangeStateRequest) -> Vec<u8> fails { std.Overflow, std.Malformed } {
+    let writer = bros.cdr.Writer.new()
+    request.transition.write_cdr(mut writer)?
+    writer.finish()
+}
+
+pub fn ChangeStateRequest.decode(payload: [u8]) -> ChangeStateRequest fails { std.Malformed } {
+    let reader = bros.cdr.Reader.new(payload)?
+    let transition = bros.lifecycle_msgs.msg.Transition.read_cdr(mut reader)?
+    reader.finish()?
+    ChangeStateRequest { transition }
+}
+
+pub fn ChangeStateResponse.encode(response: ChangeStateResponse) -> Vec<u8> {
+    let writer = bros.cdr.Writer.with_capacity(5)
+    writer.write_bool(response.success)
+    writer.finish()
+}
+
+pub fn ChangeStateResponse.decode(payload: [u8]) -> ChangeStateResponse fails { std.Malformed } {
+    let reader = bros.cdr.Reader.new(payload)?
+    let success = reader.read_bool()?
+    // Lyrical Fast DDS reserves three extra bytes for the single-byte response.
+    if reader.remaining() != 3 { reader.finish()? }
+    ChangeStateResponse { success }
+}
+
+namespace bros.lifecycle
+
+/// Dispatch the lifecycle callback for the intermediate state. The state
+/// passed to the error callback is the original primary state.
+pub service TransitionCallbacks {
+    fn run(state: State, previous: State) -> CallbackOutcome
+}
+
+pub layer TransitionCallbacks.Noop: TransitionCallbacks {
+    fn run(_state: State, _previous: State) -> CallbackOutcome { .Success }
+}
+
+/// A nonempty label takes precedence over the ID. An invalid request leaves the
+/// machine unchanged. The response reports the original callback's success,
+/// even when the error callback successfully recovers the machine.
+pub fn StateMachine.handle_change_state(mut machine: StateMachine, request: bros.lifecycle_msgs.srv.ChangeStateRequest)
+    -> bros.lifecycle_msgs.srv.ChangeStateResponse needs { TransitionCallbacks } {
+    let failed = bros.lifecycle_msgs.srv.ChangeStateResponse { success: false }
+    let previous = machine.state()
+    let started = try {
+        if request.transition.label.is_empty() {
+            machine.start(request.transition.id)?
+        } else {
+            machine.start_by_label(request.transition.label)?
+        }
+    }
+    if started.is_err() { return failed }
+
+    let outcome = TransitionCallbacks.run(machine.state(), previous)
+    let finished = try machine.finish(outcome)
+    if finished.is_err() { return failed }
+    if machine.state() == .ErrorProcessing {
+        let recovery = TransitionCallbacks.run(machine.state(), previous)
+        let recovered = try machine.finish(recovery)
+        if recovered.is_err() { return failed }
+    }
+    bros.lifecycle_msgs.srv.ChangeStateResponse { success: outcome is .Success }
+}

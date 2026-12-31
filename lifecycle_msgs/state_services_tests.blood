@@ -1,0 +1,96 @@
+namespace bros.lifecycle_msgs.srv
+
+// Captured from Lyrical rmw_fastrtps_cpp via rclpy.serialization in
+// ros:lyrical-ros-base (fcc6bb91c412), running Docker with --network none.
+test "lifecycle State and Transition match stock Lyrical CDR1" {
+    let active: [u8; 19] = [
+        0, 1, 0, 0, 3, 0, 0, 0, 7, 0, 0, 0,
+        0x61, 0x63, 0x74, 0x69, 0x76, 0x65, 0,
+    ]
+    let state: bros.lifecycle_msgs.msg.State = bros.Message.decode(active)?
+    assert state.id == bros.lifecycle_msgs.msg.PRIMARY_STATE_ACTIVE
+    assert state.label == "active"
+    assert state.encode()?.view_of() == active[..]
+    let truncated_state: Result<bros.lifecycle_msgs.msg.State, std.Malformed> = try bros.Message.decode(active[..18])
+    assert truncated_state.is_err()
+
+    let unrecognized: [u8; 13] = [0, 1, 0, 0, 255, 0, 0, 0, 1, 0, 0, 0, 0]
+    let unknown: bros.lifecycle_msgs.msg.State = bros.Message.decode(unrecognized)?
+    assert unknown.id == 255
+    assert unknown.label.is_empty()
+    assert unknown.encode()?.view_of() == unrecognized[..]
+
+    let shutdown: [u8; 21] = [
+        0, 1, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0,
+        0x73, 0x68, 0x75, 0x74, 0x64, 0x6f, 0x77, 0x6e, 0,
+    ]
+    let transition: bros.lifecycle_msgs.msg.Transition = bros.Message.decode(shutdown)?
+    assert transition.id == bros.lifecycle_msgs.msg.TRANSITION_ACTIVE_SHUTDOWN
+    assert transition.label == "shutdown"
+    assert transition.encode()?.view_of() == shutdown[..]
+    let invalid = shutdown
+    invalid[20] = 1
+    let bad_string: Result<bros.lifecycle_msgs.msg.Transition, std.Malformed> = try bros.Message.decode(invalid)
+    assert bad_string.is_err()
+}
+
+test "GetState request and response interoperate with stock Lyrical CDR1" {
+    let empty: [u8; 8] = [0, 1, 0, 0, 0, 0, 0, 0]
+    let request = GetStateRequest.decode(empty)?
+    assert request.structure_needs_at_least_one_member == 0
+    // Stock also accepts the canonical encoding without its reserved tail.
+    assert request.encode().view_of() == empty[..5]
+    assert (try GetStateRequest.decode(empty[..4])).is_err()
+    assert (try GetStateRequest.decode(empty[..6])).is_err()
+
+    let stock: [u8; 25] = [
+        0, 1, 0, 0, 1, 0, 0, 0, 13, 0, 0, 0,
+        0x75, 0x6e, 0x63, 0x6f, 0x6e, 0x66, 0x69, 0x67, 0x75, 0x72, 0x65, 0x64, 0,
+    ]
+    let response = GetStateResponse.decode(stock)?
+    assert response.current_state.id == bros.lifecycle_msgs.msg.PRIMARY_STATE_UNCONFIGURED
+    assert response.current_state.label == "unconfigured"
+    assert response.encode()?.view_of() == stock[..]
+    assert (try GetStateResponse.decode(stock[..24])).is_err()
+
+    let machine = bros.lifecycle.StateMachine.new()
+    assert machine.handle_get_state(request).encode()?.view_of() == stock[..]
+}
+
+test "ChangeState request and response interoperate with stock Lyrical CDR1" {
+    let by_id: [u8; 13] = [0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]
+    let id_request = ChangeStateRequest.decode(by_id)?
+    assert id_request.transition.id == bros.lifecycle_msgs.msg.TRANSITION_CONFIGURE
+    assert id_request.transition.label.is_empty()
+    assert id_request.encode()?.view_of() == by_id[..]
+
+    let by_label: [u8; 22] = [
+        0, 1, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0,
+        0x63, 0x6f, 0x6e, 0x66, 0x69, 0x67, 0x75, 0x72, 0x65, 0,
+    ]
+    let label_request = ChangeStateRequest.decode(by_label)?
+    assert label_request.transition.id == 0
+    assert label_request.transition.label == "configure"
+    assert label_request.encode()?.view_of() == by_label[..]
+    assert (try ChangeStateRequest.decode(by_label[..21])).is_err()
+
+    let success: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+    let failure: [u8; 8] = [0, 1, 0, 0, 0, 0, 0, 0]
+    let success_response = ChangeStateResponse.decode(success)?
+    let failure_response = ChangeStateResponse.decode(failure)?
+    assert success_response.success
+    assert !failure_response.success
+    assert success_response.encode().view_of() == success[..5]
+    assert failure_response.encode().view_of() == failure[..5]
+    assert (try ChangeStateResponse.decode(success[..4])).is_err()
+    assert (try ChangeStateResponse.decode(success[..7])).is_err()
+    let invalid = success
+    invalid[4] = 2
+    assert (try ChangeStateResponse.decode(invalid)).is_err()
+
+    provide { bros.lifecycle.TransitionCallbacks.Noop } {
+        let machine = bros.lifecycle.StateMachine.new()
+        assert machine.handle_change_state(label_request).encode().view_of() == success[..5]
+        assert machine.handle_change_state(id_request).encode().view_of() == failure[..5]
+    }
+}
