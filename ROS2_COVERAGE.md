@@ -22,8 +22,10 @@ payload hashes in both publisher and subscriber roles for 172
 messages, both request and response directions of 46 services, and the
 feedback, SendGoal and GetResult endpoints of LookupTransform. Its status and
 cancellation endpoints use GoalStatusArray and CancelGoal, also in the
-inventory. RIHS01 excludes defaults. Payloads, default values, service
-execution and action behavior need separate tests.
+inventory. RIHS01 excludes defaults. The [message description test](rosidl/message_type_description_tests.blood)
+also compares field names, types, bounds, default values and ordered references
+for all 172 messages. Wire payloads, service execution and action behavior
+need separate tests.
 
 ```sh
 mkdir -p .blood/lyrical-share
@@ -33,7 +35,7 @@ docker run --rm --network none \
     tar -cf - */msg/*.json */srv/*.json */action/*.json */msg/*.msg */srv/*.srv */action/*.action ament_index/resource_index/rosidl_interfaces' \
   | tar -xf - -C .blood/lyrical-share
 BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" \
-  blood test --engine native type_hash_install_tests.blood --show-output
+  blood test --engine native type_hash_install_tests.blood rosidl/message_type_description_tests.blood --show-output
 ```
 
 ### Loopback discovery and publisher QoS

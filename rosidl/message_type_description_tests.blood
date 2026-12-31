@@ -22,9 +22,46 @@ test "typed .msg descriptions match stock Lyrical std, geometry and sensor JSON"
 
 priv fn assert_stock_description(message: Message, dependencies: [Message], fixture: str)
     needs { std.sys.Fs } fails { TypeDescriptionError, std.sys.IoError, std.json.Bad } {
-    let description = message_type_description(message, dependencies)?
     let json = std.sys.Fs.read("rosidl/fixtures/lyrical/$fixture.json")?
-    let stock_json = std.json.Cursor.new(json)
+    assert_message_json(message, dependencies, std.json.Cursor.new(json))?
+}
+
+test "installed Lyrical messages preserve fields, defaults, bounds and referenced descriptions" {
+    provide { std.sys.Host } {
+        let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
+            std.r#test.skip("BROS_LYRICAL_SHARE is not set")
+            return
+        }
+        let index = "$share/ament_index/resource_index/rosidl_interfaces"
+        let names: Set<str> = Set.new()
+        for entry in std.sys.Fs.list(index)? {
+            let marker = std.sys.Fs.read_text("$index/${entry.name}")?
+            for line in marker.lines() {
+                if !line.starts_with("msg/") || !line.ends_with(".idl") { continue }
+                let name = "${entry.name}/${line[0..line.len() - 4]}"
+                assert names.insert(name.clone())
+                let source = std.sys.Fs.read_text("$share/$name.msg")?
+                let message = parse_message(entry.name, line[4..line.len() - 4].clone(), source)?
+                let json = std.sys.Fs.read("$share/$name.json")?
+                let stock = std.json.Cursor.new(json)
+                let references = stock.field("type_description_msg")?.field("referenced_type_descriptions")?
+                let dependencies: Vec<Message> = []
+                while references.next_elem()? is .Some(reference) {
+                    let dependency = reference.field("type_name")?.as_str()?
+                    let parts = dependency.split("/")
+                    assert parts.len() == 3 && parts[1] == "msg"
+                    dependencies.push(parse_message(parts[0], parts[2], std.sys.Fs.read_text("$share/$dependency.msg")?)?)
+                }
+                assert_message_json(message, dependencies, stock)?
+            }
+        }
+        assert names.len() == 172
+    }
+}
+
+priv fn assert_message_json(message: Message, dependencies: [Message], stock_json: std.json.Cursor)
+    fails { TypeDescriptionError, std.json.Bad } {
+    let description = message_type_description(message, dependencies)?
     let stock_hash = stock_json.field("type_hashes")?.index(0)?.field("hash_string")?.as_str()?
     assert message_type_hash(message, dependencies)? == stock_hash
     let stock = stock_json.field("type_description_msg")?
