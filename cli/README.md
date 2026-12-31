@@ -590,6 +590,16 @@ process owns the default local slot, specify a different one. Run the peers
 first. There is no daemon or discovery across hosts. A short window or an
 incompatible peer can yield an empty list.
 
+`node list`, `topic list`, `service list`, and `action list` accept
+`--discover-peers` as an alternative to `--peer-slot`. The command spends
+up to half of `--spin-time` listening for DDS SPDP multicast announcements
+on IPv4 loopback, then uses the remaining time to query up to eight
+announced slots over unicast. The default local slot in this mode is `9`;
+use `--local-slot` if slot `9` is in use. Peers must advertise a loopback
+discovery port via multicast during the listening window. If no peers
+are heard, the command returns an empty list (or `0` in count mode)
+without probing any slots. With `--spin-time 0`, there is no multicast wait.
+
 The Blood Burger simulator uses domain `0` and slot `1`. To discover it
 with the Blood CLI, run both binaries in the same loopback environment:
 

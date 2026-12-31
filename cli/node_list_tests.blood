@@ -72,6 +72,84 @@ test "node list rejects domains and slots outside the UDP port mapping" {
     assert (try graph_list_domain(.None, peer_max)).is_err()
 }
 
+test "multicast peer discovery is opt-in for list commands only" {
+    let node = parse_node_list(["node", "list", "--discover-peers"])?
+    let .TopicList(topic) = parse_command(["topic", "list", "-t", "--discover-peers"])? else { assert false; return }
+    let .ServiceList(service) = parse_command(["service", "list", "--include-hidden-services", "--discover-peers"])? else {
+        assert false
+        return
+    }
+    let .ActionList(action) = parse_command(["action", "list", "-c", "--discover-peers"])? else { assert false; return }
+    for options in [node.clone(), topic.clone(), service.clone(), action.clone()] {
+        assert options.discover_peers && options.local_slot == 9 && options.peer_slots.is_empty()
+    }
+    assert topic.show_types && service.include_hidden && action.count
+    let custom = parse_node_list(["node", "list", "--local-slot", "0", "--discover-peers"])?
+    assert custom.local_slot == 0
+    let outside = parse_node_list(["node", "list", "--discover-peers", "--local-slot", "63"])?
+    assert (try graph_list_domain(.Some("232"), outside)).is_err()
+
+    assert (try parse_node_list(["node", "list", "--discover-peers", "--discover-peers"])).is_err()
+    assert (try parse_node_list(["node", "list", "--discover-peers", "--peer-slot", "1"])).is_err()
+    assert (try parse_command(["topic", "list", "--peer-slot", "1", "--discover-peers"])).is_err()
+    assert (try parse_graph_args(["/node", "--discover-peers"], .NodeInfo)).is_err()
+    assert (try parse_command(["topic", "find", "std_msgs/msg/String", "--discover-peers"])).is_err()
+    assert (try parse_command(["service", "type", "/service", "--discover-peers"])).is_err()
+    assert (try parse_command(["action", "info", "/action", "--discover-peers"])).is_err()
+}
+
+priv layer QueuedSpdp(slots: Vec<u64>): bros.rtps.SpdpSocket needs { std.sys.Net } {
+    fn open(domain: u32) -> std.os.Fd fails { std.sys.IoError, std.Overflow } {
+        let listener = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        errdefer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let source = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move source)
+        for slot in slots {
+            let guid: [u8; 16] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 1, 0xc1]
+            let announcement = bros.rtps.SpdpAnnouncement.udp_v4(guid, 0x27, domain, slot, [127, 0, 0, 1], 1000)?
+            let packet = bros.rtps.encode_spdp_packet(announcement, 1) catch {
+                std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: "test SPDP packet" },
+                err => fail err,
+            }
+            bros.udp.send(source, std.sys.SocketAddr.localhost(port), packet)?
+        }
+        move listener
+    }
+}
+
+priv layer SkipSpdpMembership: std.sys.Net needs { std.sys.Net } {
+    fn join_multicast_v4(_fd: std.os.Fd, group: std.sys.Ipv4Addr, interface: std.sys.Ipv4Addr)
+        fails { std.sys.IoError } {
+        assert group == std.sys.Ipv4Addr.from_octets([239, 255, 0, 1])
+        assert interface == std.sys.Ipv4Addr.LOCALHOST
+    }
+    ..
+}
+
+test "graph list targets only announced peers and subtracts multicast time from its spin budget" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed } {
+        provide { SkipSpdpMembership, QueuedSpdp([0, 9, 1, 0]) } {
+            let options = parse_node_list(["node", "list", "--discover-peers", "--spin-time", "0.025"])?
+            let ready = listen_for_graph_peers(0, move options)?
+            assert ready.peer_slots == [0, 1] && ready.local_slot == 9
+            assert std.sim.ClockCtrl.now_ns() == 12_000_000 && ready.spin_ns == 13_000_000
+            assert discover_node_names(0, ready)?.is_empty()
+            assert std.sim.ClockCtrl.now_ns() == 25_000_000
+        }
+        provide { SkipSpdpMembership, QueuedSpdp([]) } {
+            let options = parse_node_list(["node", "list", "--discover-peers", "--spin-time", "0.01", "-c"])?
+            let ready = listen_for_graph_peers(0, move options)?
+            assert ready.peer_slots.is_empty()
+            assert discover_node_names(0, ready)?.is_empty()
+            assert discover_topic_list(0, ready)? == "0\n"
+            assert discover_graph_endpoints(0, ready, true)?.is_empty()
+            assert std.sim.ClockCtrl.now_ns() == 30_000_000
+        }
+    }
+}
+
 test "node list sorts full names and hides only private basenames without dropping duplicates" {
     let gid = bros.rmw_dds_common.msg.Gid { data: [0; 16] }
     let nodes = [
