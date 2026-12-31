@@ -63,3 +63,77 @@ test "tf2_echo bounds once mode when no transform arrives" {
         assert timer.elapsed_ms() == ONCE_TIMEOUT_MS
     }
 }
+
+priv fn stamped_transform(child: str, seconds: i32, rotation_w: f64)
+    -> bros.geometry_msgs.msg.TransformStamped {
+    bros.geometry_msgs.msg.TransformStamped {
+        header: bros.std_msgs.msg.Header {
+            frame_id: "parent",
+            stamp: bros.builtin_interfaces.msg.Time { sec: seconds, nanosec: 0 },
+        },
+        child_frame_id: child.clone(),
+        transform: bros.geometry_msgs.msg.Transform {
+            translation: bros.geometry_msgs.msg.Vector3 { x: 1.25, y: 0.0, z: 0.0 },
+            rotation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: rotation_w },
+        },
+    }
+}
+
+test "tf2_echo reports an invalid transform and still prints the requested pose" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let node = bros.Node.new("publisher", "/")?
+        let broadcaster = bros.tf.StaticTransformBroadcaster.new(node)?
+        defer broadcaster.destroy()?
+        broadcaster.send_transforms([
+            stamped_transform("child", 0, 1.0),
+            stamped_transform("unrelated", 0, 0.0),
+        ])?
+
+        echo(parse_options(["parent", "child", "--once"])?)?
+        assert std.sys.Stdio.Capture.stderr_text()? == "tf2_echo: ignored invalid rotation quaternion\n"
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("- Translation: [1.250, 0.000, 0.000]\n")
+    }
+}
+
+test "tf2_echo reports stale data and keeps polling for other transforms" {
+    provide { bros.Transport.Memory, std.sys.Stdio.Capture } {
+        let node = bros.Node.new("test_node", "/")?
+        let listener = bros.tf.TransformListener.new(node)?
+        defer listener.destroy()?
+        let broadcaster = bros.tf.TransformBroadcaster.new(node)?
+        defer broadcaster.destroy()?
+        broadcaster.send_transforms([stamped_transform("unrelated", 20, 1.0)])?
+        broadcaster.send_transforms([stamped_transform("unrelated", 1, 1.0)])?
+        broadcaster.send_transforms([stamped_transform("child", 21, 1.0)])?
+
+        let buffer = bros.tf.Buffer.new()
+        poll_transforms(listener, mut buffer)?
+        poll_transforms(listener, mut buffer)?
+        assert std.sys.Stdio.Capture.stderr_text()? ==
+            "tf2_echo: ignored stale transform at 1000000000 ns (latest is 20000000000 ns)\n"
+        poll_transforms(listener, mut buffer)?
+        let sample = lookup(buffer, parse_options(["parent", "child"])?)?
+        assert sample.stamp_ns == .Some(21_000_000_000)
+    }
+}
+
+test "tf2_echo once rejects a sample when polling reaches the deadline" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let node = bros.Node.new("publisher", "/")?
+        let broadcaster = bros.tf.StaticTransformBroadcaster.new(node)?
+        defer broadcaster.destroy()?
+        broadcaster.send_transforms([stamped_transform("child", 0, 1.0)])?
+
+        // The first deadline check is still in time; the check after the poll is at the deadline.
+        std.sys.Clock.Test.set_step(std.time.millis((ONCE_TIMEOUT_MS / 2).to_i64()))
+        let timed_out = try {
+            echo(parse_options(["parent", "child", "--once"])?)?
+            false
+        } catch {
+            EchoError.Timeout => true,
+            _ => ?,
+        }
+        assert timed_out
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}

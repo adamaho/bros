@@ -89,9 +89,29 @@ priv fn format_transform(timed: bros.tf.TimedTransform) -> str {
     out
 }
 
+priv fn poll_transforms(listener: bros.tf.TransformListener, mut buffer: bros.tf.Buffer)
+    needs { bros.Transport, std.sys.Stdio } fails { bros.TransportError, bros.tf.BufferError } {
+    let reason = try {
+        let _ = listener.poll(mut buffer)?
+        return
+    } catch {
+        std.Malformed { at } => "malformed TF message at byte $at",
+        bros.tf.TransformError.InvalidRotation => "invalid rotation quaternion",
+        bros.tf.IngestError.NaNTranslation => "NaN translation",
+        bros.tf.BufferError.InvalidFrameId { frame_id } => "invalid frame ID '$frame_id'",
+        bros.tf.BufferError.Cycle { parent_frame, child_frame } =>
+            "cycle from '$parent_frame' to '$child_frame'",
+        bros.tf.BufferError.DynamicReparenting { child_frame, .. } => "dynamic reparenting of '$child_frame'",
+        bros.tf.BufferError.EdgeKindConflict { child_frame } => "static/dynamic conflict for '$child_frame'",
+        bros.tf.BufferError.CacheError { cause: .TooOld { stamp_ns, latest_ns } } =>
+            "stale transform at $stamp_ns ns (latest is $latest_ns ns)",
+        _ => ?,
+    }
+    std.sys.Stdio.eprintln("tf2_echo: ignored $reason")
+}
+
 priv fn echo(options: Options) needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
-    fails { EchoError, bros.NameError, bros.TransportError, std.Malformed, bros.tf.BufferError,
-        bros.tf.TransformError, bros.tf.IngestError, std.sys.IoError } {
+    fails { EchoError, bros.NameError, bros.TransportError, bros.tf.BufferError, std.sys.IoError } {
     let node = bros.Node.new("tf2_echo", "/")?
     let listener = bros.tf.TransformListener.new(node)?
     defer listener.destroy()?
@@ -99,9 +119,10 @@ priv fn echo(options: Options) needs { bros.Transport, std.sys.Clock, std.sys.St
     let timer = std.time.Timer.start()
     let next_echo_ms: u64 = 0
     while true {
+        if options.once && timer.elapsed_ms() >= ONCE_TIMEOUT_MS { fail .Timeout }
+        poll_transforms(listener, mut buffer)?
         let elapsed = timer.elapsed_ms()
         if options.once && elapsed >= ONCE_TIMEOUT_MS { fail .Timeout }
-        let _ = listener.poll(mut buffer)?
         if elapsed >= next_echo_ms {
             let sample = try lookup(buffer, options)
             if sample is .Ok(timed) {
