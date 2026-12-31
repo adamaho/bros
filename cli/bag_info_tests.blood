@@ -11,6 +11,15 @@ priv fn add_mcap_string(mut bytes: std.bytes.Bytes, value: str) {
     bytes.push_str(value)
 }
 
+priv fn add_mcap_schema(mut file: std.bytes.Bytes, id: u16, name: str) {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_le(id)
+    add_mcap_string(mut body, name)
+    add_mcap_string(mut body, "ros2msg")
+    add_mcap_string(mut body, "string data\n")
+    add_mcap_record(mut file, 0x03, body)
+}
+
 priv fn add_mcap_channel(mut file: std.bytes.Bytes, id: u16, schema: u16, topic: str) {
     let body = std.bytes.Bytes.new()
     body.push_u16_le(id)
@@ -60,15 +69,11 @@ priv fn finish_mcap(mut file: std.bytes.Bytes) {
 
 test "bag info groups direct and chunk messages and reports log-time range" {
     let file = start_mcap()
-    let schema = std.bytes.Bytes.new()
-    schema.push_u16_le(1)
-    add_mcap_string(mut schema, "std_msgs/msg/String")
-    add_mcap_string(mut schema, "ros2msg")
-    add_mcap_string(mut schema, "string data\n")
-    add_mcap_record(mut file, 0x03, schema)
+    add_mcap_schema(mut file, 1, "std_msgs/msg/String")
+    add_mcap_schema(mut file, 2, "std_msgs/msg/String")
 
     add_mcap_channel(mut file, 1, 1, "/example")
-    add_mcap_channel(mut file, 2, 1, "/example")
+    add_mcap_channel(mut file, 2, 2, "/example")
     add_mcap_channel(mut file, 3, 0, "/example")
     add_mcap_channel(mut file, 4, 1, "/empty")
     add_mcap_message(mut file, 1, 500)
@@ -92,6 +97,45 @@ test "bag info groups direct and chunk messages and reports log-time range" {
           "/example" | Type: <unknown> | Count: 1
         """
         assert summary == "$expected\n"
+    }
+}
+
+test "bag info encodes a shared schema name once for thousands of channels on one topic" {
+    let name = std.text.repeat("x", 1024 * 1024)
+    let file = start_mcap()
+    add_mcap_schema(mut file, 1, name)
+    for index in 0..65_536 {
+        add_mcap_channel(mut file, index.to_u16(), 1, "/shared")
+    }
+    add_mcap_message(mut file, 0, 0)
+    add_mcap_message(mut file, 65_535, 0)
+    finish_mcap(mut file)
+
+    let bag = bros.bag.mcap.read(file)?
+    let summary = format_bag_info(bag)?
+    let row = "  \"/shared\" | Type: \"$name\" | Count: 2\n"
+    let header = "Messages: 2\nStart (Unix ns): 0\nEnd (Unix ns): 0\nDuration (ns): 0\nTopics:\n"
+    assert summary == "$header$row"
+}
+
+test "bag info bounds cumulative output and accounts for JSON escapes" {
+    let repeated = start_mcap()
+    add_mcap_schema(mut repeated, 1, std.text.repeat("x", 1024 * 1024))
+    for index in 0..4 { add_mcap_channel(mut repeated, index.to_u16(), 1, "/topic_$index") }
+    finish_mcap(mut repeated)
+
+    let escaped = start_mcap()
+    add_mcap_schema(mut escaped, 1, std.text.repeat("\u{0001}", 700_000))
+    add_mcap_channel(mut escaped, 1, 1, "/escaped")
+    finish_mcap(mut escaped)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/repeated.mcap", std.bytes.Bytes.into_vec(move repeated))?
+        std.sys.Fs.write("/escaped.mcap", std.bytes.Bytes.into_vec(move escaped))?
+        for path in ["/repeated.mcap", "/escaped.mcap"] {
+            let error = bag_info(path) catch { BagInfoError { message } => message, _ => ? }
+            assert error == "MCAP bag info summary exceeds 4 MiB"
+        }
     }
 }
 

@@ -46,8 +46,9 @@ empty bag has no start or end time and a duration of zero.
 The command reads one regular MCAP file up to 64 MiB into memory. It
 supports direct records and uncompressed chunks; compressed chunks
 (including zstd and LZ4) are unsupported. Malformed records detected by
-the MCAP reader, unsupported compression, and file errors exit 1 without
-printing a summary. The reader does not verify CRCs or indexes.
+the MCAP reader, unsupported compression, file errors, and summaries that
+would exceed 4 MiB exit 1 without printing a summary. The reader does not
+verify CRCs or indexes.
 
 ## Message argument
 

@@ -1,12 +1,14 @@
 namespace bros_cli
 
 priv const BAG_SIZE_LIMIT: u64 = 64 * 1024 * 1024
+priv const BAG_INFO_OUTPUT_LIMIT: u64 = 4 * 1024 * 1024
 
 priv struct BagInfoError { message: str }
 
+@derive(Copy)
 priv struct TopicCount {
-    topic: str,
-    type_label: str,
+    channel_index: u64,
+    type_rank: u64,
     count: u64,
 }
 
@@ -18,13 +20,15 @@ priv fn bag_info(path: str) -> str needs { std.sys.Fs } fails { BagInfoError, st
     }
     let bag = bros.bag.mcap.read(bytes) catch {
         bros.bag.mcap.Error.Malformed { at } => fail BagInfoError { message: "malformed MCAP at byte $at ($path)" },
-        bros.bag.mcap.Error.UnsupportedCompression { compression } =>
-            fail BagInfoError { message: "unsupported MCAP chunk compression: ${std.json.encode(compression)} ($path)" },
+        bros.bag.mcap.Error.UnsupportedCompression { compression } => {
+            let label = if compression.len() <= 64 { std.json.encode(compression) } else { "<name too long>" }
+            fail BagInfoError { message: "unsupported MCAP chunk compression: $label ($path)" }
+        },
     }
-    format_bag_info(bag)
+    format_bag_info(bag)?
 }
 
-priv fn format_bag_info(bag: bros.bag.mcap.Bag) -> str {
+priv fn format_bag_info(bag: bros.bag.mcap.Bag) -> str fails { BagInfoError } {
     let counts: Map<u16, u64> = Map.new()
     let start = std.u64.MAX
     let end: u64 = 0
@@ -34,22 +38,38 @@ priv fn format_bag_info(bag: bros.bag.mcap.Bag) -> str {
         end = std.num.max(end, message.log_time_ns)
     }
 
-    let rows: Vec<TopicCount> = []
-    bag.channels.for_each { id, channel =>
-        let type_label = if bag.schemas.get_view(channel.schema_id) is .Some(schema) {
-            std.json.encode(schema.name)
-        } else {
-            "<unknown>"
+    // Rank schema names once using the reader's strings. Equal names share a
+    // rank even when their schema IDs differ, and channels only store indexes.
+    let schemas = bag.schemas.values_view()
+    let schema_ids = bag.schemas.keys_view()
+    let schema_order: Vec<u64> = Vec.with_capacity(schemas.len())
+    for index in 0..schemas.len() { schema_order.push(index) }
+    schema_order.sort_by { left, right => std.text.cmp(schemas[left].name, schemas[right].name) }
+    let type_ranks: Map<u16, u64> = Map.with_capacity(schemas.len())
+    let rank: u64 = 0
+    for index in 0..schema_order.len() {
+        let schema_index = schema_order[index]
+        if index > 0 && schemas[schema_index].name != schemas[schema_order[index - 1]].name {
+            rank = index
         }
+        type_ranks.insert(schema_ids[schema_index], rank)
+    }
+    let unknown_rank = schema_order.len()
+
+    let channels = bag.channels.values_view()
+    let channel_ids = bag.channels.keys_view()
+    let rows: Vec<TopicCount> = Vec.with_capacity(channels.len())
+    for index in 0..channels.len() {
         rows.push(TopicCount {
-            topic: channel.topic.clone(),
-            type_label,
-            count: counts.lookup(id) ?? 0,
+            channel_index: index,
+            type_rank: type_ranks.lookup(channels[index].schema_id) ?? unknown_rank,
+            count: counts.lookup(channel_ids[index]) ?? 0,
         })
     }
     rows.sort_by { left, right =>
-        if left.topic == right.topic { std.text.cmp(left.type_label, right.type_label) }
-        else { std.text.cmp(left.topic, right.topic) }
+        let topic_order = std.text.cmp(channels[left.channel_index].topic, channels[right.channel_index].topic)
+        if topic_order is .Equal { left.type_rank.cmp(right.type_rank) }
+        else { topic_order }
     }
 
     let out = "Messages: ${bag.messages.len()}\n"
@@ -62,13 +82,28 @@ priv fn format_bag_info(bag: bros.bag.mcap.Bag) -> str {
     let at: u64 = 0
     while at < rows.len() {
         let row = rows[at]
+        let channel_index = row.channel_index
         let count = row.count
         at += 1
-        while at < rows.len() && rows[at].topic == row.topic && rows[at].type_label == row.type_label {
+        while at < rows.len() && rows[at].type_rank == row.type_rank &&
+            channels[rows[at].channel_index].topic == channels[channel_index].topic {
             count += rows[at].count
             at += 1
         }
-        out.push("  ${std.json.encode(row.topic)} | Type: ${row.type_label} | Count: $count\n")
+        let unknown = row.type_rank == unknown_rank
+        let type_length = if unknown { "<unknown>".len() }
+            else { std.json.str_encoded_len(schemas[schema_order[row.type_rank]].name) }
+        let suffix = " | Count: $count\n"
+        let line_length = "  ".len() + std.json.str_encoded_len(channels[channel_index].topic) +
+            " | Type: ".len() + type_length + suffix.len()
+        if line_length > BAG_INFO_OUTPUT_LIMIT - out.len() {
+            fail BagInfoError { message: "MCAP bag info summary exceeds 4 MiB" }
+        }
+        out.push("  ")
+        out.push(std.json.encode(channels[channel_index].topic))
+        out.push(" | Type: ")
+        out.push(if unknown { "<unknown>" } else { std.json.encode(schemas[schema_order[row.type_rank]].name) })
+        out.push(suffix)
     }
     out
 }
