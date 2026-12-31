@@ -177,3 +177,53 @@ test "DDS multi writer bounds fanout to 32 readers across prefixes" {
         }
     }
 }
+
+test "DDS multi writer rotates best-effort readers within the shared fanout budget" {
+    provide { std.sys.Net.Live } {
+        let tx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let rx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let port = std.sys.Net.local_port(rx)?
+        let sample: [u8; 5] = [0, 1, 0, 0, 10]
+        let scenarios: [([u64; 3], u64); 2] = [([16, 16, 16], 0), ([24, 16, 8], 5)]
+        for (counts, reliable_count) in scenarios {
+            let config = session_config()
+            if reliable_count > 0 { config.qos.reliability = .Reliable }
+            let session = new_shared_session([1; 12], 100, 0, 1, config, [0, 0, 17, 3])?
+            let writer = session.endpoint_guid()
+            let peers: Vec<Peer> = []
+            let reliable: Vec<[u8; 16]> = []
+            let best_effort: Vec<[u8; 16]> = []
+            for p in 0..counts.len() {
+                let prefix: [u8; 12] = [(p + 2).to_u8(); 12]
+                let endpoints: Vec<bros.rtps.SedpEndpoint> = []
+                for i in 0..counts[p] {
+                    let guid = packet_guid(prefix, [0, 0, (i + 1).to_u8(), 4])
+                    let reliability = if p == 0 && i < reliable_count {
+                        reliable.push(guid)
+                        bros.Reliability.Reliable
+                    } else {
+                        best_effort.push(guid)
+                        bros.Reliability.BestEffort
+                    }
+                    endpoints.push(session_test_endpoint(guid, port, reliability))
+                }
+                let peer = multi_writer_test_peer(session, prefix, endpoints)?
+                reconcile_multi_writer_peer(mut session, prefix, peer.endpoints(), [])
+                peers.push(move peer)
+            }
+            let scratch = std.bytes.Bytes.new()
+            let next: u64 = 0
+            for sn in 1..=3 {
+                publish_multi_writer(mut session, tx, sample, peers)?
+                for guid in reliable { multi_writer_test_data(rx, writer, guid, sn.to_i64(), sample)? }
+                for _ in reliable_count..WRITER_MAX_READERS {
+                    multi_writer_test_data(rx, writer, best_effort[next], sn.to_i64(), sample)?
+                    next = (next + 1) % best_effort.len()
+                }
+                assert bros.udp.receive(rx, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+            }
+        }
+    }
+}
