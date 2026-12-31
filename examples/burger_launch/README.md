@@ -45,3 +45,32 @@ With `--simulate --turn-left`, expect zero XY displacement, yaw near
 The launcher succeeds only after both children exit with code zero. It
 reports spawn errors, failed child exits, or a 15-second timeout as failures,
 and stops and reaps any remaining children. Child output is inherited.
+
+## Observe the turn from a third DDS participant
+
+After building the three programs above, add the Blood CLI. The driver
+uses slot 0 and the simulator uses slot 1. Each one-shot observer uses
+slot 2 and releases it before the next call.
+
+```sh
+blood build bros_cli.main -o .blood/burger_launch/bros
+docker run --init --rm --network none \
+  -v "$PWD/.blood/burger_launch:/demo:ro" ubuntu:26.04 bash -ec '
+    cd /demo
+    ./burger_launch ./burger_udp ./burger_drive --simulate --turn-left &
+    launcher=$!
+    observe() {
+      ./bros topic echo /odom nav_msgs/msg/Odometry --once \
+        --local-slot 2 --peer-slot 1 --field twist.twist.angular.z
+    }
+    sleep 1
+    observe
+    sleep 4
+    observe
+    wait "$launcher"
+  '
+```
+
+The first reading should be positive during the turn, up to 0.6 rad/s.
+The second should be zero after the turn. Each call reads a single
+sample, so the exact values depend on startup and discovery timing.
