@@ -114,6 +114,45 @@ priv fn publish(node: bros.Node, topic: str, publication: Publication, qos: bros
     }
 }
 
+priv fn run_echo(ready: TopicCommand, wait: EchoWait, poll: () -> Result<(), bros.TransportError>)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, TopicFieldError } {
+    match ready.action {
+        .EchoRaw(type_name) => {
+            let config = bros.EndpointConfig {
+                topic: ready.topic.clone(), type_name: type_name.clone(), qos: ready.qos, raw_payload: true,
+            }
+            echo_sample(config, wait, poll, raw_echo_text)?
+        },
+        .Echo => echo<bros.std_msgs.msg.String>(ready.topic, ready.qos, wait, poll) { message =>
+            "data: ${quoted_yaml_string(message.data)}\n---\n"
+        }?,
+        .EchoScalar(kind, field) => echo_scalar(ready.topic, ready.qos, wait, kind, field, poll)?,
+        .EchoOdometry(field) => echo<bros.nav_msgs.msg.Odometry>(ready.topic, ready.qos, wait, poll) { message =>
+            if field is .Some(selected) { odometry_field_yaml(message, selected) } else { odometry_yaml(message) }
+        }?,
+        .EchoTwist(field) => echo<bros.geometry_msgs.msg.Twist>(ready.topic, ready.qos, wait, poll) { message =>
+            if field is .Some(selected) { twist_field_yaml(message, selected) } else { twist_yaml(message) }
+        }?,
+        .EchoTwistStamped(field) => echo<bros.geometry_msgs.msg.TwistStamped>(ready.topic, ready.qos, wait, poll) { message =>
+            if field is .Some(selected) { twist_field_yaml(message.twist, selected) } else { twist_stamped_yaml(message) }
+        }?,
+        .EchoLaserScan(options) => echo<bros.sensor_msgs.msg.LaserScan>(ready.topic, ready.qos, wait, poll) { message =>
+            if options.field is .Some(field) { laser_scan_field_yaml(message, field)? }
+            else { laser_scan_yaml(message, options.no_arr) }
+        }?,
+        .EchoClock(field) => echo<bros.rosgraph_msgs.msg.Clock>(ready.topic, ready.qos, wait, poll) { message =>
+            clock_yaml(message, field)
+        }?,
+        .EchoJointState(options) => echo<bros.sensor_msgs.msg.JointState>(ready.topic, ready.qos, wait, poll) { message =>
+            if options.field is .Some(field) { joint_state_field_yaml(message, field)? }
+            else { joint_state_yaml(message, options.no_arr) }
+        }?,
+        .Publish(_) => fail bros.TransportError.Backend { message: "Expected topic echo" },
+        .DiscoverEcho { .. } => fail bros.TransportError.Backend { message: "Unresolved topic echo" },
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemStdio } {
         let subcommand = std.sys.Env.arg(0)
@@ -241,7 +280,11 @@ pub fn main() -> u8 {
                 },
                 .Topic(topic_command) => {
                     let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
-                    validate_slots(domain, topic_command.local_slot, topic_command.peer_slot)?
+                    if topic_command.echo_discover_peers {
+                        validate_local_slot(domain, topic_command.local_slot)?
+                    } else {
+                        validate_slots(domain, topic_command.local_slot, topic_command.peer_slot)?
+                    }
                     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
                         let timer = std.time.Timer.start()
                         let wait = EchoWait { timer, timeout_ns: topic_command.echo_timeout_ns, once: topic_command.echo_once }
@@ -259,41 +302,19 @@ pub fn main() -> u8 {
                                 _ => ?,
                             }
                         } else { topic_command.clone() }
-                        if wait.timeout_ns is .Some(limit) && timer.elapsed_ns() >= limit { return 0 }
-                        provide { bros.dds.Loopback(domain, ready.local_slot, ready.peer_slot) } {
-                            match ready.action {
-                                .EchoRaw(type_name) => {
-                                    let config = bros.EndpointConfig {
-                                        topic: ready.topic.clone(), type_name, qos: ready.qos, raw_payload: true,
-                                    }
-                                    echo_sample(config, wait, raw_echo_text)?
-                                },
-                                .Echo => echo<bros.std_msgs.msg.String>(ready.topic, ready.qos, wait) { message =>
-                                    "data: ${quoted_yaml_string(message.data)}\n---\n"
-                                }?,
-                                .EchoScalar(kind, field) => echo_scalar(ready.topic, ready.qos, wait, kind, field)?,
-                                .EchoOdometry(field) => echo<bros.nav_msgs.msg.Odometry>(ready.topic, ready.qos, wait) { message =>
-                                    if field is .Some(selected) { odometry_field_yaml(message, selected) } else { odometry_yaml(message) }
-                                }?,
-                                .EchoTwist(field) => echo<bros.geometry_msgs.msg.Twist>(ready.topic, ready.qos, wait) { message =>
-                                    if field is .Some(selected) { twist_field_yaml(message, selected) } else { twist_yaml(message) }
-                                }?,
-                                .EchoTwistStamped(field) => echo<bros.geometry_msgs.msg.TwistStamped>(ready.topic, ready.qos, wait) { message =>
-                                    if field is .Some(selected) { twist_field_yaml(message.twist, selected) } else { twist_stamped_yaml(message) }
-                                }?,
-                                .EchoLaserScan(options) => echo<bros.sensor_msgs.msg.LaserScan>(ready.topic, ready.qos, wait) { message =>
-                                    if options.field is .Some(field) { laser_scan_field_yaml(message, field)? }
-                                    else { laser_scan_yaml(message, options.no_arr) }
-                                }?,
-                                .EchoClock(field) => echo<bros.rosgraph_msgs.msg.Clock>(ready.topic, ready.qos, wait) { message =>
-                                    clock_yaml(message, field)
-                                }?,
-                                .EchoJointState(options) => echo<bros.sensor_msgs.msg.JointState>(ready.topic, ready.qos, wait) { message =>
-                                    if options.field is .Some(field) { joint_state_field_yaml(message, field)? }
-                                    else { joint_state_yaml(message, options.no_arr) }
-                                }?,
-                                .Publish(publication) => publish(bros.Node.new("bros_topic_pub", "/")?, ready.topic, publication, ready.qos)?,
-                                .DiscoverEcho { .. } => fail bros.TransportError.Backend { message: "Unresolved topic echo" },
+                        if ready.echo_discover_peers {
+                            provide { std.os.Libc, bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(domain, ready.local_slot, []) } {
+                                let listener = bros.rtps.LoopbackSpdpListener.open(domain, ready.local_slot)?
+                                defer bros.rtps.LoopbackSpdpListener.close(move listener)
+                                run_echo(ready, wait) { try bros.dds.MultiDiscovery.poll_peers(mut listener) }?
+                            }
+                        } else {
+                            provide { bros.dds.Loopback(domain, ready.local_slot, ready.peer_slot) } {
+                                if ready.action is .Publish(publication) {
+                                    publish(bros.Node.new("bros_topic_pub", "/")?, ready.topic, publication, ready.qos)?
+                                } else {
+                                    run_echo(ready, wait, fixed_echo_peers)?
+                                }
                             }
                         }
                     }

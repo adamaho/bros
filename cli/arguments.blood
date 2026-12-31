@@ -20,6 +20,7 @@ Usage:
   bros topic echo TOPIC rosgraph_msgs/msg/Clock --once [--field PATH] [TOPIC OPTIONS]
   bros topic echo TOPIC sensor_msgs/msg/JointState --once [--field PATH] [--no-arr] [TOPIC OPTIONS]
   bros topic echo NAME [TYPE] --timeout SECONDS [--once] [ECHO OUTPUT OPTIONS] [TOPIC OPTIONS]
+  bros topic echo NAME TYPE --discover-peers (--once | --timeout SECONDS [--once]) [ECHO OUTPUT OPTIONS] [TOPIC OPTIONS]
   bros topic pub TOPIC TYPE [YAML] (-1 | --once | --times N) [--rate HZ] [PUBLISH OPTIONS] [TOPIC OPTIONS]
   bros service [--include-hidden-services] list [-t | --show-types] [-c | --count-services] [--include-hidden-services] [--spin-time SECONDS] [--discover-peers | --peer-slot SLOT ...] [--local-slot SLOT]
   bros service [--include-hidden-services] info NAME [--spin-time SECONDS] [--discover-peers | --peer-slot SLOT ...] [--local-slot SLOT]
@@ -123,6 +124,7 @@ priv struct TopicCommand {
     peer_slot: u64,
     echo_timeout_ns: Option<u64>,
     echo_once: bool,
+    echo_discover_peers: bool,
 }
 
 // SharedLoopback can advertise sixteen publishers on the playback participant.
@@ -345,6 +347,7 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
         (!args[4].starts_with("--") || args[4].starts_with("---"))
     let at: u64 = if has_yaml { 5 } else if inferred { type_at } else { type_at + 1 }
     let once = false
+    let discover_peers = false
     let output = EchoOutput {}
     let truncate_length = false
     let full_length = false
@@ -365,6 +368,7 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
         match flag {
             "--once" if !once => once = true,
             "-1" if publishing && !once => once = true,
+            "--discover-peers" if !publishing && !discover_peers => discover_peers = true,
             "--raw" if !publishing && !output.raw => output.raw = true,
             "--field" if !publishing && output.field.is_none() => {
                 if at == args.len() || args[at].starts_with("--") {
@@ -430,7 +434,15 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
         fail UsageError { message: "--qos-depth must be at most $max_depth for this endpoint" }
     }
 
-    let (local_slot, peer_slot) = topic_slots(local_slot, peer_slot)?
+    let (local_slot, peer_slot) = if discover_peers {
+        if peer_slot.is_some() {
+            fail UsageError { message: "--discover-peers and --peer-slot cannot be used together" }
+        }
+        if inferred {
+            fail UsageError { message: "topic echo --discover-peers requires an explicit message type" }
+        }
+        (local_slot ?? DISCOVERY_LOCAL_SLOT, 0u64)
+    } else { topic_slots(local_slot, peer_slot)? }
     let action = if publishing {
         let rate = rate ?? 1
         if rate > 1000 { fail UsageError { message: "--rate must be at most 1000 Hz" } }
@@ -473,7 +485,8 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
             typed
         }
     }
-    TopicCommand { topic, action, qos, local_slot, peer_slot, echo_timeout_ns, echo_once: once }
+    TopicCommand { topic, action, qos, local_slot, peer_slot, echo_timeout_ns, echo_once: once,
+        echo_discover_peers: discover_peers }
 }
 
 @derive(Copy)

@@ -89,7 +89,7 @@ test "topic echo only waits for a sample within the remaining overall budget" {
         let timer = std.time.Timer.start()
         std.sys.Clock.Test.advance(std.time.nanos(ECHO_TIMEOUT_NS - 1))
         let path = try {
-            echo<bros.std_msgs.msg.String>("/chatter", bros.QoS.sensor_data(), EchoWait { timer }) { message => message.data.clone() }?
+            echo<bros.std_msgs.msg.String>("/chatter", bros.QoS.sensor_data(), EchoWait { timer }, fixed_echo_peers) { message => message.data.clone() }?
             ""
         } catch {
             std.sys.IoError { kind: .TimedOut, path } => path,
@@ -119,20 +119,35 @@ test "topic echo accepts positive fractional timeouts in either syntax" {
     assert (try parse_topic_command(["topic", "pub", "/chatter", "std_msgs/msg/Int32", "--once", "--timeout", "1"])).is_err()
 }
 
-priv layer RejectExpiredEcho: bros.Transport needs { bros.Transport } {
-    fn subscribe(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.SubscriptionId fails { bros.TransportError } {
-        fail .Backend { message: "expired echo attempted a subscription" }
-    }
-    ..
-}
+test "topic echo discovers peers only for an explicit type without a peer slot" {
+    let typed = parse_topic_command(["topic", "echo", "/probe", "std_msgs/msg/Int32",
+        "--discover-peers", "--field", "data", "--timeout", "4"])?
+    assert typed.echo_discover_peers && typed.local_slot == 9 && !typed.echo_once
+    assert typed.action is .EchoScalar(.Int32, true)
 
-test "topic echo skips subscription when discovery consumes the explicit timeout" {
-    provide { bros.Transport.Memory, RejectExpiredEcho, std.sys.Clock.Test, std.sys.Stdio.Capture } {
-        let timer = std.time.Timer.start()
-        std.sys.Clock.Test.advance(std.time.nanos(10))
-        let wait = EchoWait { timer, timeout_ns: .Some(10) }
-        echo<bros.std_msgs.msg.String>("/chatter", bros.QoS.default(), wait) { message => message.data.clone() }?
-        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    let raw = parse_topic_command(["topic", "echo", "/probe", "example_msgs/msg/Reading",
+        "--discover-peers", "--raw", "--local-slot", "0", "--once"])?
+    assert raw.echo_discover_peers && raw.local_slot == 0 && raw.echo_once
+    assert raw.action is .EchoRaw("example_msgs/msg/Reading")
+
+    let rejected: Vec<(Vec<str>, str)> = [
+        (["topic", "echo", "/probe", "--discover-peers", "--once"],
+            "topic echo --discover-peers requires an explicit message type"),
+        (["topic", "echo", "/probe", "std_msgs/msg/Int32", "--peer-slot", "0", "--discover-peers", "--once"],
+            "--discover-peers and --peer-slot cannot be used together"),
+        (["topic", "echo", "/probe", "std_msgs/msg/Int32", "--discover-peers", "--discover-peers", "--once"],
+            "unexpected or repeated option: --discover-peers"),
+        (["topic", "pub", "/probe", "std_msgs/msg/Int32", "--once", "--discover-peers"],
+            "unexpected or repeated option: --discover-peers"),
+    ]
+    for (args, expected) in rejected {
+        let message = try {
+            let _ = parse_topic_command(args)?
+            ""
+        } catch {
+            UsageError { message, .. } => message,
+        }
+        assert message == expected
     }
 }
 
@@ -141,7 +156,7 @@ test "topic echo explicit timeout expires silently after only the remaining budg
         let timer = std.time.Timer.start()
         std.sys.Clock.Test.advance(std.time.nanos(15_000_000))
         let wait = EchoWait { timer, timeout_ns: .Some(20_000_000) }
-        echo<bros.std_msgs.msg.String>("/chatter", bros.QoS.sensor_data(), wait) { message => message.data.clone() }?
+        echo<bros.std_msgs.msg.String>("/chatter", bros.QoS.sensor_data(), wait, fixed_echo_peers) { message => message.data.clone() }?
         assert timer.elapsed_ns() == 20_000_000
         assert std.sys.Stdio.Capture.stdout_text()? == ""
     }
@@ -205,7 +220,7 @@ test "raw topic echo prints exactly one opaque sample with stock escaping and pa
         let payload = b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x00\x00\t\n\r\x1f \"'A\\~\x7f\x80\xff\x00\x00"
         bros.Transport.publish(pub_id, payload)?
         bros.Transport.publish(pub_id, b"second sample")?
-        echo_sample(config, EchoWait { timer: std.time.Timer.start() }, raw_echo_text)?
+        echo_sample(config, EchoWait { timer: std.time.Timer.start() }, fixed_echo_peers, raw_echo_text)?
         assert std.sys.Stdio.Capture.stdout_text()? ==
             "b'\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x0e\\x00\\x00\\x00\\x00\\t\\n\\r\\x1f \"\\'A\\\\~\\x7f\\x80\\xff\\x00\\x00'\n---\n"
     }
@@ -225,7 +240,7 @@ test "topic echo streams retained samples without extending its timeout" {
         bros.Transport.publish(pub_id, b"second")?
         let timer = std.time.Timer.start()
         let wait = EchoWait { timer, timeout_ns: .Some(15_000_000), once: false }
-        echo_sample(config, wait, raw_echo_text)?
+        echo_sample(config, wait, fixed_echo_peers, raw_echo_text)?
         assert std.sys.Stdio.Capture.stdout_text()? == "b'first'\n---\nb'second'\n---\n"
         assert timer.elapsed_ns() == 15_000_000
     }

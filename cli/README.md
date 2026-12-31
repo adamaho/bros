@@ -67,8 +67,9 @@ the same defaults and overrides as explicit-type `echo`:
 These CLI flags affect DDS endpoint negotiation only. The CLI does not
 assert liveliness or enforce lease expiry.
 
-These two commands use UDPv4 loopback with one DDS peer. `ROS_DOMAIN_ID` must be a
-decimal integer in `0`–`232` and defaults to `0` when unset. `--peer-slot`
+By default, these two commands use UDPv4 loopback with one DDS peer.
+`ROS_DOMAIN_ID` must be a decimal integer in `0`–`232` and defaults to `0`
+when unset. `--peer-slot`
 defaults to `0`; `--local-slot` defaults to `1` unless the peer slot is `1`,
 in which case it defaults to `0`. Both slots must be distinct nonnegative
 decimal integers whose DDS ports fit the domain. Choose an unused local slot.
@@ -110,6 +111,15 @@ an explicit type when the timeout is two seconds or less so that time remains
 for receiving samples. Lyrical starts its timer after type lookup.
 Without `--timeout`, `bros` still requires `--once` and exits 1 if no sample
 arrives within the existing 10-second budget.
+
+On Linux, pass an explicit type and `--discover-peers` to receive from DDS
+publishers that announce on loopback multicast, including publishers that
+start while echo is running. This mode defaults to local slot `9`, accepts
+`--local-slot`, and cannot be combined with `--peer-slot`.
+
+```sh
+.blood/bros topic echo /chatter std_msgs/msg/String --discover-peers --timeout 15
+```
 
 Full JointState output quotes joint names.
 
