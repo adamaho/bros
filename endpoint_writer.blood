@@ -2,13 +2,15 @@ namespace bros.rtps
 
 /// Encode an alive SEDP endpoint payload, including the PL_CDR_LE encapsulation.
 /// Supply DDS wire names (e.g. rt/chatter and std_msgs::msg::dds_::String_).
+/// For bundled Lyrical topic types, the wire type name selects a fixed ROS
+/// type hash. Use those names only for their exact standard definitions.
 /// Malformed offsets are relative to the payload. Overflow indicates a name
 /// longer than the DDSI-RTPS limit of 256 octets excluding the terminator.
 pub fn encode_sedp(endpoint: SedpEndpoint, kind: SedpKind) -> Vec<u8> fails { std.Malformed, std.Overflow } {
     encode_sedp_parameters(endpoint, kind, .None)?
 }
 
-/// Encode an alive endpoint with explicit KeepLast history for DDS introspection.
+/// Like `encode_sedp`, with explicit KeepLast history for DDS introspection.
 /// The resolved depth must fit a positive signed DDS long.
 pub fn encode_sedp_with_history(endpoint: SedpEndpoint, kind: SedpKind, depth: u64)
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
@@ -72,6 +74,20 @@ priv fn encode_sedp_parameters(endpoint: SedpEndpoint, kind: SedpKind, history_d
         payload.push_u32_le(locator.port.to_u32())
         payload.push_bytes([0; 12])
         payload.push_bytes(address)
+    }
+    if endpoint.topic_name.starts_with("rt/") && lyrical_topic_type_hash(endpoint.type_name) is .Some(hash) {
+        // rmw_fastrtps_shared_cpp 9.4.12 src/qos.cpp stores the bytes of
+        // "typehash=RIHS01_…;" in UserDataQosPolicy, without a NUL terminator.
+        let count = "typehash=".len() + hash.len() + ";".len()
+        let padding = (4 - count % 4) % 4
+        sedp_write_parameter(mut payload, 0x002c, (4 + count + padding).to_u16()) // PID_USER_DATA
+        payload.push_u32_le(count.to_u32()) // sequence<octet> length excludes padding
+        payload.push_str("typehash=")
+        payload.push_str(hash)
+        payload.push_str(";")
+        for _ in 0..padding {
+            payload.push_byte(0)
+        }
     }
     sedp_write_parameter(mut payload, 0x0001, 0) // PID_SENTINEL
     std.bytes.Bytes.into_vec(move payload)
