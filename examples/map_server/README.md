@@ -10,6 +10,13 @@ uses slot 0. With `--blood-peer`, the server instead accepts requests
 from a Blood `SerializedClient` on slot 13 and sends replies to slot 14.
 Open that client with domain 0, local slot 13 and peer slots 1 and 2.
 
+With `--owned`, `SerializedServer.open_owned` places the request reader,
+reply writer and graph writer on one participant in slot 1. The stock
+caller or observer uses slot 0. In the isolated container below, start
+`/map-server --owned` and run `ros2 node info /map_server --no-daemon`
+to see `/map: nav_msgs/srv/GetMap` under Service Servers. This mode accepts
+`--obstacle` and excludes `--blood-peer`, which expects two server slots.
+
 Build from the repository root:
 
 ```sh

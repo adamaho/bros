@@ -22,7 +22,7 @@ priv fn poll_serving(mut server: bros.services.SerializedServer, mut reply: bros
     delivery?
 }
 
-priv fn serve(blood_peer: bool, obstacle: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn serve(blood_peer: bool, obstacle: bool, owned: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { bros.TransportError, bros.services.Error, bros.sim.RoomObstacleError, std.sys.IoError, std.Malformed, std.Overflow } {
     let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
     let grid = bros.sim.room_map(stamp)
@@ -30,8 +30,13 @@ priv fn serve(blood_peer: bool, obstacle: bool) needs { std.sys.Net, std.sys.Clo
     let response = bros.nav_msgs.srv.GetMapResponse { map: grid }.encode()?
     // The stock Fast DDS caller uses slot 0 for both service legs.
     let (request_slot, reply_slot): (u64, u64) = if blood_peer { (13, 14) } else { (0, 0) }
-    let server = bros.services.SerializedServer.open(0, 1, request_slot, reply_slot,
-        SERVICE, "nav_msgs/srv/GetMap", MAX_REQUESTS)?
+    let server = if owned {
+        bros.services.SerializedServer.open_owned(0, 1, 0, 0, SERVICE, "nav_msgs/srv/GetMap", MAX_REQUESTS,
+            bros.EndpointOwner { name: "map_server", node_namespace: "/" })?
+    } else {
+        bros.services.SerializedServer.open(0, 1, request_slot, reply_slot,
+            SERVICE, "nav_msgs/srv/GetMap", MAX_REQUESTS)?
+    }
     defer server.close()
     let reply = bros.services.ReplyBuffer.new()
 
@@ -46,19 +51,21 @@ priv fn serve(blood_peer: bool, obstacle: bool) needs { std.sys.Net, std.sys.Clo
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let blood_peer = false
+        let owned = false
         let obstacle = false
         for arg in std.os.args() {
             match arg {
-                "--blood-peer" if !blood_peer => blood_peer = true,
+                "--blood-peer" if !blood_peer && !owned => blood_peer = true,
+                "--owned" if !owned && !blood_peer => owned = true,
                 "--obstacle" if !obstacle => obstacle = true,
                 _ => {
-                    std.sys.Stdio.eprintln("Usage: map-server [--blood-peer] [--obstacle]")
+                    std.sys.Stdio.eprintln("Usage: map-server [--blood-peer | --owned] [--obstacle]")
                     return 2
                 },
             }
         }
         try {
-            serve(blood_peer, obstacle)?
+            serve(blood_peer, obstacle, owned)?
             0
         } catch {
             bros.TransportError.Backend { message } => {
