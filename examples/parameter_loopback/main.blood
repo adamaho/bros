@@ -58,7 +58,7 @@ priv fn decode_request(payload: [u8]) -> bros.rcl_interfaces.srv.GetParametersRe
     }
 }
 
-priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str, benchmark: bool)
+priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str, benchmark: bool, expect_true: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio }
     fails { bros.TransportError, bros.services.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let discovery = std.time.Timer.start()
@@ -83,8 +83,11 @@ priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str, benchmar
     let latencies = Vec.with_capacity<u64>(MEASURED_CALLS)
     for i in 0..(WARMUP_CALLS + MEASURED_CALLS) {
         let start = std.time.Timer.start()
-        let _ = call_parameter(mut tx, mut rx, mut correlation, request, service, true)?
+        let value = call_parameter(mut tx, mut rx, mut correlation, request, service, true)?
         let elapsed_ns = start.elapsed_ns()
+        if expect_true && !value {
+            fail bros.TransportError.Backend { message: "$service: expected $PARAMETER=true" }
+        }
         if i >= WARMUP_CALLS { latencies.push(elapsed_ns) }
     }
     latencies.sort()
@@ -160,7 +163,7 @@ priv fn serve_parameter(mut rx: Endpoint, mut tx: Endpoint, node: bros.Node, ser
     fail bros.TransportError.Backend { message: "timed out waiting for a request on $service" }
 }
 
-priv fn run(node_name: str, client: bool, benchmark: bool, blood_peer: bool)
+priv fn run(node_name: str, client: bool, benchmark: bool, blood_peer: bool, expect_true: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
     fails { bros.NameError, bros.TransportError, bros.services.Error, bros.parameters.Error,
         std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
@@ -173,7 +176,7 @@ priv fn run(node_name: str, client: bool, benchmark: bool, blood_peer: bool)
     defer close_endpoint(move response)
 
     if client {
-        get_parameter(mut request, mut response, service, benchmark)?
+        get_parameter(mut request, mut response, service, benchmark, expect_true)?
     } else {
         let _ = node.declare_parameter(PARAMETER, .Bool(true), bros.parameters.Descriptor {})?
         serve_parameter(mut request, mut response, node, service)?
@@ -183,14 +186,16 @@ priv fn run(node_name: str, client: bool, benchmark: bool, blood_peer: bool)
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
-        let blood_peer = args.len() == 4 && args[3] == "--blood-peer"
-        let benchmark = (args.len() == 3 || blood_peer) && args[0] == "--client" && args[2] == "--benchmark"
+        let expect_true = args.len() >= 4 && args[args.len() - 1] == "--expect-true"
+        let count = if expect_true { args.len() - 1 } else { args.len() }
+        let blood_peer = count == 4 && args[3] == "--blood-peer"
+        let benchmark = (count == 3 || blood_peer) && args[0] == "--client" && args[2] == "--benchmark"
         if !benchmark && (args.len() != 2 || (args[0] != "--client" && args[0] != "--server")) {
-            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark [--blood-peer]] | --server NODE")
+            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark [--blood-peer] [--expect-true]] | --server NODE")
             return 2
         }
         try {
-            run(args[1], args[0] == "--client", benchmark, blood_peer)?
+            run(args[1], args[0] == "--client", benchmark, blood_peer, expect_true)?
             0
         } catch {
             bros.TransportError.Backend { message } => {
