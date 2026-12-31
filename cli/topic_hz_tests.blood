@@ -6,6 +6,7 @@ test "topic hz parses Lyrical window and wall time with multiple peer slots" {
         return
     }
     assert defaults.topic == "/_chatter" && defaults.window == 10_000
+    assert !defaults.simulated
     assert defaults.options.peer_slots == [0] && defaults.options.local_slot == 1
     let .TopicHz(selected) = parse_command(["topic", "hz", "-w", "1", "chatter",
         "--wall-time", "--spin-time", "0.5", "--peer-slot", "0", "--peer-slot", "1"])? else {
@@ -13,6 +14,7 @@ test "topic hz parses Lyrical window and wall time with multiple peer slots" {
         return
     }
     assert selected.topic == "/chatter" && selected.window == 1
+    assert !selected.simulated
     assert selected.options.peer_slots == [0, 1] && selected.options.local_slot == 2
     assert selected.options.spin_ns == 500_000_000
     assert (try parse_command(["topic", "hz"])).is_err()
@@ -23,6 +25,17 @@ test "topic hz parses Lyrical window and wall time with multiple peer slots" {
     for size in ["0", "-1", "1.5", "18446744073709551616"] {
         assert (try parse_command(["topic", "hz", "/chatter", "--window", size.clone()])).is_err()
     }
+}
+
+test "topic hz accepts Lyrical sim-time aliases and wall time takes precedence" {
+    for flag in ["-s", "--use-sim-time"] {
+        assert parse_topic_measurement([flag.clone(), "/chatter"], .Hz)?.simulated
+        assert !parse_topic_measurement([flag.clone(), "--wall-time", "/chatter"], .Hz)?.simulated
+        assert !parse_topic_measurement(["--wall-time", "/chatter", flag.clone()], .Hz)?.simulated
+        assert (try parse_topic_measurement(["/chatter", flag.clone()], .Bw)).is_err()
+        assert (try parse_topic_measurement(["/chatter", flag.clone()], .Delay)).is_err()
+    }
+    assert (try parse_topic_measurement(["/chatter", "-s", "--use-sim-time"], .Hz)).is_err()
 }
 
 test "topic measurements accept liveliness overrides without changing defaults" {
@@ -74,16 +87,16 @@ test "topic hz configures a serialized reader for a discovered custom type and r
 test "topic hz reports only fresh arrival intervals and rolls the configured window" {
     provide { std.sys.Clock.Test } {
         let measurements = start_hz_measurements(2)
-        record_hz_arrival(mut measurements)
+        record_hz_arrival(mut measurements, std.sys.Clock.wall().ns)
         std.sys.Clock.Test.advance(std.time.millis(1000))
-        record_hz_arrival(mut measurements)
+        record_hz_arrival(mut measurements, std.sys.Clock.wall().ns)
         assert report_hz(mut measurements).is_none()
         std.sys.Clock.Test.advance(std.time.millis(100))
-        record_hz_arrival(mut measurements)
+        record_hz_arrival(mut measurements, std.sys.Clock.wall().ns)
         std.sys.Clock.Test.advance(std.time.millis(200))
-        record_hz_arrival(mut measurements)
+        record_hz_arrival(mut measurements, std.sys.Clock.wall().ns)
         std.sys.Clock.Test.advance(std.time.millis(300))
-        record_hz_arrival(mut measurements)
+        record_hz_arrival(mut measurements, std.sys.Clock.wall().ns)
         assert report_hz(mut measurements).is_none()
         std.sys.Clock.Test.advance(std.time.millis(400))
         assert report_hz(mut measurements) ==
@@ -103,15 +116,15 @@ priv layer HzTestWall(wall_ns: i64): std.sys.Clock needs { std.sys.Clock.TestCon
 test "topic hz retains equal-timestamp intervals but suppresses a repeated report timestamp" {
     provide { std.sys.Clock.Test } {
         let measurements = start_hz_measurements(2)
-        provide { HzTestWall(1_000_000_000) } { record_hz_arrival(mut measurements) }
-        provide { HzTestWall(1_250_000_000) } { record_hz_arrival(mut measurements) }
+        record_hz_arrival(mut measurements, 1_000_000_000)
+        record_hz_arrival(mut measurements, 1_250_000_000)
         std.sys.Clock.Test.advance(std.time.millis(1000))
         assert report_hz(mut measurements) ==
             .Some("average rate: 4.000\n\tmin: 0.250s max: 0.250s std dev: 0.00000s window: 1\n")
-        provide { HzTestWall(1_250_000_000) } { record_hz_arrival(mut measurements) }
+        record_hz_arrival(mut measurements, 1_250_000_000)
         std.sys.Clock.Test.advance(std.time.millis(1000))
         assert report_hz(mut measurements).is_none()
-        provide { HzTestWall(1_500_000_000) } { record_hz_arrival(mut measurements) }
+        record_hz_arrival(mut measurements, 1_500_000_000)
         std.sys.Clock.Test.advance(std.time.millis(1000))
         assert report_hz(mut measurements) ==
             .Some("average rate: 8.000\n\tmin: 0.000s max: 0.250s std dev: 0.12500s window: 2\n")
@@ -119,25 +132,91 @@ test "topic hz retains equal-timestamp intervals but suppresses a repeated repor
 }
 
 test "topic hz uses wall arrivals and a monotonic reporting cadence across wall clock resets" {
-    provide { std.sys.Clock.Test } {
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let config = bros.EndpointConfig { topic: "/chatter", type_name: "std_msgs/msg/String", qos: bros.QoS.default() }
+        let publisher = bros.Transport.advertise(config)?
+        defer bros.Transport.unadvertise(publisher)?
+        let id = bros.Transport.subscribe(config)?
+        defer bros.Transport.unsubscribe(id)?
+        let clock = bros.time.Clock.new(.Ros)
+        let source = open_hz_time_source(false, mut clock)?
+        assert source.is_none()
         let measurements = start_hz_measurements(1)
-        provide { HzTestWall(1_000_000_000) } { record_hz_arrival(mut measurements) }
-        provide { HzTestWall(1_250_000_000) } { record_hz_arrival(mut measurements) }
-        provide { HzTestWall(1_500_000_000) } { record_hz_arrival(mut measurements) }
+        for wall in [1_000_000_000i64, 1_250_000_000, 1_500_000_000] {
+            bros.Transport.publish(publisher, [])?
+            provide { HzTestWall(wall) } { assert sample_topic_hz(id, source, mut clock, mut measurements)? }
+        }
         assert report_hz(mut measurements).is_none()
         std.sys.Clock.Test.advance(std.time.millis(1000))
         assert report_hz(mut measurements) ==
             .Some("average rate: 4.000\n\tmin: 0.250s max: 0.250s std dev: 0.00000s window: 1\n")
-        provide { HzTestWall(900_000_000) } { record_hz_arrival(mut measurements) }
+        bros.Transport.publish(publisher, [])?
+        provide { HzTestWall(900_000_000) } { assert sample_topic_hz(id, source, mut clock, mut measurements)? }
         std.sys.Clock.Test.advance(std.time.millis(1000))
         assert report_hz(mut measurements).is_none()
-        provide { HzTestWall(900_000_000) } { record_hz_arrival(mut measurements) }
+        bros.Transport.publish(publisher, [])?
+        provide { HzTestWall(900_000_000) } { assert sample_topic_hz(id, source, mut clock, mut measurements)? }
         std.sys.Clock.Test.advance(std.time.millis(1000))
         assert report_hz(mut measurements) ==
             .Some("average rate: 0.000\n\tmin: 0.000s max: 0.000s std dev: 0.00000s window: 1\n")
-        provide { HzTestWall(1_400_000_000) } { record_hz_arrival(mut measurements) }
+        bros.Transport.publish(publisher, [])?
+        provide { HzTestWall(1_400_000_000) } { assert sample_topic_hz(id, source, mut clock, mut measurements)? }
         std.sys.Clock.Test.advance(std.time.millis(1000))
         assert report_hz(mut measurements) ==
             .Some("average rate: 2.000\n\tmin: 0.500s max: 0.500s std dev: 0.00000s window: 1\n")
+    }
+}
+
+test "topic hz samples /clock while its report deadline stays monotonic through pauses and rewinds" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let config = bros.EndpointConfig { topic: "/chatter", type_name: "std_msgs/msg/String", qos: bros.QoS.default() }
+        let publisher = bros.Transport.advertise(config)?
+        defer bros.Transport.unadvertise(publisher)?
+        let id = bros.Transport.subscribe(config)?
+        defer bros.Transport.unsubscribe(id)?
+        let node = bros.Node.new("simulator", "/")?
+        let ticks = node.create_publisher<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.sensor_data())?
+        defer ticks.destroy()?
+        let clock = bros.time.Clock.new(.Ros)
+        let source = open_hz_time_source(true, mut clock)?
+        let .Some(subscription) = source else { assert false; return }
+        defer subscription.destroy()?
+        let measurements = start_hz_measurements(10)
+
+        bros.Transport.publish(publisher, [])?
+        assert sample_topic_hz(id, source, mut clock, mut measurements)?
+        assert measurements.last_arrival.is_none()
+        for stamp in [100_000_000u32, 600_000_000] {
+            ticks.publish(bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time { sec: 2, nanosec: stamp } })?
+            bros.Transport.publish(publisher, [])?
+            assert sample_topic_hz(id, source, mut clock, mut measurements)?
+        }
+        assert report_hz(mut measurements).is_none()
+
+        // The simulation is paused, but the pending report is still emitted.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert report_hz(mut measurements) ==
+            .Some("average rate: 2.000\n\tmin: 0.500s max: 0.500s std dev: 0.00000s window: 1\n")
+        bros.Transport.publish(publisher, [])?
+        assert sample_topic_hz(id, source, mut clock, mut measurements)?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert report_hz(mut measurements).is_none()
+
+        // Rewind between arrivals: discard the old window before reporting again.
+        ticks.publish(bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 400_000_000 } })?
+        assert !sample_topic_hz(id, source, mut clock, mut measurements)?
+        assert measurements.intervals.is_empty() && measurements.last_arrival.is_none()
+        for stamp in [700_000_000u32, 950_000_000] {
+            ticks.publish(bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time { sec: 2, nanosec: stamp } })?
+            bros.Transport.publish(publisher, [])?
+            assert sample_topic_hz(id, source, mut clock, mut measurements)?
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert report_hz(mut measurements) ==
+            .Some("average rate: 4.000\n\tmin: 0.250s max: 0.250s std dev: 0.00000s window: 1\n")
+        ticks.publish(bros.rosgraph_msgs.msg.Clock { clock: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 } })?
+        bros.Transport.publish(publisher, [])?
+        assert sample_topic_hz(id, source, mut clock, mut measurements)?
+        assert measurements.intervals.is_empty() && measurements.last_arrival.is_none()
     }
 }

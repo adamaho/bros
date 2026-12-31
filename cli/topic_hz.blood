@@ -24,6 +24,7 @@ priv fn measurement_report_due(mut last_report_ns: u64) -> bool needs { std.sys.
 priv struct TopicMeasurement {
     topic: str,
     window: u64,
+    simulated: bool,
     options: GraphListOptions,
     qos: TopicQosOverrides,
 }
@@ -32,6 +33,7 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
     let name: Option<str> = .None
     let window: Option<u64> = .None
     let wall_time = false
+    let use_sim_time = false
     let graph_args: Vec<str> = []
     let qos = TopicQosOverrides {}
     let at: u64 = 0
@@ -43,9 +45,8 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
                 window = .Some(option_number(args, at, "--window")?)
                 at += 1
             },
-            // The CLI has no use_sim_time override, so its default ROS time is
-            // already system time. Accept the stock flag as an explicit choice.
             "--wall-time" if measure is .Hz && !wall_time => wall_time = true,
+            "-s" | "--use-sim-time" if measure is .Hz && !use_sim_time => use_sim_time = true,
             "--qos-liveliness" | "--qos-liveliness-lease-duration-seconds" => {
                 parse_topic_qos_option(mut qos, args, at, flag)?
                 at += 1
@@ -77,7 +78,8 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
         fail UsageError { message: "--qos-depth must be at most $max_depth for this endpoint" }
     }
     let default_window: u64 = if measure is .Bw { 100 } else { 10_000 }
-    TopicMeasurement { topic, window: window ?? default_window, options: parse_graph_list(graph_args, .TopicMeasurement)?, qos }
+    TopicMeasurement { topic, window: window ?? default_window, simulated: use_sim_time && !wall_time,
+        options: parse_graph_list(graph_args, .TopicMeasurement)?, qos }
 }
 
 priv struct HzMeasurements {
@@ -92,16 +94,20 @@ priv fn start_hz_measurements(window: u64) -> HzMeasurements needs { std.sys.Clo
     HzMeasurements { window, intervals: std.VecDeque.new(), last_report_ns: std.sys.Clock.now() }
 }
 
-priv fn record_hz_arrival(mut measurements: HzMeasurements) needs { std.sys.Clock } {
-    let now = std.sys.Clock.wall().ns
-    let previous = measurements.last_arrival
-    measurements.last_arrival = if now > 0 { .Some(now) } else { .None }
-    let .Some(previous) = previous else { return }
-    if now < previous {
-        measurements.intervals.clear()
-        measurements.last_printed_arrival = .None
-        return
+priv fn reset_hz_window(mut measurements: HzMeasurements) {
+    measurements.intervals.clear()
+    measurements.last_arrival = .None
+    measurements.last_printed_arrival = .None
+}
+
+priv fn record_hz_arrival(mut measurements: HzMeasurements, now: i64) {
+    if measurements.last_arrival is .Some(last) && now < last {
+        reset_hz_window(mut measurements)
     }
+    if now <= 0 { return }
+    let previous = measurements.last_arrival
+    measurements.last_arrival = .Some(now)
+    let .Some(previous) = previous else { return }
     if measurements.intervals.len() == measurements.window {
         let _ = measurements.intervals.pop_front()
     }
@@ -156,12 +162,43 @@ priv fn format_duration_report(label: str, average: f64, stats: DurationStatisti
     output
 }
 
-priv fn monitor_topic_hz(id: bros.SubscriptionId, window: u64)
-    needs { bros.Transport, std.sys.Clock, std.sys.Stdio } fails { bros.TransportError, std.sys.IoError } {
+priv fn open_hz_time_source(simulated: bool, mut clock: bros.time.Clock) -> Option<bros.time.TimeSource>
+    needs { bros.Transport } fails { bros.NameError, bros.TransportError, bros.time.ClockError } {
+    if !simulated { return .None }
+    let node = bros.Node.new(measurement_node(.Hz), "/")?
+    clock.enable_ros_time_override(true)?
+    .Some(bros.time.TimeSource.new(node)?)
+}
+
+priv fn sample_topic_hz(id: bros.SubscriptionId, source: Option<bros.time.TimeSource>,
+    mut clock: bros.time.Clock, mut measurements: HzMeasurements) -> bool
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError, bros.time.ClockError, std.Overflow } {
+    let received = bros.Transport.take(id)?.is_some()
+    if source is .Some(subscription) {
+        let previous = clock.now_ns()?
+        let timers: [bros.time.Timer; 0] = []
+        let sample = subscription.poll(mut clock, mut timers) catch {
+            std.Malformed { .. } | bros.rosgraph_msgs.msg.TimestampError.InvalidNanosec => .None,
+            _ => ?,
+        }
+        // A rewind invalidates the window even when no monitored message arrives.
+        if sample is .Some(now) && now < previous { reset_hz_window(mut measurements) }
+    }
+    if received { record_hz_arrival(mut measurements, clock.now_ns()?) }
+    received
+}
+
+priv fn monitor_topic_hz(id: bros.SubscriptionId, window: u64, simulated: bool)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, bros.time.ClockError, std.Overflow, std.sys.IoError } {
+    let clock = bros.time.Clock.new(.Ros)
+    let source = open_hz_time_source(simulated, mut clock)?
+    defer {
+        if source is .Some(subscription) { subscription.destroy()? }
+    }
     let measurements = start_hz_measurements(window)
     loop {
-        let received = bros.Transport.take(id)?.is_some()
-        if received { record_hz_arrival(mut measurements) }
+        let received = sample_topic_hz(id, source, mut clock, mut measurements)?
         if report_hz(mut measurements) is .Some(output) { std.sys.Stdio.write_out(output)? }
         if !received { std.sys.Clock.sleep(std.time.nanos(MEASUREMENT_POLL_NS)) }
     }
@@ -169,7 +206,7 @@ priv fn monitor_topic_hz(id: bros.SubscriptionId, window: u64)
 
 priv fn topic_measure(command: TopicMeasurement, measure: TopicMeasure)
     needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
-    fails { UsageError, bros.TransportError, std.sys.IoError, std.Overflow } {
+    fails { UsageError, bros.NameError, bros.TransportError, bros.time.ClockError, std.sys.IoError, std.Overflow } {
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), command.options)?
     let options = prepare_graph_list(domain, command.options.clone())?
     let verb = if measure is .Delay { "measure delay for" } else { "measure" }
@@ -187,7 +224,7 @@ priv fn topic_measure(command: TopicMeasurement, measure: TopicMeasure)
         let id = bros.Transport.subscribe(config, .Some(owner))?
         defer bros.Transport.unsubscribe(id)?
         match measure {
-            .Hz => monitor_topic_hz(id, command.window)?,
+            .Hz => monitor_topic_hz(id, command.window, command.simulated)?,
             .Bw => {
                 std.sys.Stdio.write_out("Subscribed to [${command.topic}]\n")?
                 monitor_topic_bw(id, command.window)?
