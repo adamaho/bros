@@ -146,6 +146,8 @@ test "topic pub accepts a String sample and finite schedule" {
     assert publication.rate == 1
     assert defaults.qos.reliability is .BestEffort
     assert defaults.qos.durability is .Volatile
+    assert defaults.qos.liveliness is .Automatic
+    assert defaults.qos.liveliness_lease_duration_ns.is_none()
     assert defaults.qos.depth == 5
     assert defaults.local_slot == 1 && defaults.peer_slot == 0
 }
@@ -153,18 +155,24 @@ test "topic pub accepts a String sample and finite schedule" {
 test "topic commands configure QoS and distinct loopback slots" {
     let echo = parse_topic_command(["topic", "echo", "/chatter", "std_msgs/msg/String",
         "--peer-slot", "1", "--qos-reliability", "reliable", "--once",
-        "--qos-durability", "transient_local", "--qos-depth", "7"])?
+        "--qos-durability", "transient_local", "--qos-depth", "7",
+        "--qos-liveliness", "manual_by_topic", "--qos-liveliness-lease-duration-seconds", "1.25"])?
     assert echo.qos.reliability is .Reliable
     assert echo.qos.durability is .TransientLocal
     assert echo.qos.depth == 7
+    assert echo.qos.liveliness is .ManualByTopic
+    assert echo.qos.liveliness_lease_duration_ns == .Some(1_250_000_000)
     assert echo.local_slot == 0 && echo.peer_slot == 1
 
     let publisher = parse_topic_command(["topic", "pub", "/chatter", "std_msgs/msg/String",
         "{data: hello}", "--local-slot", "1", "--peer-slot", "0", "--times", "1",
-        "--qos-reliability", "reliable", "--qos-durability", "volatile", "--qos-depth", "1000"])?
+        "--qos-reliability", "reliable", "--qos-durability", "volatile", "--qos-depth", "1000",
+        "--qos-liveliness", "system_default", "--qos-liveliness-lease-duration-seconds", "1.5e-9"])?
     assert publisher.qos.reliability is .Reliable
     assert publisher.qos.durability is .Volatile
     assert publisher.qos.depth == bros.dds.WRITER_MAX_DEPTH
+    assert publisher.qos.liveliness is .Automatic
+    assert publisher.qos.liveliness_lease_duration_ns == .Some(1)
     assert publisher.local_slot == 1 && publisher.peer_slot == 0
 }
 
@@ -173,6 +181,8 @@ test "topic options reject missing, malformed, and repeated values" {
         ("--qos-reliability", "system_default", "reliable"),
         ("--qos-durability", "persistent", "volatile"),
         ("--qos-depth", "0", "5"),
+        ("--qos-liveliness", "manual_by_participant", "automatic"),
+        ("--qos-liveliness-lease-duration-seconds", "-1", "0"),
         ("--local-slot", "-1", "1"),
         ("--peer-slot", "+0", "0"),
     ] {
@@ -189,6 +199,27 @@ test "topic options reject missing, malformed, and repeated values" {
         "{data: hello}", "--times", "1", "--qos-depth", "1001", "--qos-reliability", "reliable"])).is_err()
     assert (try parse_topic_command(["topic", "echo", "/chatter", "std_msgs/msg/String",
         "--once", "--local-slot", "0", "--peer-slot", "0"])).is_err()
+}
+
+test "topic echo lease conversion validates the DDS range and preserves type discovery" {
+    let flag = "--qos-liveliness-lease-duration-seconds"
+    let defaults = parse_topic_command(["topic", "echo", "/chatter", "--once"])?
+    let .DiscoverEcho { adapt_qos, .. } = defaults.action else { assert false; return }
+    assert adapt_qos
+    let cases: Vec<(str, Option<u64>)> = [
+        ("0", .None),
+        ("0.5e-9", .None),
+        ("2147483647.5", .Some(2_147_483_647_500_000_000)),
+    ]
+    for (value, lease) in cases {
+        let command = parse_topic_command(["topic", "echo", "/chatter", "--once", flag.clone(), value.clone()])?
+        let .DiscoverEcho { adapt_qos, .. } = command.action else { assert false; return }
+        assert !adapt_qos
+        assert command.qos.liveliness_lease_duration_ns == lease
+    }
+    for invalid in ["nan", "inf", "-inf", "1e999", "2147483648", "2147483647.999999999", "1ms"] {
+        assert (try parse_topic_command(["topic", "echo", "/chatter", "--once", flag.clone(), invalid.clone()])).is_err()
+    }
 }
 
 test "topic slots must fit the ROS domain port mapping" {

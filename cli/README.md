@@ -43,6 +43,15 @@ overrides as explicit-type `echo`:
 - `--qos-durability volatile|transient_local`
 - `--qos-depth DEPTH`: positive decimal integer up to 2,147,483,647
   (up to 1,000 for a reliable publisher).
+- `--qos-liveliness system_default|automatic|manual_by_topic`: Blood's
+  system default is `automatic`. ROS's `unknown` and `best_available` are
+  unsupported.
+- `--qos-liveliness-lease-duration-seconds SECONDS`: finite, nonnegative
+  seconds below 2,147,483,648, truncated to whole nanoseconds. A value that
+  converts to zero keeps the profile default (an infinite lease).
+
+Liveliness flags affect DDS endpoint negotiation only. Blood does not
+assert liveliness or enforce lease expiry.
 
 These two commands use UDPv4 loopback with one DDS peer. `ROS_DOMAIN_ID` must be a
 decimal integer in `0`–`232` and defaults to `0` when unset. `--peer-slot`
@@ -274,6 +283,8 @@ the same `ROS_DOMAIN_ID`, `--spin-time` (five seconds by default), and local and
 repeatable peer-slot settings as [node list](#list-nodes). Its depth is 5; it
 requests reliable or transient-local delivery only if every discovered
 publisher offers that policy.
+Passing either liveliness flag selects the sensor-data profile with the
+specified overrides, while still discovering the topic type.
 
 The report shows the average receiving rate in Hz, the minimum, maximum,
 and population standard deviation of inter-arrival times in seconds, and the
@@ -306,8 +317,8 @@ ordinary ROS message types do not need Blood bindings. Discovery, domain, and
 local and repeatable peer-slot settings are the same as for
 [`topic hz`](#measure-a-topics-receiving-rate). By default it chooses
 reliability and durability from the discovered publishers. Supplying
-any of `--qos-reliability`, `--qos-durability`, or `--qos-depth` instead
-overrides the sensor-data profile (best effort, volatile, depth 5).
+any topic QoS flag instead overrides the sensor-data profile
+(best effort, volatile, depth 5).
 
 `-w` or `--window` sets the maximum number of recent messages to retain
 (a positive integer, default 100). Each report divides the received bytes in
@@ -333,8 +344,8 @@ it can differ from the publisher's sending bandwidth.
 `topic delay` discovers a single message type and measures receive wall time
 minus the message's `header.stamp`. It uses the same discovery, domain, and
 peer-slot settings as [`topic hz`](#measure-a-topics-receiving-rate) and the same
-publisher-based defaults and `--qos-reliability`, `--qos-durability`, and
-`--qos-depth` overrides as [`topic bw`](#measure-a-topics-receiving-bandwidth).
+publisher-based defaults and QoS overrides as
+[`topic bw`](#measure-a-topics-receiving-bandwidth).
 
 Supported types have a known leading `std_msgs/msg/Header`, including
 `diagnostic_msgs/msg/DiagnosticArray`, the supported stamped geometry

@@ -6,7 +6,7 @@ Usage:
   bros topic info TOPIC [-v|--verbose] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros topic type TOPIC [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros topic [--include-hidden-topics] find TYPE [-c | --count-topics] [--include-hidden-topics] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
-  bros topic hz NAME [-w WINDOW | --window WINDOW] [--wall-time] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
+  bros topic hz NAME [-w WINDOW | --window WINDOW] [--wall-time] [--spin-time SECONDS] [LIVELINESS OPTIONS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros topic bw NAME [-w WINDOW | --window WINDOW] [--spin-time SECONDS] [TOPIC OPTIONS]
   bros topic delay NAME [-w WINDOW | --window WINDOW] [--spin-time SECONDS] [TOPIC OPTIONS]
   bros topic echo NAME --once [--field PATH] [--no-arr] [TOPIC OPTIONS]
@@ -58,6 +58,8 @@ Topic options:
   --qos-reliability reliable|best_effort
   --qos-durability volatile|transient_local
   --qos-depth DEPTH
+  --qos-liveliness system_default|automatic|manual_by_topic
+  --qos-liveliness-lease-duration-seconds SECONDS
   --local-slot SLOT
   --peer-slot SLOT
 """
@@ -308,7 +310,8 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
                 at += 1
             },
             "--no-arr" => action = echo_without_arrays(action)?,
-            "--qos-reliability" | "--qos-durability" | "--qos-depth" => {
+            "--qos-reliability" | "--qos-durability" | "--qos-depth" |
+            "--qos-liveliness" | "--qos-liveliness-lease-duration-seconds" => {
                 parse_topic_qos_option(mut overrides, args, at, flag)?
                 at += 1
             },
@@ -365,10 +368,13 @@ priv struct TopicQosOverrides {
     reliability: Option<bros.Reliability> = .None,
     durability: Option<bros.Durability> = .None,
     depth: Option<u64> = .None,
+    liveliness: Option<bros.Liveliness> = .None,
+    lease_ns: Option<u64> = .None,
 }
 
 priv fn has_topic_qos_overrides(qos: TopicQosOverrides) -> bool {
     qos.reliability.is_some() || qos.durability.is_some() || qos.depth.is_some()
+        || qos.liveliness.is_some() || qos.lease_ns.is_some()
 }
 
 priv fn parse_topic_qos_option(mut qos: TopicQosOverrides, args: [str], at: u64, flag: str)
@@ -390,15 +396,36 @@ priv fn parse_topic_qos_option(mut qos: TopicQosOverrides, args: [str], at: u64,
             }
         },
         "--qos-depth" if qos.depth.is_none() => qos.depth = .Some(option_number(args, at, flag)?),
+        "--qos-liveliness" if qos.liveliness.is_none() => {
+            qos.liveliness = match value {
+                "system_default" | "automatic" => .Some(.Automatic),
+                "manual_by_topic" => .Some(.ManualByTopic),
+                _ => fail UsageError { message: "$flag requires system_default, automatic, or manual_by_topic" },
+            }
+        },
+        "--qos-liveliness-lease-duration-seconds" if qos.lease_ns.is_none() => {
+            let error = UsageError { message: "$flag requires finite seconds in [0, 2147483648)" }
+            let seconds = std.num.parse_f64(value) catch { std.Malformed { .. } => fail error }
+            let ns = seconds * 1_000_000_000.0
+            let limit_ns = (std.i32.MAX.to_u64() + 1) * 1_000_000_000
+            if !seconds.is_finite() || seconds < 0.0 || ns >= limit_ns.to_f64() { fail error }
+            qos.lease_ns = .Some(ns.to_u64())
+        },
         _ => fail UsageError { message: "unexpected or repeated option: $flag" },
     }
 }
 
 priv fn topic_qos_with(base: bros.QoS, overrides: TopicQosOverrides) -> bros.QoS {
+    // Like the ROS CLI, a lease of zero leaves the profile's lease in place.
+    let lease: Option<u64> = if overrides.lease_ns is .Some(ns) && ns != 0 {
+        .Some(ns)
+    } else { base.liveliness_lease_duration_ns }
     bros.QoS {
         reliability: overrides.reliability ?? base.reliability,
         durability: overrides.durability ?? base.durability,
         depth: overrides.depth ?? base.depth,
+        liveliness: overrides.liveliness ?? base.liveliness,
+        liveliness_lease_duration_ns: lease,
         ..base
     }
 }
