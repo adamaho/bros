@@ -26,6 +26,7 @@ priv struct SharedParticipant {
     disposals: Vec<SedpSample>
     remote: SharedRemote
     retired_prefixes: Vec<[u8; 12]>
+    last_peer_prefix: Option<[u8; 12]>
     last_spdp: Option<u64>
     spdp_sn: i64
     next_spdp: u64
@@ -50,7 +51,8 @@ priv fn new_shared_participant(local: [u8; 12], domain: u32, slot: u64, peer_slo
     SharedParticipant {
         domain, slot, peer_slot, peer_meta: std.sys.SocketAddr.localhost(ports.discovery), local,
         ownership, endpoints: [], graph, graph_announcement, sedp, disposals: [],
-        remote: new_shared_remote(local, ports.discovery), retired_prefixes: [], last_spdp: .None, spdp_sn: 0,
+        remote: new_shared_remote(local, ports.discovery), retired_prefixes: [], last_peer_prefix: .None,
+        last_spdp: .None, spdp_sn: 0,
         next_spdp: 0, next_sedp: 0, publication_count: 0, subscription_count: 0, ack_counts: [0; 2], replay: true,
         bytes: std.bytes.Bytes.new(),
     }
@@ -131,7 +133,11 @@ priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: 
     if prefix == state.local || prefix == [0; 12] || state.retired_prefixes.contains(prefix) { return }
     let previous = shared_remote_prefix(state.remote)
     let last_sn = shared_remote_spdp_sn(state.remote)
-    let replacement = previous.is_some() && previous != .Some(prefix)
+    let had_publications = state.remote.publications.remote().is_some()
+    let had_subscriptions = state.remote.subscriptions.remote().is_some()
+    // Discovery can expire before we know whether to discard the outgoing
+    // SEDP history. The same peer may still need its pending disposals.
+    let replacement = state.last_peer_prefix.is_some() && state.last_peer_prefix != .Some(prefix)
     let refresh = replacement
     let observation = if replacement {
         // Do not evict an older GUID while the current peer is alive. Once
@@ -140,8 +146,8 @@ priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: 
         let candidate = new_shared_remote(state.local, state.peer_meta.port())
         let observed = observe_shared_remote(mut candidate, raw)?
         if observed.is_none() || shared_remote_prefix(candidate).is_none() { return }
-        let .Some(retired) = previous else { return }
-        reset_shared_peer(mut state)?
+        let .Some(retired) = state.last_peer_prefix else { return }
+        if previous.is_some() { reset_shared_peer(mut state)? }
         state.retired_prefixes.push(retired)
         state.remote = move candidate
         state.disposals.clear()
@@ -158,9 +164,15 @@ priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: 
     }
     let .Some((pub_ack, sub_ack, repairs)) = observation else { return }
     let .Some(remote) = shared_remote_prefix(state.remote) else { return }
+    state.last_peer_prefix = .Some(remote)
     if refresh || shared_remote_spdp_sn(state.remote) > last_sn {
         state.last_spdp = .Some(now)
         if previous != .Some(remote) { state.next_spdp = 0 }
+    }
+    if (!had_publications && state.remote.publications.remote().is_some())
+        || (!had_subscriptions && state.remote.subscriptions.remote().is_some()) {
+        state.replay = true
+        state.next_sedp = 0
     }
     for endpoint in mut state.endpoints {
         let previous_endpoint = endpoint.session.peer.remote()
@@ -182,7 +194,9 @@ priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: 
     for entry in repairs {
         if entry is .Some(ack) {
             acknowledge_shared_disposals(mut state, ack)
-            repair_shared_sedp(state, meta, remote, ack)?
+            // A pending replay sends the retained changes and marks them as
+            // advertised before any DATA reaches a newly supported reader.
+            if !state.replay { repair_shared_sedp(state, meta, remote, ack)? }
         }
     }
 }

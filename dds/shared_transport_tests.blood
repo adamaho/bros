@@ -154,6 +154,61 @@ test "shared loopback publisher-only peer does not retain unsupported publicatio
         remove_shared_participant_endpoint(mut state, reader, false)?
         assert state.disposals.len() == 1
         assert state.disposals[0].kind() is .Subscription
+
+        let writer = add_shared_participant_endpoint(mut state, config, true, .None)?
+        let now = SHARED_HISTORY_LIMIT + 3
+        announce_shared_sedp(mut state, sockets.meta, now)?
+        assert !state.replay && !state.endpoints[0].advertised
+        let upgraded = participant_packet_with_endpoints([32; 12], domain, peer_slot,
+            SEDP_PUBLICATIONS_ANNOUNCER | SEDP_PUBLICATIONS_DETECTOR |
+            SEDP_SUBSCRIPTIONS_ANNOUNCER | SEDP_SUBSCRIPTIONS_DETECTOR, 2)?
+        observe_shared_meta(mut state, sockets.meta, upgraded, now + 1)?
+        assert shared_remote_prefix(state.remote) == .Some([32; 12])
+        assert state.replay && state.next_sedp == 0
+        announce_shared_sedp(mut state, sockets.meta, now + 1)?
+        assert state.endpoints[0].advertised
+        remove_shared_participant_endpoint(mut state, writer, true)?
+        assert state.disposals.len() == 2
+        assert state.disposals[1].kind() is .Publication
+    }
+}
+
+test "shared loopback retains expired peer disposals only for the same reconnecting GUID" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let domain = (216 + std.rand.below(16)?).to_u32()
+        let slot = std.rand.below(60)? * 2
+        let peer_slot = slot + 1
+        let ports = loopback_ports(domain, slot, peer_slot)?
+        let sockets = bind_loopback_primary(ports)?
+        defer close_loopback_sockets(move sockets)
+        let state = new_shared_participant([35; 12], domain, slot, peer_slot, ports.user)?
+        let original = participant_packet([36; 12], domain, peer_slot, false, 1)?
+        observe_shared_meta(mut state, sockets.meta, original, std.sys.Clock.now())?
+        let config = shared_string_config("/expired", bros.QoS.default())
+        let removed = add_shared_participant_endpoint(mut state, config, true, .None)?
+        let survivor = add_shared_participant_endpoint(mut state, config, true, .None)?
+        announce_shared_sedp(mut state, sockets.meta, std.sys.Clock.now())?
+        assert state.endpoints[1].advertised
+        remove_shared_participant_endpoint(mut state, removed, true)?
+        assert state.disposals.len() == 1
+
+        let lease = std.time.Duration { ns: PEER_IDLE_NS.to_i64() }
+        std.sys.Clock.Test.advance(lease)
+        poll_shared_sockets(mut state, sockets)?
+        assert shared_remote_prefix(state.remote).is_none()
+        observe_shared_meta(mut state, sockets.meta, original, std.sys.Clock.now())?
+        assert shared_remote_prefix(state.remote) == .Some([36; 12])
+        assert state.disposals.len() == 1 && state.endpoints[0].advertised
+
+        std.sys.Clock.Test.advance(lease)
+        poll_shared_sockets(mut state, sockets)?
+        assert shared_remote_prefix(state.remote).is_none()
+        let different = participant_packet([37; 12], domain, peer_slot, true, 1)?
+        observe_shared_meta(mut state, sockets.meta, different, std.sys.Clock.now())?
+        assert shared_remote_prefix(state.remote) == .Some([37; 12])
+        assert state.disposals.is_empty() && !state.endpoints[0].advertised
+        remove_shared_participant_endpoint(mut state, survivor, true)?
+        assert state.disposals.is_empty()
     }
 }
 
