@@ -5,7 +5,47 @@ messages than direct Fast CDR on this machine. At 4,096 bytes, fresh
 decode times were close. These results compare specific implementations
 and APIs. They do not establish a general language speedup.
 
-## String codec
+## Rerun at `e428fbb`
+
+Blood 0.0.28, logical CPU 3, three runs with the command below. The table
+shows the median of the three run medians and their full range in ns/op.
+The first run was consistently slower on this shared host. All three runs
+are included. Allocation counts were identical across runs.
+
+| Operation | Bytes | Median (range) | Allocations/op |
+| --- | ---: | ---: | ---: |
+| String encode, fresh | 16 | 23.8 (23.1–45.7) | 1 |
+| String encode, reused | 16 | 13.4 (13.3–24.1) | 0 |
+| String decode, fresh | 16 | 11.1 (11.1–15.7) | 0 |
+| String encode, fresh | 4,096 | 115.2 (115.1–232.2) | 1 |
+| String encode, reused | 4,096 | 75.6 (73.9–134.5) | 0 |
+| String decode, fresh | 4,096 | 107.0 (105.3–198.8) | 1 |
+| Typed nodes, memory | 16 | 102.9 (98.5–199.6) | 2 |
+| Typed nodes, memory | 4,096 | 302.4 (299.1–563.9) | 3 |
+
+String sizes are input bytes. Typed node sizes are serialized bytes, with one
+publisher and one subscriber. The spread is too wide to infer a small change
+in performance. None of these rows measures network latency.
+
+The same external Lyrical C++ harness and image described below ran three
+times **after** the Blood runs, with the same CPU affinity. Median ns/op:
+
+| String operation | Input bytes | Direct Fast CDR | rclcpp Serialization |
+| --- | ---: | ---: | ---: |
+| Encode, fresh | 16 | 48.1 | 801.3 |
+| Encode, reused | 16 | 39.8 | 756.4 |
+| Decode, fresh | 16 | 53.0 | 821.9 |
+| Decode, reused | 16 | 44.0 | 894.8 |
+| Encode, fresh | 4,096 | 124.4 | 956.3 |
+| Encode, reused | 4,096 | 86.4 | 832.3 |
+| Decode, fresh | 4,096 | 109.2 | 889.5 |
+| Decode, reused | 4,096 | 75.2 | 841.7 |
+
+The separate rclcpp publish/take path measured 3,364 ns at 16 serialized
+bytes and 3,441 ns at 4,096. It uses Fast DDS; the Blood memory timings
+above cannot establish a middleware speedup.
+
+## String codec at `6b00813`
 
 Median nanoseconds per operation, lower is better. Sizes are ASCII input
 bytes before the nine bytes of CDR1 overhead.
