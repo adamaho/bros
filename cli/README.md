@@ -841,13 +841,14 @@ sequentially because they share the client slots.
 .blood/bros service call /enabled std_srvs/srv/SetBool '{data: true}'
 printf 'data: true\n' | .blood/bros service call /enabled std_srvs/srv/SetBool --stdin
 .blood/bros service call /map nav_msgs/srv/GetMap
+.blood/bros service call /tf2_frames tf2_msgs/srv/FrameGraph
 .blood/bros service call /make_plan nav_msgs/srv/GetPlan \
   '{start: {header: {frame_id: odom}}, goal: {header: {frame_id: odom}, pose: {position: {x: 0.50}}}}'
 ```
 
 `NAME` can be absolute or relative to the root namespace. Pass one YAML
 mapping as `REQUEST`, or use `--stdin` to read it through EOF. Requests
-are limited to 8 KiB. `Empty`, `Trigger`, and `GetMap` take an empty
+are limited to 8 KiB. `Empty`, `Trigger`, `GetMap`, and `FrameGraph` take an empty
 mapping; leaving out both input options is equivalent to `{}`. `SetBool` accepts a `data`
 boolean (for example, `true`, `false`, `on`, or `off`) and defaults to
 `false` when omitted. A quoted string is not a boolean.
@@ -890,12 +891,15 @@ The client uses UDPv4 loopback in `ROS_DOMAIN_ID`. By default it uses
 slots 1 and 2 and expects a stock ROS peer on slot 0. With `--blood-peer`,
 the client uses slots 13 and 14, and the Blood server uses slots 1 and 2
 for `Empty`, `GetMap`, or `GetPlan`, 3 and 4 for `SetBool`, and 5 and 6 for `Trigger`.
+The [FrameGraph server](../examples/frame_graph_server/README.md) with
+`--blood-peer` uses slot 1 for both service endpoints. Its response contains
+the frame graph as an escaped YAML string in `frame_yaml`.
 The server must be configured to reply to the same client slots. For example,
 start the [map server](../examples/map_server/README.md) with `--blood-peer`
 or [plan server](../examples/plan_server/README.md) with `--blood-peer`
 and append the flag to the corresponding command above. Run calls
 sequentially because they share the client slots. Service samples must fit in a
-single UDP datagram; this limits the size of `GetMap` and `GetPlan` responses.
+single UDP datagram; this limits `GetMap`, `GetPlan`, and `FrameGraph` responses.
 
 ## Read and change a node's lifecycle state
 

@@ -7,6 +7,12 @@ uses domain 0: service slot 1, listener slot 2, and a stock peer on slot 0.
 In the stock comparison, publishers and callers run sequentially so each
 can take slot 0.
 
+For a Blood CLI caller, start the server with `--blood-peer` and run
+`bros service call /tf2_frames tf2_msgs/srv/FrameGraph --blood-peer`
+in the same network namespace. The server uses slot 1 for both service
+endpoints and the caller uses slots 13 and 14. A TF publisher can still
+use slot 0. Without transforms the response contains `frame_yaml='[]'`.
+
 ### Live Burger simulator
 
 Use `--burger` to listen to the separate `burger_udp` simulator on slot 1.
