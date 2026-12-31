@@ -1,0 +1,117 @@
+namespace bros_cli
+
+priv fn parse_interface_proto(args: [str]) -> InterfaceCommand fails { UsageError } {
+    let error = UsageError { message: "expected interface proto PACKAGE/{msg,srv,action}/NAME [--no-quotes]" }
+    let id: Option<InterfaceType> = .None
+    let no_quotes = false
+    let options = true
+    for arg in args {
+        if options && arg == "--" {
+            options = false
+        } else if options && (arg == "-h" || arg.len() > 2 && "--help".starts_with(arg)) {
+            return .Help("Usage: bros interface proto TYPE [--no-quotes]\n\nTYPE: PACKAGE/{msg,srv,action}/NAME\n")
+        } else if options && arg.len() > 2 && "--no-quotes".starts_with(arg) {
+            no_quotes = true
+        } else {
+            if id.is_some() { fail error }
+            id = parse_interface_type(arg)
+            if id.is_none() { fail error }
+        }
+    }
+    let .Some(type_id) = id else { fail error }
+    .Proto { id: move type_id, no_quotes }
+}
+
+priv fn prototype_fields(id: InterfaceType) -> Vec<bros.rosidl.PrototypeField>
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError } {
+    let source = interface_source(id)?
+    let separators: u64 = match id.kind { "action" => 2, "srv" => 1, _ => 0 }
+    let key = "${id.package}/${id.kind}/${id.name}"
+    bros.rosidl.parse_prototype(id.package, id.name, source, separators) catch {
+        bros.rosidl.MsgError.InvalidField { line, detail } =>
+            fail InterfaceError { message: "Invalid declaration in '$key' at line $line: $detail" },
+        _ => fail InterfaceError { message: "Invalid ROSIDL type '$key'" },
+    }
+}
+
+priv fn push_prototype_line(mut state: InterfaceExpansion, line: str) fails { InterfaceError } {
+    if state.output.len() + line.len() + 1 > INTERFACE_OUTPUT_LIMIT {
+        fail InterfaceError { message: "Interface prototype exceeds the output limit" }
+    }
+    state.output.push(line)
+    state.output.push("\n")
+}
+
+priv fn render_prototype(id: InterfaceType, indent: str, first: str, label: str, mut state: InterfaceExpansion)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError } {
+    let key = "${id.package}/${id.kind}/${id.name}"
+    if state.stack.contains(key) {
+        let chain = std.text.join(state.stack, " -> ")
+        fail InterfaceError { message: "Recursive interface reference: $chain -> $key" }
+    }
+    if state.stack.len() >= INTERFACE_DEPTH_LIMIT || state.expanded >= INTERFACE_EXPANSION_LIMIT {
+        fail InterfaceError { message: "Interface expansion limit reached at '$key'" }
+    }
+    state.expanded += 1
+    state.stack.push(key.clone())
+    let fields = prototype_fields(id)?
+    if fields.is_empty() {
+        push_prototype_line(mut state, "$first$label{}")?
+    } else {
+        let continuation = indent.clone()
+        let prefix = first.clone()
+        if !label.is_empty() {
+            push_prototype_line(mut state, "$first${label[..label.len() - 1]}")?
+            continuation.push("  ")
+            prefix = continuation.clone()
+        }
+        for item in fields {
+            render_prototype_field(item, prefix, continuation, mut state)?
+            prefix = continuation.clone()
+        }
+    }
+    let _ = state.stack.pop() ?? ""
+}
+
+priv fn render_prototype_field(item: bros.rosidl.PrototypeField, prefix: str, indent: str, mut state: InterfaceExpansion)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError } {
+    let head = "$prefix${item.key}:"
+    let values = item.defaults ?? []
+    let count = match item.cardinality {
+        .Scalar => 1u64,
+        .Array { length } => length.to_u64(),
+        _ => values.len(),
+    }
+    if count == 0 {
+        push_prototype_line(mut state, "$head []")?
+        return
+    }
+    let sequence = !(item.cardinality is .Scalar)
+    if sequence { push_prototype_line(mut state, head)? }
+    let element_prefix = if sequence { "$indent- " } else { "$head " }
+    let element_indent = if sequence { "$indent  " } else { indent.clone() }
+    for index in 0..count {
+        if item.element is .Nested { name } {
+            let child = InterfaceType { package: name.package_name.clone(), kind: "msg", name: name.name.clone() }
+            if sequence {
+                render_prototype(child, element_indent, element_prefix, "", mut state)?
+            } else {
+                render_prototype(child, element_indent, prefix, "${item.key}: ", mut state)?
+            }
+        } else {
+            let value = values.get_view(index) ?? item.zero
+            push_prototype_line(mut state, "$element_prefix$value")?
+        }
+    }
+}
+
+priv fn interface_proto(id: InterfaceType, no_quotes: bool) -> str
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError } {
+    let state = InterfaceExpansion { stack: [], expanded: 0, output: "" }
+    render_prototype(id, "", "", "", mut state)?
+    if no_quotes { "${state.output}\n" } else { "\"${state.output}\"\n" }
+}

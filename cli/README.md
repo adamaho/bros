@@ -940,6 +940,8 @@ The lists can differ when the two sets of credentials differ.
 .blood/bros interface show geometry_msgs/msg/PoseStamped
 .blood/bros interface show diagnostic_msgs/srv/SelfTest
 .blood/bros interface show tf2_msgs/action/LookupTransform
+.blood/bros interface proto geometry_msgs/msg/Pose --no-quotes
+.blood/bros interface proto tf2_msgs/action/LookupTransform
 ```
 
 `list`, `package` and `packages` read installed `rosidl_interfaces` markers in
@@ -969,6 +971,12 @@ package share directories.
 interface marker, 256 KiB per definition, 32 levels, 256 definitions, and
 4 MiB of output. Invalid command arguments exit 2; lookup, syntax, and
 expansion errors exit 1.
+
+`proto` uses the same installed definitions to emit a YAML prototype: all
+fields of a message, the request of a service, or the goal of an action.
+It expands nested messages and fixed arrays, uses declared defaults where
+present, and leaves sequences empty unless they have defaults. Like
+`ros2 interface proto`, it adds outer quotes unless `--no-quotes` is given.
 
 ## Run an installed executable
 

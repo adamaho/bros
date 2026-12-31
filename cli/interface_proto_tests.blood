@@ -1,0 +1,74 @@
+namespace bros_cli
+
+test "interface proto only accepts qualified interface names and prototype options" {
+    let command = parse_interface_command(["interface", "proto", "--no-q", "demo/srv/Check"])?
+    assert command is .Proto { id, no_quotes } && id.kind == "srv" && no_quotes
+    let help = parse_interface_command(["interface", "proto", "--help"])?
+    assert help is .Help(text) && text.contains("--no-quotes")
+    let invalid: Vec<Vec<str>> = [
+        ["interface", "proto", "demo/Check"],
+        ["interface", "proto", "demo/msg/../Check"],
+        ["interface", "proto", "--no-quotes"],
+        ["interface", "proto", "demo/msg/Check", "demo/msg/Other"],
+        ["interface", "proto", "--", "--no-quotes", "demo/msg/Check"],
+    ]
+    for args in invalid {
+        assert (try parse_interface_command(args)).is_err()
+    }
+}
+
+test "interface proto renders installed defaults, fixed nested arrays and request or goal payloads" {
+    if std.path.host_flavor() != .Posix { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("interface-proto")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let prefix = temp.join("prefix")?
+        let share = "$prefix/share/demo"
+        write_show_fixture(prefix, "demo", "msg/Samples.msg\nmsg/State.msg\nmsg/Empty.msg\nsrv/Check.srv\naction/Run.action\n")?
+        for kind in ["msg", "srv", "action"] {
+            std.sys.Fs.make_dir_all("$share/$kind")?
+        }
+        std.sys.write_text("$share/msg/Samples.msg", """
+            State[2] states
+            State[<=3] pending
+            Empty empty
+            byte octet
+            int16[2] numbers [0xA, -5]
+            string<=8[] names ['a, b', 'yes', '', hello]
+            string on '1:20'
+            """)?
+        std.sys.write_text("$share/msg/State.msg", "float64 value 1e-6\nbool READY=true\nuint8[] data\n")?
+        std.sys.write_text("$share/msg/Empty.msg", "# empty\n")?
+        std.sys.write_text("$share/srv/Check.srv", "State request\n---\nbool passed\n")?
+        std.sys.write_text("$share/action/Run.action", "bool active True\n---\nState result\n---\nState feedback\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("AMENT_PREFIX_PATH", prefix)
+            let msg = parse_interface_command(["interface", "proto", "demo/msg/Samples"])?
+            let expected = """
+                "states:
+                - value: 1.0e-06
+                  data: []
+                - value: 1.0e-06
+                  data: []
+                pending: []
+                empty: {}
+                octet: "\\0"
+                numbers:
+                - 10
+                - -5
+                names:
+                - a, b
+                - 'yes'
+                - ''
+                - hello
+                'on': '1:20'
+                "
+                """
+            assert interface_output(msg)? == "$expected\n"
+            let srv = parse_interface_command(["interface", "proto", "demo/srv/Check", "--no-quotes"])?
+            assert interface_output(srv)? == "request:\n  value: 1.0e-06\n  data: []\n\n"
+            let action = parse_interface_command(["interface", "proto", "demo/action/Run"])?
+            assert interface_output(action)? == "\"active: true\n\"\n"
+        }
+    }
+}

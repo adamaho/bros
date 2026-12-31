@@ -1,0 +1,285 @@
+namespace bros.rosidl
+
+/// A ROS field and its constructor defaults, represented as YAML scalars.
+/// Without explicit defaults, scalar and fixed-array primitive fields use
+/// `zero`; sequences start empty. Nested types have no scalar zero.
+pub struct PrototypeField {
+    pub key: str,
+    pub element: ElementType,
+    pub cardinality: Cardinality,
+    pub defaults: Option<Vec<str>>,
+    pub zero: str,
+}
+
+/// Parse the message body, service request, or action goal of an installed
+/// ROSIDL source definition. Prototype defaults are independent of the
+/// narrower set of defaults the Blood type generator can emit.
+pub fn parse_prototype(package: str, name: str, source: str, separators: u64)
+    -> Vec<PrototypeField> fails { MsgError } {
+    if !is_lower_name(package) { fail .InvalidPackageName { name: package.clone() } }
+    if !is_message_name(name) { fail .InvalidMessageName { name: name.clone() } }
+    let owner = MessageName { package_name: package.clone(), name: name.clone() }
+    let fields: Vec<PrototypeField> = []
+    let seen = Set.new<str>()
+    let sections: u64 = 0
+    let line: u64 = 0
+    for raw in source.lines() {
+        line += 1
+        if raw == "---" {
+            sections += 1
+            if sections > separators { fail .InvalidField { line, detail: "unexpected section separator" } }
+        }
+        if sections != 0 { continue }
+        let declaration = raw[..raw.find("#") ?? raw.len()].trim()
+        let text = if declaration.starts_with("@optional") { declaration[9..].trim() } else { declaration.clone() }
+        if text.is_empty() { continue }
+        let type_end = token_end(text)
+        let type_text = text[..type_end]
+        let tail = text[type_end..].trim()
+        if (try tail.find("=")) is .Ok(at) {
+            let .Some(kind) = primitive_type(type_text) else {
+                fail .InvalidField { line, detail: "invalid constant type '$type_text'" }
+            }
+            if !is_constant_name(tail[..at].trim()) {
+                fail .InvalidField { line, detail: "invalid constant name" }
+            }
+            let _ = prototype_scalar(kind, tail[at + 1..].trim(), std.u64.MAX, line, false)?
+            continue
+        }
+        let name_end = token_end(tail)
+        let member = tail[..name_end].clone()
+        if !seen.insert(member.clone()) { fail .InvalidField { line, detail: "duplicate field '$member'" } }
+        let wide = type_text.starts_with("wstring<=")
+        let field_type = if wide { type_text[1..].clone() } else { type_text.clone() }
+        let field = parse_field(owner, .Payload, field_type, move member, line)?
+        let (primitive, bound): (Option<Primitive>, u64) = match field.element {
+            .Primitive { kind } => (.Some(kind), std.u64.MAX),
+            .BoundedString { maximum } => (.Some(if wide { Primitive.WString } else { Primitive.String }), maximum.to_u64()),
+            .Nested { .. } => (.None, 0u64),
+        }
+        let value = tail[name_end..].trim()
+        let defaults: Option<Vec<str>> = if value.is_empty() { .None } else {
+            let .Some(kind) = primitive else {
+                fail .InvalidField { line, detail: "nested messages cannot have explicit defaults" }
+            }
+            .Some(prototype_defaults(kind, field.cardinality, value, bound, line)?)
+        }
+        let zero = match primitive {
+            .Some(.Bool) => "false",
+            .Some(.Byte) => "\"\\0\"",
+            .Some(.Float32) | .Some(.Float64) => "0.0",
+            .Some(.String) | .Some(.WString) => "''",
+            .Some(_) => "0",
+            .None => "",
+        }
+        fields.push(PrototypeField {
+            key: prototype_yaml_string(field.name), element: field.element.clone(),
+            cardinality: field.cardinality, defaults: move defaults, zero: move zero,
+        })
+    }
+    if sections != separators { fail .InvalidField { line, detail: "missing section separator" } }
+    fields
+}
+
+priv fn prototype_defaults(kind: Primitive, size: Cardinality, text: str, bound: u64, line: u64)
+    -> Vec<str> fails { MsgError } {
+    if size is .Scalar { return [prototype_scalar(kind, text, bound, line, false)?] }
+    let invalid = MsgError.InvalidField { line, detail: "invalid array default '$text'" }
+    if !text.starts_with("[") || !text.ends_with("]") { fail invalid }
+    let strings = kind is .String || kind is .WString
+    let values: Vec<str> = []
+    let end = text.len() - 1
+    let at: u64 = 1
+    while at < end {
+        while at < end && std.text.is_ascii_space(text.byte(at)) { at += 1 }
+        if at == end || text.byte(at) == ',' { fail invalid }
+        let quote = text.byte(at)
+        let quoted = strings && (quote == '"' || quote == '\'')
+        let next = at
+        let item = if quoted {
+            next += 1
+            while next < end && (text.byte(next) != quote || text.byte(next - 1) == '\\') {
+                next += 1
+            }
+            if next == end { fail invalid }
+            let inner = text[at + 1..next].clone()
+            next += 1
+            if quote == '"' { inner.replace("\\\"", "\"") } else { inner.replace("\\'", "'") }
+        } else {
+            next = std.bytes.find_byte(text, at, end, ',')
+            text[at..next].clone()
+        }
+        values.push(prototype_scalar(kind, item.trim(), bound, line, true)?)
+        at = next
+        while at < end && std.text.is_ascii_space(text.byte(at)) { at += 1 }
+        if at < end {
+            if text.byte(at) != ',' || (!strings && at + 1 == end) { fail invalid }
+            at += 1
+        }
+    }
+    if size is .Array { length } && values.len() != length.to_u64()
+        || size is .BoundedSequence { maximum } && values.len() > maximum.to_u64() {
+        fail invalid
+    }
+    values
+}
+
+priv fn prototype_scalar(kind: Primitive, text: str, bound: u64, line: u64, array: bool)
+    -> str fails { MsgError } {
+    if kind is .String || kind is .WString {
+        let value = text.clone()
+        if text.len() >= 2 && (text.byte(0) == '\'' || text.byte(0) == '"') && text.byte(0) == text.byte(text.len() - 1) {
+            let inner = text[1..text.len() - 1].clone()
+            let quote = text[..1]
+            let escaped = "\\$quote"
+            if inner.replace(escaped, "").contains(quote) {
+                fail .InvalidField { line, detail: "unescaped quote in string default" }
+            }
+            value = inner.replace(escaped, quote)
+        }
+        if bound != std.u64.MAX {
+            let count: u64 = 0
+            for _ in value.chars() { count += 1 }
+            if count > bound { fail .InvalidField { line, detail: "string default exceeds its bound" } }
+        }
+        return prototype_yaml_string(value)
+    }
+    if kind is .Float32 || kind is .Float64 {
+        let value = std.num.parse_f64(text) catch {
+            std.Malformed { .. } => fail .InvalidField { line, detail: "invalid float default '$text'" },
+        }
+        // Fixed numeric arrays go through NumPy's float32 storage. Scalar
+        // float32 fields retain the Python float assigned by the constructor.
+        let rounded = if array && kind is .Float32 { value.to_f32().to_f64() } else { value }
+        if rounded.is_nan() { return ".nan" }
+        if rounded == std.f64.INFINITY { return ".inf" }
+        if rounded == -std.f64.INFINITY { return "-.inf" }
+        let formatted = description_default(.Float64 { value: rounded })
+        let at = formatted.find("e") ?? formatted.len()
+        if at < formatted.len() && !formatted[..at].contains(".") {
+            return "${formatted[..at]}.0${formatted[at..]}"
+        }
+        return formatted
+    }
+    let value = parse_scalar_default(kind, "prototype", text, line)?
+    if kind is .Byte && value is .Integer { value: .Unsigned { value: byte } } {
+        let data = ""
+        std.text.push_char(mut data, std.text.Char(byte.to_u32()))
+        return prototype_yaml_string(data)
+    }
+    blood_default(value)
+}
+
+priv fn prototype_yaml_string(value: str) -> str {
+    let quoted = "\""
+    let has_escape = false
+    for c in value.chars() {
+        let code: u32 = c
+        let escape = match code {
+            0 => "\\0",
+            7 => "\\a",
+            8 => "\\b",
+            9 => "\\t",
+            10 => "\\n",
+            11 => "\\v",
+            12 => "\\f",
+            13 => "\\r",
+            27 => "\\e",
+            34 => "\\\"",
+            92 => "\\\\",
+            0x85 => "\\N",
+            0x2028 => "\\L",
+            0x2029 => "\\P",
+            _ => "",
+        }
+        if !escape.is_empty() {
+            quoted.push(escape)
+            if code != 34 && code != 92 { has_escape = true }
+        } else if code < 32 || (code >= 127 && code < 160) || code == 0xfeff || code >= 0xfffe && code <= 0xffff {
+            has_escape = true
+            if code < 256 {
+                quoted.push("\\x")
+                std.text.push_hex_u64_upper(mut quoted, code.to_u64(), 2)
+            } else {
+                quoted.push("\\u")
+                std.text.push_hex_u64_upper(mut quoted, code.to_u64(), 4)
+            }
+        } else {
+            std.text.push_char(mut quoted, c)
+        }
+    }
+    if has_escape {
+        quoted.push("\"")
+        return quoted
+    }
+    if prototype_plain_string(value) { return value.clone() }
+    "'${value.replace("'", "''")}'"
+}
+
+priv fn prototype_plain_string(value: str) -> bool {
+    if value.is_empty() || value != value.trim() { return false }
+    let lower = std.text.ascii_lower_str(value)
+    match lower {
+        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~"
+        | ".inf" | "+.inf" | "-.inf" | ".nan" => return false,
+        _ => {},
+    }
+    let first = value.byte(0)
+    if first < 128 && "!&*{}[],#|>@`%\"'".contains(value[..1]) {
+        return false
+    }
+    if (first == '-' || first == ':' || first == '?') && (value.len() == 1 || value.byte(1) == ' ') {
+        return false
+    }
+    if value.starts_with("---") || value.starts_with("...") || value.ends_with(":")
+        || value.contains(": ") || value.contains(" #") {
+        return false
+    }
+    if std.text.is_ascii_digit(first) || first == '+' || first == '-' || first == '.' {
+        if prototype_yaml_number(value) { return false }
+        if std.text.is_ascii_digit(first) && value.len() >= 8 && value.byte(4) == '-'
+            && std.text.is_ascii_digit(value.byte(5)) && value[6..].contains("-") { return false }
+    }
+    value != "<<" && value != "="
+}
+
+// PyYAML's YAML 1.1 resolver treats base-prefixed, octal, and sexagesimal
+// scalars as numbers. Recognize those before emitting a string unquoted.
+priv fn prototype_yaml_number(value: str) -> bool {
+    let signed = value.starts_with("+") || value.starts_with("-")
+    let body = if signed { value[1..].clone() } else { value.clone() }
+    if body.starts_with("0b") { return prototype_yaml_digits(body[2..], 2) }
+    if body.starts_with("0x") { return prototype_yaml_digits(body[2..], 16) }
+    let groups = body.split(":")
+    if groups.len() > 1 {
+        if groups[0].is_empty() || !std.text.is_ascii_digit(groups[0].byte(0))
+            || !prototype_yaml_digits(groups[0], 10) { return false }
+        for index in 1..groups.len() {
+            let group = groups[index]
+            let point_at = group.find(".") ?? group.len()
+            if point_at < group.len()
+                && (index + 1 != groups.len() || group[point_at + 1..] != ""
+                    && !prototype_yaml_digits(group[point_at + 1..], 10)) { return false }
+            if point_at > 2 || (std.num.parse_u64(group[..point_at]) ?? 60) >= 60 { return false }
+        }
+        return true
+    }
+    let point_at = body.find(".") ?? body.len()
+    if point_at < body.len() {
+        let normalized = body.replace("_", "")
+        let exp = normalized.find("e") ?? (normalized.find("E") ?? normalized.len())
+        return (exp == normalized.len() || exp + 1 < normalized.len()
+            && (normalized.byte(exp + 1) == '+' || normalized.byte(exp + 1) == '-'))
+            && (try std.num.parse_f64(normalized)).is_ok()
+    }
+    if body.is_empty() || !std.text.is_ascii_digit(body.byte(0)) { return false }
+    prototype_yaml_digits(body, if body.starts_with("0") { 8 } else { 10 })
+}
+
+priv fn prototype_yaml_digits(text: str, radix: u8) -> bool {
+    for at in 0..text.len() {
+        let digit = text.byte(at)
+        if digit != '_' && std.num.digit_value(digit) >= radix { return false }
+    }
+    !text.is_empty()
+}
