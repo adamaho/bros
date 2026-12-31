@@ -556,3 +556,24 @@ The scanner covers 360°, so a final scan can still reveal cells outside
 those four rays. In two shortcut runs the final scan supplied the occupied
 cell growth needed to complete. Net growth also includes reclassifying
 known cells. These counts alone cannot establish map accuracy.
+
+### Rejected experiment: replacing a target as soon as it loses frontier status
+
+After each intermediate scan we abandoned a clear route if its target
+no longer qualified on the estimated grid. Each abandoned route counted
+toward the same three-route limit. We kept the 1,200-tick budget, motion
+guards, shortcuts and sensor seeds fixed across the 72 pairs above.
+
+| Metric | Existing shortcuts | Replace stale targets |
+| --- | ---: | ---: |
+| Completed runs | 56/72 | 18/72 |
+| Mean initially unknown cells known at stop | 192.6 | 169.1 |
+| Mean occupied-cell IoU | 0.6259 | 0.6091 |
+| Mean free-cell IoU | 0.9781 | 0.9819 |
+
+All 18 new completions still targeted a frontier before the final approach,
+but the policy abandoned 152 routes, lost 38 completions and recovered none.
+Coverage uses the unknown cells after the first scan. IoU compares each
+run against a replay of its own scans at true poses, so higher free-cell IoU
+can coexist with lower coverage. All 144 runs ended at zero twist without
+a collision veto or drive error. We kept the existing controller.
