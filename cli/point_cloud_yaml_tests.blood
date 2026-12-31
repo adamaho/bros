@@ -1,0 +1,166 @@
+namespace bros_cli
+
+priv fn cloud_echo_sample() -> bros.sensor_msgs.msg.PointCloud2 {
+    bros.sensor_msgs.msg.PointCloud2 {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: -123, nanosec: 987654321 },
+            frame_id: "lidar_測",
+        },
+        height: 2,
+        width: 1,
+        fields: [
+            bros.sensor_msgs.msg.PointField { name: "x", offset: 0, datatype: 7, count: 1 },
+            bros.sensor_msgs.msg.PointField { name: "id_測", offset: 4, datatype: 4, count: 1 },
+        ],
+        is_bigendian: true,
+        point_step: 6,
+        row_step: 7,
+        data: [63, 128, 0, 0, 18, 52, 85, 192, 0, 0, 0, 254, 220, 90],
+        is_dense: false,
+    }
+}
+
+test "PointCloud2 echo matches stock Lyrical metadata, unsigned bytes and array summaries" {
+    let cloud = cloud_echo_sample()
+    let stock = """
+        header:
+          stamp:
+            sec: -123
+            nanosec: 987654321
+          frame_id: lidar_測
+        height: 2
+        width: 1
+        fields:
+        - name: x
+          offset: 0
+          datatype: 7
+          count: 1
+        - name: id_測
+          offset: 4
+          datatype: 4
+          count: 1
+        is_bigendian: true
+        point_step: 6
+        row_step: 7
+        data:
+        - 63
+        - 128
+        - 0
+        - 0
+        - 18
+        - 52
+        - 85
+        - 192
+        - 0
+        - 0
+        - 0
+        - 254
+        - 220
+        - 90
+        is_dense: false
+        ---
+        """
+    assert point_cloud_yaml(cloud, false) == "$stock\n"
+    let summary = """
+        header:
+          stamp:
+            sec: -123
+            nanosec: 987654321
+          frame_id: lidar_測
+        height: 2
+        width: 1
+        fields: '<sequence type: sensor_msgs/msg/PointField, length: 2>'
+        is_bigendian: true
+        point_step: 6
+        row_step: 7
+        data: '<sequence type: uint8, length: 14>'
+        is_dense: false
+        ---
+        """
+    assert point_cloud_yaml(cloud, true) == "$summary\n"
+    cloud.fields[0].name = "y"
+    assert point_cloud_yaml(cloud, false).contains("fields:\n- name: y\n")
+}
+
+test "PointCloud2 echo selects headers, metadata, field descriptors and unsigned bytes" {
+    let cloud = cloud_echo_sample()
+    for (path, expected) in [
+        ("header", "stamp:\n  sec: -123\n  nanosec: 987654321\nframe_id: lidar_測\n---\n"),
+        ("header.stamp", "sec: -123\nnanosec: 987654321\n---\n"),
+        ("header.stamp.nanosec", "987654321\n---\n"),
+        ("header.frame_id", "lidar_測\n---\n"),
+        ("height", "2\n---\n"),
+        ("width", "1\n---\n"),
+        ("fields", "[sensor_msgs.msg.PointField(name='x', offset=0, datatype=7, count=1), sensor_msgs.msg.PointField(name='id_測', offset=4, datatype=4, count=1)]\n---\n"),
+        ("fields.[1]", "name: id_測\noffset: 4\ndatatype: 4\ncount: 1\n---\n"),
+        ("fields.[1].name", "id_測\n---\n"),
+        ("fields.[1].offset", "4\n---\n"),
+        ("fields.[1].datatype", "4\n---\n"),
+        ("fields.[1].count", "1\n---\n"),
+        ("is_bigendian", "True\n---\n"),
+        ("point_step", "6\n---\n"),
+        ("row_step", "7\n---\n"),
+        ("data", "array('B', [63, 128, 0, 0, 18, 52, 85, 192, 0, 0, 0, 254, 220, 90])\n---\n"),
+        ("data.[12]", "220\n---\n"),
+        ("is_dense", "False\n---\n"),
+    ] {
+        assert point_cloud_field_yaml(cloud, parse_point_cloud_field(path)?)? == expected
+    }
+    for path in ["data.[14]", "data.[18446744073709551615]", "fields.[2]", "fields.[2].name"] {
+        let field = parse_point_cloud_field(path)?
+        assert (try point_cloud_field_yaml(cloud, field)).is_err()
+    }
+    for path in ["data.[]", "data.[-1]", "data.[18446744073709551616]", "data.[0].name", "fields.[0].x", "height.[0]"] {
+        assert (try parse_point_cloud_field(path)).is_err()
+    }
+}
+
+test "PointCloud2 YAML bounds both sequences and names independently of dimensions" {
+    let cloud = cloud_echo_sample()
+    cloud.height = std.u32.MAX
+    cloud.width = std.u32.MAX
+    cloud.row_step = std.u32.MAX
+    cloud.fields.clear()
+    cloud.data.clear()
+    let empty = point_cloud_yaml(cloud, false)
+    assert empty.contains("fields: []\n") && empty.contains("data: []\n")
+    let name = std.text.repeat("測", 129)
+    cloud.fields = Vec.filled(128, bros.sensor_msgs.msg.PointField { name, offset: 0, datatype: 7, count: 1 })
+    cloud.data = Vec.filled(128, 255)
+    let exact = point_cloud_yaml(cloud, false)
+    assert !exact.contains("- '...'\n")
+    assert exact.contains("- name: ${std.text.repeat("測", 128)}...\n")
+    cloud.fields.push(bros.sensor_msgs.msg.PointField { name: "not shown", offset: 0, datatype: 7, count: 1 })
+    cloud.data.push(17)
+    let truncated = point_cloud_yaml(cloud, false)
+    assert !truncated.contains("not shown")
+    assert truncated.contains("  count: 1\n- '...'\nis_bigendian: true\n")
+    assert truncated.ends_with("data:\n${std.text.repeat("- 255\n", 128)}- '...'\nis_dense: false\n---\n")
+    assert point_cloud_field_yaml(cloud, .Data(.Some(128)))? == "17\n---\n"
+    assert point_cloud_field_yaml(cloud, .PointField(128, .Name))? == "not shown\n---\n"
+}
+
+test "PointCloud2 echo resolves a discovered writer and reads its RTPS-aligned sample" {
+    let explicit = parse_topic_command(["topic", "echo", "/points", "sensor_msgs/msg/PointCloud2", "--once", "--no-arr"])?
+    assert explicit.action is .EchoPointCloud2(PointCloud2Echo { field: .None, no_arr: true })
+
+    let inferred = parse_topic_command(["topic", "echo", "/points", "--discover-peers", "--once", "--no-arr", "--field", "data.[12]"])?
+    let writer = query_endpoint("rt/points", "sensor_msgs::msg::dds_::PointCloud2_", 1, 0x03)
+    writer.reliability = .BestEffort
+    writer.durability = .TransientLocal
+    let ready = resolve_topic_echo(inferred, [writer])?
+    assert ready.action is .EchoPointCloud2(PointCloud2Echo { field: .Some(.Data(.Some(12))), no_arr: true })
+    assert ready.qos.reliability is .BestEffort && ready.qos.durability is .TransientLocal
+
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let pub_id = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/points", type_name: "sensor_msgs/msg/PointCloud2", qos: ready.qos,
+        })?
+        let payload = cloud_echo_sample().encode()?
+        assert payload.len() % 4 == 3
+        payload.push(0)
+        bros.Transport.publish(pub_id, payload)?
+        run_echo(ready, EchoWait { timer: std.time.Timer.start() }, fixed_echo_peers)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "220\n---\n"
+    }
+}

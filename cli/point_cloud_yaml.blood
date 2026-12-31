@@ -1,0 +1,157 @@
+namespace bros_cli
+
+@derive(Copy)
+priv struct PointCloud2Echo {
+    field: Option<PointCloud2Field>,
+    no_arr: bool,
+}
+
+@derive(Copy)
+priv enum PointCloud2Field {
+    Header, Stamp, Sec, Nanosec, FrameId, Height, Width,
+    Fields, PointField(u64, PointFieldMember), IsBigendian, PointStep, RowStep,
+    Data(Option<u64>), IsDense,
+}
+
+@derive(Copy)
+priv enum PointFieldMember { All, Name, Offset, Datatype, Count }
+
+priv fn parse_point_cloud_field(path: str) -> PointCloud2Field fails { UsageError } {
+    match path {
+        "header" => .Header,
+        "header.stamp" => .Stamp,
+        "header.stamp.sec" => .Sec,
+        "header.stamp.nanosec" => .Nanosec,
+        "header.frame_id" => .FrameId,
+        "height" => .Height,
+        "width" => .Width,
+        "fields" => .Fields,
+        "is_bigendian" => .IsBigendian,
+        "point_step" => .PointStep,
+        "row_step" => .RowStep,
+        "data" => .Data(.None),
+        "is_dense" => .IsDense,
+        _ => parse_indexed_cloud_field(path)?,
+    }
+}
+
+priv fn parse_indexed_cloud_field(path: str) -> PointCloud2Field fails { UsageError } {
+    let invalid = UsageError { message: "invalid PointCloud2 field: ${std.json.encode(path)}" }
+    let parts = path.split(".")
+    if parts.len() == 3 && parts[0] == "fields" {
+        let (_, index) = parse_indexed_field("fields.${parts[1]}", invalid)?
+        let member: PointFieldMember = match parts[2] {
+            "name" => .Name,
+            "offset" => .Offset,
+            "datatype" => .Datatype,
+            "count" => .Count,
+            _ => fail invalid,
+        }
+        return .PointField(index, member)
+    }
+    let (name, index) = parse_indexed_field(path, invalid)?
+    match name {
+        "fields" => .PointField(index, .All),
+        "data" => .Data(.Some(index)),
+        _ => fail invalid,
+    }
+}
+
+priv fn point_field_yaml(field: bros.sensor_msgs.msg.PointField, indent: str) -> str {
+    let name = stock_block_yaml_string(truncate_topic_yaml_string(field.name))
+    "name: $name\n${indent}offset: ${field.offset}\n${indent}datatype: ${field.datatype}\n${indent}count: ${field.count}\n"
+}
+
+priv fn point_cloud_yaml(message: bros.sensor_msgs.msg.PointCloud2, no_arr: bool) -> str {
+    let output = "header:\n${stock_header_yaml(message.header, "  ")}height: ${message.height}\nwidth: ${message.width}\n"
+    let field_count = message.fields.len()
+    if no_arr {
+        push_sequence_summary_yaml(mut output, "fields", "sensor_msgs/msg/PointField", field_count)
+    } else if field_count == 0 {
+        output.push("fields: []\n")
+    } else {
+        output.push("fields:\n")
+        for field in message.fields[..std.num.min(field_count, TOPIC_YAML_LIMIT)] {
+            output.push("- ${point_field_yaml(field, "  ")}")
+        }
+        if field_count > TOPIC_YAML_LIMIT { output.push("- '...'\n") }
+    }
+    output.push("is_bigendian: ${message.is_bigendian}\npoint_step: ${message.point_step}\nrow_step: ${message.row_step}\n")
+    let data_count = message.data.len()
+    if no_arr {
+        push_sequence_summary_yaml(mut output, "data", "uint8", data_count)
+    } else if data_count == 0 {
+        output.push("data: []\n")
+    } else {
+        output.push("data:\n")
+        for byte in message.data[..std.num.min(data_count, TOPIC_YAML_LIMIT)] {
+            output.push("- $byte\n")
+        }
+        if data_count > TOPIC_YAML_LIMIT { output.push("- '...'\n") }
+    }
+    output.push("is_dense: ${message.is_dense}\n---\n")
+    output
+}
+
+priv fn cloud_data_field(values: [u8], index: Option<u64>) -> str fails { TopicFieldError } {
+    if index is .Some(at) {
+        validate_field_index("data", at, values.len(), "array")?
+        return "${values[at]}\n---\n"
+    }
+    // An explicit sequence selection is printed as its Python value by stock.
+    if values.is_empty() { return "array('B')\n---\n" }
+    let output = "array('B', ["
+    for at in 0..values.len() {
+        if at > 0 { output.push(", ") }
+        std.text.push_u64(mut output, values[at].to_u64())
+    }
+    output.push("])\n---\n")
+    output
+}
+
+priv fn point_fields_repr(fields: [bros.sensor_msgs.msg.PointField]) -> str {
+    let output = "["
+    for at in 0..fields.len() {
+        let field = fields[at]
+        if at > 0 { output.push(", ") }
+        let name = std.json.encode(field.name)
+        let quoted = if field.name.contains("'") && !field.name.contains("\"") { name.clone() } else {
+            let inner = name[1..(name.len() - 1)].clone()
+            "'${inner.replace("\\\"", "\"").replace("'", "\\'")}'"
+        }
+        output.push("sensor_msgs.msg.PointField(name=$quoted, offset=${field.offset}, datatype=${field.datatype}, count=${field.count})")
+    }
+    output.push("]\n---\n")
+    output
+}
+
+priv fn point_cloud_field_yaml(message: bros.sensor_msgs.msg.PointCloud2, field: PointCloud2Field) -> str
+    fails { TopicFieldError } {
+    let value = match field {
+        .Header => stock_header_yaml(message.header, ""),
+        .Stamp => time_yaml(message.header.stamp, ""),
+        .Sec => "${message.header.stamp.sec}\n",
+        .Nanosec => "${message.header.stamp.nanosec}\n",
+        .FrameId => "${message.header.frame_id}\n",
+        .Height => "${message.height}\n",
+        .Width => "${message.width}\n",
+        .Fields => return point_fields_repr(message.fields),
+        .PointField(index, member) => {
+            validate_field_index("fields", index, message.fields.len(), "list")?
+            let entry = message.fields[index]
+            match member {
+                .All => point_field_yaml(entry, ""),
+                .Name => "${entry.name}\n",
+                .Offset => "${entry.offset}\n",
+                .Datatype => "${entry.datatype}\n",
+                .Count => "${entry.count}\n",
+            }
+        },
+        .IsBigendian => if message.is_bigendian { "True\n" } else { "False\n" },
+        .PointStep => "${message.point_step}\n",
+        .RowStep => "${message.row_step}\n",
+        .Data(index) => return cloud_data_field(message.data, index)?,
+        .IsDense => if message.is_dense { "True\n" } else { "False\n" },
+    }
+    "${value}---\n"
+}
