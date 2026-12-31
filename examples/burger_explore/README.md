@@ -5,6 +5,7 @@ From the workspace root:
 ```sh
 blood run burger_explore.main
 blood run burger_explore.main -- --wheel-pose
+blood run burger_explore.main -- --drift-benchmark
 blood test examples/burger_explore
 ```
 
@@ -55,3 +56,34 @@ Both modes completed with the same coverage in this no-slip fixture. The tests
 also make the encoder-derived pose disagree with simulator truth and verify that
 the mapped obstacle follows the encoder-derived pose. A stale-pose test verifies
 that rejection leaves the map and scan count unchanged.
+
+## Offline wheel drift benchmark
+
+`--drift-benchmark` runs wheel-only mapping, planning, and steering three
+times in the same scene, with the same spawn pose, startup scan, planning
+seed, limits, and safety checks. It scales the simulated encoder positions
+fed to odometry by `(1.00, 1.00)`, `(1.01, 0.99)`, and `(0.99, 1.01)` in
+left/right order. The drive and lidar simulation are unmodified.
+
+After each run stops, the benchmark compares the last wheel pose to the
+simulator pose: Euclidean position error and absolute yaw error wrapped to
+the shortest angle. It also replays that run's exact scans into a fresh
+mapper at the true scan poses. This holds what the lidar saw constant
+within each comparison. The map score for each class (free and occupied)
+is intersection over union: the number of cells assigned to that class
+in both maps divided by the number assigned to it in either map. The raw
+mapper snapshots exclude the planning seed; shared unknown space earns
+no credit. The oracle map and true poses used for scoring do not feed
+mapping, planning, steering, or the map-based motion guard.
+
+| Encoder error (left/right) | Outcome | Ticks | Scans | Position error | Yaw error | Free IoU | Occupied IoU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0% / 0% | Completed | 316 | 11 | < 10⁻¹² m | < 10⁻¹² rad | 1.000 | 1.000 |
+| +1% / −1% | `TickLimit` | 1200 | 10 | 14.03 mm | 0.06252 rad | 0.948 | 0.338 |
+| −1% / +1% | `UnsafeMotion` | 267 | 5 | 2.24 mm | 0.02821 rad | 0.975 | 0.518 |
+
+`UnsafeMotion` means the estimated map did not provide clearance for the
+next tick. All three cases stopped at zero twist. The benchmark reports
+partial scores for failed exploration and runs the remaining cases; it
+returns nonzero if any case failed or did not finish at zero twist, as in
+the run shown above.

@@ -1,0 +1,96 @@
+namespace burger_explore
+
+@derive(Copy)
+priv struct WheelCalibration {
+    left: f64,
+    right: f64,
+}
+
+priv const CALIBRATIONS: [WheelCalibration; 3] = [
+    WheelCalibration { left: 1.0, right: 1.0 },
+    WheelCalibration { left: 1.01, right: 0.99 },
+    WheelCalibration { left: 0.99, right: 1.01 },
+]
+
+priv struct RecordedScan {
+    scan: bros.sensor_msgs.msg.LaserScan,
+    truth: bros.mapping.SensorPose,
+}
+
+@derive(Copy)
+priv struct MapAgreement {
+    overlap: u64,
+    union: u64,
+}
+
+priv fn intersection_over_union(agreement: MapAgreement) -> f64 {
+    if agreement.union == 0 { return 1.0 }
+    agreement.overlap.to_f64() / agreement.union.to_f64()
+}
+
+priv fn map_agreement(estimated: [i8], reference: [i8], value: i8) -> MapAgreement {
+    let overlap: u64 = 0
+    let union: u64 = 0
+    for i in 0..estimated.len() {
+        let in_estimate = estimated[i] == value
+        let in_reference = reference[i] == value
+        if in_estimate && in_reference { overlap += 1 }
+        if in_estimate || in_reference { union += 1 }
+    }
+    MapAgreement { overlap, union }
+}
+
+@derive(Copy)
+priv struct DriftScore {
+    position_error: f64,
+    yaw_error: f64,
+    free: MapAgreement,
+    occupied: MapAgreement,
+}
+
+priv fn score_drift(estimated: bros.nav_msgs.msg.OccupancyGrid, scans: [RecordedScan],
+    pose: bros.geometry_msgs.msg.Pose, drive: bros.sim.Drive) -> DriftScore
+    fails { bros.mapping.MappingError } {
+    // Use this run's exact scans so the score reflects map placement, not
+    // differences in which parts of the room another trajectory observed.
+    let oracle = new_mapper()?
+    for sample in scans {
+        oracle.integrate(sample.scan, sample.truth)?
+    }
+    let reference = oracle.snapshot()
+    let (sine, cosine) = std.f64.sin_cos(heading(pose.orientation) - drive.yaw)
+    DriftScore {
+        position_error: std.f64.hypot(pose.position.x - drive.x, pose.position.y - drive.y),
+        yaw_error: std.f64.atan2(sine, cosine).abs(),
+        free: map_agreement(estimated.data, reference.data, 0),
+        occupied: map_agreement(estimated.data, reference.data, 100),
+    }
+}
+
+priv fn drift_benchmark() -> u8 needs { std.sys.Stdio } {
+    let passed = true
+    for calibration in CALIBRATIONS {
+        let label = "left ×${calibration.left}, right ×${calibration.right}"
+        let result = try {
+            let report = run(MAX_TICKS, .Benchmark(calibration))?
+            let stopped = report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+            let completed = report.outcome.is_ok()
+            let outcome = if report.outcome is .Err(error) { "$error" } else { "completed" }
+            std.sys.Stdio.write_out("Burger drift ($label): $outcome; ${report.frontiers_reached} frontiers, ${report.scans} scans, ${report.ticks} motion ticks; zero twist: $stopped\n")?
+            if report.drift is .Some(score) {
+                let free_iou = intersection_over_union(score.free)
+                let occupied_iou = intersection_over_union(score.occupied)
+                std.sys.Stdio.write_out("  Final pose error: ${score.position_error} m, ${score.yaw_error} rad\n")?
+                std.sys.Stdio.write_out("  Map IoU: free $free_iou (${score.free.overlap}/${score.free.union}), occupied $occupied_iou (${score.occupied.overlap}/${score.occupied.union})\n")?
+            }
+            completed && stopped
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Burger drift ($label): setup, stop, scoring, or output error")
+                false
+            },
+        }
+        passed = passed && result
+    }
+    if passed { 0 } else { 1 }
+}

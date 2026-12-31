@@ -43,6 +43,7 @@ priv struct Coverage {
 priv enum PoseSource {
     Truth
     Wheels
+    Benchmark(WheelCalibration)
 }
 
 priv struct Explorer {
@@ -53,6 +54,7 @@ priv struct Explorer {
     ticks: u64,
     scans: u64,
     frontiers_reached: u64,
+    recorded_scans: Vec<RecordedScan>,
 }
 
 priv fn stamp_at(ticks: u64) -> bros.builtin_interfaces.msg.Time {
@@ -61,7 +63,7 @@ priv fn stamp_at(ticks: u64) -> bros.builtin_interfaces.msg.Time {
 }
 
 priv fn sim_stamp(explorer: Explorer, ticks_ahead: u64) -> bros.builtin_interfaces.msg.Time {
-    let startup_ticks: u64 = if explorer.pose_source is .Wheels { 1 } else { 0 }
+    let startup_ticks: u64 = if explorer.pose_source is .Truth { 0 } else { 1 }
     stamp_at(startup_ticks + explorer.ticks + ticks_ahead)
 }
 
@@ -120,13 +122,18 @@ priv fn scan_room(mut explorer: Explorer, drive: bros.sim.Drive, obstacles: [bro
     fails { ExploreError } {
     let stamp = sim_stamp(explorer, 0)
     let scan = bros.sim.room_scan_with_obstacles(drive.x, drive.y, drive.yaw, stamp, obstacles) catch { _ => fail .Scan }
-    if explorer.pose_source is .Wheels {
-        integrate_wheel_scan(mut explorer, scan)?
-    } else {
+    if explorer.pose_source is .Truth {
         let truth = bros.mapping.SensorPose { x: drive.x, y: drive.y, yaw: drive.yaw }
         explorer.mapper.integrate(scan, truth) catch { error => fail .Mapping(error) }
+    } else {
+        integrate_wheel_scan(mut explorer, scan)?
     }
     explorer.scans += 1
+    if explorer.pose_source is .Benchmark(_) {
+        // Keep the scan and its physical pose for replay after exploration stops.
+        let truth = bros.mapping.SensorPose { x: drive.x, y: drive.y, yaw: drive.yaw }
+        explorer.recorded_scans.push(RecordedScan { scan: move scan, truth })
+    }
 }
 
 priv fn integrate_wheel_scan(mut explorer: Explorer, scan: bros.sensor_msgs.msg.LaserScan)
@@ -144,8 +151,14 @@ priv fn heading(q: bros.geometry_msgs.msg.Quaternion) -> f64 {
     2.0 * std.f64.atan2(q.z, q.w)
 }
 
-priv fn update_odometry(mut explorer: Explorer, joints: bros.sensor_msgs.msg.JointState)
+priv fn update_odometry(mut explorer: Explorer, move joints: bros.sensor_msgs.msg.JointState)
     -> bros.geometry_msgs.msg.Twist fails { ExploreError } {
+    if explorer.pose_source is .Benchmark(calibration) {
+        // Drive.joint_state emits left/right in this order. Scale only the
+        // positions consumed by WheelOdometry, leaving the simulator unchanged.
+        joints.position[0] *= calibration.left
+        joints.position[1] *= calibration.right
+    }
     let sample = explorer.wheels.update(joints) catch { _ => fail .Odometry }
     let .Some(odom) = move sample else { fail .Odometry }
     explorer.odom = bros.geometry_msgs.msg.PoseStamped { header: odom.header.clone(), pose: odom.pose.pose }
@@ -177,7 +190,7 @@ priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obsta
         drive.step_with_obstacles(linear, angular, obstacles) catch { _ => fail .Drive }
         explorer.ticks += 1
         let joints = drive.joint_state(sim_stamp(explorer, 0))
-        let twist = update_odometry(mut explorer, joints)?
+        let twist = update_odometry(mut explorer, move joints)?
         if linear > 0.0 && twist.linear.x <= 0.0 { fail .CollisionVeto }
     }
 }
@@ -217,6 +230,13 @@ priv struct Run {
     scans: u64,
     frontiers_reached: u64,
     stopped: bros.geometry_msgs.msg.Twist,
+    drift: Option<DriftScore>,
+}
+
+priv fn new_mapper() -> bros.mapping.Mapper fails { bros.mapping.MappingError } {
+    bros.mapping.Mapper.new(bros.mapping.GridConfig {
+        frame_id: "odom", resolution: RESOLUTION, width: SIZE, height: SIZE, origin_x: ORIGIN, origin_y: ORIGIN,
+    }, stamp_at(0))?
 }
 
 priv fn new_explorer(mut drive: bros.sim.Drive, pose_source: PoseSource) -> Explorer
@@ -225,9 +245,7 @@ priv fn new_explorer(mut drive: bros.sim.Drive, pose_source: PoseSource) -> Expl
     let config = bros.sim.WheelOdometryConfig.burger()
     let wheels = bros.sim.WheelOdometry.new(move config)?
     let _ = wheels.update(drive.joint_state(stamp))?
-    let mapper = bros.mapping.Mapper.new(bros.mapping.GridConfig {
-        frame_id: "odom", resolution: RESOLUTION, width: SIZE, height: SIZE, origin_x: ORIGIN, origin_y: ORIGIN,
-    }, stamp)?
+    let mapper = new_mapper()?
     let odom = bros.geometry_msgs.msg.PoseStamped {
         header: bros.std_msgs.msg.Header { stamp, frame_id: "odom" },
         pose: bros.geometry_msgs.msg.Pose {
@@ -236,13 +254,13 @@ priv fn new_explorer(mut drive: bros.sim.Drive, pose_source: PoseSource) -> Expl
         },
     }
     let explorer = Explorer { mapper: move mapper, wheels: move wheels, odom: move odom, pose_source, ticks: 0,
-        scans: 0, frontiers_reached: 0 }
-    if pose_source is .Wheels {
+        scans: 0, frontiers_reached: 0, recorded_scans: [] }
+    if !(pose_source is .Truth) {
         // The first encoder sample only sets the baseline. A stationary tick
         // yields a stamped estimate before the first scan in wheel mode.
         drive.step(0.0, 0.0, STEP_NS)?
         let joints = drive.joint_state(sim_stamp(explorer, 0))
-        let _ = update_odometry(mut explorer, joints)?
+        let _ = update_odometry(mut explorer, move joints)?
     }
     move explorer
 }
@@ -261,21 +279,28 @@ priv fn run(limit: u64, pose_source: PoseSource) -> Run fails {
     // physical room guard rejected the preceding motion.
     drive.step(0.0, 0.0, STEP_NS)?
     let stopped = drive.odometry(sim_stamp(explorer, 1)).twist.twist
+    let grid = explorer.mapper.snapshot()
+    let drift: Option<DriftScore> = if pose_source is .Benchmark(_) {
+        .Some(score_drift(grid, explorer.recorded_scans, explorer.odom.pose, drive)?)
+    } else {
+        .None
+    }
     Run {
-        outcome: move outcome, before, after: coverage(explorer.mapper.snapshot()), position: explorer.odom.pose.position,
-        ticks: explorer.ticks, scans: explorer.scans, frontiers_reached: explorer.frontiers_reached, stopped,
+        outcome: move outcome, before, after: coverage(grid), position: explorer.odom.pose.position,
+        ticks: explorer.ticks, scans: explorer.scans, frontiers_reached: explorer.frontiers_reached, stopped, drift,
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "--drift-benchmark" { return drift_benchmark() }
         let pose_source: PoseSource = if args.is_empty() {
             .Truth
         } else if args.len() == 1 && args[0] == "--wheel-pose" {
             .Wheels
         } else {
-            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose]")
+            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark]")
             return 1
         }
         try {
