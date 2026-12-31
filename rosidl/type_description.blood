@@ -1,0 +1,141 @@
+namespace bros.rosidl
+
+pub enum TypeDescriptionError {
+    UnsupportedType { type_name: str },
+    DuplicateType { type_name: str },
+    MissingDependency { type_name: str },
+    CyclicDependency { type_name: str },
+}
+
+/// Compute the REP-2011 RIHS01 identifier for a `parse_message` schema.
+/// Supply all transitive `.msg` dependencies with unique names. Only reachable
+/// schemas contribute to the hash. Service and action payloads and recursive
+/// schemas are unsupported.
+pub fn message_type_hash(message: Message, dependencies: [Message]) -> str
+    fails { TypeDescriptionError } {
+    let root_name = description_type_name(message.name)
+    let indices: Map<str, u64> = Map.new()
+    for index in 0..dependencies.len() {
+        let type_name = description_type_name(dependencies[index].name)
+        if type_name == root_name || indices.contains(type_name) {
+            fail .DuplicateType { type_name: move type_name }
+        }
+        indices.insert(move type_name, index)
+    }
+
+    let visited: Map<str, bool> = Map.new()
+    visit_description(message, root_name, dependencies, indices, mut visited)?
+    let _ = visited.remove(root_name)
+    let references = visited.keys_view().to_vec()
+    references.sort()
+
+    // Match rosidl_generator_type_description's JSON key order and separators.
+    // RIHS01 omits default_value from every field before hashing.
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"type_description\": ")
+    append_individual_description(mut json, message, root_name)
+    json.push_str(", \"referenced_type_descriptions\": [")
+    for index in 0..references.len() {
+        if index != 0 { json.push_str(", ") }
+        let type_name = references[index]
+        let dependency = description_dependency(type_name, dependencies, indices)?
+        append_individual_description(mut json, dependency, type_name)
+    }
+    json.push_str("]}")
+    let digest = std.crypto.sha256(json.view_of())
+    "RIHS01_${std.enc.hex_32(digest)}"
+}
+
+priv fn description_type_name(name: MessageName) -> str {
+    "${name.package_name}/msg/${name.name}"
+}
+
+priv fn description_dependency(type_name: str, dependencies: [Message], indices: Map<str, u64>)
+    -> view Message from { dependencies } fails { TypeDescriptionError } {
+    let index = indices.get(type_name) catch {
+        NotFound {} => fail .MissingDependency { type_name: type_name.clone() },
+    }
+    dependencies[index]
+}
+
+priv fn visit_description(message: Message, type_name: str, dependencies: [Message],
+    indices: Map<str, u64>, mut visited: Map<str, bool>) fails { TypeDescriptionError } {
+    if message.kind is .Payload || type_name.len() > 255 {
+        fail .UnsupportedType { type_name: type_name.clone() }
+    }
+    // A visited entry is false while on the traversal stack and true once complete.
+    visited.insert(type_name.clone(), false)
+    for field in message.fields() {
+        if field.element is .Nested { name } {
+            let nested = description_type_name(name)
+            if visited.lookup(nested) is .Some(complete) {
+                if !complete {
+                    fail .CyclicDependency { type_name: move nested }
+                }
+            } else {
+                let dependency = description_dependency(nested, dependencies, indices)?
+                visit_description(dependency, nested, dependencies, indices, mut visited)?
+            }
+        }
+    }
+    visited.insert(type_name.clone(), true)
+}
+
+priv fn append_individual_description(mut json: std.bytes.Bytes, message: Message, type_name: str) {
+    json.push_str("{\"type_name\": ")
+    std.json.push_str(mut json, type_name)
+    json.push_str(", \"fields\": [")
+    let fields = message.fields()
+    if fields.len() == 0 {
+        // The .msg adapter inserts this uint8 into empty IDL structs.
+        append_description_field(mut json, "structure_needs_at_least_one_member", 3, 0, "")
+    }
+    for index in 0..fields.len() {
+        if index != 0 { json.push_str(", ") }
+        let field = fields[index]
+        let (base_id, nested) = match field.element {
+            .Primitive { kind } => (description_primitive_id(kind), ""),
+            .Nested { name } => (1u64, description_type_name(name)),
+        }
+        let (offset, capacity) = match field.cardinality {
+            .Scalar => (0u64, 0u64),
+            .Array { length } => (48u64, length.to_u64()),
+            .Sequence => (144u64, 0u64),
+        }
+        append_description_field(mut json, field.name, base_id + offset, capacity, nested)
+    }
+    json.push_str("]}")
+}
+
+priv fn append_description_field(mut json: std.bytes.Bytes, name: str, type_id: u64,
+    capacity: u64, nested: str) {
+    json.push_str("{\"name\": ")
+    std.json.push_str(mut json, name)
+    json.push_str(", \"type\": {\"type_id\": ")
+    json.push_u64(type_id)
+    json.push_str(", \"capacity\": ")
+    json.push_u64(capacity)
+    json.push_str(", \"string_capacity\": 0, \"nested_type_name\": ")
+    std.json.push_str(mut json, nested)
+    json.push_str("}}")
+}
+
+// type_description_interfaces/msg/FieldType IDs after .msg-to-IDL adaptation.
+priv fn description_primitive_id(kind: Primitive) -> u64 {
+    match kind {
+        .Int8 => 2,
+        .UInt8 | .Char => 3, // The .msg adapter maps char to IDL uint8.
+        .Int16 => 4,
+        .UInt16 => 5,
+        .Int32 => 6,
+        .UInt32 => 7,
+        .Int64 => 8,
+        .UInt64 => 9,
+        .Float32 => 10,
+        .Float64 => 11,
+        .Bool => 15,
+        .Byte => 16,
+        .String => 17,
+        .WString => 18,
+    }
+}
