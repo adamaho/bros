@@ -1,0 +1,57 @@
+namespace map_server
+
+priv layer RejectMapReply(port: u16, payload_size: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        // Only map DATA is large enough; discovery and ACKs must still pass.
+        if addr.port() == port && bytes.len() >= payload_size {
+            fail std.sys.io(.Invalid, "test map reply send failure")
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+test "map server abandons an undeliverable response and serves the next call" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let domain: u32 = 196
+        let server = bros.services.SerializedServer.open(domain, 1, 13, 14, SERVICE, "nav_msgs/srv/GetMap", 1)?
+        defer server.close()
+        let client = bros.services.SerializedClient.open(domain, 13, 1, 2, SERVICE, "nav_msgs/srv/GetMap", 1)?
+        defer client.close()
+        for _ in 0..40 {
+            let matched = server.poll()?
+            if client.poll()? && matched { break }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+
+        let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+        let response = bros.nav_msgs.srv.GetMapResponse { map: bros.sim.room_map(stamp) }.encode()?
+        let request = bros.nav_msgs.srv.GetMapRequest {}.encode()
+        let reply = bros.services.ReplyBuffer.new()
+        let id = client.send_request(request)?
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), 14)?
+        provide { RejectMapReply(ports.user, response.len()) } {
+            for _ in 0..2 {
+                assert poll_serving(mut server, mut reply, response)? == 0
+                assert reply.is_pending()
+            }
+            assert poll_serving(mut server, mut reply, response)? == 0
+            assert !reply.is_pending()
+        }
+        assert poll_serving(mut server, mut reply, response)? == 0
+        assert client.take_response(id)?.is_none()
+        assert client.remove_pending_request(id)
+
+        let next = client.send_request(request)?
+        assert poll_serving(mut server, mut reply, response)? == 1
+        for _ in 0..8 {
+            if client.take_response(next)? is .Some(payload) {
+                assert payload == response
+                return
+            }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+            let _ = poll_serving(mut server, mut reply, response)?
+        }
+        assert false
+    }
+}

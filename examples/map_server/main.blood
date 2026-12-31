@@ -5,6 +5,23 @@ priv const RUN_MS: u64 = 30_000
 priv const POLL_MS: i64 = 10
 priv const MAX_REQUESTS: u64 = 8
 
+priv fn poll_serving(mut server: bros.services.SerializedServer, mut reply: bros.services.ReplyBuffer, response: [u8])
+    -> u64 needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    try {
+        if reply.is_pending() { return reply.flush(mut server)? }
+        let incoming = server.take_request() catch { std.Malformed { .. } => .None, _ => ? }
+        let .Some(call) = move incoming else { return 0 }
+        if (try bros.nav_msgs.srv.GetMapRequest.decode(call.payload)).is_err() {
+            let _ = server.discard_request(call.id)
+            return 0
+        }
+        reply.send(mut server, call.id, response.to_vec())?
+    } catch {
+        bros.services.Error.Unavailable => 0,
+        _ => ?,
+    }
+}
+
 priv fn serve(blood_peer: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { bros.TransportError, bros.services.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
@@ -14,21 +31,12 @@ priv fn serve(blood_peer: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Rand
     let server = bros.services.SerializedServer.open(0, 1, request_slot, reply_slot,
         SERVICE, "nav_msgs/srv/GetMap", MAX_REQUESTS)?
     defer server.close()
+    let reply = bros.services.ReplyBuffer.new()
 
     std.sys.Stdio.write_out("Serving $SERVICE for ${RUN_MS / 1000}s\n")?
     let timer = std.time.Timer.start()
     while timer.elapsed_ms() < RUN_MS {
-        let incoming = server.take_request() catch { std.Malformed { .. } => .None, _ => ? }
-        if incoming is .Some(call) {
-            if (try bros.nav_msgs.srv.GetMapRequest.decode(call.payload)).is_err() {
-                let _ = server.discard_request(call.id)
-            } else {
-                server.send_response(call.id, response) catch {
-                    bros.services.Error.Unavailable => { let _ = server.discard_request(call.id) },
-                    _ => ?,
-                }
-            }
-        }
+        let _ = poll_serving(mut server, mut reply, response)?
         std.sys.Clock.sleep(std.time.millis(POLL_MS))
     }
 }
