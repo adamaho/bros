@@ -1,0 +1,69 @@
+namespace discover_once
+
+test "graph writer advertises the stock DDS name and QoS and carries an endpoint-free node" {
+    let local: [u8; 12] = [1; 12]
+    let remote: [u8; 12] = [2; 12]
+    let publication = bros.rtps.decode_sedp(graph_publication(local, 7413)?, .Publication)?
+    assert publication.endpoint_guid == endpoint_guid(local, GRAPH_WRITER)
+    assert publication.topic_name == "ros_discovery_info"
+    assert publication.type_name == "rmw_dds_common::msg::dds_::ParticipantEntitiesInfo_"
+    assert publication.reliability is .Reliable
+    assert publication.durability is .TransientLocal
+    assert publication.unicast[0].port == 7413
+
+    let guid = endpoint_guid(local, [0, 0, 1, 0xc1])
+    let reader = GraphReader { entity: [0, 0, 2, 4], port: 7411 }
+    let raw = graph_snapshot_packet(local, remote, reader, graph_snapshot(guid)?, 7)?
+    let message = bros.rtps.parse_message(raw)?
+    assert message.header.guid_prefix == local
+    let .Some(destination) = message.next()? else { assert false; return }
+    assert destination.id == INFO_DST
+    assert std.bytes.eq(destination.body, remote)
+    let .Some(sub) = message.next()? else { assert false; return }
+    let .Some(data) = bros.rtps.parse_live_data(sub)? else { assert false; return }
+    assert data.reader_id == reader.entity
+    assert data.writer_id == GRAPH_WRITER
+    assert data.writer_sn == 1
+    let snapshot = bros.rmw_dds_common.msg.ParticipantEntitiesInfo.decode(data.payload)?
+    assert snapshot.gid.data == guid
+    assert snapshot.node_entities_info_seq.len() == 1
+    let node = snapshot.node_entities_info_seq[0]
+    assert node.node_name == "blood_graph"
+    assert node.node_namespace == "/"
+    assert node.reader_gid_seq.is_empty()
+    assert node.writer_gid_seq.is_empty()
+    let .Some(heartbeat) = message.next()? else { assert false; return }
+    assert heartbeat.id == bros.rtps.HEARTBEAT
+    let beat = bros.rtps.parse_heartbeat(heartbeat)?
+    assert beat.reader_id == reader.entity
+    assert beat.writer_id == GRAPH_WRITER
+    assert beat.first_sn == 1 && beat.last_sn == 1 && beat.count == 7
+}
+
+test "graph publication and snapshot require cumulative ACKs from their respective readers" {
+    let local: [u8; 12] = [1; 12]
+    let remote: [u8; 12] = [2; 12]
+    let reader = GraphReader { entity: [0, 0, 2, 4], port: 7411 }
+    let state = GraphPeer {
+        subscriptions: bros.rtps.ReaderState.new(), reader: .Some(reader),
+        publication_acked: false, snapshot_acked: false,
+    }
+    let ack = bros.rtps.AckNack {
+        reader_id: PUBLICATIONS_READER, writer_id: PUBLICATIONS_WRITER,
+        reader_sn_state: bros.rtps.SequenceNumberSet.new(2, [])?, count: 1, final_flag: true,
+    }
+    let publication_reply = publication_ack(remote, local, ack)
+    assert (read_graph_packet(mut state, publication_reply, local, [3; 12])?).is_none()
+    assert !state.publication_acked
+    assert (read_graph_packet(mut state, publication_reply, local, remote)?).is_none()
+    assert state.publication_acked && !state.snapshot_acked
+
+    ack.reader_id = reader.entity
+    ack.writer_id = GRAPH_WRITER
+    ack.reader_sn_state = bros.rtps.SequenceNumberSet.new(1, [1])?
+    assert (read_graph_packet(mut state, publication_ack(remote, local, ack), local, remote)?).is_none()
+    assert !state.snapshot_acked
+    ack.reader_sn_state = bros.rtps.SequenceNumberSet.new(2, [])?
+    assert (read_graph_packet(mut state, publication_ack(remote, local, ack), local, remote)?).is_none()
+    assert state.snapshot_acked
+}

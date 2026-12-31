@@ -1,0 +1,210 @@
+namespace discover_once
+
+// Like --send, this probe targets one participant on domain 0 loopback.
+priv const GRAPH_TOPIC: str = "ros_discovery_info"
+priv const GRAPH_TYPE: str = "rmw_dds_common::msg::dds_::ParticipantEntitiesInfo_"
+priv const GRAPH_WRITER: [u8; 4] = [0, 0, 1, 0x03]
+priv const GRAPH_NODE_NAME: str = "blood_graph"
+priv const GRAPH_NODE_NAMESPACE: str = "/"
+// Discovery and both reliable handshakes must fit the CLI's 500 ms spin.
+priv const GRAPH_RETRY_MS: u64 = 50
+
+@derive(Copy)
+priv struct GraphReader {
+    entity: [u8; 4]
+    port: u16
+}
+
+priv struct GraphPeer {
+    subscriptions: bros.rtps.ReaderState
+    reader: Option<GraphReader>
+    publication_acked: bool
+    snapshot_acked: bool
+}
+
+priv fn graph_snapshot(guid: [u8; 16]) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let snapshot = bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: bros.rmw_dds_common.msg.Gid { data: guid },
+        node_entities_info_seq: [bros.rmw_dds_common.msg.NodeEntitiesInfo {
+            node_namespace: GRAPH_NODE_NAMESPACE,
+            node_name: GRAPH_NODE_NAME,
+            reader_gid_seq: [],
+            writer_gid_seq: [],
+        }],
+    }
+    snapshot.encode()?
+}
+
+priv fn graph_publication(local: [u8; 12], port: u16) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
+        endpoint_guid: endpoint_guid(local, GRAPH_WRITER),
+        topic_name: GRAPH_TOPIC,
+        type_name: GRAPH_TYPE,
+        reliability: .Reliable,
+        durability: .TransientLocal,
+        unicast: [bros.rtps.Udpv4Locator { address: LOOPBACK, port }],
+    }, .Publication)?
+}
+
+priv fn graph_reader(endpoint: bros.rtps.SedpEndpoint) -> Option<GraphReader> {
+    if endpoint.topic_name != GRAPH_TOPIC || endpoint.type_name != GRAPH_TYPE
+        || !(endpoint.reliability is .Reliable) || !(endpoint.durability is .TransientLocal) {
+        return .None
+    }
+    for locator in endpoint.unicast {
+        if locator.address == LOOPBACK {
+            let guid = endpoint.endpoint_guid
+            return .Some(GraphReader { entity: [guid[12], guid[13], guid[14], guid[15]], port: locator.port })
+        }
+    }
+    .None
+}
+
+priv fn graph_acknowledges_sample(reply: bros.rtps.AckNack) -> bool {
+    reply.reader_sn_state.base() == 2 && reply.reader_sn_state.num_bits() == 0
+}
+
+priv fn read_graph_packet(mut state: GraphPeer, raw: [u8], local: [u8; 12], remote: [u8; 12])
+    -> Option<bros.rtps.AckNack> fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    if message.header.guid_prefix != remote { return .None }
+    let updated = GraphPeer {
+        subscriptions: state.subscriptions,
+        reader: state.reader,
+        publication_acked: state.publication_acked,
+        snapshot_acked: state.snapshot_acked,
+    }
+    let addressed_to_us = true
+    let from_peer = true
+    let reply_allowed = false
+    let reply_required = false
+    while message.next()? is .Some(sub) {
+        if sub.id == INFO_SRC {
+            if sub.body.len() < 20 { fail std.Malformed { at: sub.body.len() } }
+            from_peer = std.bytes.eq(sub.body[8..20], remote)
+            continue
+        }
+        if sub.id == INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
+            continue
+        }
+        if !addressed_to_us || !from_peer { continue }
+        if sub.id == bros.rtps.ACKNACK {
+            let ack = bros.rtps.parse_acknack(sub)?
+            if !graph_acknowledges_sample(ack) { continue }
+            if ack.reader_id == PUBLICATIONS_READER && ack.writer_id == PUBLICATIONS_WRITER {
+                updated.publication_acked = true
+            }
+            if updated.reader is .Some(reader) && ack.reader_id == reader.entity && ack.writer_id == GRAPH_WRITER {
+                updated.snapshot_acked = true
+            }
+            continue
+        }
+        if sub.id == bros.rtps.GAP {
+            let gap = bros.rtps.parse_gap(sub)?
+            if gap.writer_id == SUBSCRIPTIONS_WRITER && (gap.reader_id == SUBSCRIPTIONS_READER || gap.reader_id == [0; 4]) {
+                updated.subscriptions.on_gap(gap)
+            }
+            continue
+        }
+        if sub.id == bros.rtps.HEARTBEAT {
+            let beat = bros.rtps.parse_heartbeat(sub)?
+            if beat.writer_id != SUBSCRIPTIONS_WRITER || (beat.reader_id != SUBSCRIPTIONS_READER && beat.reader_id != [0; 4]) {
+                continue
+            }
+            updated.subscriptions.observe_heartbeat(beat)?
+            reply_allowed = reply_allowed || !beat.final_flag || !beat.liveliness
+            reply_required = reply_required || !beat.final_flag
+            continue
+        }
+        let .Some(sample) = bros.rtps.decode_sedp_data(sub, remote) ?? .None else { continue }
+        if sample.kind is .Subscription && updated.subscriptions.deliver(sample.writer_sn)
+            && graph_reader(sample.endpoint) is .Some(reader) {
+            updated.reader = .Some(reader)
+        }
+    }
+    let ack = if reply_allowed {
+        updated.subscriptions.heartbeat_reply(SUBSCRIPTIONS_READER, SUBSCRIPTIONS_WRITER, reply_required)?
+    } else { .None }
+    state = move updated
+    ack
+}
+
+priv fn graph_snapshot_packet(local: [u8; 12], remote: [u8; 12], reader: GraphReader, snapshot: [u8], count: i32)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let packet = send_packet(local, remote)
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: reader.entity, writer_id: GRAPH_WRITER, writer_sn: 1,
+        inline_qos: .None, payload: snapshot,
+    }, true)?)
+    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: reader.entity, writer_id: GRAPH_WRITER,
+        first_sn: 1, last_sn: 1, count, final_flag: false, liveliness: false,
+    }, true)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn publish_graph() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, std.Overflow, std.Malformed } {
+    let ports = bros.addressing.unicast_ports(0, 1)?
+    let peer = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(0, 0)?.discovery)
+    let own = announcement(ports.discovery, .Active)?
+    own.participant.builtin_endpoint_set = SPDP_ENDPOINTS | PUBLICATIONS_ANNOUNCER | SUBSCRIPTIONS_DETECTOR
+    own.default_unicast = [bros.rtps.Udpv4Locator { address: LOOPBACK, port: ports.user }]
+    let local = guid_prefix(own.participant.participant_guid)
+    let publication = graph_publication(local, ports.user)?
+    let snapshot = graph_snapshot(own.participant.participant_guid)?
+    let discovery_fd = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+    defer std.sys.Net.close_quiet(move discovery_fd)
+    let user_fd = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+    defer std.sys.Net.close_quiet(move user_fd)
+
+    let bytes = std.bytes.Bytes.with_capacity(MAX_UDP_BYTES)
+    let remote: Option<[u8; 12]> = .None
+    let state = GraphPeer {
+        subscriptions: bros.rtps.ReaderState.new(), reader: .None,
+        publication_acked: false, snapshot_acked: false,
+    }
+    let timer = std.time.Timer.start()
+    let next_announcement: u64 = 0
+    let sequence: i64 = 1
+    while timer.elapsed_ms() < WAIT_MS {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= next_announcement {
+            bros.udp.send(discovery_fd, peer, bros.rtps.encode_spdp_packet(own, sequence)?)?
+            if remote is .Some(prefix) {
+                if !state.publication_acked {
+                    bros.udp.send(discovery_fd, peer, send_publication_packet(local, prefix, publication, sequence.to_i32())?)?
+                } else if !state.snapshot_acked && state.reader is .Some(reader) {
+                    let address = std.sys.SocketAddr.localhost(reader.port)
+                    bros.udp.send(user_fd, address, graph_snapshot_packet(local, prefix, reader, snapshot, sequence.to_i32())?)?
+                }
+            }
+            sequence += 1
+            next_announcement = elapsed + GRAPH_RETRY_MS
+        }
+        bytes.clear()
+        let metadata = bros.udp.receive(discovery_fd, mut bytes, MAX_UDP_BYTES)?
+        if metadata is .Some(datagram) && datagram.addr.ip() == peer.ip() {
+            if remote.is_none() { remote = send_peer(bytes, local, peer.port()) ?? .None }
+            if remote is .Some(prefix) && (read_graph_packet(mut state, bytes, local, prefix) ?? .None) is .Some(ack) {
+                bros.udp.send(discovery_fd, peer, publication_ack(local, prefix, ack))?
+            }
+        }
+        bytes.clear()
+        let user_traffic = bros.udp.receive(user_fd, mut bytes, MAX_UDP_BYTES)?
+        if user_traffic is .Some(datagram) && datagram.addr.ip() == peer.ip() && remote is .Some(prefix) {
+            read_graph_packet(mut state, bytes, local, prefix) ?? .None
+        }
+        if metadata.is_none() && user_traffic.is_none() {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    if !state.snapshot_acked {
+        let waiting = if state.reader.is_none() { "matching ROS graph reader" }
+            else if !state.publication_acked { "SEDP publication ACK" } else { "ROS graph snapshot ACK" }
+        fail std.sys.IoError { kind: .TimedOut, path: "waiting for $waiting from ${peer.text()}" }
+    }
+    std.sys.Stdio.write_out("ROS graph: published /$GRAPH_NODE_NAME\n")?
+}
