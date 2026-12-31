@@ -1014,6 +1014,8 @@ stock ROS 2 and paired Blood clients.
 stamp as a request for the latest common time, like other stamped TF2
 geometry transforms. The output header names the target frame and carries
 the resolved stamp (zero for a static-only path queried at zero).
+When the source and target names match, the default methods use the
+identity transform even if the buffer has never seen that frame.
 
 To keep the previous exact-time lookup and error signature, use
 `transform_point_exact` or `transform_pose_exact`. These methods preserve
