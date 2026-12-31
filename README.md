@@ -140,6 +140,37 @@ outside each wall. `/points` is a best-effort `sensor_msgs/msg/PointCloud2`
 in the scanner frame, with packed XYZ coordinates for valid beams.
 The two flags work independently. The default run omits both topics.
 
+### Check a stock recording of the simulated room
+
+With `.blood/burger_udp` built as above, run this from the workspace
+root. It records the stationary simulator for ten seconds on isolated
+loopback. The recorder gets an extra second to finish, and the capture
+goes into a fresh directory under `.blood`.
+
+```sh
+capture=$(mktemp -d "$PWD/.blood/capture.XXXXXX")
+docker run --init --rm -t --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/burger_udp:/burger:ro" -v "$capture:/capture" \
+  ros:lyrical-ros-base bash -ec '
+    /burger --map --points &
+    sim=$!
+    timeout --foreground -k 6s -s INT 11s ros2 bag record \
+      --disable-keyboard-controls --max-cache-size 0 -s mcap \
+      --storage-preset-profile zstd_fast -o /tmp/robot \
+      --topics /odom /tf /tf_static /scan /imu /joint_states /clock \
+        /robot_description /map /points || test $? = 124
+    wait "$sim"
+    cp /tmp/robot/*.mcap /capture/burger.mcap
+    ros2 bag info /capture/burger.mcap'
+BROS_BURGER_MCAP="$capture/burger.mcap" blood test --engine native sim/telemetry_tests.blood
+```
+
+The [telemetry test](sim/telemetry_tests.blood) checks map occupancy,
+odometry and clock progression, and matches scans to XYZ clouds by
+simulation timestamp. Discovery time and best-effort packet loss can
+change the sample counts.
+
 ### Updating a custom transport
 
 Custom `bros.Transport` layers must implement `poll()` to advance pending
