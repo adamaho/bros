@@ -708,11 +708,29 @@ container with `--receive` and look for `/typed_listener`.
 The listener times out and exits with status 1 after ten seconds in this
 graph-only check because `ros2 node list` sends no `/chatter` samples.
 
-## Next milestone: ROS graph visibility and lifecycle
+## Lifecycle transitions
 
-1. Extend the shared loopback layer to multiple remote participants.
-   Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
-   as a behavioral reference.
+`bros.lifecycle.StateMachine` starts unconfigured. Its inspection handlers
+return the 11 states, the 25-edge transition graph or the outgoing edges
+for the current state. `handle_change_state` runs the supplied
+`TransitionCallbacks` without publishing events.
+
+To publish each applied edge, create a publisher with
+`node.create_transition_event_publisher()` and call
+`handle_change_state_observed` with
+`bros.lifecycle.TransitionObserver.Publishing(publisher, clock)`.
+For simulated time, provide the layer again after each clock update:
+the layer captures the current ROS time override by value.
+The [publisher tests](lifecycle/transition_publisher_tests.blood) show
+the event order for configuration, activation and error recovery.
+Invalid requests produce no edges. A timestamp or publication failure
+is reported on stderr and callbacks continue.
+
+## Graph interoperability checks
+
+1. Run the [three-process example](cli/README.md) to check discovery
+   while the Blood driver controls the simulator. `MultiLoopback` lets
+   the simulator share a participant across both peers.
 2. In an isolated ROS domain with stock Lyrical and `rmw_fastrtps_cpp`,
    start a Blood listener, then run:
 
