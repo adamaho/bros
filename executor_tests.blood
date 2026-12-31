@@ -342,3 +342,81 @@ test "executor waits on monotonic time with a frozen ROS clock and skips a cance
         assert std.sys.Clock.Test.reading() == 2_000_000
     }
 }
+
+test "executor serves queued messages when a preferred timer has a negative ROS clock" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer publisher.destroy()?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer incoming.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let clock = bros.time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        clock.set_ros_time_override(-1_000_000)?
+        let timer = bros.time.Timer.new(clock.now_ns()?, 500_000, true)?
+        let order = SpinOrder.new()
+        clock.set_ros_time_override(-250_000)?
+
+        publisher.publish(bros.std_msgs.msg.String { data: "first" })?
+        publisher.publish(bros.std_msgs.msg.String { data: "second" })?
+        for expected in ["first", "second"] {
+            let result = spin_once_with_timer(
+                incoming, mut timer, clock, mut order, std.time.millis(0), cancellation,
+                { message => assert message.data == expected }, { _ => assert false },
+            )?
+            assert result is .Dispatched
+        }
+        assert std.sys.Clock.Test.reading() == 0
+        assert incoming.take()?.is_none()
+
+        let timeout = std.time.Duration { ns: 500_000 }
+        let expired = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, timeout, cancellation,
+            { _ => assert false }, { _ => assert false },
+        )?
+        assert expired is .TimedOut
+        assert std.sys.Clock.Test.reading() == 500_000
+        assert timer.next_call_ns() is .Some(next) && next == -500_000
+
+        clock.set_ros_time_override(0)?
+        let due = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(0), cancellation,
+            { _ => assert false },
+            { call => assert call.expected_call_ns == -500_000 && call.actual_call_ns == 0 },
+        )?
+        assert due is .Dispatched
+    }
+}
+
+priv layer PreEpochClock: std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: std.sys.Clock.Test.reading().to_i64() - 250_000 }
+    }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) { std.sys.Clock.Test.advance(duration) }
+}
+
+test "executor wakes at zero on an advancing clock when the timer deadline is negative" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer incoming.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let clock = bros.time.Clock.new(.System)
+        let timer = bros.time.Timer.new(-500_000, 250_000, true)?
+        let order = SpinOrder.new()
+        let result = provide { PreEpochClock } {
+            spin_once_with_timer(
+                incoming, mut timer, clock, mut order, std.time.millis(2), cancellation,
+                { _ => assert false },
+                { call => assert call.expected_call_ns == -250_000 && call.actual_call_ns == 0 },
+            )?
+        }
+        assert result is .Dispatched
+        assert std.sys.Clock.Test.reading() == 250_000
+    }
+}
