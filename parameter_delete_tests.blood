@@ -40,6 +40,30 @@ test "parameter deletion respects Lyrical descriptor restrictions and removes th
     assert node.declare_parameter("dynamic", .Bool(false), parameters.Descriptor {})? is .Bool(false)
 }
 
+test "atomic deletion preserves first deletion order and reports the final assigned values" {
+    let node = Node.new("parameters", "/")?
+    let descriptor = parameters.Descriptor { dynamic_typing: true }
+    let _ = node.declare_parameter("a", .Integer(1), descriptor)?
+    let _ = node.declare_parameter("b", .Integer(2), descriptor)?
+    let unset = rcl_interfaces.msg.ParameterValue {}
+    let request = ParameterRequest.Atomic(rcl_interfaces.srv.SetParametersAtomicallyRequest {
+        parameters: [
+            rcl_interfaces.msg.Parameter { name: "b", value: unset.clone() },
+            rcl_interfaces.msg.Parameter { name: "a", value: unset.clone() },
+            rcl_interfaces.msg.Parameter { name: "a", value: rcl_interfaces.msg.ParameterValue.from_value(.Integer(3)) },
+            rcl_interfaces.msg.Parameter { name: "b", value: rcl_interfaces.msg.ParameterValue.from_value(.Bool(true)) },
+        ],
+    })
+    let changes = ParameterChanges { enabled: true }
+    let reply = respond_parameter_request(request, mut node, mut changes)?
+    assert rcl_interfaces.srv.SetParametersAtomicallyResponse.decode(reply)?.result.successful
+    assert (try node.get_parameter("a")) is .Err(.NotDeclared { .. })
+    assert (try node.get_parameter("b")) is .Err(.NotDeclared { .. })
+    assert changes.atomic.changed.is_empty() && changes.atomic.deleted.len() == 2
+    assert changes.atomic.deleted[0].name == "b" && changes.atomic.deleted[0].value.bool_value
+    assert changes.atomic.deleted[1].name == "a" && changes.atomic.deleted[1].value.integer_value == 3
+}
+
 test "atomic deletion rolls back on rejection and publishes one event for the committed batch" {
     provide { Transport.Memory } {
         let node = Node.new("parameters", "/test")?

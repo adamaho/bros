@@ -682,12 +682,19 @@ For example, `'[-1, 2]'` passes an integer array and `'"true"'` passes the
 string `true`. Empty arrays, byte arrays, mixed or nested arrays, mappings,
 and YAML tags and aliases are unsupported.
 
+`bros param delete NODE NAME` sends `PARAMETER_NOT_SET` through the node's
+`set_parameters` service. On a Blood server this removes a writable,
+dynamically typed parameter. A missing, static or read-only parameter
+produces an error. For example, `bros param delete /blood_parameters
+camera.rate --blood-peer` exercises the rejection path: the example
+server declares `camera.rate` as a static integer.
+
 Discovery and the reply share a five-second timeout. Usage errors exit 2;
 an unavailable parameter, rejected update, timeout, or invalid reply exits 1.
 
 These commands use UDPv4 loopback and `ROS_DOMAIN_ID` as above, with
 DDS slots 1 and 2 for `bros` and slot 0 for the stock ROS peer. Append
-`--blood-peer` to any of the four commands to use slots 13 and 14 and
+`--blood-peer` to these commands to use slots 13 and 14 and
 target the matching service pair of the
 [Blood parameter server example](../examples/parameter_server/README.md).
 Start that server with `--blood-peer` as well, and run the commands
