@@ -290,9 +290,10 @@ pub fn Cursor.poll(mut cursor: Cursor) needs { bros.Transport } fails { bros.Tra
 }
 
 /// Freeze the playback timeline at its current position. Repeated pauses are
-/// harmless. Pausing a newly opened cursor freezes it at the plan's start.
+/// harmless. Pausing before playback starts freezes it at the plan's start.
 pub fn Cursor.pause(mut cursor: Cursor) needs { std.sys.Clock } {
     if cursor.closed || cursor.paused { return }
+    let _ = cursor.startup_wait()
     if cursor.last_clock_ns.is_some() { cursor.advance_clock() }
     cursor.paused = true
 }
@@ -322,6 +323,10 @@ pub fn Cursor.set_rate(mut cursor: Cursor, rate: f64) -> bool needs { std.sys.Cl
     if cursor.closed || !rate.is_finite() || rate <= 0.0 { return false }
     if cursor.rate == rate { return true }
 
+    // Keep startup activation tentative until the remaining span fits the new rate.
+    let start_delay = cursor.start_delay
+    let original_clock_ns = cursor.last_clock_ns
+    let _ = cursor.startup_wait()
     let elapsed_ns = cursor.elapsed_ns
     let last_clock_ns = cursor.last_clock_ns
     if !cursor.paused && last_clock_ns is .Some(previous) {
@@ -339,7 +344,11 @@ pub fn Cursor.set_rate(mut cursor: Cursor, rate: f64) -> bool needs { std.sys.Cl
         // PlayNext can jump backward to the next sample if it is already overdue.
         let earliest_anchor = std.num.min(position, cursor.plan.samples[cursor.next].log_time_ns)
         let remaining = cursor.plan.samples[cursor.plan.samples.len() - 1].log_time_ns - earliest_anchor
-        if (try scale_delay(remaining, rate)).is_err() { return false }
+        if (try scale_delay(remaining, rate)).is_err() {
+            cursor.start_delay = start_delay
+            cursor.last_clock_ns = original_clock_ns
+            return false
+        }
     }
 
     cursor.rate = rate

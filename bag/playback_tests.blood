@@ -559,6 +559,46 @@ test "MCAP startup delay is bounded and leaves offset and rate deadlines in bag 
     }
 }
 
+test "MCAP pause captures elapsed playback when startup expires between polls" {
+    let bag = clock_bag()
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    bag.messages.push(sample(1, 100, data))
+    bag.messages.push(sample(1, 120, data))
+    let plan = Plan.with_options(move bag, ["/clock"], Options { start_offset_ns: .Some(10), rate: 2.0 })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let cursor = plan.open_recorded_after(bros.QoS.default(), 100)?
+        assert cursor.step()? is .Pending { wait_ns: 100 }
+        std.sys.Clock.Test.advance(std.time.nanos(103))
+        cursor.pause()
+        std.sys.Clock.Test.advance(std.time.nanos(20))
+        assert cursor.step()? is .Pending { wait_ns: 2 }
+        cursor.resume()
+        std.sys.Clock.Test.advance(std.time.nanos(2))
+        assert cursor.step()? is .Published
+        let _ = cursor.close()?
+    }
+}
+
+test "MCAP rate change uses the old rate from startup expiry through the transition" {
+    let bag = clock_bag()
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    bag.messages.push(sample(1, 100, data))
+    bag.messages.push(sample(1, 120, data))
+    let plan = Plan.with_options(move bag, ["/clock"], Options { start_offset_ns: .Some(10), rate: 2.0 })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let cursor = plan.open_recorded_after(bros.QoS.default(), 100)?
+        assert cursor.step()? is .Pending { wait_ns: 100 }
+        std.sys.Clock.Test.advance(std.time.nanos(103))
+        assert !cursor.set_rate(1e-30)
+        assert cursor.start_delay.is_some() && cursor.last_clock_ns.is_none()
+        assert cursor.set_rate(1.0)
+        assert cursor.step()? is .Pending { wait_ns: 4 }
+        std.sys.Clock.Test.advance(std.time.nanos(4))
+        assert cursor.step()? is .Published
+        let _ = cursor.close()?
+    }
+}
+
 test "MCAP playback steps one message at a time and resumes from its scheduled time" {
     let bag = clock_bag()
     let first = b"\0\x01\0\0\x01\0\0\0\0\0\0\0"
