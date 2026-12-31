@@ -1,0 +1,247 @@
+namespace burger_sim
+
+priv const STEP_NS: i64 = 20_000_000
+priv const PHASE_STEPS: i64 = 100
+priv const SCAN_STEPS: i64 = 10
+
+priv enum SmokeError {
+    Mismatch { subject: str, step: i64 }
+}
+
+priv fn check(ok: bool, subject: str, step: i64) fails { SmokeError } {
+    if !ok { fail .Mismatch { subject: subject.clone(), step } }
+}
+
+priv fn near(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() < 1e-9
+}
+
+priv fn has_stamp(header: bros.std_msgs.msg.Header, expected: bros.builtin_interfaces.msg.Time) -> bool {
+    header.stamp.sec == expected.sec && header.stamp.nanosec == expected.nanosec
+}
+
+priv fn advance(
+    mut sim: bros.sim.SimulationClock, mut drive: bros.sim.Drive, previous_ns: i64,
+    command: bros.geometry_msgs.msg.Twist,
+) -> bros.builtin_interfaces.msg.Time needs { bros.Transport } fails {
+    bros.TransportError, std.Overflow, std.Malformed, bros.rosgraph_msgs.msg.TimestampError, bros.sim.DriveError,
+} {
+    let stamp = sim.step(STEP_NS.to_u64())?
+    let now_ns = bros.rosgraph_msgs.msg.Clock { clock: stamp }.to_ns()?
+    drive.step(command.linear.x, command.angular.z, (now_ns - previous_ns).to_u64())?
+    stamp
+}
+
+priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
+    SmokeError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow,
+    bros.sim.DriveError, bros.time.ClockError, bros.rosgraph_msgs.msg.TimestampError,
+    bros.tf.BufferError, bros.tf.TransformError, bros.tf.IngestError,
+} {
+    let robot = bros.Node.new("burger", "/")?
+    let observer = bros.Node.new("burger_smoke", "/")?
+    let qos = bros.QoS.default()
+    let sensor_qos = bros.QoS.sensor_data()
+    let cmd_pub = observer.create_publisher<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", qos)?
+    defer cmd_pub.destroy()?
+    let cmd_sub = robot.create_subscription<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", qos)?
+    defer cmd_sub.destroy()?
+    let odom_pub = robot.create_publisher<bros.nav_msgs.msg.Odometry>("/odom", qos)?
+    defer odom_pub.destroy()?
+    let odom_sub = observer.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", qos)?
+    defer odom_sub.destroy()?
+    let joints_pub = robot.create_publisher<bros.sensor_msgs.msg.JointState>("/joint_states", qos)?
+    defer joints_pub.destroy()?
+    let joints_sub = observer.create_subscription<bros.sensor_msgs.msg.JointState>("/joint_states", qos)?
+    defer joints_sub.destroy()?
+    let scan_pub = robot.create_publisher<bros.sensor_msgs.msg.LaserScan>("/scan", sensor_qos)?
+    defer scan_pub.destroy()?
+    let scan_sub = observer.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", sensor_qos)?
+    defer scan_sub.destroy()?
+    let imu_pub = robot.create_publisher<bros.sensor_msgs.msg.Imu>("/imu", sensor_qos)?
+    defer imu_pub.destroy()?
+    let imu_sub = observer.create_subscription<bros.sensor_msgs.msg.Imu>("/imu", sensor_qos)?
+    defer imu_sub.destroy()?
+    let sim = move bros.sim.SimulationClock.new(robot)?
+    defer bros.sim.SimulationClock.destroy(move sim)?
+    let source = bros.time.TimeSource.new(observer)?
+    defer source.destroy()?
+    let broadcaster = bros.tf.TransformBroadcaster.new(robot)?
+    defer broadcaster.destroy()?
+
+    // Publish once before the observer subscribes to exercise transient-local replay.
+    let static_tf = bros.tf.StaticTransformBroadcaster.new(robot)?
+    defer static_tf.destroy()?
+    static_tf.send_transforms(bros.sim.fixed_transforms())?
+    let description_qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let description_pub = robot.create_publisher<bros.std_msgs.msg.String>("/robot_description", description_qos)?
+    defer description_pub.destroy()?
+    let description = bros.sim.robot_description()
+    description_pub.publish(description)?
+    let description_sub = observer.create_subscription<bros.std_msgs.msg.String>("/robot_description", description_qos)?
+    defer description_sub.destroy()?
+    let listener = bros.tf.TransformListener.new(observer)?
+    defer listener.destroy()?
+
+    let .Some(urdf) = description_sub.take()? else { fail .Mismatch { subject: "missing /robot_description replay", step: 0 } }
+    check(urdf.data == description.data && urdf.data.contains("<robot name=\"bros_burger\">"),
+        "/robot_description", 0)?
+    let buffer = bros.tf.Buffer.new()
+    check(listener.poll(mut buffer)? == 1, "/tf_static replay", 0)?
+    let fixed_scan = buffer.lookup_transform_latest("base_footprint", "base_scan")?
+    check(fixed_scan.stamp_ns.is_none() && near(fixed_scan.transform.translation()[2], 0.143),
+        "/tf_static scanner height", 0)?
+
+    let drive = bros.sim.Drive.new()
+    let clock = bros.time.Clock.new(.Ros)
+    clock.enable_ros_time_override(true)?
+    let timers: Vec<bros.time.Timer> = []
+    let scans: i64 = 0
+    let last_range: f64 = 0.0
+    loop (step: i64 = 1) {
+        let now_ns = step * STEP_NS
+        let previous_ns = clock.now_ns()?
+        let cmd_stamp = bros.builtin_interfaces.msg.Time {
+            sec: (previous_ns / 1_000_000_000).to_i32(),
+            nanosec: (previous_ns % 1_000_000_000).to_u32(),
+        }
+        let velocity: (f64, f64) = if step <= PHASE_STEPS { (0.1, 0.0) } else { (0.0, 0.5) }
+        let (linear, angular) = velocity
+        cmd_pub.publish(bros.geometry_msgs.msg.TwistStamped {
+            header: bros.std_msgs.msg.Header { stamp: cmd_stamp, frame_id: "base_footprint" },
+            twist: bros.geometry_msgs.msg.Twist {
+                linear: bros.geometry_msgs.msg.Vector3 { x: linear, y: 0.0, z: 0.0 },
+                angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: angular },
+            },
+        })?
+        let .Some(cmd) = cmd_sub.take()? else { fail .Mismatch { subject: "missing /cmd_vel", step } }
+        check(has_stamp(cmd.header, cmd_stamp) && cmd.header.frame_id == "base_footprint" &&
+            cmd.twist.linear.x == linear && cmd.twist.angular.z == angular, "/cmd_vel", step)?
+        let stamp = advance(mut sim, mut drive, previous_ns, cmd.twist)?
+
+        odom_pub.publish(drive.odometry(stamp))?
+        broadcaster.send_transforms([drive.transform(stamp)])?
+        joints_pub.publish(drive.joint_state(stamp))?
+        imu_pub.publish(drive.imu(stamp))?
+        let scan_due = step % SCAN_STEPS == 0
+        if scan_due {
+            // The fixed scanner offset is vertical, so it shares the drive's XY pose.
+            scan_pub.publish(bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp))?
+        }
+
+        // Closed-form expectations for the straight segment and the in-place turn.
+        let x = std.num.min(step, PHASE_STEPS).to_f64() * 0.002
+        let yaw = std.num.max(step - PHASE_STEPS, 0).to_f64() * 0.01
+        let (rotation_z, rotation_w) = std.f64.sin_cos(yaw * 0.5)
+        let tick = source.poll(mut clock, mut timers)?
+        let received_ns = clock.now_ns()?
+        check(tick == .Some(now_ns) && received_ns == now_ns, "/clock", step)?
+
+        let .Some(odom) = odom_sub.take()? else { fail .Mismatch { subject: "missing /odom", step } }
+        let position = odom.pose.pose.position
+        let rotation = odom.pose.pose.orientation
+        check(has_stamp(odom.header, stamp) && odom.header.frame_id == "odom" &&
+            odom.child_frame_id == "base_footprint" &&
+            near(position.x, x) && near(position.y, 0.0) && near(position.z, 0.0) &&
+            near(rotation.z, rotation_z) && near(rotation.w, rotation_w) &&
+            odom.twist.twist.linear.x == linear && odom.twist.twist.angular.z == angular, "/odom", step)?
+
+        check(listener.poll(mut buffer)? == 1, "/tf delivery", step)?
+        let tf = buffer.lookup_transform_latest("odom", "base_footprint")?
+        let translation = tf.transform.translation()
+        let quaternion = tf.transform.rotation_xyzw()
+        check(tf.stamp_ns == .Some(now_ns) && near(translation[0], x) &&
+            near(translation[1], 0.0) && near(translation[2], 0.0) &&
+            near(quaternion[2], rotation_z) && near(quaternion[3], rotation_w), "/tf pose", step)?
+
+        let .Some(joints) = joints_sub.take()? else { fail .Mismatch { subject: "missing /joint_states", step } }
+        check(has_stamp(joints.header, stamp) &&
+            joints.name.view_of() == ["wheel_left_joint", "wheel_right_joint"] &&
+            joints.position.len() == 2 && joints.velocity.len() == 2, "/joint_states fields", step)?
+        check(near(joints.position[0], (x - yaw * 0.08) / 0.033) &&
+            near(joints.position[1], (x + yaw * 0.08) / 0.033) &&
+            near(joints.velocity[0], (linear - angular * 0.08) / 0.033) &&
+            near(joints.velocity[1], (linear + angular * 0.08) / 0.033), "/joint_states motion", step)?
+
+        let .Some(imu) = imu_sub.take()? else { fail .Mismatch { subject: "missing /imu", step } }
+        check(has_stamp(imu.header, stamp) && imu.header.frame_id == "imu_link" &&
+            imu.angular_velocity.z == angular && near(imu.orientation.z, rotation_z) &&
+            near(imu.orientation.w, rotation_w), "/imu", step)?
+
+        let scan = scan_sub.take()?
+        check(scan.is_some() == scan_due, "/scan cadence", step)?
+        if scan is .Some(message) {
+            check(has_stamp(message.header, stamp) && message.header.frame_id == "base_scan" &&
+                message.ranges.len() == 360 && (message.scan_time.to_f64() - 0.2).abs() < 1e-6,
+                "/scan fields", step)?
+            // Ray zero hits either the east or the north wall as the robot turns.
+            let east = (2.0 - x) / yaw.cos()
+            let north = if yaw == 0.0 { std.f64.INFINITY } else { 2.0 / yaw.sin() }
+            last_range = message.ranges[0].to_f64()
+            check((last_range - std.f64.min(east, north)).abs() < 1e-6, "/scan first range", step)?
+            scans += 1
+        }
+        if step == PHASE_STEPS {
+            sim.pause()
+            let before = drive
+            let paused_stamp = advance(mut sim, mut drive, now_ns, cmd.twist)?
+            check(paused_stamp.sec == stamp.sec && paused_stamp.nanosec == stamp.nanosec &&
+                drive.x == before.x && drive.y == before.y && drive.yaw == before.yaw &&
+                drive.left_angle == before.left_angle && drive.right_angle == before.right_angle,
+                "paused drive", step)?
+            check(source.poll(mut clock, mut timers)?.is_none() && clock.now_ns()? == now_ns,
+                "paused /clock", step)?
+            sim.resume()
+        }
+        if step == PHASE_STEPS * 2 {
+            check(scans == 20, "/scan total", step)?
+            let scan_tf = buffer.lookup_transform_latest("odom", "base_scan")?
+            let scanner = scan_tf.transform.translation()
+            check(scan_tf.stamp_ns == .Some(now_ns) && near(scanner[0], x) &&
+                near(scanner[1], 0.0) && near(scanner[2], 0.143), "/tf composed scanner pose", step)?
+            let received_yaw = 2.0 * std.f64.atan2(rotation.z, rotation.w)
+            let report = "Burger smoke passed: $step steps, clock=$received_ns ns (pause/resume verified)\n"
+            report.push("/odom: x=${position.x} m, y=${position.y} m, yaw=$received_yaw rad\n")
+            report.push("/tf odom -> base_footprint: x=${translation[0]} m, y=${translation[1]} m, qz=${quaternion[2]}, qw=${quaternion[3]}\n")
+            report.push("/tf odom -> base_scan: x=${scanner[0]} m, y=${scanner[1]} m, z=${scanner[2]} m\n")
+            report.push("/joint_states: left=${joints.position[0]} rad (${joints.velocity[0]} rad/s), right=${joints.position[1]} rad (${joints.velocity[1]} rad/s)\n")
+            report.push("/imu: final yaw rate=${imu.angular_velocity.z} rad/s\n")
+            report.push("/scan: $scans scans at 5 Hz, final first range=$last_range m\n")
+            report.push("/robot_description: ${urdf.data.len()} bytes replayed\n")
+            return report
+        }
+        continue(step + 1)
+    }
+}
+
+priv fn smoke() -> str fails {
+    SmokeError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow,
+    bros.sim.DriveError, bros.time.ClockError, bros.rosgraph_msgs.msg.TimestampError,
+    bros.tf.BufferError, bros.tf.TransformError, bros.tf.IngestError,
+} {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        simulate()?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try {
+            std.sys.Stdio.write_out(smoke()?)?
+            0
+        } catch {
+            SmokeError.Mismatch { subject, step } => {
+                std.sys.Stdio.eprintln("Burger smoke: $subject mismatch at step $step")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Burger smoke: simulation or message error")
+                1
+            },
+        }
+    }
+}
+
+test "Burger smoke exchanges and verifies the complete run over Memory" {
+    let result = smoke()?
+    assert result.starts_with("Burger smoke passed: 200 steps, clock=4000000000 ns")
+}
