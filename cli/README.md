@@ -339,6 +339,11 @@ and topics, services and actions with any underscore-prefixed name component.
 and services. An unknown or hidden node prints `Unable to find node 'NAME'`
 to stderr and exits 1. Missing arguments and invalid options exit 2.
 
+If multiple nodes share the requested name, `node info` warns on stderr and
+reports from one DDS participant. If that participant contains multiple nodes
+with the same name, it reports their combined endpoints and says so in the
+warning.
+
 To compare against stock ROS 2 Lyrical, run both commands in a fresh
 `ros:lyrical-ros-base` container with `--network none`, `bros` mounted at
 `/bros`, and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`:
