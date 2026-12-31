@@ -37,6 +37,12 @@ priv fn send(
     warmed: std.sync.Atomic<bool>, finished: std.sync.Atomic<u64>, sent: std.sync.Mutex<Vec<u64>>,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow, std.tasks.Cancelled } {
+    // Binding and warmup can fail before the normal drain begins.
+    defer {
+        if finished.load(.Relaxed) == 0 {
+            finished.store(std.num.max(std.sys.Clock.now(), 1), .Release)
+        }
+    }
     provide { bros.dds.Loopback(domain, writer, reader) } {
         let node = bros.Node.new("writer", "/udp_latency")?
         let publisher = node.create_publisher<bros.std_msgs.msg.String>("sample", qos)?
@@ -58,7 +64,7 @@ priv fn send(
             publisher.publish(message)?
             if index + 1 < count { std.tasks.sleep(std.time.nanos(SEND_US * 1000))? }
         }
-        let finished_at = std.sys.Clock.now()
+        let finished_at = std.num.max(std.sys.Clock.now(), 1)
         finished.store(finished_at, .Release)
         if qos.reliability is .Reliable {
             // Keep sending heartbeats and handling repair requests after the last publish.
@@ -198,13 +204,16 @@ priv fn receive_wait(
         let id = subscription.wait_id()
         let latencies: Vec<u64> = Vec.with_capacity(count)
         let warmup_count: u64 = 0
+        let wait_slice = std.time.millis(50)
         while latencies.len() < count {
+            // Recheck the enclosing task and sender state even when no packets arrive.
+            if std.tasks.scope_cancelled() || drain_expired(finished.load(.Acquire), std.sys.Clock.now()) { break }
             let waited = if event_driven {
-                set.wait_loopback_subscription(id, [], clock, std.time.millis(1000))?
+                set.wait_loopback_subscription(id, [], clock, wait_slice)?
             } else {
-                set.wait_with_subscriptions([id], [], clock, std.time.millis(1000))?
+                set.wait_with_subscriptions([id], [], clock, wait_slice)?
             }
-            if waited is .TimedOut && drain_expired(finished.load(.Acquire), std.sys.Clock.now()) { break }
+            if waited is .Cancelled { break }
             if !(waited is .Ready) { continue }
             let ready_at = std.sys.Clock.now()
             let .Some(message) = subscription.take()? else { continue }
