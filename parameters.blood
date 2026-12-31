@@ -17,6 +17,7 @@ pub enum Value {
 @derive(Copy)
 pub struct Descriptor {
     pub read_only: bool = false
+    pub dynamic_typing: bool = false
 }
 
 pub struct Parameter {
@@ -30,6 +31,7 @@ pub enum Error {
     NotDeclared { name: str },
     NoUpdates,
     ReadOnly { name: str },
+    CannotUndeclareStatic,
     WrongType { name: str },
 }
 
@@ -67,7 +69,7 @@ priv struct Entry {
     descriptor: Descriptor
 }
 
-/// Create one store per node. Each declaration has an initial value that fixes its type.
+/// Create one store per node. Declarations are statically typed by default.
 pub struct Store {
     priv entries: Map<str, Entry>
     priv overrides: Map<str, Value>
@@ -89,7 +91,8 @@ pub fn Store.declare_parameter(
     if store.entries.contains_str(name) { fail .AlreadyDeclared { name: name.clone() } }
     if value is .NotSet { fail .WrongType { name: name.clone() } }
     let initial = if store.overrides.get_view_str(name) is .Some(override) {
-        if value.kind() != override.kind() { fail .WrongType { name: name.clone() } }
+        if !descriptor.dynamic_typing && value.kind() != override.kind() { fail .WrongType { name: name.clone() } }
+        if override is .NotSet { fail .WrongType { name: name.clone() } }
         override.to_owned()
     } else {
         move value
@@ -113,8 +116,9 @@ pub fn Store.get_parameter(store: Store, name: str) -> Value fails { Error } {
     value.to_owned()
 }
 
-/// Validate the entire batch before writing. Each occurrence of a name is checked;
-/// if all updates are valid, the last value for a repeated name wins.
+/// Validate the entire batch before writing. Each occurrence of a name is checked.
+/// The last value wins for repeated assignments. Any NOT_SET update in the batch
+/// undeclares the named dynamic parameter when the batch commits.
 pub fn Store.set_parameters_atomically(mut store: Store, updates: [Parameter]) fails { Error } {
     if updates.is_empty() { fail .NoUpdates }
     for update in updates {
@@ -124,11 +128,17 @@ pub fn Store.set_parameters_atomically(mut store: Store, updates: [Parameter]) f
             fail .NotDeclared { name: name.clone() }
         }
         if entry.descriptor.read_only { fail .ReadOnly { name: name.clone() } }
-        if entry.value.kind() != update.value.kind() { fail .WrongType { name: name.clone() } }
+        if !entry.descriptor.dynamic_typing {
+            if update.value is .NotSet { fail .CannotUndeclareStatic }
+            if entry.value.kind() != update.value.kind() { fail .WrongType { name: name.clone() } }
+        }
     }
     for update in updates {
         let _ = store.entries.modify(update.name, |mut entry: Entry| {
             entry.value = update.value.clone()
         })
+    }
+    for update in updates {
+        if update.value is .NotSet { let _ = store.entries.remove(update.name) }
     }
 }

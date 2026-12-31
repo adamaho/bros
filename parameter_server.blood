@@ -181,8 +181,17 @@ priv fn describe_parameter_reply_size(node: Node, request: rcl_interfaces.srv.De
 
 priv struct ParameterChanges {
     enabled: bool = false
-    individual: Vec<rcl_interfaces.msg.Parameter> = []
-    atomic: Vec<rcl_interfaces.msg.Parameter> = []
+    individual: Vec<ParameterMutation> = []
+    atomic: ParameterMutation = ParameterMutation {}
+}
+
+priv struct ParameterMutation {
+    changed: Vec<rcl_interfaces.msg.Parameter> = []
+    deleted: Vec<rcl_interfaces.msg.Parameter> = []
+}
+
+priv fn ParameterMutation.is_empty(mutation: ParameterMutation) -> bool {
+    mutation.changed.is_empty() && mutation.deleted.is_empty()
 }
 
 // Rebuild accepted changes from their active values, like the parameter store.
@@ -193,7 +202,30 @@ priv fn record_parameter_change(mut changes: Vec<rcl_interfaces.msg.Parameter>, 
     changes.push(rcl_interfaces.msg.Parameter.from_parameter(accepted))
 }
 
-priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node, mut changes: ParameterChanges)
+priv fn record_atomic_parameter_changes(updates: [rcl_interfaces.msg.Parameter]) -> ParameterMutation {
+    let mutation = ParameterMutation {}
+    let deletion_slots = Map.new<str, u64>()
+    let deleted_indices: Vec<u64> = []
+    for update in updates {
+        if update.value.r#type == rcl_interfaces.msg.PARAMETER_NOT_SET && !deletion_slots.contains_str(update.name) {
+            deletion_slots.insert(update.name.clone(), deleted_indices.len())
+            deleted_indices.push(0)
+        }
+    }
+    for index in 0..updates.len() {
+        let update = updates[index]
+        if deletion_slots.get_view_str(update.name) is .Some(slot) {
+            // rclcpp reports the last assigned value before erasing this name.
+            deleted_indices[slot] = index
+        } else {
+            record_parameter_change(mut mutation.changed, update)
+        }
+    }
+    for index in deleted_indices { record_parameter_change(mut mutation.deleted, updates[index]) }
+    mutation
+}
+
+priv fn respond_parameter_request(request: ParameterRequest, mut node: Node, mut changes: ParameterChanges)
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
     match request {
         .Get(decoded) => {
@@ -208,7 +240,14 @@ priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node, mut 
             if changes.enabled {
                 for index in 0..response.results.len() {
                     if response.results[index].successful {
-                        record_parameter_change(mut changes.individual, decoded.parameters[index])
+                        let mutation = ParameterMutation {}
+                        let parameter = decoded.parameters[index]
+                        if parameter.value.r#type == rcl_interfaces.msg.PARAMETER_NOT_SET {
+                            record_parameter_change(mut mutation.deleted, parameter)
+                        } else {
+                            record_parameter_change(mut mutation.changed, parameter)
+                        }
+                        changes.individual.push(move mutation)
                     }
                 }
             }
@@ -218,7 +257,7 @@ priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node, mut 
         .Atomic(decoded) => {
             let response = node.handle_set_parameters_atomically(decoded)
             if changes.enabled && response.result.successful {
-                for parameter in decoded.parameters { record_parameter_change(mut changes.atomic, parameter) }
+                changes.atomic = record_atomic_parameter_changes(decoded.parameters)
             }
             response.encode()?
         },
@@ -245,7 +284,7 @@ priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node,
     let .Some(call) = move request else { return 0 }
     let payload = try {
         let decoded = decode_parameter_request(service, call.payload)?
-        decoded.respond(mut node, mut changes)?
+        respond_parameter_request(decoded, mut node, mut changes)?
     } catch {
         std.Malformed { .. } | std.Overflow { .. } => {
             let _ = endpoint.server.discard_request(call.id)
@@ -311,13 +350,13 @@ pub fn ParameterServer.poll_with_events(mut server: ParameterServer,
     // At most one request from each mutating service contributes to this poll.
     let changes = ParameterChanges { enabled: true }
     let replies = try server.poll_services(mut changes)
-    let published = try changes.publish(publisher, server.fully_qualified_name, event_time)
+    let published = try publish_parameter_changes(move changes, publisher, server.fully_qualified_name, event_time)
     let count = replies?
     published?
     count
 }
 
-priv fn ParameterChanges.publish(move changes: ParameterChanges, publisher: Publisher<rcl_interfaces.msg.ParameterEvent>,
+priv fn publish_parameter_changes(move changes: ParameterChanges, publisher: Publisher<rcl_interfaces.msg.ParameterEvent>,
     node: str, event_time: ParameterEventTime,
 ) needs { std.sys.Clock, Transport } fails { ParameterEventError } {
     let stamp = match event_time {
@@ -337,22 +376,23 @@ priv fn ParameterChanges.publish(move changes: ParameterChanges, publisher: Publ
         },
     }
     let first_failure: Option<ParameterEventError> = .None
-    for parameter in changes.individual {
-        let result = try publish_parameter_change(publisher, node, stamp, [parameter.clone()])
+    for mutation in changes.individual {
+        let result = try publish_parameter_change(publisher, node, stamp, mutation)
         if move result is .Err(error) && first_failure.is_none() { first_failure = .Some(move error) }
     }
     if !changes.atomic.is_empty() {
-        let result = try publish_parameter_change(publisher, node, stamp, move changes.atomic)
+        let result = try publish_parameter_change(publisher, node, stamp, changes.atomic)
         if move result is .Err(error) && first_failure.is_none() { first_failure = .Some(move error) }
     }
     if move first_failure is .Some(error) { fail error }
 }
 
 priv fn publish_parameter_change(publisher: Publisher<rcl_interfaces.msg.ParameterEvent>, node: str,
-    stamp: builtin_interfaces.msg.Time, move changed_parameters: Vec<rcl_interfaces.msg.Parameter>,
+    stamp: builtin_interfaces.msg.Time, mutation: ParameterMutation,
 ) needs { Transport } fails { ParameterEventError } {
     publisher.publish(rcl_interfaces.msg.ParameterEvent {
-        stamp, node: node.clone(), new_parameters: [], changed_parameters: move changed_parameters, deleted_parameters: [],
+        stamp, node: node.clone(), new_parameters: [],
+        changed_parameters: mutation.changed.clone(), deleted_parameters: mutation.deleted.clone(),
     }) catch {
         std.Overflow { .. } => fail .EncodingOverflow,
         std.Malformed { at } => fail .Malformed { at },

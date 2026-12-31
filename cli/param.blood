@@ -6,7 +6,7 @@ priv const SET_PARAMETERS_TYPE: str = "rcl_interfaces/srv/SetParameters"
 
 priv struct ParamError { message: str }
 
-priv enum ParamAction { Get(str), List, Set(bros.parameters.Parameter), Describe(str) }
+priv enum ParamAction { Get(str), List, Set(bros.parameters.Parameter), Describe(str), Delete(str) }
 
 priv struct ParamCommand {
     service: str,
@@ -25,7 +25,9 @@ priv fn parse_param_command(args: [str]) -> ParamCommand fails { UsageError } {
             (ParamAction.Set(parse_parameter_update(args[3], args[4])?), "set_parameters"),
         4 if args[1] == "describe" && valid_parameter_operand(args[3]) =>
             (ParamAction.Describe(args[3].clone()), "describe_parameters"),
-        _ => fail UsageError { message: "expected param get NODE NAME, param list NODE, param set NODE NAME VALUE, or param describe NODE NAME" },
+        4 if args[1] == "delete" && valid_parameter_operand(args[3]) =>
+            (ParamAction.Delete(args[3].clone()), "set_parameters"),
+        _ => fail UsageError { message: "expected param get, list, set, describe, or delete" },
     }
     let node = args[2]
     let absolute = if node.starts_with("/") { node.clone() } else { "/$node" }
@@ -66,7 +68,7 @@ priv fn call_parameter_service(domain: u32, command: ParamCommand, type_name: st
         // Match the six consecutive pairs of ParameterServer.open starting at slot 1.
         let peer_request: u64 = match command.action {
             .Get(_) => 1,
-            .Set(_) => 3,
+            .Set(_) | .Delete(_) => 3,
             .List => 5,
             .Describe(_) => 11,
         }
@@ -99,14 +101,8 @@ priv fn query_parameter(domain: u32, command: ParamCommand) -> str
                 let payload = call_parameter_service(domain, command, LIST_PARAMETERS_TYPE, request)?
                 format_parameter_list(bros.rcl_interfaces.srv.ListParametersResponse.decode(payload)?)
             },
-            .Set(parameter) => {
-                let request = bros.rcl_interfaces.srv.SetParametersRequest {
-                    parameters: [bros.rcl_interfaces.msg.Parameter.from_parameter(parameter)],
-                }.encode()?
-                if request.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
-                let payload = call_parameter_service(domain, command, SET_PARAMETERS_TYPE, request)?
-                format_parameter_set(bros.rcl_interfaces.srv.SetParametersResponse.decode(payload)?)?
-            },
+            .Set(parameter) => format_parameter_set(request_parameter_set(domain, command, parameter)?)?,
+            .Delete(name) => delete_parameter(domain, command, name)?,
             .Describe(name) => describe_parameter(domain, command, name)?,
         }
     } catch {
@@ -114,6 +110,19 @@ priv fn query_parameter(domain: u32, command: ParamCommand) -> str
         std.Overflow { .. } => fail ParamError { message: "parameter service request is too large (${command.service})" },
         _ => ?,
     }
+}
+
+priv fn request_parameter_set(domain: u32, command: ParamCommand, parameter: bros.parameters.Parameter)
+    -> bros.rcl_interfaces.srv.SetParametersResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.TransportError, ParamError, std.Malformed, std.Overflow } {
+    if parameter.name.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    let request = bros.rcl_interfaces.srv.SetParametersRequest {
+        parameters: [bros.rcl_interfaces.msg.Parameter.from_parameter(parameter)],
+    }.encode()?
+    if request.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    let payload = call_parameter_service(domain, command, SET_PARAMETERS_TYPE, request)?
+    bros.rcl_interfaces.srv.SetParametersResponse.decode(payload)?
 }
 
 priv fn format_parameter_set(response: bros.rcl_interfaces.srv.SetParametersResponse) -> str

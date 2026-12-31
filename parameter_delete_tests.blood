@@ -1,0 +1,90 @@
+namespace bros
+
+test "parameter deletion respects Lyrical descriptor restrictions and removes the declaration" {
+    let node = Node.new("parameters", "/")?
+    let _ = node.declare_parameter("static", .Integer(1), parameters.Descriptor {})?
+    let _ = node.declare_parameter("locked", .Bool(true), parameters.Descriptor {
+        dynamic_typing: true, read_only: true,
+    })?
+    let _ = node.declare_parameter("dynamic", .String("value"), parameters.Descriptor { dynamic_typing: true })?
+    node.set_parameters_atomically([parameters.Parameter { name: "dynamic", value: .Integer(2) }])?
+    let descriptor = node.handle_describe_parameters(rcl_interfaces.srv.DescribeParametersRequest {
+        names: ["dynamic"],
+    }).descriptors[0]
+    assert descriptor.dynamic_typing && descriptor.r#type == rcl_interfaces.msg.PARAMETER_INTEGER
+
+    let request = rcl_interfaces.srv.SetParametersRequest {
+        parameters: [
+            rcl_interfaces.msg.Parameter { name: "static", value: rcl_interfaces.msg.ParameterValue {} },
+            rcl_interfaces.msg.Parameter { name: "locked", value: rcl_interfaces.msg.ParameterValue {} },
+            rcl_interfaces.msg.Parameter { name: "dynamic", value: rcl_interfaces.msg.ParameterValue {} },
+            rcl_interfaces.msg.Parameter { name: "dynamic", value: rcl_interfaces.msg.ParameterValue {} },
+        ],
+    }
+    let changes = ParameterChanges { enabled: true }
+    let decoded = ParameterRequest.Set(request)
+    let payload = respond_parameter_request(decoded, mut node, mut changes)?
+    let response = rcl_interfaces.srv.SetParametersResponse.decode(payload)?
+    assert !response.results[0].successful && response.results[0].reason == "cannot undeclare a statically typed parameter"
+    assert !response.results[1].successful && response.results[1].reason == "parameter 'locked' cannot be set because it is read-only"
+    assert response.results[2].successful
+    assert !response.results[3].successful && response.results[3].reason == "parameter 'dynamic' cannot be set because it was not declared"
+    assert changes.individual.len() == 1
+    assert changes.individual[0].changed.is_empty() && changes.individual[0].deleted.len() == 1
+    assert changes.individual[0].deleted[0].name == "dynamic"
+    assert changes.individual[0].deleted[0].value.r#type == rcl_interfaces.msg.PARAMETER_NOT_SET
+
+    assert (try node.get_parameter("dynamic")) is .Err(.NotDeclared { .. })
+    assert node.handle_list_parameters(rcl_interfaces.srv.ListParametersRequest {}).result.names == ["locked", "static"]
+    assert node.handle_describe_parameters(rcl_interfaces.srv.DescribeParametersRequest { names: ["dynamic"] }).descriptors.is_empty()
+    assert node.declare_parameter("dynamic", .Bool(false), parameters.Descriptor {})? is .Bool(false)
+}
+
+test "atomic deletion rolls back on rejection and publishes one event for the committed batch" {
+    provide { Transport.Memory } {
+        let node = Node.new("parameters", "/test")?
+        let _ = node.declare_parameter("dynamic", .Integer(1), parameters.Descriptor { dynamic_typing: true })?
+        let _ = node.declare_parameter("static", .Integer(2), parameters.Descriptor {})?
+        let publisher = node.create_parameter_event_publisher()?
+        defer publisher.destroy()?
+        let reader = node.create_subscription<rcl_interfaces.msg.ParameterEvent>("/parameter_events", QoS.parameter_events())?
+        defer reader.destroy()?
+        let unset = rcl_interfaces.msg.Parameter {
+            name: "dynamic", value: rcl_interfaces.msg.ParameterValue { integer_value: 99 },
+        }
+        let changes = ParameterChanges { enabled: true }
+        let rejected_request = ParameterRequest.Atomic(rcl_interfaces.srv.SetParametersAtomicallyRequest {
+            parameters: [unset.clone(), rcl_interfaces.msg.Parameter { name: "absent", value: rcl_interfaces.msg.ParameterValue {} }],
+        })
+        let rejected = respond_parameter_request(rejected_request, mut node, mut changes)?
+        assert !rcl_interfaces.srv.SetParametersAtomicallyResponse.decode(rejected)?.result.successful
+        assert node.get_parameter("dynamic")? is .Integer(1)
+        assert changes.atomic.changed.is_empty() && changes.atomic.deleted.is_empty()
+
+        let update = rcl_interfaces.msg.Parameter {
+            name: "static", value: rcl_interfaces.msg.ParameterValue.from_value(.Integer(3)),
+        }
+        let accepted_request = ParameterRequest.Atomic(rcl_interfaces.srv.SetParametersAtomicallyRequest {
+            parameters: [unset.clone(), move update, move unset],
+        })
+        let accepted = respond_parameter_request(accepted_request, mut node, mut changes)?
+        assert rcl_interfaces.srv.SetParametersAtomicallyResponse.decode(accepted)?.result.successful
+        assert node.get_parameter("static")? is .Integer(3)
+        assert (try node.get_parameter("dynamic")) is .Err(.NotDeclared { .. })
+
+        provide { std.sys.Clock.Test } {
+            publish_parameter_changes(move changes, publisher, "/test/parameters",
+                .Stamp(builtin_interfaces.msg.Time { sec: 23, nanosec: 45 }))?
+        }
+        let .Some(event) = reader.take()? else { fail std.Malformed { at: 0 } }
+        assert event.node == "/test/parameters"
+        assert event.stamp.sec == 23 && event.stamp.nanosec == 45
+        assert event.new_parameters.is_empty()
+        assert event.changed_parameters.len() == 1 && event.changed_parameters[0].name == "static"
+        assert event.changed_parameters[0].value.integer_value == 3
+        assert event.deleted_parameters.len() == 1 && event.deleted_parameters[0].name == "dynamic"
+        assert event.deleted_parameters[0].value.r#type == rcl_interfaces.msg.PARAMETER_NOT_SET
+        assert event.deleted_parameters[0].value.integer_value == 0
+        assert reader.take()?.is_none()
+    }
+}
