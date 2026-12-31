@@ -82,25 +82,24 @@ pub service DeadlineEvents {
 }
 
 @derive(Copy)
-priv struct MemoryDeadline {
-    period: u64 = 0
-    last_boundary: Option<u64> = .None
-    total_count: u32 = 0
-    total_count_change: u32 = 0
+pub struct DeadlineCounter {
+    priv period: u64 = 0
+    priv last_boundary: Option<u64> = .None
+    priv total_count: u32 = 0
+    priv total_count_change: u32 = 0
 }
 
-priv fn MemoryDeadline.from_qos(deadline: Option<u64>, timed: bool) -> MemoryDeadline {
-    if !timed { return MemoryDeadline {} }
-    let .Some(period) = deadline else { return MemoryDeadline {} }
+pub fn DeadlineCounter.new(deadline: Option<u64>) -> DeadlineCounter {
+    let .Some(period) = deadline else { return DeadlineCounter {} }
     // A literal zero cannot have periodic ticks. Like native Fast DDS,
     // report one saturated status and leave the timer disarmed.
     if period == 0 {
-        return MemoryDeadline { total_count: std.u32.MAX, total_count_change: std.u32.MAX }
+        return DeadlineCounter { total_count: std.u32.MAX, total_count_change: std.u32.MAX }
     }
-    MemoryDeadline { period }
+    DeadlineCounter { period }
 }
 
-priv fn MemoryDeadline.update(mut deadline: MemoryDeadline, now: u64) {
+priv fn update_deadline(mut deadline: DeadlineCounter, now: u64) {
     let .Some(last) = deadline.last_boundary else { return }
     let periods = std.u64.saturating_sub(now, last) / deadline.period
     deadline.last_boundary = .Some(last + periods * deadline.period)
@@ -109,14 +108,18 @@ priv fn MemoryDeadline.update(mut deadline: MemoryDeadline, now: u64) {
     deadline.total_count_change = std.u32.saturating_add(deadline.total_count_change, count)
 }
 
-priv fn MemoryDeadline.record_activity(mut deadline: MemoryDeadline, now: u64) {
+pub fn DeadlineCounter.is_periodic(deadline: DeadlineCounter) -> bool {
+    deadline.period != 0
+}
+
+pub fn DeadlineCounter.record_activity(mut deadline: DeadlineCounter, now: u64) {
     if deadline.period == 0 { return }
-    deadline.update(now)
+    update_deadline(mut deadline, now)
     deadline.last_boundary = .Some(now)
 }
 
-priv fn MemoryDeadline.take(mut deadline: MemoryDeadline, now: u64) -> Option<DeadlineMissedStatus> {
-    deadline.update(now)
+pub fn DeadlineCounter.take(mut deadline: DeadlineCounter, now: u64) -> Option<DeadlineMissedStatus> {
+    update_deadline(mut deadline, now)
     if deadline.total_count_change == 0 { return .None }
     let status = DeadlineMissedStatus {
         total_count: deadline.total_count,
@@ -128,13 +131,13 @@ priv fn MemoryDeadline.take(mut deadline: MemoryDeadline, now: u64) -> Option<De
 
 priv struct MemoryPublisher {
     config: EndpointConfig
-    deadline: MemoryDeadline
+    deadline: DeadlineCounter
 }
 
 priv struct MemorySubscription {
     config: EndpointConfig
     queue: std.VecDeque<MemorySample>
-    deadline: MemoryDeadline
+    deadline: DeadlineCounter
 }
 
 priv struct MemorySample {
@@ -283,7 +286,7 @@ priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointC
         }
         memory.histories.insert(id, std.VecDeque.new())
     }
-    let deadline = MemoryDeadline.from_qos(writer_config.qos.deadline_ns, timed)
+    let deadline = DeadlineCounter.new(if timed { writer_config.qos.deadline_ns } else { .None })
     memory.publishers.insert(id, MemoryPublisher { config: move writer_config, deadline })
     PublisherId { value: id }
 }
@@ -301,7 +304,7 @@ priv fn MemoryTransport.subscribe(mut memory: MemoryTransport, config: EndpointC
     if reader_config.qos.depth == 0 {
         reader_config.qos.depth = QoS.default().depth
     }
-    let deadline = MemoryDeadline.from_qos(reader_config.qos.deadline_ns, now.is_some())
+    let deadline = DeadlineCounter.new(if now.is_some() { reader_config.qos.deadline_ns } else { .None })
     let sub = MemorySubscription {
         config: reader_config,
         queue: std.VecDeque.new(),
@@ -324,11 +327,11 @@ priv fn MemoryTransport.poll(mut memory: MemoryTransport, now: u64) {
     memory_prune_histories(mut memory, now)
     let publishers = memory.publishers.values_view_mut()
     for publisher in mut publishers {
-        publisher.deadline.update(now)
+        update_deadline(mut publisher.deadline, now)
     }
     let subscriptions = memory.subscriptions.values_view_mut()
     for sub in mut subscriptions {
-        sub.deadline.update(now)
+        update_deadline(mut sub.deadline, now)
         memory_prune_queue(mut sub.queue, now)
     }
 }

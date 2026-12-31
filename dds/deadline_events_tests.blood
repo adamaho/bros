@@ -1,0 +1,93 @@
+namespace bros.dds
+
+priv fn check_udp_deadline_events(domain: u32, reliability: bros.Reliability)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents }
+    fails { bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let sockets = bind_loopback_primary(loopback_ports(domain, 3, 2)?)?
+    defer close_loopback_sockets(move sockets)
+    let config = bros.EndpointConfig {
+        topic: "/deadline_samples", type_name: "std_msgs/msg/UInt8",
+        qos: bros.QoS { reliability, deadline_ns: .Some(10), ..bros.QoS.keep_last(1) },
+    }
+    let writer = Session.new([81; 12], domain, 3, 2, config, true)?
+    let reader = bros.Transport.subscribe(config)?
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
+    for _ in 0..8 {
+        writer.poll(sockets.meta, sockets.user)?
+        bros.Transport.poll()?
+    }
+    assert writer.matched()
+    assert bros.DeadlineEvents.take_requested_deadline_missed(reader)?.is_none()
+
+    let payload: Vec<u8> = [0, 1, 0, 0, 17]
+    writer.publish(sockets.meta, sockets.user, payload)?
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 3 })
+    assert bros.DeadlineEvents.take_requested_deadline_missed(reader)?.is_none()
+    assert !bros.SubscriptionReadiness.ready(reader)?
+    bros.Transport.poll()?
+    assert bros.SubscriptionReadiness.ready(reader)?
+
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 6 })
+    let destination = std.sys.SocketAddr.localhost(loopback_ports(domain, 2, 3)?.user)
+    let reader_guid = writer.peer.endpoints()[0].endpoint_guid
+    bros.udp.send(sockets.user, destination, data_packet(writer.local, reader_guid, 1, payload)?)?
+    bros.Transport.poll()?
+    assert bros.DeadlineEvents.take_requested_deadline_missed(reader)?.is_none()
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 4 })
+    assert bros.DeadlineEvents.take_requested_deadline_missed(reader)? ==
+        .Some(bros.DeadlineMissedStatus { total_count: 1, total_count_change: 1 })
+    assert bros.DeadlineEvents.take_requested_deadline_missed(reader)?.is_none()
+    assert bros.Transport.take(reader)? == .Some(payload.clone())
+
+    if reliability is .Reliable {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 4 })
+        // DATA 3 enters the reorder window but cannot yet be taken. Its receipt
+        // restarts the requested deadline even though DATA 2 is still missing.
+        bros.udp.send(sockets.user, destination, data_packet(writer.local, reader_guid, 3, payload)?)?
+        bros.Transport.poll()?
+        assert !bros.SubscriptionReadiness.ready(reader)?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 6 })
+        assert bros.DeadlineEvents.take_requested_deadline_missed(reader)?.is_none()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 4 })
+        assert bros.DeadlineEvents.take_requested_deadline_missed(reader)? ==
+            .Some(bros.DeadlineMissedStatus { total_count: 2, total_count_change: 1 })
+    }
+
+    bros.Transport.unsubscribe(reader)?
+    assert (try bros.DeadlineEvents.take_requested_deadline_missed(reader)) is .Err(bros.TransportError.UnknownSubscription)
+
+    let offered = config.clone()
+    offered.topic = "/unmatched_deadline_writer"
+    offered.qos.reliability = .Reliable
+    offered.qos.lifespan_ns = .Some(0)
+    let local_writer = bros.Transport.advertise(offered)?
+    let oversized: Vec<u8> = Vec.filled(WRITER_MAX_SAMPLE_BYTES + 1, 0)
+    assert (try bros.Transport.publish(local_writer, oversized)).is_err()
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 31 })
+    assert bros.DeadlineEvents.take_offered_deadline_missed(local_writer)?.is_none()
+    bros.Transport.publish(local_writer, [0, 1, 0, 0, 23])?
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 31 })
+    assert bros.DeadlineEvents.take_offered_deadline_missed(local_writer)? ==
+        .Some(bros.DeadlineMissedStatus { total_count: 3, total_count_change: 3 })
+    assert bros.DeadlineEvents.take_offered_deadline_missed(local_writer)?.is_none()
+    bros.Transport.unadvertise(local_writer)?
+    assert (try bros.DeadlineEvents.take_offered_deadline_missed(local_writer)) is .Err(bros.TransportError.UnknownPublisher)
+}
+
+test "DDS Loopback deadline events track reliable receipt and successful writes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, Loopback(198, 2, 3) } {
+        check_udp_deadline_events(198, .Reliable)?
+    }
+}
+
+test "DDS SharedLoopback deadline events track best-effort receipt and successful writes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, SharedLoopback(199, 2, 3) } {
+        check_udp_deadline_events(199, .BestEffort)?
+    }
+}
+
+test "DDS MultiLoopback deadline events track reliable receipt and successful writes" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, MultiLoopback(200, 2, [3]) } {
+        check_udp_deadline_events(200, .Reliable)?
+    }
+}
