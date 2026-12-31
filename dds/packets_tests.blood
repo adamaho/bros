@@ -112,30 +112,36 @@ test "framing SEDP announces finite and zero writer lifespan" {
     }
 }
 
-test "framing SEDP advertises reliable publications and subscriptions with their configured durability" {
+test "framing SEDP advertises topic publications and subscriptions with their configured QoS" {
     let config = framing_config()
     config.qos = bros.QoS.default()
     let durabilities: [bros.Durability; 2] = [.Volatile, .TransientLocal]
+    let reliabilities: [bros.Reliability; 2] = [.BestEffort, .Reliable]
     for durability in durabilities {
         config.qos.durability = durability
-        for publisher in [true, false] {
-            let raw = endpoint_packet(FRAMING_LOCAL, FRAMING_REMOTE, 9167, config, publisher, 19)?
-            let message = bros.rtps.parse_message(raw)?
-            let _ = message.next()?
-            let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
-            let .Some(discovery) = bros.rtps.decode_sedp_data(sub, FRAMING_LOCAL)?
-                else { fail std.Malformed { at: 36 } }
-            assert (discovery.kind is .Publication) == publisher
-            assert discovery.endpoint.reliability is .Reliable
-            let transient = durability is .TransientLocal
-            assert (discovery.endpoint.durability is .TransientLocal) == transient
+        for reliability in reliabilities {
+            config.qos.reliability = reliability
+            for publisher in [true, false] {
+                let raw = endpoint_packet(FRAMING_LOCAL, FRAMING_REMOTE, 9167, config, publisher, 19)?
+                let message = bros.rtps.parse_message(raw)?
+                let _ = message.next()?
+                let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+                let .Some(discovery) = bros.rtps.decode_sedp_data(sub, FRAMING_LOCAL)?
+                    else { fail std.Malformed { at: 36 } }
+                assert (discovery.kind is .Publication) == publisher
+                let reliable = reliability is .Reliable
+                assert (discovery.endpoint.reliability is .Reliable) == reliable
+                let transient = durability is .TransientLocal
+                assert (discovery.endpoint.durability is .TransientLocal) == transient
 
-            // Verify the explicit policies even when the decoder would default to them.
-            let data = bros.rtps.parse_data(sub)?
-            assert std.bytes.eq(data.payload[92..108], b"\x1a\x00\x0c\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
-            let wire_durability: [u8; 8] = [0x1d, 0, 4, 0, if transient { 1 } else { 0 }, 0, 0, 0]
-            assert std.bytes.eq(data.payload[108..116], wire_durability)
-            assert framing_keep_last_depth(data.payload)? == 10
+                // Verify the explicit policies even when the decoder would default to them.
+                let data = bros.rtps.parse_data(sub)?
+                let wire_reliability: [u8; 16] = [0x1a, 0, 12, 0, if reliable { 2 } else { 1 }, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                assert std.bytes.eq(data.payload[92..108], wire_reliability)
+                let wire_durability: [u8; 8] = [0x1d, 0, 4, 0, if transient { 1 } else { 0 }, 0, 0, 0]
+                assert std.bytes.eq(data.payload[108..116], wire_durability)
+                assert framing_keep_last_depth(data.payload)? == 10
+            }
         }
     }
 }
@@ -266,12 +272,8 @@ priv fn overflowing_participant(domain: u32, slot: u64) -> bool {
     false
 }
 
-test "framing rejects unsupported QoS, invalid names and unusable locators" {
+test "framing rejects invalid names and unusable locators" {
     let config = framing_config()
-    config.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.sensor_data() }
-    assert malformed_endpoint(config, 9167, true)
-    assert malformed_endpoint(config, 9167, false)
-    config.qos = bros.QoS.sensor_data()
     assert malformed_endpoint(config, 0, false)
     config.topic = "robot/scan"
     assert malformed_endpoint(config, 9167, false)

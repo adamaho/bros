@@ -333,8 +333,18 @@ still need to fit in a single datagram.
 
 For late subscribers, configure both endpoints with reliable,
 transient-local QoS. The writer can replay the samples still in its
-KeepLast history while it remains active and polling. Volatile readers
-receive only new samples. Loopback rejects best-effort transient-local QoS.
+KeepLast history while it remains active and polling. Volatile and
+best-effort readers receive only live samples. Loopback supports
+best-effort transient-local topics for live delivery; reliable readers
+are incompatible with best-effort writers.
+
+In stock ROS 2 Lyrical (Fast DDS 3.6.3, Docker `--network none`), a single
+String published before discovery (`--times 1 -w 0 --keep-alive 40`) was
+replayed only from the reliable transient-local writer to a reliable
+transient-local reader, including stock `ros2 topic echo` when it adapted
+its default QoS to that writer. Stock and Blood exchanged live best-effort
+transient-local Strings in both directions; neither late reader received
+the earlier sample.
 
 **Keep this demo isolated.** Its `--send-twist` mode publishes velocity
 commands on `/cmd_vel`. Use a fresh container with networking disabled for

@@ -198,13 +198,50 @@ test "loopback validation accepts reliable transient-local QoS" {
     validate_loopback_config(config)?
 }
 
-test "loopback rejects unsupported QoS and invalid names before creating an endpoint" {
+test "loopback best-effort transient-local writers send live data only to compatible late readers" {
+    let domain: u32 = 217
+    let config = bros.EndpointConfig {
+        topic: "/samples",
+        type_name: "std_msgs/msg/UInt8",
+        qos: bros.QoS { durability: .TransientLocal, ..bros.QoS.sensor_data() },
+    }
+    let reliabilities: [bros.Reliability; 2] = [.BestEffort, .Reliable]
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), 3)?
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+        defer std.sys.Net.close_quiet(move user)
+        for reliability in reliabilities {
+            provide { Loopback(domain, 2, 3) } {
+                let writer = bros.Transport.advertise(config)?
+                bros.Transport.publish(writer, [0, 1, 0, 0, 17])?
+
+                let requested = config.clone()
+                requested.qos.reliability = reliability
+                let reader = Session.new([7; 12], domain, 3, 2, requested, false)?
+                for _ in 0..8 {
+                    reader.poll(meta, user)?
+                    bros.Transport.poll()?
+                    std.sys.Clock.Test.advance(std.time.millis(250))
+                }
+                let compatible = reliability is .BestEffort
+                assert reader.peer.acked()
+                assert reader.peer.endpoints().len() == (if compatible { 1 } else { 0 })
+                assert reader.take(meta, user)?.is_none()
+
+                let live: Vec<u8> = [0, 1, 0, 0, 42]
+                bros.Transport.publish(writer, live)?
+                assert reader.take(meta, user)? == (if compatible { .Some(live) } else { .None })
+                assert reader.take(meta, user)?.is_none()
+            }
+        }
+    }
+}
+
+test "loopback rejects invalid names before creating an endpoint" {
     provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, Loopback(209, 2, 3) } {
         let config = loopback_test_config()
-        config.qos.durability = .TransientLocal
-        assert (try bros.Transport.advertise(config)) is .Err(bros.TransportError.UnsupportedDurability)
-        assert (try bros.Transport.subscribe(config)) is .Err(bros.TransportError.UnsupportedDurability)
-        config.qos = bros.QoS.sensor_data()
         config.topic = "relative"
         assert (try bros.Transport.advertise(config)) is .Err(bros.TransportError.Backend { .. })
         config.topic = "/valid"
