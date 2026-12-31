@@ -1,0 +1,250 @@
+namespace bros.services
+
+/// Handles belong to the transport that created them.
+@derive(Copy, Eq)
+pub struct Client { pub id: u64 }
+
+@derive(Copy)
+pub struct Server { pub id: u64 }
+
+/// The client identity and that client's sequence number travel together.
+@derive(Copy, Eq)
+pub struct RequestId {
+    pub client: Client
+    pub sequence: u64
+}
+
+@derive(Copy)
+pub struct Request {
+    pub id: RequestId
+    pub message: bros.example_interfaces.srv.AddTwoIntsRequest
+}
+
+@derive(Copy)
+pub enum Error {
+    UnknownClient
+    UnknownServer
+    DuplicateServer
+    Unavailable
+    PendingLimit
+    SequenceExhausted
+    UnknownRequest
+    RequestNotInFlight
+}
+
+/// Pollable request/response endpoints for `example_interfaces/srv/AddTwoInts`.
+/// Providers receive expanded ROS service names.
+pub service AddTwoIntsTransport {
+    fn create_client(name: str) -> Client
+    fn create_server(name: str) -> Server fails { Error }
+    fn destroy_client(client: Client) fails { Error }
+    fn destroy_server(server: Server) fails { Error }
+    fn server_is_ready(client: Client) -> bool fails { Error }
+    fn send_request(client: Client, request: bros.example_interfaces.srv.AddTwoIntsRequest) -> RequestId fails { Error }
+    fn take_request(server: Server) -> Option<Request> fails { Error, std.Malformed }
+    fn send_response(server: Server, id: RequestId, response: bros.example_interfaces.srv.AddTwoIntsResponse) fails { Error }
+    fn take_response(client: Client, id: RequestId) -> Option<bros.example_interfaces.srv.AddTwoIntsResponse>
+        fails { Error, std.Malformed }
+    fn remove_pending_request(client: Client, id: RequestId) -> bool fails { Error }
+}
+
+priv struct ClientState {
+    name: str
+    sequence: u64
+}
+
+priv enum CallState {
+    Queued(Vec<u8>)
+    Taken
+    Ready(Vec<u8>)
+}
+
+priv struct Call {
+    id: RequestId
+    server: u64
+    state: CallState
+}
+
+priv struct MemoryState {
+    clients: Map<u64, ClientState>
+    servers: Map<u64, str>
+    calls: Vec<Call>
+}
+
+priv fn find_server(memory: MemoryState, name: str) -> Option<u64> {
+    for i in 0..memory.servers.len() {
+        if memory.servers.values_view()[i] == name {
+            return .Some(memory.servers.keys_view()[i])
+        }
+    }
+    .None
+}
+
+priv fn find_call(memory: MemoryState, id: RequestId) -> Option<u64> {
+    memory.calls.find_index { call => call.id == id }
+}
+
+/// One local server per name. `max_pending` bounds all outstanding calls in
+/// this layer, including taken requests and responses the client hasn't read.
+pub layer AddTwoIntsTransport.Memory(max_pending: u64): AddTwoIntsTransport {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> = std.sync.Shared.new_mutex(MemoryState {
+        clients: Map.new(),
+        servers: Map.new(),
+        calls: [],
+    })
+
+    fn create_client(name: str) -> Client {
+        let id = std.sync.next_unique_id()
+        state.with_mutex { mut memory =>
+            memory.clients.insert(id, ClientState { name: name.clone(), sequence: 0 })
+        }
+        Client { id }
+    }
+
+    fn create_server(name: str) -> Server fails { Error } {
+        state.with_mutex { mut memory =>
+            if find_server(memory, name).is_some() { fail .DuplicateServer }
+            let id = std.sync.next_unique_id()
+            memory.servers.insert(id, name.clone())
+            Server { id }
+        }
+    }
+
+    fn destroy_client(client: Client) fails { Error } {
+        state.with_mutex { mut memory =>
+            if memory.clients.remove(client.id).is_none() { fail .UnknownClient }
+            memory.calls.retain { call => call.id.client.id != client.id }
+        }
+    }
+
+    fn destroy_server(server: Server) fails { Error } {
+        state.with_mutex { mut memory =>
+            if memory.servers.remove(server.id).is_none() { fail .UnknownServer }
+            memory.calls.retain { call => call.server != server.id || call.state is .Ready(_) }
+        }
+    }
+
+    fn server_is_ready(client: Client) -> bool fails { Error } {
+        state.with_mutex { mut memory =>
+            let .Some(entry) = memory.clients.get_view(client.id) else { fail .UnknownClient }
+            find_server(memory, entry.name).is_some()
+        }
+    }
+
+    fn send_request(client: Client, request: bros.example_interfaces.srv.AddTwoIntsRequest) -> RequestId fails { Error } {
+        state.with_mutex { mut memory =>
+            let .Some(index) = memory.clients.index_of_opt(client.id) else { fail .UnknownClient }
+            let entry = memory.clients.values_view()[index]
+            let .Some(server) = find_server(memory, entry.name) else { fail .Unavailable }
+            if memory.calls.len() == max_pending { fail .PendingLimit }
+            if entry.sequence == std.u64.MAX { fail .SequenceExhausted }
+            let clients = memory.clients.values_view_mut()
+            clients[index].sequence += 1
+            let id = RequestId { client, sequence: clients[index].sequence }
+            memory.calls.push(Call { id, server, state: .Queued(request.encode()) })
+            id
+        }
+    }
+
+    fn take_request(server: Server) -> Option<Request> fails { Error, std.Malformed } {
+        state.with_mutex { mut memory =>
+            if !memory.servers.contains(server.id) { fail .UnknownServer }
+            let calls = memory.calls.view_of_mut()
+            for call in mut calls {
+                if call.server != server.id || !(call.state is .Queued(_)) { continue }
+                let previous = std.mem.replace(mut call.state, .Taken)
+                let .Queued(payload) = previous else { continue }
+                let message = bros.example_interfaces.srv.AddTwoIntsRequest.decode(payload)?
+                return .Some(Request { id: call.id, message })
+            }
+            .None
+        }
+    }
+
+    fn send_response(server: Server, id: RequestId, response: bros.example_interfaces.srv.AddTwoIntsResponse) fails { Error } {
+        state.with_mutex { mut memory =>
+            if !memory.servers.contains(server.id) { fail .UnknownServer }
+            let .Some(index) = find_call(memory, id) else { fail .UnknownRequest }
+            let calls = memory.calls.view_of_mut()
+            if calls[index].server != server.id { fail .UnknownRequest }
+            if !(calls[index].state is .Taken) { fail .RequestNotInFlight }
+            calls[index].state = .Ready(response.encode())
+        }
+    }
+
+    fn take_response(client: Client, id: RequestId) -> Option<bros.example_interfaces.srv.AddTwoIntsResponse>
+        fails { Error, std.Malformed } {
+        state.with_mutex { mut memory =>
+            if !memory.clients.contains(client.id) { fail .UnknownClient }
+            if client.id != id.client.id { fail .UnknownRequest }
+            let .Some(index) = find_call(memory, id) else { fail .UnknownRequest }
+            if !(memory.calls[index].state is .Ready(_)) { return .None }
+            let .Some(call) = memory.calls.try_remove(index) else { fail .UnknownRequest }
+            let .Ready(payload) = call.state else { return .None }
+            .Some(bros.example_interfaces.srv.AddTwoIntsResponse.decode(payload)?)
+        }
+    }
+
+    fn remove_pending_request(client: Client, id: RequestId) -> bool fails { Error } {
+        state.with_mutex { mut memory =>
+            if !memory.clients.contains(client.id) { fail .UnknownClient }
+            if client.id != id.client.id { return false }
+            let .Some(index) = find_call(memory, id) else { return false }
+            memory.calls.try_remove(index).is_some()
+        }
+    }
+}
+
+pub fn Client.destroy(client: Client) needs { AddTwoIntsTransport } fails { Error } {
+    AddTwoIntsTransport.destroy_client(client)?
+}
+
+pub fn Client.server_is_ready(client: Client) -> bool needs { AddTwoIntsTransport } fails { Error } {
+    AddTwoIntsTransport.server_is_ready(client)?
+}
+
+pub fn Client.send_request(client: Client, request: bros.example_interfaces.srv.AddTwoIntsRequest) -> RequestId
+    needs { AddTwoIntsTransport } fails { Error } {
+    AddTwoIntsTransport.send_request(client, request)?
+}
+
+/// Poll for this client's response. A completed response can be taken once.
+pub fn Client.take_response(client: Client, id: RequestId) -> Option<bros.example_interfaces.srv.AddTwoIntsResponse>
+    needs { AddTwoIntsTransport } fails { Error, std.Malformed } {
+    AddTwoIntsTransport.take_response(client, id)?
+}
+
+/// Cancel an outstanding call or discard an unread response from this client.
+pub fn Client.remove_pending_request(client: Client, id: RequestId) -> bool
+    needs { AddTwoIntsTransport } fails { Error } {
+    AddTwoIntsTransport.remove_pending_request(client, id)?
+}
+
+pub fn Server.destroy(server: Server) needs { AddTwoIntsTransport } fails { Error } {
+    AddTwoIntsTransport.destroy_server(server)?
+}
+
+/// Poll for the oldest request at this server.
+pub fn Server.take_request(server: Server) -> Option<Request>
+    needs { AddTwoIntsTransport } fails { Error, std.Malformed } {
+    AddTwoIntsTransport.take_request(server)?
+}
+
+pub fn Server.send_response(server: Server, id: RequestId, response: bros.example_interfaces.srv.AddTwoIntsResponse)
+    needs { AddTwoIntsTransport } fails { Error } {
+    AddTwoIntsTransport.send_response(server, id, response)?
+}
+
+namespace bros
+
+pub fn Node.create_add_two_ints_client(node: Node, name: str) -> services.Client
+    needs { services.AddTwoIntsTransport } fails { NameError } {
+    let expanded = resolve_endpoint_topic(name, node.name, node.node_namespace)?
+    services.AddTwoIntsTransport.create_client(expanded)
+}
+
+pub fn Node.create_add_two_ints_service(node: Node, name: str) -> services.Server
+    needs { services.AddTwoIntsTransport } fails { NameError, services.Error } {
+    let expanded = resolve_endpoint_topic(name, node.name, node.node_namespace)?
+    services.AddTwoIntsTransport.create_server(expanded)?
+}

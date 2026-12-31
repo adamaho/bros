@@ -1,0 +1,111 @@
+namespace bros.example_interfaces.srv
+
+test "AddTwoInts serializes signed 64-bit fields in CDR1 field order" {
+    let request = AddTwoIntsRequest { a: -2, b: 258 }
+    let request_bytes: Vec<u8> = [
+        0, 1, 0, 0,
+        254, 255, 255, 255, 255, 255, 255, 255,
+        2, 1, 0, 0, 0, 0, 0, 0,
+    ]
+    assert request.encode() == request_bytes
+    let decoded = AddTwoIntsRequest.decode(request_bytes)?
+    assert decoded.a == -2 && decoded.b == 258
+
+    let response = AddTwoIntsResponse { sum: 256 }
+    let response_bytes: Vec<u8> = [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    assert response.encode() == response_bytes
+    assert AddTwoIntsResponse.decode(response_bytes)?.sum == 256
+    assert (try AddTwoIntsRequest.decode(response_bytes)).is_err()
+    assert (try AddTwoIntsResponse.decode(request_bytes)).is_err()
+}
+
+test "AddTwoInts clients receive only their own out-of-order responses" {
+    provide { bros.services.AddTwoIntsTransport.Memory(3) } {
+        let node = bros.Node.new("calculator", "/robot")?
+        let first = node.create_add_two_ints_client("~/add")?
+        defer first.destroy()?
+        let second = node.create_add_two_ints_client("/robot/calculator/add")?
+        defer second.destroy()?
+        let server = node.create_add_two_ints_service("~/add")?
+        defer server.destroy()?
+        let other_server = node.create_add_two_ints_service("add")?
+        defer other_server.destroy()?
+        assert first.server_is_ready()? && second.server_is_ready()?
+
+        let a = first.send_request(AddTwoIntsRequest { a: 1, b: -4 })?
+        let b = second.send_request(AddTwoIntsRequest { a: 5, b: 9 })?
+        let c = first.send_request(AddTwoIntsRequest { a: 11, b: 22 })?
+        assert a.sequence == b.sequence && a != b && a != c
+        let .Some(ra) = server.take_request()? else { assert false; return }
+        let .Some(rb) = server.take_request()? else { assert false; return }
+        let .Some(rc) = server.take_request()? else { assert false; return }
+        assert ra.id == a && rb.id == b && rc.id == c
+        assert server.take_request()?.is_none() && other_server.take_request()?.is_none()
+        assert (try other_server.send_response(a, AddTwoIntsResponse { sum: 0 })) is .Err(.UnknownRequest)
+
+        server.send_response(rc.id, AddTwoIntsResponse { sum: rc.message.a + rc.message.b })?
+        server.send_response(rb.id, AddTwoIntsResponse { sum: rb.message.a + rb.message.b })?
+        assert !first.remove_pending_request(b)?
+        let rejected = try {
+            let _ = first.take_response(b)?
+            false
+        } catch {
+            bros.services.Error.UnknownRequest => true
+            _ => ?
+        }
+        assert rejected && first.take_response(a)?.is_none()
+        assert second.take_response(b)? is .Some(result) && result.sum == 14
+        assert first.take_response(c)? is .Some(result) && result.sum == 33
+        server.send_response(ra.id, AddTwoIntsResponse { sum: ra.message.a + ra.message.b })?
+        assert first.take_response(a)? is .Some(result) && result.sum == -3
+        assert !first.remove_pending_request(a)?
+    }
+}
+
+test "AddTwoInts teardown and cancellation release bounded pending calls" {
+    provide { bros.services.AddTwoIntsTransport.Memory(2) } {
+        let node = bros.Node.new("calculator", "/robot")?
+        let client = node.create_add_two_ints_client("add")?
+        defer client.destroy()?
+        let request = AddTwoIntsRequest { a: 1, b: 2 }
+        let response = AddTwoIntsResponse { sum: 3 }
+        assert !client.server_is_ready()?
+        assert (try client.send_request(request)) is .Err(.Unavailable)
+
+        let server = node.create_add_two_ints_service("add")?
+        assert (try bros.services.AddTwoIntsTransport.create_server("/robot/add")) is .Err(.DuplicateServer)
+        let closing = node.create_add_two_ints_client("add")?
+        let dropped = closing.send_request(request)?
+        let kept = client.send_request(request)?
+        assert (try client.send_request(request)) is .Err(.PendingLimit)
+        assert (try server.send_response(kept, response)) is .Err(.RequestNotInFlight)
+        assert server.take_request()? is .Some(received) && received.id == dropped
+        assert server.take_request()? is .Some(received) && received.id == kept
+        server.send_response(kept, response)?
+        assert (try client.send_request(request)) is .Err(.PendingLimit)
+        assert (try server.send_response(kept, response)) is .Err(.RequestNotInFlight)
+
+        closing.destroy()?
+        assert (try closing.server_is_ready()) is .Err(.UnknownClient)
+        assert (try server.send_response(dropped, response)) is .Err(.UnknownRequest)
+        let cancelled = client.send_request(request)?
+        assert client.remove_pending_request(cancelled)?
+        assert server.take_request()?.is_none()
+        let abandoned = client.send_request(request)?
+        assert server.take_request()? is .Some(received) && received.id == abandoned
+        server.destroy()?
+        assert !client.server_is_ready()?
+        assert !client.remove_pending_request(abandoned)?
+        assert client.take_response(kept)? is .Some(result) && result.sum == 3
+
+        let replacement = node.create_add_two_ints_service("/robot/add")?
+        defer replacement.destroy()?
+        assert client.server_is_ready()? && replacement.take_request()?.is_none()
+        assert (try replacement.send_response(abandoned, response)) is .Err(.UnknownRequest)
+        assert (try server.send_response(abandoned, response)) is .Err(.UnknownServer)
+        let fresh = client.send_request(request)?
+        assert replacement.take_request()? is .Some(received) && received.id == fresh
+        replacement.send_response(fresh, response)?
+        assert client.take_response(fresh)? is .Some(result) && result.sum == 3
+    }
+}
