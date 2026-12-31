@@ -8,37 +8,46 @@ priv fn parse_constant(type_text: str, move name: str, text: str, line: u64) -> 
     let .Some(kind) = primitive_type(type_text) else {
         fail .InvalidField { line, detail: unsupported.clone() }
     }
-    let (negative_limit, upper_limit): (u64, u64) = match kind {
-        .Byte | .Char | .UInt8 => (0, std.u8.MAX.to_u64()),
-        .UInt16 => (0, std.u16.MAX.to_u64()),
-        .UInt32 => (0, std.u32.MAX.to_u64()),
-        .UInt64 => (0, std.u64.MAX),
-        .Int8 => (128, std.i8.MAX.to_u64()),
-        .Int16 => (32768, std.i16.MAX.to_u64()),
-        .Int32 => (2147483648, std.i32.MAX.to_u64()),
-        .Int64 => (9223372036854775808, std.i64.MAX.to_u64()),
-        _ => fail .InvalidField { line, detail: move unsupported },
+    let .Some(limits) = integer_limits(kind) else {
+        fail .InvalidField { line, detail: move unsupported }
     }
-    let negative = text.starts_with("-")
-    let start: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
-    let magnitude = parse_integer_magnitude(text[start..text.len()]) catch {
+    let value = parse_integer(text, limits) catch {
         std.Malformed { .. } =>
             fail .InvalidField { line, detail: "invalid integer literal '$text' for constant '$name'" },
         std.Overflow { .. } =>
             fail .InvalidField { line, detail: "constant '$name' is out of range for $type_text" },
     }
-    let limit = if negative { negative_limit } else { upper_limit }
-    if magnitude > limit {
-        fail .InvalidField { line, detail: "constant '$name' is out of range for $type_text" }
+    Constant { name: move name, kind, value }
+}
+
+priv fn integer_limits(kind: Primitive) -> Option<(u64, u64)> {
+    match kind {
+        .Byte | .Char | .UInt8 => .Some((0, std.u8.MAX.to_u64())),
+        .UInt16 => .Some((0, std.u16.MAX.to_u64())),
+        .UInt32 => .Some((0, std.u32.MAX.to_u64())),
+        .UInt64 => .Some((0, std.u64.MAX)),
+        .Int8 => .Some((128, std.i8.MAX.to_u64())),
+        .Int16 => .Some((32768, std.i16.MAX.to_u64())),
+        .Int32 => .Some((2147483648, std.i32.MAX.to_u64())),
+        .Int64 => .Some((9223372036854775808, std.i64.MAX.to_u64())),
+        _ => .None,
     }
-    let value: IntegerValue = if negative_limit == 0 {
+}
+
+priv fn parse_integer(text: str, limits: (u64, u64)) -> IntegerValue fails { std.Malformed, std.Overflow } {
+    let (negative_limit, upper_limit) = limits
+    let negative = text.starts_with("-")
+    let start: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let magnitude = parse_integer_magnitude(text[start..text.len()])?
+    let limit = if negative { negative_limit } else { upper_limit }
+    if magnitude > limit { fail std.Overflow {} }
+    if negative_limit == 0 {
         .Unsigned { value: magnitude }
     } else {
         // Convert the magnitude of i64.MIN without narrowing or negating it.
         let signed = if negative && magnitude != 0 { -(magnitude - 1).to_i64() - 1 } else { magnitude.to_i64() }
         .Signed { value: signed }
     }
-    Constant { name: move name, kind, value }
 }
 
 // rosidl_adapter tries decimal first, then Python's explicit base prefixes.

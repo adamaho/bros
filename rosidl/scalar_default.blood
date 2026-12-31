@@ -1,0 +1,96 @@
+namespace bros.rosidl
+
+/// An explicitly initialized scalar field in a `.msg` schema.
+@derive(Copy)
+pub enum ScalarDefault {
+    Bool { value: bool },
+    Integer { value: IntegerValue },
+    // The adapter writes a binary64 annotation even for float32 fields.
+    Float32 { value: f32, annotation: f64 },
+    Float64 { value: f64 },
+}
+
+priv fn parse_scalar_default(kind: Primitive, type_text: str, text: str, line: u64)
+    -> ScalarDefault fails { MsgError } {
+    match kind {
+        .Bool => {
+            let value = match std.text.ascii_lower_str(text) {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => fail .InvalidField { line, detail: "expected true, false, 1, or 0 for bool field default" },
+            }
+            .Bool { value }
+        },
+        .Float32 | .Float64 => {
+            let annotation = std.num.parse_f64(text) ?? std.f64.INFINITY
+            if !annotation.is_finite() {
+                fail .InvalidField { line, detail: "expected a finite decimal $type_text field default" }
+            }
+            if kind is .Float32 {
+                let value = std.num.parse_f32(text) ?? std.f32.INFINITY
+                if !value.is_finite() {
+                    fail .InvalidField { line, detail: "expected a finite decimal $type_text field default" }
+                }
+                .Float32 { value, annotation }
+            } else {
+                .Float64 { value: annotation }
+            }
+        },
+        _ => {
+            let .Some(limits) = integer_limits(kind) else {
+                fail .InvalidField { line, detail: "field defaults and extra tokens are unsupported" }
+            }
+            let value = parse_integer(text, limits) catch {
+                std.Malformed { .. } =>
+                    fail .InvalidField { line, detail: "invalid integer literal '$text' for $type_text field default" },
+                std.Overflow { .. } =>
+                    fail .InvalidField { line, detail: "$type_text field default is out of range" },
+            }
+            .Integer { value }
+        },
+    }
+}
+
+priv fn integer_literal(integer: IntegerValue) -> str {
+    match integer {
+        .Signed { value } => "$value",
+        .Unsigned { value } => "$value",
+    }
+}
+
+priv fn blood_default(default_value: ScalarDefault) -> str {
+    match default_value {
+        .Bool { value } => if value { "true" } else { "false" },
+        .Integer { value } => integer_literal(value),
+        .Float32 { value, .. } => {
+            let text = ""
+            std.text.push_f32_shortest(mut text, value)
+            text
+        },
+        .Float64 { value } => {
+            let text = ""
+            std.text.push_f64_shortest(mut text, value)
+            text
+        },
+    }
+}
+
+priv fn description_default(default_value: ScalarDefault) -> str {
+    match default_value {
+        .Bool { value } => if value { "True" } else { "False" },
+        .Integer { value } => integer_literal(value),
+        .Float32 { annotation: value, .. } | .Float64 { value } => {
+            let text = ""
+            std.text.push_f64_shortest(mut text, value)
+            // rosidl_generator_type_description uses Python str(float), which
+            // always signs the exponent and pads it to at least two digits.
+            let exponent_at = text.find("e") catch { NotFound {} => return text }
+            let exponent = text[exponent_at + 1..text.len()]
+            let negative = exponent.starts_with("-")
+            let digits = if negative { exponent[1..exponent.len()].clone() } else { exponent.clone() }
+            let sign = if negative { "-" } else { "+" }
+            let padding = if digits.len() == 1 { "0" } else { "" }
+            "${text[0..exponent_at + 1]}$sign$padding$digits"
+        },
+    }
+}

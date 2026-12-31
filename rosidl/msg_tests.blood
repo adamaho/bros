@@ -1,19 +1,84 @@
 namespace bros.rosidl
 
-test "hash-only message parsing validates scalar floating-point defaults" {
+test "hash-only message parsing validates scalar defaults before omitting them" {
     let name = "Defaults"
-    let plain = parse_message("test_msgs", name, "float32 x\nfloat64 y")?
-    let defaulted = parse_message_for_type_hash("test_msgs", name, "float32 x -.125e+2 # a comment\nfloat64 y +1.")?
+    let plain = parse_message("test_msgs", name, "float32 x\nfloat64 y\nbool enabled\nuint8 count")?
+    let source = "float32 x -.125e+2 # a comment\nfloat64 y +1.\nbool enabled TRUE\nuint8 count 0xff"
+    let defaulted = parse_message_for_type_hash("test_msgs", name, source)?
+    assert defaulted.field_default("x").is_none()
     assert message_type_hash(defaulted, [])? == message_type_hash(plain, [])?
-    assert (try parse_message("test_msgs", name, "float64 data 1")) is .Err(MsgError.InvalidField { line: 1, .. })
+    assert message_type_hash(parse_message("test_msgs", name, source)?, [])? == message_type_hash(plain, [])?
 
     for field in [
         "float64 data not_a_number", "float64 data 1 extra", "float32 data 3.5e38",
         "float64 data 1e309", "float64 data -inf", "float64 data NaN",
-        "float64 data 0x1p0", "float32[1] data [0]", "uint32 data 1",
+        "float64 data 0x1p0", "float32[1] data [0]", "uint8 data 256",
     ] {
         let rejected = try parse_message_for_type_hash("test_msgs", name, "# comment\n$field")
         assert rejected is .Err(MsgError.InvalidField { line: 2, .. })
+    }
+}
+
+test "scalar defaults preserve ROS values and generate Blood field initializers" {
+    let source = """
+bool enabled TrUe
+bool quiet 0
+byte octet 0X_FF
+char character 0b101
+int8 signed_byte -128
+uint8 unsigned_byte 255
+int16 signed_short -0x8000
+uint16 unsigned_short 65_535
+int32 signed_long 2147483647
+uint32 unsigned_long 4294967295
+int64 signed_wide -9223372036854775808
+uint64 unsigned_wide +18446744073709551615
+float32 real 0.100000001
+float64 large 1E16
+float64 small .1e-6
+float64 zero -0
+float64 unit +1.
+uint8 plain
+"""
+    let message = parse_message("test_msgs", "Defaults", source)?
+    assert message.field_default("enabled") is .Some(ScalarDefault.Bool { value: true })
+    assert message.field_default("signed_wide") is .Some(ScalarDefault.Integer { value: .Signed { value } }) &&
+        value == std.i64.MIN
+    assert message.field_default("plain").is_none()
+    let generated = generate_struct(message)?
+    assert generated.contains("pub enabled: bool = true,")
+    assert generated.contains("pub quiet: bool = false,")
+    assert generated.contains("pub octet: u8 = 255,")
+    assert generated.contains("pub character: u8 = 5,")
+    assert generated.contains("pub signed_wide: i64 = -9223372036854775808,")
+    assert generated.contains("pub unsigned_wide: u64 = 18446744073709551615,")
+    assert generated.contains("pub real: f32 = 0.1,")
+    assert generated.contains("pub unit: f64 = 1.0,")
+    assert generated.contains("pub plain: u8,")
+    let description = message_type_description(message, [])?
+    let expected = [
+        "True", "False", "255", "5", "-128", "255", "-32768", "65535", "2147483647", "4294967295",
+        "-9223372036854775808", "18446744073709551615", "0.100000001", "1e+16", "1e-07", "-0.0", "1.0", "",
+    ]
+    for index in 0..expected.len() {
+        assert description.type_description.fields[index].default_value == expected[index]
+    }
+}
+
+test "scalar defaults reject out-of-range values and unsupported field defaults" {
+    for field in [
+        "byte data 256", "char data -1", "int8 data -129", "uint8 data -1",
+        "int16 data 32768", "uint16 data 65536", "int32 data -2147483649", "uint32 data 4294967296",
+        "int64 data 9223372036854775808", "uint64 data 18446744073709551616",
+    ] {
+        assert_invalid_field(field, 1, "out of range")
+    }
+    assert_invalid_field("uint16 data 1 extra", 1, "invalid integer literal")
+    assert_invalid_field("bool data 2", 1, "bool field default")
+    assert_invalid_field("float32 data 3.5e38", 1, "finite decimal float32")
+    for field in ["string data text", "wstring data text", "Child data 0", "float32[2] data [1,2]",
+        "uint8[] data [1]", "bool[<=2] data [true]"] {
+        assert_invalid_field(field, 1, "field defaults and extra tokens are unsupported")
     }
 }
 
@@ -112,7 +177,6 @@ test "invalid and unsupported message declarations report their source line and 
     assert_invalid_field("uint8 bad__name", 1, "invalid ROS field name")
     assert_invalid_field("uint8 bad_", 1, "invalid ROS field name")
     assert_invalid_field("uint8 Bad", 1, "invalid ROS field name")
-    assert_invalid_field("uint32 data 42", 1, "field defaults")
     assert_invalid_field("string data \"a=b\"", 1, "field defaults")
     assert_invalid_field("float64[<=] data", 1, "bounded sequence maximum")
     assert_invalid_field("float64[<=0] data", 1, "bounded sequence maximum")

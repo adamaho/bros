@@ -54,6 +54,7 @@ pub struct Message {
     priv fields: Vec<Field>,
     priv kind: InterfaceKind,
     priv constants: Vec<Constant>,
+    priv defaults: Map<str, ScalarDefault>,
     priv omitted_defaults: bool,
     // Only synthesized action envelopes can reference a type in `.action`.
     priv action_payload_field: Option<str>,
@@ -63,6 +64,13 @@ pub struct Message {
 priv enum InterfaceKind {
     Message,
     Payload,
+}
+
+@derive(Copy)
+priv enum DefaultMode {
+    Reject,
+    Keep,
+    Omit,
 }
 
 pub fn Message.name(message: Message) -> MessageName {
@@ -77,28 +85,32 @@ pub fn Message.constants(message: Message) -> [Constant] {
     message.constants.view_of()
 }
 
+/// Look up an explicit scalar default by field name.
+pub fn Message.field_default(message: Message, field_name: str) -> Option<ScalarDefault> {
+    message.defaults.lookup(field_name)
+}
+
 /// Parse a single ROS 2 `.msg` body. Syntax errors carry a 1-based source line.
 /// Supports primitives, nested `Type` or `package/Type`, fixed arrays,
-/// bounded and unbounded sequences, and integer constants. Other constants,
-/// defaults, string bounds, and IDL are unsupported.
+/// bounded and unbounded sequences, integer constants, and scalar bool,
+/// integer, and finite decimal float defaults. Other defaults and constants,
+/// string bounds, and IDL are unsupported.
 /// Nested names are resolved to package/name pairs; their definitions are
 /// supplied separately by the caller.
 pub fn parse_message(package_name: str, message_name: str, source: str) -> Message
     fails { MsgError } {
-    parse_message_body(package_name, message_name, source, .Message, false)?
+    parse_message_body(package_name, message_name, source, .Message, .Keep)?
 }
 
-/// Parse a `.msg` for REP-2011 hashing. In addition to the syntax accepted by
-/// `parse_message`, this validates finite decimal defaults on scalar float32
-/// and float64 fields, then omits them because RIHS01 excludes defaults.
-/// Use `parse_message` for binding generation.
+/// Parse a `.msg` for REP-2011 hashing, validating and discarding defaults.
+/// Use `parse_message` to retain defaults for generation or descriptions.
 pub fn parse_message_for_type_hash(package_name: str, message_name: str, source: str) -> Message
     fails { MsgError } {
-    parse_message_body(package_name, message_name, source, .Message, true)?
+    parse_message_body(package_name, message_name, source, .Message, .Omit)?
 }
 
 priv fn parse_message_body(package_name: str, message_name: str, source: str,
-    kind: InterfaceKind, allow_float_defaults: bool) -> Message fails { MsgError } {
+     kind: InterfaceKind, default_mode: DefaultMode) -> Message fails { MsgError } {
     if !is_lower_name(package_name) {
         fail .InvalidPackageName { name: package_name.clone() }
     }
@@ -108,6 +120,7 @@ priv fn parse_message_body(package_name: str, message_name: str, source: str,
     let name = MessageName { package_name: package_name.clone(), name: message_name.clone() }
     let fields: Vec<Field> = []
     let constants: Vec<Constant> = []
+    let defaults: Map<str, ScalarDefault> = Map.new()
     let seen_fields: Set<str> = Set.new()
     let seen_constants: Set<str> = Set.new()
     let omitted_defaults = false
@@ -133,8 +146,21 @@ priv fn parse_message_body(package_name: str, message_name: str, source: str,
             }
             constants.push(move constant)
         } else {
-            let field = parse_field(name, kind, type_text, move declaration_name, suffix, line_number, allow_float_defaults)?
-            omitted_defaults = omitted_defaults || !suffix.is_empty()
+            let field = parse_field(name, kind, type_text, move declaration_name, line_number)?
+            if !suffix.is_empty() {
+                let .Primitive { kind: primitive } = field.element else {
+                    fail .InvalidField { line: line_number, detail: "field defaults and extra tokens are unsupported" }
+                }
+                if default_mode is .Reject || !(field.cardinality is .Scalar) {
+                    fail .InvalidField { line: line_number, detail: "field defaults and extra tokens are unsupported" }
+                }
+                let value = parse_scalar_default(primitive, type_text, suffix, line_number)?
+                if default_mode is .Keep {
+                    defaults.insert(field.name.clone(), value)
+                } else {
+                    omitted_defaults = true
+                }
+            }
             if !seen_fields.insert(field.name.clone()) {
                 fail .InvalidField { line: line_number, detail: "duplicate field '${field.name}'" }
             }
@@ -143,32 +169,17 @@ priv fn parse_message_body(package_name: str, message_name: str, source: str,
     }
     Message {
         name: move name, fields: move fields, kind: kind, constants: move constants,
-        omitted_defaults, action_payload_field: .None,
+        defaults: move defaults, omitted_defaults, action_payload_field: .None,
     }
 }
 
-priv fn parse_field(owner: MessageName, kind: InterfaceKind, type_text: str, move name: str, remainder: str,
-    line: u64, allow_float_defaults: bool) -> Field fails { MsgError } {
+priv fn parse_field(owner: MessageName, kind: InterfaceKind, type_text: str, move name: str, line: u64)
+    -> Field fails { MsgError } {
     if name.is_empty() {
         fail .InvalidField { line: line, detail: "expected a type and field name" }
     }
     if !is_lower_name(name) {
         fail .InvalidField { line: line, detail: "invalid ROS field name '$name'" }
-    }
-    if !remainder.is_empty() {
-        if !allow_float_defaults || (type_text != "float32" && type_text != "float64") {
-            fail .InvalidField { line: line, detail: "field defaults and extra tokens are unsupported" }
-        }
-        let finite = if type_text == "float32" {
-            let value = std.num.parse_f32(remainder) ?? std.f32.INFINITY
-            value.is_finite()
-        } else {
-            let value = std.num.parse_f64(remainder) ?? std.f64.INFINITY
-            value.is_finite()
-        }
-        if !finite {
-            fail .InvalidField { line: line, detail: "expected a finite decimal $type_text field default" }
-        }
     }
     let bracket = type_text.find("[") ?? type_text.len()
     let suffix = type_text[bracket..type_text.len()]
