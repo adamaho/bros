@@ -7,6 +7,7 @@ priv const OWNED_REPLY_ROUTE_GRACE_NS: u64 = PEER_IDLE_NS
 pub linear struct OwnedService {
     priv state: MultiParticipant
     priv sockets: LoopbackSockets
+    priv listener: Option<bros.rtps.LoopbackSpdpListener>
 }
 
 pub fn OwnedService.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
@@ -24,10 +25,29 @@ pub fn OwnedService.open_many(domain: u32, slot: u64, peer_slots: [u64],
     bind_owned_service(move state)?
 }
 
+/// Match clients discovered through loopback multicast SPDP.
+pub fn OwnedService.open_discovered(domain: u32, slot: u64, name: str, type_name: str, depth: u64,
+    owner: bros.EndpointOwner,
+) -> OwnedService from {}
+    needs { std.sys.Net, std.sys.Random, std.os.Libc, bros.rtps.SpdpSocket } fails { bros.TransportError } {
+    let state = new_owned_service_participant(domain, slot, [], name, type_name, depth, owner, false, false, true)?
+    if (bros.addressing.discovery_unicast_slot(domain.to_u64(), state.slots.local.discovery) ?? .None) != .Some(slot) {
+        fail .Backend { message: "service discovery requires a discoverable local participant slot" }
+    }
+    let sockets = bind_multi_sockets(state.slots)?
+    errdefer close_loopback_sockets(move sockets)
+    state.spdp_multicast = .Some(configure_loopback_spdp(sockets.meta, domain)?.destination)
+    let listener = bros.rtps.LoopbackSpdpListener.open(domain, slot) catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "SPDP discovery: ${kind.message()} ($path)" },
+        std.Overflow { .. } => fail .Backend { message: "SPDP discovery: port out of range" },
+    }
+    OwnedService { state: move state, sockets: move sockets, listener: .Some(move listener) }
+}
+
 priv fn bind_owned_service(move state: MultiParticipant) -> OwnedService from {}
     needs { std.sys.Net } fails { bros.TransportError } {
     let sockets = bind_multi_sockets(state.slots)?
-    OwnedService { state: move state, sockets: move sockets }
+    OwnedService { state: move state, sockets: move sockets, listener: .None }
 }
 
 priv fn new_fixed_owned_service_participant(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
@@ -38,12 +58,12 @@ priv fn new_fixed_owned_service_participant(domain: u32, slot: u64, peer_request
 }
 
 priv fn new_owned_service_participant(domain: u32, slot: u64, peer_slots: [u64],
-    name: str, type_name: str, depth: u64, owner: bros.EndpointOwner, client: bool, fixed_peers: bool,
+    name: str, type_name: str, depth: u64, owner: bros.EndpointOwner, client: bool, fixed_peers: bool, discover_server: bool = false,
 ) -> MultiParticipant needs { std.sys.Random } fails { bros.TransportError } {
     if depth == 0 || depth > SERVICE_MAX_DEPTH { fail .InvalidDepth }
     bros.validate_node_name(owner.name) catch { _ => fail .Backend { message: "invalid service graph node name" } }
     bros.validate_namespace(owner.node_namespace) catch { _ => fail .Backend { message: "invalid service graph node namespace" } }
-    let slots = if peer_slots.is_empty() && client && !fixed_peers { empty_peer_slots(domain, slot)? }
+    let slots = if peer_slots.is_empty() && !fixed_peers && (client || discover_server) { empty_peer_slots(domain, slot)? }
         else { new_peer_slots(domain, slot, peer_slots)? }
     let local = loopback_prefix(std.sync.next_unique_id())?
     local[11] |= 1
@@ -71,16 +91,26 @@ priv fn new_owned_service_participant(domain: u32, slot: u64, peer_slots: [u64],
 }
 
 pub fn OwnedService.close(move service: OwnedService) needs { std.sys.Net } {
-    let OwnedService { state: _, sockets } = move service
+    let OwnedService { state: _, sockets, listener } = move service
+    if move listener is .Some(active) { active.close() }
     close_loopback_sockets(move sockets)
 }
 
 pub fn OwnedService.poll(mut service: OwnedService) -> bool
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
-    poll_multi_participant(mut service.state, service.sockets)?
+    if move std.mem.take(mut service.listener) is .Some(listener) {
+        defer {
+            let previous = std.mem.replace(mut service.listener, .Some(move listener))
+            if move previous is .Some(stale) { stale.close() }
+        }
+        poll_multi_discovery(mut service.state, service.sockets, mut listener)?
+    } else {
+        poll_multi_participant(mut service.state, service.sockets)?
+    }
     if service.state.endpoints[0].service_peer.is_none() {
         let .Some(writer) = move std.mem.take(mut service.state.endpoints[1].session.writer) else { return false }
-        expire_unroutable_requests(mut service.state.endpoints[0].session.reliable_inbox, writer.readers, std.sys.Clock.now())
+        expire_unroutable_requests(mut service.state.endpoints[0].session.reliable_inbox, writer.readers, std.sys.Clock.now(),
+            service.state.dynamic)
         service.state.endpoints[1].session.writer = .Some(move writer)
     }
     owned_service_matched(service.state)
@@ -110,13 +140,13 @@ pub fn OwnedService.take_request(mut service: OwnedService) -> Option<ReceivedSa
     }
     let .Some(writer) = move std.mem.take(mut service.state.endpoints[1].session.writer) else { return .None }
     defer { service.state.endpoints[1].session.writer = .Some(move writer) }
-    take_ready_owned_request(mut service.state.endpoints[0].session.reliable_inbox, writer.readers, now)
+    take_ready_owned_request(mut service.state.endpoints[0].session.reliable_inbox, writer.readers, now, service.state.dynamic)
 }
 
-priv fn take_ready_owned_request(mut inbox: ReliableInbox, readers: [SessionReaderRoute], now: i64) -> Option<ReceivedSample> {
+priv fn take_ready_owned_request(mut inbox: ReliableInbox, readers: [SessionReaderRoute], now: i64, discovered: bool) -> Option<ReceivedSample> {
     if readers.is_empty() { return .None }
     expire_reliable_history(mut inbox, .Some(now))
-    let .Some(index) = ready_owned_request(inbox, readers) else { return .None }
+    let .Some(index) = ready_owned_request(inbox, readers, discovered) else { return .None }
     // Remove only the ready request and preserve the order of the others.
     for _ in 0..index {
         let .Some(entry) = move inbox.samples.pop_front() else { return .None }
@@ -131,26 +161,30 @@ priv fn take_ready_owned_request(mut inbox: ReliableInbox, readers: [SessionRead
     .Some(move sample)
 }
 
-priv fn ready_owned_request(inbox: ReliableInbox, readers: [SessionReaderRoute]) -> Option<u64> from {} {
+priv fn ready_owned_request(inbox: ReliableInbox, readers: [SessionReaderRoute], discovered: bool) -> Option<u64> from {} {
     for i in 0..inbox.samples.len() {
         let .Some(entry) = inbox.samples.get(i) else { break }
-        if owned_request_can_reply(entry.sample, readers) { return .Some(i) }
+        if owned_request_can_reply(entry.sample, readers, discovered) { return .Some(i) }
     }
     .None
 }
 
-priv fn owned_request_can_reply(sample: ReceivedSample, readers: [SessionReaderRoute]) -> bool from {} {
-    let identity = owned_request_related(sample) ?? sample.identity
-    let .Some(target) = service_response_destination(identity.writer_guid, true) else { return false }
+priv fn owned_request_can_reply(sample: ReceivedSample, readers: [SessionReaderRoute], discovered: bool) -> bool from {} {
+    let related = owned_request_related(sample)
+    // Discovered clients must explicitly identify their reader. Configured
+    // clients can use the existing participant-wide routing fallback.
+    if discovered && related.is_none() { return false }
+    let identity = related ?? sample.identity
+    let .Some(target) = service_response_destination(identity.writer_guid, !discovered) else { return false }
     readers.any { reader => writer_destination_includes(target, reader.guid) }
 }
 
-priv fn expire_unroutable_requests(mut inbox: ReliableInbox, readers: [SessionReaderRoute], now: u64) {
+priv fn expire_unroutable_requests(mut inbox: ReliableInbox, readers: [SessionReaderRoute], now: u64, discovered: bool = false) {
     // Evaluate after discovery so a reader that reappears in this poll can
     // rescue its requests. Age only requests without their own reply route.
     for _ in 0..inbox.samples.len() {
         let .Some(entry) = move inbox.samples.pop_front() else { break }
-        if owned_request_can_reply(entry.sample, readers) {
+        if owned_request_can_reply(entry.sample, readers, discovered) {
             entry.unroutable_since = .None
         } else {
             let since = entry.unroutable_since ?? now
@@ -176,6 +210,9 @@ pub fn OwnedService.send_response(mut service: OwnedService, payload: [u8], rela
     let same_participant = service.state.endpoints[1].service_peer.is_none()
     if !same_participant && !owned_service_matched(service.state) {
         fail .Backend { message: "DDS loopback service response requires both split legs to be matched" }
+    }
+    if service.state.dynamic && service_response_destination(related.writer_guid, false).is_none() {
+        fail .Backend { message: "discovered DDS service responses require an exact reader GUID" }
     }
     let _ = send_session_sample(mut service.state.endpoints[1].session, service.sockets.user, payload, .Some(related),
         .None, .None, same_participant)?

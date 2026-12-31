@@ -250,3 +250,48 @@ test "owned service reply route recovery resets the stale request grace period" 
     expire_unroutable_requests(mut inbox, [], grace * 2 + 1)
     assert inbox.samples.is_empty()
 }
+
+test "discovered owned service queues per exact reply route and ages missing routes independently" {
+    let inbox = ReliableInbox.new(4, "nav_msgs/srv/GetMap")
+    let first_prefix: [u8; 12] = [1; 12]
+    let second_prefix: [u8; 12] = [2; 12]
+    let first_writer = packet_guid(first_prefix, [0, 0, 3, 3])
+    let first_reader = packet_guid(first_prefix, [0, 0, 4, 4])
+    let other_reader = packet_guid(first_prefix, [0, 0, 5, 4])
+    let second_writer = packet_guid(second_prefix, [0, 0, 3, 3])
+    let second_reader = packet_guid(second_prefix, [0, 0, 4, 4])
+    let routes = [
+        SessionReaderRoute { guid: other_reader, port: 7411, next_heartbeat: 0, prefer_whole_repair: false },
+        SessionReaderRoute { guid: second_reader, port: 7413, next_heartbeat: 0, prefer_whole_repair: false },
+    ]
+    for (writer, reader, sequence) in [
+        (first_writer, first_reader, 1i64),
+        (first_writer, second_reader, 2i64),
+        (first_writer, first_writer, 3i64),
+        (second_writer, second_reader, 1i64),
+    ] {
+        let sample = ReceivedSample {
+            identity: bros.rtps.SampleIdentity { writer_guid: writer, sequence_number: sequence },
+            related: .Some(bros.services.request_related_identity(reader)),
+            payload: [0, 1, 0, 0, 0],
+        }
+        inbox.samples.push_back(ReliableQueuedSample { sample: move sample, expires_at: .None })
+    }
+
+    expire_unroutable_requests(mut inbox, routes, 0, true)
+    assert inbox.samples.len() == 4
+    let ready = take_ready_owned_request(mut inbox, routes, 0, true).get()?
+    assert ready.identity.writer_guid == second_writer
+    assert ready.identity.sequence_number == 1
+    assert ready.related is .Some(identity) && identity.writer_guid == second_reader
+    assert take_ready_owned_request(mut inbox, routes, 0, true).is_none()
+
+    // The second caller loses its route later than the first three requests.
+    inbox.samples.push_back(ReliableQueuedSample { sample: move ready, expires_at: .None })
+    let grace = OWNED_REPLY_ROUTE_GRACE_NS
+    expire_unroutable_requests(mut inbox, routes[..1], grace - 1, true)
+    assert inbox.samples.len() == 4
+    expire_unroutable_requests(mut inbox, routes[..1], grace, true)
+    assert inbox.samples.len() == 1
+    assert take_ready_owned_request(mut inbox, routes, 0, true).get()?.identity.writer_guid == second_writer
+}

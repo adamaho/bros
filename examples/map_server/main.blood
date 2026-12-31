@@ -1,6 +1,7 @@
 namespace map_server
 
 priv const SERVICE: str = "/map"
+priv const SERVICE_TYPE: str = "nav_msgs/srv/GetMap"
 priv const RUN_MS: u64 = 30_000
 priv const POLL_MS: i64 = 10
 priv const MAX_REQUESTS: u64 = 8
@@ -22,7 +23,8 @@ priv fn poll_serving(mut server: bros.services.SerializedServer, mut reply: bros
     delivery?
 }
 
-priv fn serve(blood_peer: bool, obstacle: bool, owned: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn serve(blood_peer: bool, obstacle: bool, owned: bool, discover: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { bros.TransportError, bros.services.Error, bros.sim.RoomObstacleError, std.sys.IoError, std.Malformed, std.Overflow } {
     let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
     let grid = bros.sim.room_map(stamp)
@@ -30,12 +32,15 @@ priv fn serve(blood_peer: bool, obstacle: bool, owned: bool) needs { std.sys.Net
     let response = bros.nav_msgs.srv.GetMapResponse { map: grid }.encode()?
     // The stock Fast DDS caller uses slot 0 for both service legs.
     let (request_slot, reply_slot): (u64, u64) = if blood_peer { (13, 14) } else { (0, 0) }
-    let server = if owned {
-        bros.services.SerializedServer.open_owned(0, 1, 0, 0, SERVICE, "nav_msgs/srv/GetMap", MAX_REQUESTS,
-            bros.EndpointOwner { name: "map_server", node_namespace: "/" })?
+    let owner = bros.EndpointOwner { name: "map_server", node_namespace: "/" }
+    let server = if discover {
+        provide { bros.rtps.SpdpSocket.Live } {
+            bros.services.SerializedServer.open_owned_discovered(0, 1, SERVICE, SERVICE_TYPE, MAX_REQUESTS, owner)?
+        }
+    } else if owned {
+        bros.services.SerializedServer.open_owned(0, 1, 0, 0, SERVICE, SERVICE_TYPE, MAX_REQUESTS, owner)?
     } else {
-        bros.services.SerializedServer.open(0, 1, request_slot, reply_slot,
-            SERVICE, "nav_msgs/srv/GetMap", MAX_REQUESTS)?
+        bros.services.SerializedServer.open(0, 1, request_slot, reply_slot, SERVICE, SERVICE_TYPE, MAX_REQUESTS)?
     }
     defer server.close()
     let reply = bros.services.ReplyBuffer.new()
@@ -49,23 +54,25 @@ priv fn serve(blood_peer: bool, obstacle: bool, owned: bool) needs { std.sys.Net
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.os.Libc } {
         let blood_peer = false
         let owned = false
+        let discover = false
         let obstacle = false
         for arg in std.os.args() {
             match arg {
-                "--blood-peer" if !blood_peer && !owned => blood_peer = true,
+                "--blood-peer" if !blood_peer && !owned && !discover => blood_peer = true,
                 "--owned" if !owned && !blood_peer => owned = true,
+                "--discover-peers" if !discover && !blood_peer => discover = true,
                 "--obstacle" if !obstacle => obstacle = true,
                 _ => {
-                    std.sys.Stdio.eprintln("Usage: map-server [--blood-peer | --owned] [--obstacle]")
+                    std.sys.Stdio.eprintln("Usage: map-server [--blood-peer | --owned | --discover-peers] [--obstacle]")
                     return 2
                 },
             }
         }
         try {
-            serve(blood_peer, obstacle, owned)?
+            serve(blood_peer, obstacle, owned, discover)?
             0
         } catch {
             bros.TransportError.Backend { message } => {
