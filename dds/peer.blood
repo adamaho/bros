@@ -72,10 +72,17 @@ pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] { peer.matches.end
 /// Accept metadata from the selected participant and emit at most one ACKNACK.
 /// Changes are staged until the entire datagram has been parsed successfully.
 pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fails { std.Malformed } {
+    let (reply, _) = peer.observe_with_retirements(raw)?
+    reply
+}
+
+/// Report committed removals even when the same GUID rematches in this datagram.
+pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
+    -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed } {
     let message = bros.rtps.parse_message(raw)?
     let source = message.header.guid_prefix
-    if source == peer.local || source == [0; 12] { return .None }
-    if peer.remote_prefix is .Some(prefix) && prefix != source { return .None }
+    if source == peer.local || source == [0; 12] { return (.None, []) }
+    if peer.remote_prefix is .Some(prefix) && prefix != source { return (.None, []) }
 
     let reader_id = if peer.publisher { PEER_SUBSCRIPTIONS_READER } else { PEER_PUBLICATIONS_READER }
     let writer_id = if peer.publisher { PEER_SUBSCRIPTIONS_WRITER } else { PEER_PUBLICATIONS_WRITER }
@@ -87,6 +94,7 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
     let reader = peer.reader
     let announcement = peer.announcement
     let matches: Option<PeerMatches> = .None
+    let retired: Vec<[u8; 16]> = []
     let from_peer = true
     let destination: [u8; 12] = [0; 12]
     let reply_allowed = false
@@ -127,7 +135,8 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
                     .Some(staged) => move staged,
                     .None => peer.matches.clone(),
                 }
-                apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn, reader.next_expected())
+                let removed = apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn, reader.next_expected())
+                if removed && !retired.contains(guid) { retired.push(guid) }
                 matches = .Some(move updated)
             }
             continue
@@ -156,12 +165,13 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
         }
     }
 
-    let reply = if reply_allowed { reader.heartbeat_reply(reader_id, writer_id, reply_required)? } else { .None }
+    let reply: Option<bros.rtps.AckNack> =
+        if reply_allowed { reader.heartbeat_reply(reader_id, writer_id, reply_required)? } else { .None }
     peer.remote_prefix = remote
     peer.reader = reader
     peer.announcement = announcement
     if matches is .Some(updated) { peer.matches = move updated }
-    reply
+    (reply, move retired)
 }
 
 priv fn matches_participant(sub: bros.rtps.Submessage, source: [u8; 12], peer_port: u16, required: u32)
@@ -205,24 +215,26 @@ priv fn apply_endpoint_change(
     move endpoint: Option<bros.rtps.SedpEndpoint>,
     sn: i64,
     base: u64,
-) {
+) -> bool {
     // A newly filled sequence hole can move the base past a newer change.
     // Check ordering before dropping records no longer needed by the window.
     for observed in matches.out_of_order {
-        if observed.guid == guid && observed.sn > sn { return }
+        if observed.guid == guid && observed.sn > sn { return false }
     }
     matches.out_of_order.retain { observed => observed.guid != guid && observed.sn.to_u64() >= base }
     if sn.to_u64() >= base { matches.out_of_order.push(PeerEndpointSequence { guid, sn }) }
 
     let .Some(alive) = move endpoint else {
+        let before = matches.endpoints.len()
         matches.endpoints.retain { matched => matched.endpoint_guid != guid }
-        return
+        return matches.endpoints.len() != before
     }
     for i in 0..matches.endpoints.len() {
         if matches.endpoints[i].endpoint_guid == guid {
             matches.endpoints[i] = move alive
-            return
+            return false
         }
     }
     if matches.endpoints.len() < PEER_MAX_ENDPOINTS { matches.endpoints.push(move alive) }
+    false
 }

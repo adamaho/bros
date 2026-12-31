@@ -116,7 +116,7 @@ priv fn contains_spdp(raw: [u8]) -> bool fails { std.Malformed } {
     false
 }
 
-priv fn observe_meta(mut session: Session, now: u64) -> Option<bros.rtps.AckNack>
+priv fn observe_meta(mut session: Session, now: u64) -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>)
     fails { std.Malformed, std.Overflow } {
     let previous = session.peer.remote()
     let refresh = false
@@ -131,20 +131,20 @@ priv fn observe_meta(mut session: Session, now: u64) -> Option<bros.rtps.AckNack
                 session.last_peer_spdp = .Some(now)
                 session.next_spdp = 0
                 session.next_sedp = 0
-                return reply
+                return (reply, [])
             }
             refresh = true
         }
     }
 
-    let reply = session.peer.observe(session.bytes)?
+    let observed = session.peer.observe_with_retirements(session.bytes)?
     if previous.is_none() && session.peer.remote().is_some() {
         session.last_peer_spdp = .Some(now)
         session.next_spdp = 0
     } else if refresh {
         session.last_peer_spdp = .Some(now)
     }
-    reply
+    observed
 }
 
 priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
@@ -163,7 +163,7 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         // Direct peers may send from an ephemeral port.
         if datagram.addr.ip() != session.peer_meta.ip() { continue }
         let previous = session.peer.remote()
-        let reply = observe_meta(mut session, now) catch {
+        let (reply, retired) = observe_meta(mut session, now) catch {
             std.Malformed { .. } => continue,
             err => fail err,
         }
@@ -172,8 +172,8 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         let remote = session.peer.remote()
         if remote != previous {
             reset_sample_writers(mut session.inbox)
-        } else if remote is .Some(prefix) {
-            retain_sample_writers(mut session.inbox, prefix, session.peer.endpoints())
+        } else {
+            retire_sample_writers(mut session.inbox, retired)
         }
         if reply is .Some(ack) && remote is .Some(prefix) {
             let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, prefix, ack))?
