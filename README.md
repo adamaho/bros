@@ -423,9 +423,11 @@ docker run --init --rm --network none -e ROS_DOMAIN_ID=0 \
   '
 ```
 
-Expect `msg: Hello from Blood` from the stock subscriber. The DDS writer expires retained samples on
-publish and poll. A Blood DDS reader can still return an already queued
-sample after its lifespan; use `TimedMemory` for deterministic queue expiry.
+Expect `msg: Hello from Blood` from the stock subscriber. The DDS writer
+expires retained samples on publish and poll. DDS readers discard expired
+samples before delivery, including samples already queued. They use the
+writer's `INFO_TS` source timestamp when available and otherwise measure
+from reception. Source timestamps require synchronized wall clocks.
 
 ### Exchange a parameter service request
 
