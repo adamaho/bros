@@ -1,0 +1,101 @@
+namespace bros.stereo_msgs.msg
+
+priv fn disparity_sample() -> DisparityImage {
+    DisparityImage {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: -7, nanosec: 123 },
+            frame_id: "rigAB",
+        },
+        image: bros.sensor_msgs.msg.Image {
+            header: bros.std_msgs.msg.Header {
+                stamp: bros.builtin_interfaces.msg.Time { sec: 8, nanosec: 234 },
+                frame_id: "cam",
+            },
+            height: 1, width: 1, encoding: "32FC1", is_bigendian: 0, step: 5,
+            data: [0, 0, 128, 63, 165],
+        },
+        f: 125.5, t: 0.125,
+        valid_window: bros.sensor_msgs.msg.RegionOfInterest {
+            x_offset: 1, y_offset: 2, height: 3, width: 4, do_rectify: true,
+        },
+        min_disparity: -1.5, max_disparity: 63.25, delta_d: 0.0625,
+    }
+}
+
+// Captured with stock Lyrical Fast DDS using `ros2 topic echo --raw`.
+// CDR1 aligns before the nested image, after its five bytes of pixel data,
+// and between the ROI boolean and the remaining float fields.
+priv fn disparity_cdr() -> [u8; 116] {
+    [
+        0, 1, 0, 0,
+        0xf9, 0xff, 0xff, 0xff, 123, 0, 0, 0,
+        6, 0, 0, 0, 0x72, 0x69, 0x67, 0x41, 0x42, 0, 0, 0,
+        8, 0, 0, 0, 234, 0, 0, 0,
+        4, 0, 0, 0, 0x63, 0x61, 0x6d, 0,
+        1, 0, 0, 0, 1, 0, 0, 0,
+        6, 0, 0, 0, 0x33, 0x32, 0x46, 0x43, 0x31, 0, 0, 0,
+        5, 0, 0, 0, 5, 0, 0, 0,
+        0, 0, 128, 63, 165, 0, 0, 0,
+        0, 0, 0xfb, 0x42, 0, 0, 0, 0x3e,
+        1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0,
+        1, 0, 0, 0,
+        0, 0, 0xc0, 0xbf, 0, 0, 0x7d, 0x42, 0, 0, 0x80, 0x3d,
+    ]
+}
+
+test "DisparityImage CDR1 aligns nested Image and RegionOfInterest in the enclosing body" {
+    let fixture = disparity_cdr()
+    assert disparity_sample().encode()?.view_of() == fixture[..]
+
+    // CDR alignment bytes may be nonzero. Neither nested codec consumes its
+    // enclosing message's fields or requires its own encapsulation.
+    let padded = fixture
+    padded[22] = 0xa1
+    padded[73] = 0xa2
+    padded[101] = 0xa3
+    let decoded: DisparityImage = bros.Message.decode(padded)?
+    assert decoded.encode()?.view_of() == fixture[..]
+}
+
+test "DisparityImage rejects malformed nested lengths, truncation and trailing data" {
+    let fixture = disparity_cdr()
+    for length in 0..fixture.len() {
+        let result: Result<DisparityImage, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert result.is_err()
+    }
+
+    // Length prefixes for the nested header frame, image encoding and pixels.
+    let offsets: [u64; 3] = [32, 48, 64]
+    for offset in offsets {
+        let invalid = std.bytes.Bytes.new()
+        invalid.push_bytes(fixture[..offset])
+        invalid.push_u32_le(std.u32.MAX)
+        invalid.push_bytes(fixture[offset + 4..])
+        let result: Result<DisparityImage, std.Malformed> = try bros.Message.decode(invalid)
+        assert result is .Err(std.Malformed { at }) && at == offset + 4
+    }
+
+    let trailing = fixture[..].to_vec()
+    trailing.push(0)
+    let result: Result<DisparityImage, std.Malformed> = try bros.Message.decode(trailing)
+    assert result is .Err(std.Malformed { at: 116 })
+}
+
+test "DisparityImage preserves IEEE float bits without touching image bytes" {
+    let sample = disparity_sample()
+    sample.f = std.f32.from_bits(0x7fc12345)
+    sample.t = std.f32.from_bits(0x80000000)
+    sample.min_disparity = std.f32.from_bits(0xff800000)
+    sample.max_disparity = std.f32.from_bits(0x7f800000)
+    sample.delta_d = std.f32.from_bits(0x00000001)
+    let wire = sample.encode()?
+    assert wire[76..84] == [0x45, 0x23, 0xc1, 0x7f, 0, 0, 0, 0x80]
+    assert wire[104..] == [0, 0, 0x80, 0xff, 0, 0, 0x80, 0x7f, 1, 0, 0, 0]
+    let decoded: DisparityImage = bros.Message.decode(wire)?
+    assert decoded.f.to_bits() == 0x7fc12345
+    assert decoded.t.to_bits() == 0x80000000
+    assert decoded.min_disparity.to_bits() == 0xff800000
+    assert decoded.max_disparity.to_bits() == 0x7f800000
+    assert decoded.delta_d.to_bits() == 0x00000001
+    assert decoded.image.data.view_of() == sample.image.data.view_of()
+}
