@@ -255,7 +255,9 @@ Add `--obstacle` to `burger_udp` to put a 5 cm square in column 45,
 row 41 of the room grid, about 20 cm ahead of the initial pose.
 The drive, lidar, optional map and projected points share its bounds.
 The circular footprint blocks forward motion about 10 cm from the
-starting pose. Rotation remains possible. This changes the simulator
+starting pose. Rotation remains possible. The lidar has a 12 cm minimum
+range, so nearby obstacle faces can disappear from `/scan` and `/points`
+while still blocking motion. This changes the simulator
 only; the standalone map and planning servers still use the empty room.
 
 For additional point fields, use
