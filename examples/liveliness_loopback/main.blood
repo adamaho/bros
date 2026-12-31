@@ -7,15 +7,12 @@ priv const TIMEOUT_MS: u64 = 8_000
 priv const MATCH: bros.MatchedStatus = bros.MatchedStatus {
     total_count: 1, total_count_change: 1, current_count: 1, current_count_change: 1,
 }
-priv const QOS: bros.QoS = bros.QoS {
-    liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(LEASE_NS), ..bros.QoS.default()
-}
 
-priv fn write(expected_readers: u64)
+priv fn write(expected_readers: u64, qos: bros.QoS)
     needs { bros.Transport, bros.MatchedEvents, bros.LivelinessEvents, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
     let node = bros.Node.new("liveliness_writer", "/")?
-    let publisher = node.create_publisher<bros.std_msgs.msg.String>(TOPIC, QOS)?
+    let publisher = node.create_publisher<bros.std_msgs.msg.String>(TOPIC, qos)?
     defer publisher.destroy()?
 
     let discovery = std.time.Timer.start()
@@ -96,11 +93,11 @@ priv fn write(expected_readers: u64)
     }
 }
 
-priv fn read()
+priv fn read(qos: bros.QoS)
     needs { bros.Transport, bros.MatchedEvents, bros.LivelinessEvents, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
     let node = bros.Node.new("liveliness_reader", "/")?
-    let subscription = node.create_subscription<bros.std_msgs.msg.String>(TOPIC, QOS)?
+    let subscription = node.create_subscription<bros.std_msgs.msg.String>(TOPIC, qos)?
     defer subscription.destroy()?
 
     let timer = std.time.Timer.start()
@@ -135,6 +132,8 @@ priv fn read()
     ]
     let earliest_expiry: u64 = 0
     for (phase, expects_sample, expected) in phases {
+        let received = false
+        let changed = false
         loop {
             if timer.elapsed_ms() >= TIMEOUT_MS {
                 fail std.sys.IoError { kind: .TimedOut, path: phase.clone() }
@@ -144,12 +143,14 @@ priv fn read()
             if subscription.take_subscription_matched()?.is_some() {
                 fail bros.TransportError.Backend { message: "reader match changed during $phase" }
             }
-            let status = subscription.take_liveliness_changed()?
-            if sample.is_some() && (!expects_sample || status.is_none()) {
-                fail bros.TransportError.Backend { message: "reader saw an unexpected sample during $phase" }
+            if sample is .Some(message) {
+                if !expects_sample || received || message.data != RECOVERY {
+                    fail bros.TransportError.Backend { message: "reader saw an unexpected sample during $phase" }
+                }
+                received = true
             }
-            if status is .Some(change) {
-                if change != expected {
+            if subscription.take_liveliness_changed()? is .Some(change) {
+                if changed || change != expected {
                     fail bros.TransportError.Backend { message: "reader saw unexpected liveliness counts during $phase" }
                 }
                 if change.not_alive_count == 1 && timer.elapsed_ns() < earliest_expiry {
@@ -158,21 +159,15 @@ priv fn read()
                 if change.alive_count == 1 && !expects_sample {
                     earliest_expiry = before_take.saturating_add(LEASE_NS)
                 }
-                if expects_sample {
-                    let .Some(message) = sample else {
-                        fail bros.TransportError.Backend { message: "reader recovered without receiving the write" }
-                    }
-                    if message.data != RECOVERY {
-                        fail bros.TransportError.Backend { message: "reader received the wrong recovery sample" }
-                    }
-                }
-                std.sys.Stdio.write_out(
-                    "reader: $phase (alive=${change.alive_count}, not_alive=${change.not_alive_count}, alive_change=${change.alive_count_change}, not_alive_change=${change.not_alive_count_change})\n",
-                )?
-                break
+                changed = true
             }
+            // Participant assertions and the recovery sample travel on separate sockets.
+            if changed && (!expects_sample || received) { break }
             std.sys.Clock.sleep(std.time.millis(10))
         }
+        std.sys.Stdio.write_out(
+            "reader: $phase (alive=${expected.alive_count}, not_alive=${expected.not_alive_count}, alive_change=${expected.alive_count_change}, not_alive_change=${expected.not_alive_count_change})\n",
+        )?
     }
     std.sys.Stdio.write_out("reader: received \"$RECOVERY\" on the original match\n")?
 }
@@ -180,7 +175,8 @@ priv fn read()
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
-        let modes: Vec<str> = ["writer", "reader", "writer-many", "reader-two", "writer-automatic", "reader-automatic",
+        let modes: Vec<str> = ["writer", "reader", "writer-many", "reader-two",
+            "writer-manual-participant", "reader-manual-participant", "writer-automatic", "reader-automatic",
             "writer-automatic-shared", "writer-automatic-multi", "writer-automatic-discovered",
             "writer-automatic-many", "writer-automatic-many-discovered",
             "reader-automatic-shared", "reader-automatic-multi"]
@@ -189,11 +185,23 @@ pub fn main() -> u8 {
             return 2
         }
         let writer = args[0] == "writer"
+        let participant_writer = args[0] == "writer-manual-participant"
+        let participant = participant_writer || args[0] == "reader-manual-participant"
+        let qos = bros.QoS {
+            liveliness: if participant { .ManualByParticipant } else { .ManualByTopic },
+            liveliness_lease_duration_ns: .Some(LEASE_NS), ..bros.QoS.default()
+        }
         let automatic_many = args[0] == "writer-automatic-many" || args[0] == "writer-automatic-many-discovered"
         let automatic_readers: u64 = if automatic_many { 2 } else { 1 }
         try {
             if args[0] == "writer-many" {
-                provide { bros.dds.MultiLoopback(0, 0, [1, 2]) } { write(2)? }
+                provide { bros.dds.MultiLoopback(0, 0, [1, 2]) } { write(2, qos)? }
+            } else if participant {
+                let slot: u64 = if participant_writer { 1 } else { 0 }
+                provide { bros.dds.Loopback(0, slot, 1 - slot) } {
+                    if participant_writer { write(1, qos)? }
+                    else { read(qos)? }
+                }
             } else if args[0] == "writer-automatic" {
                 provide { bros.dds.Loopback(0, 1, 0) } { write_automatic(1) { try bros.Transport.poll() }? }
             } else if args[0] == "writer-automatic-shared" {
@@ -210,7 +218,7 @@ pub fn main() -> u8 {
                     write_automatic(automatic_readers) { try bros.dds.MultiDiscovery.poll_peers(mut listener) }?
                 }
             } else if args[0] == "reader-two" {
-                provide { bros.dds.SharedLoopback(0, 2, 0) } { read()? }
+                provide { bros.dds.SharedLoopback(0, 2, 0) } { read(qos)? }
             } else if args[0] == "reader-automatic-shared" {
                 provide { bros.dds.SharedLoopback(0, 1, 0) } { read_automatic()? }
             } else if args[0] == "reader-automatic-multi" {
@@ -218,9 +226,9 @@ pub fn main() -> u8 {
             } else {
                 let slot: u64 = if writer { 0 } else { 1 }
                 provide { bros.dds.Loopback(0, slot, 1 - slot) } {
-                    if writer { write(1)? }
+                    if writer { write(1, qos)? }
                     else if args[0] == "reader-automatic" { read_automatic()? }
-                    else { read()? }
+                    else { read(qos)? }
                 }
             }
             0

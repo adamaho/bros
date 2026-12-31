@@ -10,7 +10,8 @@ disposable stock peers in an isolated container. Only the stock peers
 participate in DDS discovery and liveliness.
 
 With `--liveliness-streams`, `WLP` records show automatic assertion DATA as
-`WLP <writer-prefix> <destination-prefix> <sequence> <datagram>`, and
+`WLP <writer-prefix> <destination-prefix> <sequence> <datagram>`.
+`WLP_MANUAL` has the same fields for manual-by-participant assertion DATA.
 `WLP_ACK` records show `WLP_ACK <base> <reader-prefix> <destination-prefix> <datagram>`.
 A missing INFO_DST is printed as `-`. `PUBLICATION_STREAM` and
 `SUBSCRIPTION_STREAM` records identify the RTPS source prefix, endpoint entity
