@@ -428,6 +428,50 @@ test "peer matches reliable volatile and transient-local QoS in the offered and 
     }
 }
 
+test "peer retires same-GUID reader QoS changes and keeps locator-only updates matched" {
+    let config = match_config()
+    config.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.default() }
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, config, true)?
+    let reader = match_endpoint([0, 0, 1, 4])
+    reader.reliability = .Reliable
+    reader.unicast = [bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7421 }]
+    let packet = match_spdp(MATCH_REMOTE, 0x18, MATCH_LOOPBACK, MATCH_PORT)?
+    packet.push_bytes(match_sedp(reader, false, [0; 4], 1)?)
+    let (_, retired) = peer.observe_with_retirements(packet)?
+    assert retired.is_empty()
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].durability is .Volatile
+
+    let durability: [bros.Durability; 2] = [.TransientLocal, .Volatile]
+    for i in 0..durability.len() {
+        reader.durability = durability[i]
+        let packet = match_packet(MATCH_REMOTE)
+        packet.push_bytes(match_sedp(reader, false, [0; 4], 2 + i.to_i64())?)
+        let (_, retired) = peer.observe_with_retirements(packet)?
+        assert retired.len() == 1 && retired[0] == reader.endpoint_guid
+        assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == reader.endpoint_guid
+        assert (peer.endpoints()[0].durability is .TransientLocal) == (reader.durability is .TransientLocal)
+    }
+
+    let reliability: [bros.Reliability; 2] = [.BestEffort, .Reliable]
+    for i in 0..reliability.len() {
+        reader.reliability = reliability[i]
+        let packet = match_packet(MATCH_REMOTE)
+        packet.push_bytes(match_sedp(reader, false, [0; 4], 4 + i.to_i64())?)
+        let (_, retired) = peer.observe_with_retirements(packet)?
+        assert retired.len() == 1 && retired[0] == reader.endpoint_guid
+        assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == reader.endpoint_guid
+        assert (peer.endpoints()[0].reliability is .Reliable) == (reader.reliability is .Reliable)
+    }
+
+    reader.unicast[0].port = 7423
+    let updated = match_packet(MATCH_REMOTE)
+    updated.push_bytes(match_sedp(reader, false, [0; 4], 6)?)
+    let (_, retired) = peer.observe_with_retirements(updated)?
+    assert retired.is_empty()
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == reader.endpoint_guid
+    assert peer.endpoints()[0].unicast[0].port == 7423
+}
+
 test "peer reliable subscriber requires a usable explicit or inherited writer route" {
     let config = match_config()
     config.qos.reliability = .Reliable
