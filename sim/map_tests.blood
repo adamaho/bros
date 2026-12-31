@@ -1,0 +1,61 @@
+namespace bros.sim
+
+test "room map has a free 4 m interior with one occupied cell outside each wall" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 123456789 }
+    let grid = room_map(stamp)
+    assert grid.header.frame_id == "odom"
+    assert grid.header.stamp.sec == 42 && grid.header.stamp.nanosec == 123456789
+    assert grid.info.map_load_time.sec == 42 && grid.info.map_load_time.nanosec == 123456789
+    assert grid.info.resolution == 0.05
+    assert grid.info.width == 82 && grid.info.height == 82
+    assert grid.has_consistent_dimensions()
+    let origin = grid.info.origin
+    assert origin.position.x == -2.05 && origin.position.y == -2.05 && origin.position.z == 0.0
+    assert origin.orientation.x == 0.0 && origin.orientation.y == 0.0
+    assert origin.orientation.z == 0.0 && origin.orientation.w == 1.0
+    let width = grid.info.width.to_u64()
+    let height = grid.info.height.to_u64()
+    for row in 0..height {
+        for column in 0..width {
+            let cell = grid.data[row * width + column]
+            if row == 0 || row == height - 1 || column == 0 || column == width - 1 {
+                assert cell == 100
+            } else {
+                assert cell == 0
+            }
+        }
+    }
+}
+
+test "room map wall distances agree with analytical lidar rays within one cell" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let grid = room_map(stamp)
+    let resolution = grid.info.resolution.to_f64()
+    let step = resolution * 0.5
+    let origin = grid.info.origin.position
+    let width = grid.info.width.to_u64()
+    let height = grid.info.height.to_u64()
+    let poses: [(f64, f64, f64); 3] = [(0.0, 0.0, 0.0), (0.4, -0.3, 0.48), (-0.35, 0.45, -1.1)]
+    for pose in poses {
+        let (x, y, yaw) = pose
+        let scan = room_scan(x, y, yaw, stamp)
+        let max_steps = (scan.range_max.to_f64() / step).to_u64() + 2
+        for ray in 0..scan.ranges.len() {
+            let angle = yaw + scan.angle_min.to_f64() + ray.to_f64() * scan.angle_increment.to_f64()
+            let (dy, dx) = std.f64.sin_cos(angle)
+            // Sample at half-cell intervals so a ray cannot skip the occupied border.
+            let hit = std.f64.INFINITY
+            for sample in 0..max_steps {
+                let distance = sample.to_f64() * step
+                let column = ((x + distance * dx - origin.x) / resolution).floor().to_u64()
+                let row = ((y + distance * dy - origin.y) / resolution).floor().to_u64()
+                assert column < width && row < height
+                if grid.data[row * width + column] == 100 {
+                    hit = distance
+                    break
+                }
+            }
+            assert (hit - scan.ranges[ray].to_f64()).abs() <= resolution
+        }
+    }
+}
