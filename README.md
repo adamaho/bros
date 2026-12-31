@@ -19,8 +19,8 @@ contracts. Track each compatibility gap until it has a passing test.
 Verify both products together: connect to a live robot and replay recorded
 data, inspect transforms and sensor displays, diagnose stale or missing
 data, and verify published interactions against a simulated robot.
-The visualization requirement remains open until the full Lyrical feature
-inventory and the redesigned experience pass review.
+The visualization requirement remains open until the [62 Lyrical inventory
+entries and RViz release gates](RVIZ.md) pass review.
 
 ## What works
 

@@ -4,6 +4,24 @@ To be complete, bros must ship a ground-up RViz replacement for Linux x86-64
 and ROS 2 Lyrical Luth. It must deliver the complete stock workflow in a new,
 polished interface. All gates below are required for release.
 
+## Design direction
+
+Give the robot scene most of the screen. Start with a graphite background,
+warm gray maps, fine metric grid lines and cyan sensor data. Show stale
+geometry as a dashed amber outline with its age. Keep robot identity, domain,
+fixed frame and clock visible when panels collapse.
+
+Use a side inspector to trace a layer from publisher to samples to transform
+to scene. For example, show whether `/scan` is receiving 12 Hz but missing
+a transform at the scan timestamp, or whether advertised and requested QoS
+are incompatible. Silence alone cannot establish a QoS mismatch.
+
+For initial pose, preview position, heading and uncertainty before sending.
+Support drag and numeric keyboard entry. Show the robot, resolved topic and
+frame on review. Cancel sends nothing. Changing the robot, domain or command
+frame invalidates the draft. Distinguish a published command from a confirmed
+change in localization.
+
 ## Stock inventory
 
 Reference: [`ros2/rviz` Lyrical at `4644b8662a9b043b30b480f3260c45fbe08a1d42`][rviz].
