@@ -654,6 +654,46 @@ test "reliable DDS inbox preserves fragments, ordering and directed ACKs across 
     assert inbox.take().is_none()
 }
 
+test "reliable DDS inbox does not ACK writers above the aggregate limit and admits after retirement" {
+    let inbox = ReliableInbox.new(1, "example/msg/Sample")
+    let payload: [u8; 8] = [0, 1, 0, 0, 5, 0, 0, 0]
+    let writers_a: Vec<bros.rtps.SedpEndpoint> = []
+    let packet_a = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    for key in 1..INBOX_MAX_WRITERS {
+        writers_a.push(rx_writer(key.to_u8()))
+        let id: [u8; 4] = [0, 0, key.to_u8(), 3]
+        packet_a.push_bytes(rx_data(SAMPLE_READER_ID, id, 1, payload, .None)?)
+    }
+    assert inbox.receive_peer(packet_a, RX_LOCAL, RX_REMOTE, writers_a)?.is_empty()
+    assert inbox.writers.len() == INBOX_MAX_WRITERS - 1 && inbox.take().is_some()
+
+    let remote_b: [u8; 12] = [3; 12]
+    let first = rx_writer(1)
+    first.endpoint_guid = packet_guid(remote_b, SAMPLE_WRITER_ID)
+    let other = rx_writer(2)
+    let other_id: [u8; 4] = [0, 0, 2, 3]
+    other.endpoint_guid = packet_guid(remote_b, other_id)
+    let writers_b = [first, other]
+    let packet_b = directed_discovery_packet(remote_b, RX_LOCAL)
+    packet_b.push_bytes(rx_data(SAMPLE_READER_ID, SAMPLE_WRITER_ID, 1, payload, .None)?)
+    packet_b.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 1, 1)?)
+    packet_b.push_bytes(rx_data(SAMPLE_READER_ID, other_id, 1, payload, .None)?)
+    packet_b.push_bytes(rx_heartbeat(other_id, 1, 1)?)
+    let admitted = rx_ack(inbox.receive_peer(packet_b, RX_LOCAL, remote_b, writers_b)?, RX_PORT, remote_b)?
+    assert admitted.writer_id == SAMPLE_WRITER_ID && admitted.reader_sn_state.base() == 2
+    assert inbox.writers.len() == INBOX_MAX_WRITERS
+    assert_rx_sample(inbox.take_sample(), writers_b[0].endpoint_guid, 1, payload, .None)
+    assert inbox.take().is_none()
+    assert inbox.receive_peer(packet_b, RX_LOCAL, remote_b, writers_b)?.is_empty()
+
+    inbox.reconcile_peer(RX_REMOTE, [])
+    let retried = rx_ack(inbox.receive_peer(packet_b, RX_LOCAL, remote_b, writers_b)?, RX_PORT + 1, remote_b)?
+    assert retried.writer_id == other_id && retried.reader_sn_state.base() == 2
+    assert inbox.writers.len() == 2
+    assert_rx_sample(inbox.take_sample(), writers_b[1].endpoint_guid, 1, payload, .None)
+    assert inbox.take().is_none()
+}
+
 test "reliable DDS inbox bounds partial, ordered and history fragment bytes across peers" {
     let inbox = ReliableInbox.new(10, "example/msg/Sample")
     let remote_b: [u8; 12] = [3; 12]

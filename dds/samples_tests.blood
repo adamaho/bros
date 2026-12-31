@@ -409,6 +409,54 @@ test "DDS inbox caps aggregate fragment memory across peers including receipt bi
     assert inbox.pending[0].bytes == FRAGMENT_BUFFER_BYTES / 2 + FRAGMENT_BUFFER_BYTES / 64
 }
 
+test "DDS inbox limits replay and incomplete writers across peers and admits after retirement" {
+    let inbox = Inbox.new(1, "example/msg/Sample")
+    let remote_b: [u8; 12] = [3; 12]
+    let writer_b = sample_test_writer(1)
+    writer_b.endpoint_guid = packet_guid(remote_b, SAMPLE_WRITER_ID)
+    let other_b = sample_test_writer(2)
+    let other_id: [u8; 4] = [0, 0, 2, 3]
+    other_b.endpoint_guid = packet_guid(remote_b, other_id)
+    let writers_b = [writer_b, other_b]
+
+    let writers_a: Vec<bros.rtps.SedpEndpoint> = []
+    let packet_a = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    for key in 1..31 {
+        writers_a.push(sample_test_writer(key.to_u8()))
+        packet_a.push_bytes(sample_test_data(SAMPLE_READER_ID, key.to_u8(), 1, .None, SAMPLE_TEST_BYTES)?)
+    }
+    writers_a.push(sample_test_writer(31))
+    let partial_a = sample_test_piece(1, 1, SAMPLE_TEST_BYTES[..4])
+    partial_a.writer_id = [0, 0, 31, 3]
+    sample_test_fragment(mut packet_a, partial_a)
+    partial_a.writer_sn = 2
+    sample_test_fragment(mut packet_a, partial_a)
+    inbox.receive_peer(packet_a, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers_a)?
+    assert inbox.sequences.len() == 30 && inbox.pending.len() == 2
+    assert inbox.take().is_some()
+
+    let leading = sample_test_packet(remote_b, SAMPLE_TEST_LOCAL)
+    let head = sample_test_piece(1, 1, SAMPLE_TEST_BYTES[..4])
+    sample_test_fragment(mut leading, head)
+    head.writer_id = other_id
+    sample_test_fragment(mut leading, head)
+    leading.push_bytes(sample_test_data(SAMPLE_READER_ID, 2, 1, .None, SAMPLE_TEST_BYTES)?)
+    inbox.receive_peer(leading, SAMPLE_TEST_LOCAL, remote_b, writers_b)?
+    assert inbox.pending.len() == 3 && inbox.pending[2].sequence.guid == writers_b[0].endpoint_guid
+    assert inbox.take().is_none()
+
+    let finish = sample_test_packet(remote_b, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut finish, sample_test_piece(1, 2, SAMPLE_TEST_BYTES[4..]))
+    inbox.receive_peer(finish, SAMPLE_TEST_LOCAL, remote_b, writers_b)?
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec())
+    assert inbox.sequences.len() == 31 && inbox.pending.len() == 2
+
+    inbox.reconcile_peer(SAMPLE_TEST_REMOTE, [])
+    inbox.receive_peer(leading, SAMPLE_TEST_LOCAL, remote_b, writers_b)?
+    assert inbox.sequences.len() == 2 && inbox.pending.is_empty()
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec()) && inbox.take().is_none()
+}
+
 @derive(Copy)
 priv enum SampleWriterLoss { Expiry, Replacement, Retirement, RetirementAndRematch }
 

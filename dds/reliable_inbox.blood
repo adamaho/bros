@@ -117,7 +117,7 @@ pub fn ReliableInbox.receive(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12
 }
 
 /// Ingest a datagram with the source peer's match list, preserving other peers' protocol state.
-/// Replies are directed to that source peer.
+/// Admit up to 32 writers across all peers. Replies are directed to the source peer.
 pub fn ReliableInbox.receive_peer(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) -> Vec<ReaderReply> fails { std.Malformed } {
     receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote))?
@@ -139,7 +139,7 @@ priv fn receive_reliable_samples(mut inbox: ReliableInbox, raw: [u8], local: [u8
             addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
             continue
         }
-        if addressed_to_us { receive_reliable_change(mut inbox, sub, message.header, routes)? }
+        if addressed_to_us { receive_reliable_change(mut inbox, sub, message.header, routes, scope.is_some())? }
     }
 
     let replies: Vec<ReaderReply> = []
@@ -193,7 +193,7 @@ priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange
 }
 
 priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submessage, source: bros.rtps.Header,
-    routes: [ReliableRoute]) fails { std.Malformed } {
+    routes: [ReliableRoute], limit_writers: bool) fails { std.Malformed } {
     let .Some(change) = read_reliable_change(sub) ?? .None else { return }
     let (reader_id, writer_id) = match change {
         .Data { data, .. } => (data.reader_id, data.writer_id),
@@ -205,6 +205,8 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
     if reader_id != inbox.reader_id && reader_id != [0; 4] { return }
     let guid = packet_guid(source.guid_prefix, writer_id)
     let .Some(route) = reliable_route(routes, guid) else { return }
+    if (limit_writers && inbox.writers.len() >= INBOX_MAX_WRITERS
+        && inbox.writers.find_index { writer => writer.guid == guid }.is_none()) { return }
 
     let released = match change {
         .Data { data, retired } => {

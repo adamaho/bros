@@ -9,6 +9,7 @@ priv const MAX_SAMPLE_BYTES: u64 = 65_507 - (20 + 16 + 24)
 // Shared by all in-flight fragment payloads and their receipt bitmaps.
 priv const FRAGMENT_BUFFER_BYTES: u64 = 16 * 1024 * 1024
 priv const FRAGMENT_BUFFER_SAMPLES: u64 = 32
+priv const INBOX_MAX_WRITERS: u64 = 32
 
 pub fn data_packet(local: [u8; 12], reader: [u8; 16], sn: i64, payload: [u8])
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
@@ -76,14 +77,15 @@ pub fn Inbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) 
 pub fn Inbox.receive(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
     retain_sample_writers(mut inbox, remote, writers)
-    receive_samples(mut inbox, raw, local, remote, writers)?
+    receive_samples(mut inbox, raw, local, remote, writers, false)?
 }
 
 /// Ingest a datagram with the source peer's match list, preserving other peers' protocol state.
+/// Admit up to 32 writers with replay or fragment state across all peers.
 pub fn Inbox.receive_peer(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
     inbox.reconcile_peer(remote, writers)
-    receive_samples(mut inbox, raw, local, remote, writers)?
+    receive_samples(mut inbox, raw, local, remote, writers, true)?
 }
 
 /// Retire unmatched writers for this prefix only. Pass an empty list when the peer expires.
@@ -94,7 +96,7 @@ pub fn Inbox.reconcile_peer(mut inbox: Inbox, remote: [u8; 12], writers: [bros.r
 }
 
 priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
-    writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
+    writers: [bros.rtps.SedpEndpoint], limit_writers: bool) fails { std.Malformed } {
     let message = bros.rtps.parse_message(raw)?
     if message.header.guid_prefix != remote { return }
     let addressed_to_us = true
@@ -114,6 +116,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             let .Some(guid) = sample_route(writers, remote, inbox.reader_id, data.reader_id, data.writer_id) else { continue }
             let index = sample_sequence_index(inbox, guid)
             if !sample_is_new(inbox, index, data.writer_sn) { continue }
+            if limit_writers && !can_admit_sample_writer(inbox, guid, index) { continue }
             let size = sample_length(inbox, data.payload) catch { std.Malformed { .. } => continue }
             store_sample(mut inbox, index, SampleSequence { guid, sn: data.writer_sn }, data.payload[..size].to_vec())
         } else if sub.id == bros.rtps.DATA_FRAG {
@@ -121,6 +124,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             let .Some(guid) = sample_route(writers, remote, inbox.reader_id, frag.reader_id, frag.writer_id) else { continue }
             let index = sample_sequence_index(inbox, guid)
             if !sample_is_new(inbox, index, frag.writer_sn) || !fragment_is_live(frag, sub.flags) { continue }
+            if limit_writers && !can_admit_sample_writer(inbox, guid, index) { continue }
             let sequence = SampleSequence { guid, sn: frag.writer_sn }
             let .Some(payload) = assemble_sample(mut inbox, sequence, frag) else { continue }
             let size = sample_length(inbox, payload) catch { std.Malformed { .. } => continue }
@@ -171,6 +175,23 @@ priv fn sample_route(writers: [bros.rtps.SedpEndpoint], remote: [u8; 12],
 
 priv fn sample_sequence_index(inbox: Inbox, guid: [u8; 16]) -> u64 {
     inbox.sequences.find_index { entry => entry.guid == guid } ?? inbox.sequences.len()
+}
+
+priv fn can_admit_sample_writer(inbox: Inbox, guid: [u8; 16], index: u64) -> bool {
+    let complete = inbox.sequences.len()
+    if index < complete || complete + inbox.pending.len() < INBOX_MAX_WRITERS { return true }
+    let pending = inbox.pending.view_of()
+    let used = complete
+    // Count incomplete writers once, including those that have never delivered a sample.
+    for i in 0..pending.len() {
+        let candidate = pending[i].sequence.guid
+        if candidate == guid { return true }
+        if (sample_sequence_index(inbox, candidate) == complete
+            && pending[..i].find_index { entry => entry.sequence.guid == candidate }.is_none()) {
+            used += 1
+        }
+    }
+    used < INBOX_MAX_WRITERS
 }
 
 priv fn sample_is_new(inbox: Inbox, index: u64, sn: i64) -> bool {
