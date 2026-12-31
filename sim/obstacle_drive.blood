@@ -1,0 +1,83 @@
+namespace bros.sim
+
+priv const MAX_ROOM_OBSTACLES: u64 = 64
+
+/// Applies the 20 ms room drive with up to 64 solid rectangles. The
+/// obstacle footprint check is conservative: contact blocks translation,
+/// while the requested rotation is still applied. Invalid obstacles and
+/// starting overlap leave the drive unchanged.
+pub fn Drive.step_with_obstacles(mut drive: Drive, linear: f64, angular: f64,
+    obstacles: [RoomObstacle]) fails { RoomDriveError } {
+    let next = drive
+    next.step_in_room(linear, angular)?
+    if obstacles.len() > MAX_ROOM_OBSTACLES { fail .TooManyObstacles }
+
+    let start = bros.geometry_msgs.msg.Point { x: drive.x, y: drive.y, z: 0.0 }
+    let end = bros.geometry_msgs.msg.Point { x: next.x, y: next.y, z: 0.0 }
+    let dt = ROOM_STEP_NS.to_f64() / 1_000_000_000.0
+    // The deviation from the chord is bounded by max acceleration × dt² / 8.
+    // Compute that as travel × turn / 8 to avoid a division by the turn rate.
+    let arc_padding = (next.linear * dt).abs() * (angular * dt).abs() / 8.0
+    let blocked = false
+    for obstacle in obstacles {
+        if !obstacle.valid() { fail .InvalidObstacle }
+        if !obstacle.segment_clear_with_padding(start, start, 0.0) { fail .ObstacleOverlap }
+        if next.linear != 0.0 && !blocked && !obstacle.segment_clear_with_padding(start, end, arc_padding) {
+            blocked = true
+        }
+    }
+
+    if blocked {
+        next = drive
+        next.step_in_room(0.0, angular)?
+    }
+    drive = next
+}
+
+/// Tests a planar center segment against this rectangle and the 0.10 m
+/// Burger radius. Z is ignored, and touching the footprint counts as blocked.
+pub fn RoomObstacle.segment_clear(obstacle: RoomObstacle, start: bros.geometry_msgs.msg.Point,
+    end: bros.geometry_msgs.msg.Point) -> bool {
+    obstacle.valid() && start.x.is_finite() && start.y.is_finite() &&
+        end.x.is_finite() && end.y.is_finite() && obstacle.segment_clear_with_padding(start, end, 0.0)
+}
+
+priv fn RoomObstacle.segment_clear_with_padding(obstacle: RoomObstacle, start: bros.geometry_msgs.msg.Point,
+    end: bros.geometry_msgs.msg.Point, padding: f64) -> bool {
+    // The expanded rectangle is the union of two overlapping strips and
+    // four corner circles. The tolerance keeps floating-point contact blocked.
+    let radius = BURGER_FOOTPRINT_RADIUS + padding + 1e-9
+    let RoomObstacle { left, right, bottom, top } = obstacle
+    if hits_box(start, end, left - radius, right + radius, bottom, top) ||
+        hits_box(start, end, left, right, bottom - radius, top + radius) {
+        return false
+    }
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    let length_squared = dx * dx + dy * dy
+    if !length_squared.is_finite() { return false }
+    let corners: [(f64, f64); 4] = [(left, bottom), (left, top), (right, bottom), (right, top)]
+    for (x, y) in corners {
+        let ox = x - start.x
+        let oy = y - start.y
+        let along = if length_squared == 0.0 { 0.0 } else {
+            std.f64.clamp((ox * dx + oy * dy) / length_squared, 0.0, 1.0)
+        }
+        if std.f64.hypot(ox - along * dx, oy - along * dy) <= radius { return false }
+    }
+    true
+}
+
+priv fn hits_box(start: bros.geometry_msgs.msg.Point, end: bros.geometry_msgs.msg.Point,
+    left: f64, right: f64, bottom: f64, top: f64) -> bool {
+    if std.f64.max(start.x, end.x) < left || std.f64.min(start.x, end.x) > right ||
+        std.f64.max(start.y, end.y) < bottom || std.f64.min(start.y, end.y) > top {
+        return false
+    }
+    // With overlapping X and Y projections, only the segment normal can
+    // separate the segment from the rectangle.
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    let normal_offset = dy * (left + right - 2.0 * start.x) - dx * (bottom + top - 2.0 * start.y)
+    normal_offset.abs() <= dy.abs() * (right - left) + dx.abs() * (top - bottom)
+}

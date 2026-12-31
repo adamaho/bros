@@ -1,0 +1,107 @@
+namespace bros.sim
+
+test "obstacle segments handle crossings, rounded corners and contact" {
+    let obstacle = RoomObstacle { left: 0.0, right: 0.2, bottom: 0.0, top: 0.1 }
+    let start = bros.geometry_msgs.msg.Point { x: -0.3, y: 0.05, z: 0.0 }
+    let end = bros.geometry_msgs.msg.Point { x: 0.5, y: 0.05, z: 0.0 }
+    assert obstacle.segment_clear(start, start)
+    assert obstacle.segment_clear(end, end)
+    assert !obstacle.segment_clear(start, end)
+    start.y = -0.1
+    end.y = -0.1
+    assert !obstacle.segment_clear(start, end)
+    start.y = -0.101
+    end.y = -0.101
+    assert obstacle.segment_clear(start, end)
+
+    start.x = -0.08
+    start.y = -0.08
+    assert obstacle.segment_clear(start, start)
+    end.x = -0.06
+    end.y = -0.08
+    assert !obstacle.segment_clear(start, end)
+}
+
+test "obstacle drive preserves wall handling and free motion" {
+    let obstacle = RoomObstacle { left: 0.5, right: 0.6, bottom: -0.1, top: 0.1 }
+    let obstacles = Vec.filled(64, obstacle)
+    let drive = Drive.new()
+    let expected = drive
+    drive.step_with_obstacles(0.22, 1e-12, obstacles)?
+    expected.step_in_room(0.22, 1e-12)?
+    assert drive.x == expected.x && drive.y == expected.y && drive.yaw == expected.yaw
+    assert drive.left_angle == expected.left_angle && drive.right_angle == expected.right_angle
+
+    drive.x = 1.899
+    drive.yaw = 0.0
+    expected = drive
+    drive.step_with_obstacles(0.22, 2.84, [])?
+    expected.step_in_room(0.22, 2.84)?
+    assert drive.x == 1.899 && drive.y == expected.y && drive.yaw == expected.yaw
+    assert drive.left_angle == expected.left_angle && drive.right_angle == expected.right_angle
+    assert drive.linear == 0.0 && drive.angular == 2.84
+}
+
+test "obstacle drive blocks translation, applies rotation and can back away" {
+    let obstacle = RoomObstacle { left: 0.103, right: 0.104, bottom: -0.1, top: 0.1 }
+    let drive = Drive.new()
+    let expected = drive
+    drive.step_with_obstacles(0.22, 2.84, [obstacle])?
+    expected.step_in_room(0.0, 2.84)?
+    assert drive.x == 0.0 && drive.y == 0.0 && drive.yaw == expected.yaw
+    assert drive.left_angle == expected.left_angle && drive.right_angle == expected.right_angle
+    assert drive.linear == 0.0 && drive.angular == 2.84
+
+    drive.step_with_obstacles(-0.22, 0.0, [obstacle])?
+    assert drive.x < 0.0 && drive.linear == -0.22
+}
+
+test "obstacle drive blocks the middle of a shallow arc when its chord is clear" {
+    let turns: [(f64, f64); 2] = [(2.84, -0.100015), (0.001, -0.100000005)]
+    for (angular, top) in turns {
+        let obstacle = RoomObstacle { left: -0.01, right: 0.01, bottom: -0.2, top }
+        let drive = Drive.new()
+        drive.yaw = -angular * 0.01
+        let free = drive
+        let middle = drive
+        free.step(0.22, angular, 20_000_000)?
+        middle.step(0.22, angular, 10_000_000)?
+        let start = bros.geometry_msgs.msg.Point { x: drive.x, y: drive.y, z: 0.0 }
+        let end = bros.geometry_msgs.msg.Point { x: free.x, y: free.y, z: 0.0 }
+        let mid = bros.geometry_msgs.msg.Point { x: middle.x, y: middle.y, z: 0.0 }
+        assert obstacle.segment_clear(start, end)
+        assert !obstacle.segment_clear(mid, mid)
+        drive.step_with_obstacles(0.22, angular, [obstacle])?
+        assert drive.x == start.x && drive.y == start.y && drive.yaw == free.yaw
+        assert drive.linear == 0.0 && drive.angular == angular
+    }
+}
+
+test "obstacle drive rejects invalid obstacles and starting contact without mutation" {
+    let drive = Drive.new()
+    drive.step_in_room(0.1, 0.5)?
+    let before = drive
+    let obstacle = RoomObstacle { left: 0.5, right: 0.6, bottom: -0.1, top: 0.1 }
+    let too_many = Vec.filled(65, obstacle)
+    assert (try drive.step_with_obstacles(0.0, 0.0, too_many)) is .Err(.TooManyObstacles)
+
+    let invalid = obstacle
+    invalid.left = std.f64.NAN
+    assert (try drive.step_with_obstacles(0.1, 0.5, [invalid])) is .Err(.InvalidObstacle)
+    invalid.left = -std.f64.INFINITY
+    assert (try drive.step_with_obstacles(0.1, 0.5, [invalid])) is .Err(.InvalidObstacle)
+    invalid.left = invalid.right
+    assert (try drive.step_with_obstacles(0.1, 0.5, [invalid])) is .Err(.InvalidObstacle)
+    invalid.left = 0.5
+    invalid.right = 2.001
+    let blocking = obstacle
+    blocking.left = drive.x + 0.101
+    assert (try drive.step_with_obstacles(0.1, 0.5, [blocking, invalid])) is .Err(.InvalidObstacle)
+
+    let contact = obstacle
+    contact.left = drive.x + 0.10
+    assert (try drive.step_with_obstacles(0.0, 0.5, [contact])) is .Err(.ObstacleOverlap)
+    assert drive.x == before.x && drive.y == before.y && drive.yaw == before.yaw
+    assert drive.left_angle == before.left_angle && drive.right_angle == before.right_angle
+    assert drive.linear == before.linear && drive.angular == before.angular
+}
