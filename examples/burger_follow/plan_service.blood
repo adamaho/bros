@@ -1,0 +1,91 @@
+namespace burger_follow
+
+priv const PLAN_SERVICE: str = "/make_plan"
+priv const PLAN_NS: u64 = 2_000_000_000
+priv const CELL_EPSILON: f64 = 1e-6
+
+priv fn wait_for_plan(inputs: Inputs, timer: std.time.Timer, deadline: u64, mut feedback: Feedback)
+    needs { bros.Transport, std.sys.Clock } fails { FollowError, bros.TransportError, std.Malformed } {
+    // Keep draining simulator traffic while waiting, so queued old data cannot
+    // re-arm the feedback watchdog when planning finishes.
+    if inputs.map.take()?.is_some() { fail .MultipleMaps }
+    let _ = take_feedback(inputs, timer, mut feedback)?
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, deadline.saturating_sub(timer.elapsed_ns()))))
+}
+
+priv fn request_remote_plan(request: bros.nav_msgs.srv.GetPlanRequest, inputs: Inputs,
+    timer: std.time.Timer, deadline: u64, mut feedback: Feedback)
+    -> bros.nav_msgs.msg.Path needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { FollowError, bros.TransportError, std.Malformed, std.Overflow } {
+    // Client slots 13/14 talk to plan_server --follower on slots 3/4.
+    let client = bros.services.SerializedClient.open(0, 13, 3, 4, PLAN_SERVICE, "nav_msgs/srv/GetPlan", 1)?
+    defer client.close()
+    let payload = request.encode()?
+    while timer.elapsed_ns() < deadline {
+        let matched = client.poll() catch { _ => fail .PlanServiceFailed }
+        if matched { break }
+        wait_for_plan(inputs, timer, deadline, mut feedback)?
+    }
+    if timer.elapsed_ns() >= deadline { fail .PlanServiceTimeout }
+    let pending = client.send_request_before(payload, timer, deadline) catch { _ => fail .PlanServiceFailed }
+    let .Some(id) = pending else { fail .PlanServiceTimeout }
+    while timer.elapsed_ns() < deadline {
+        let incoming = client.take_response(id) catch { _ => fail .PlanServiceFailed }
+        if move incoming is .Some(reply) {
+            if timer.elapsed_ns() >= deadline { fail .PlanServiceTimeout }
+            let response = bros.nav_msgs.srv.GetPlanResponse.decode(reply) catch {
+                std.Malformed { .. } => fail .InvalidPlanResponse,
+            }
+            return move response.plan
+        }
+        wait_for_plan(inputs, timer, deadline, mut feedback)?
+    }
+    fail .PlanServiceTimeout
+}
+
+priv fn checked_service_route(grid: bros.nav_msgs.msg.OccupancyGrid, obstacle: bros.sim.RoomObstacle,
+    start: bros.geometry_msgs.msg.Point, path: bros.nav_msgs.msg.Path)
+    -> Vec<bros.geometry_msgs.msg.Point> fails { FollowError } {
+    if path.header.frame_id != grid.header.frame_id || path.poses.is_empty() || path.poses.len() > grid.data.len() {
+        fail .InvalidPlanResponse
+    }
+    // validate_map has already checked that this is the unrotated room grid.
+    let origin = grid.info.origin.position
+    let size = grid.info.resolution.to_f64()
+    let width = grid.info.width.to_u64()
+    let height = grid.info.height.to_u64()
+    let goal = goal_point()
+    let seen = Vec.filled(grid.data.len(), false)
+    let (previous_col, previous_row): (i64, i64) = (0, 0)
+    for i in 0..path.poses.len() {
+        let waypoint = path.poses[i]
+        let point = waypoint.pose.position
+        let x = (point.x - origin.x) / size
+        let y = (point.y - origin.y) / size
+        if waypoint.header.frame_id != grid.header.frame_id || point.z != 0.0 ||
+            !(x >= 0.0 && x < width.to_f64() && y >= 0.0 && y < height.to_f64()) {
+            fail .InvalidPlanResponse
+        }
+        let (col, row) = (x.floor().to_u64(), y.floor().to_u64())
+        let cell = row * width + col
+        if (x - col.to_f64() - 0.5).abs() > CELL_EPSILON ||
+            (y - row.to_f64() - 0.5).abs() > CELL_EPSILON || grid.data[cell] != 0 || seen[cell] {
+            fail .InvalidPlanResponse
+        }
+        seen[cell] = true
+        if i > 0 && (col.to_i64() - previous_col).abs() + (row.to_i64() - previous_row).abs() != 1 {
+            fail .InvalidPlanResponse
+        }
+        if i == 0 && (col.to_f64() != ((start.x - origin.x) / size).floor() ||
+            row.to_f64() != ((start.y - origin.y) / size).floor()) {
+            fail .InvalidPlanResponse
+        }
+        previous_col = col.to_i64()
+        previous_row = row.to_i64()
+    }
+    if previous_col.to_f64() != ((goal.x - origin.x) / size).floor() ||
+        previous_row.to_f64() != ((goal.y - origin.y) / size).floor() {
+        fail .InvalidPlanResponse
+    }
+    route_from_path(obstacle, start, path, PLAN_RADIUS - BURGER_RADIUS)?
+}

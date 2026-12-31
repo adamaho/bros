@@ -3,21 +3,31 @@ namespace plan_server
 priv const SERVICE: str = "/make_plan"
 priv const SERVICE_TYPE: str = "nav_msgs/srv/GetPlan"
 priv const SERVER_SLOT: u64 = 1
+// Keep the follower service off the simulator, controller, and observer slots (0–2).
+priv const FOLLOWER_SERVER_SLOT: u64 = 3
 priv const CLIENT_SLOT: u64 = 13
 priv const FOOTPRINT_RADIUS: f64 = 0.1
+priv const FOLLOWER_RADIUS: f64 = 0.12
+
+@derive(Copy)
+pub enum Mode {
+    Stock
+    BloodPeer
+    Follower
+}
 
 priv fn room_grid() -> bros.nav_msgs.msg.OccupancyGrid {
     bros.sim.room_map(bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })
 }
 
-priv fn respond(grid: bros.nav_msgs.msg.OccupancyGrid, request: bros.nav_msgs.srv.GetPlanRequest)
+priv fn respond(grid: bros.nav_msgs.msg.OccupancyGrid, request: bros.nav_msgs.srv.GetPlanRequest, radius: f64)
     -> bros.nav_msgs.srv.GetPlanResponse {
     let empty = bros.nav_msgs.msg.Path { header: grid.header.clone(), poses: [] }
     if !request.tolerance.is_finite() || request.tolerance < 0.0 {
         return bros.nav_msgs.srv.GetPlanResponse { plan: move empty }
     }
     let path = bros.navigation.plan_with_tolerance(
-        grid, request.start, request.goal, FOOTPRINT_RADIUS, request.tolerance.to_f64(),
+        grid, request.start, request.goal, radius, request.tolerance.to_f64(),
     ) ?? move empty
     bros.nav_msgs.srv.GetPlanResponse { plan: move path }
 }
@@ -26,15 +36,21 @@ pub linear struct Server {
     priv wire: bros.services.SerializedServer
     priv reply: bros.services.ReplyBuffer
     priv grid: bros.nav_msgs.msg.OccupancyGrid
+    priv radius: f64
 }
 
-pub fn Server.open(domain: u32, blood_peer: bool) -> Server from {}
-    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
-    let peers: (u64, u64) = if blood_peer { (CLIENT_SLOT, CLIENT_SLOT + 1) } else { (0, 0) }
-    let (request_slot, reply_slot) = peers
-    let wire = bros.services.SerializedServer.open(domain, SERVER_SLOT, request_slot, reply_slot,
+pub fn Server.open(domain: u32, mode: Mode) -> Server from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError, bros.sim.RoomObstacleError } {
+    let (slot, request_slot, reply_slot, radius): (u64, u64, u64, f64) = match mode {
+        .Stock => (SERVER_SLOT, 0, 0, FOOTPRINT_RADIUS),
+        .BloodPeer => (SERVER_SLOT, CLIENT_SLOT, CLIENT_SLOT + 1, FOOTPRINT_RADIUS),
+        .Follower => (FOLLOWER_SERVER_SLOT, CLIENT_SLOT, CLIENT_SLOT + 1, FOLLOWER_RADIUS),
+    }
+    let grid = room_grid()
+    if mode is .Follower { let _ = bros.sim.add_demo_obstacle(mut grid)? }
+    let wire = bros.services.SerializedServer.open(domain, slot, request_slot, reply_slot,
         SERVICE, SERVICE_TYPE, 8)?
-    Server { wire: move wire, reply: bros.services.ReplyBuffer.new(), grid: room_grid() }
+    Server { wire: move wire, reply: bros.services.ReplyBuffer.new(), grid: move grid, radius }
 }
 
 priv fn enable_demo_obstacle(mut server: Server) fails { bros.sim.RoomObstacleError } {
@@ -42,7 +58,7 @@ priv fn enable_demo_obstacle(mut server: Server) fails { bros.sim.RoomObstacleEr
 }
 
 pub fn Server.close(move server: Server) needs { std.sys.Net } {
-    let Server { wire, reply: _, grid: _ } = move server
+    let Server { wire, reply: _, grid: _, radius: _ } = move server
     wire.close()
 }
 
@@ -62,7 +78,7 @@ pub fn Server.poll(mut server: Server) -> u64
     let .Some(call) = move incoming else { return 0 }
     let payload = try {
         let request = bros.nav_msgs.srv.GetPlanRequest.decode(call.payload)?
-        respond(server.grid, request).encode()?
+        respond(server.grid, request, server.radius).encode()?
     } catch {
         std.Malformed { .. } | std.Overflow { .. } => {
             let _ = server.wire.discard_request(call.id)

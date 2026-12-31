@@ -1,6 +1,7 @@
 namespace burger_follow
 
-priv const ROOM_LIMIT: f64 = 1.90
+priv const BURGER_RADIUS: f64 = 0.10
+priv const ROOM_LIMIT: f64 = 2.0 - BURGER_RADIUS
 priv const ROUTE_MARGIN: f64 = 0.010
 priv const PLAN_RADIUS: f64 = 0.12
 priv fn goal_point() -> bros.geometry_msgs.msg.Point {
@@ -17,6 +18,9 @@ priv enum FollowError {
     StartupTimeout
     RunTimeout
     PlanFailed(bros.navigation.PlanError)
+    PlanServiceFailed
+    PlanServiceTimeout
+    InvalidPlanResponse
     UnsafeRoute
     StopFailed
 }
@@ -58,31 +62,41 @@ priv fn segment_clear(obstacle: bros.sim.RoomObstacle, start: bros.geometry_msgs
     padded.segment_clear(start, end)
 }
 
-priv fn make_route(grid: bros.nav_msgs.msg.OccupancyGrid, obstacle: bros.sim.RoomObstacle,
-    start: bros.geometry_msgs.msg.PoseStamped) -> Vec<bros.geometry_msgs.msg.Point> fails { FollowError } {
-    let goal = bros.geometry_msgs.msg.PoseStamped {
+priv fn plan_goal(grid: bros.nav_msgs.msg.OccupancyGrid) -> bros.geometry_msgs.msg.PoseStamped {
+    bros.geometry_msgs.msg.PoseStamped {
         header: grid.header.clone(),
         pose: bros.geometry_msgs.msg.Pose {
             position: goal_point(),
             orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
         },
     }
+}
+
+priv fn make_route(grid: bros.nav_msgs.msg.OccupancyGrid, obstacle: bros.sim.RoomObstacle,
+    start: bros.geometry_msgs.msg.PoseStamped) -> Vec<bros.geometry_msgs.msg.Point> fails { FollowError } {
+    let goal = plan_goal(grid)
     let path = bros.navigation.plan(grid, start, goal, PLAN_RADIUS) catch { e => fail .PlanFailed(e) }
+    route_from_path(obstacle, start.pose.position, path, ROUTE_MARGIN)?
+}
+
+priv fn route_from_path(obstacle: bros.sim.RoomObstacle, start: bros.geometry_msgs.msg.Point,
+    path: bros.nav_msgs.msg.Path, margin: f64) -> Vec<bros.geometry_msgs.msg.Point> fails { FollowError } {
     let points = Vec.with_capacity<bros.geometry_msgs.msg.Point>(path.poses.len() + 1)
-    let previous = start.pose.position
+    let previous = start
     for waypoint in path.poses {
         let point = waypoint.pose.position
-        if !segment_clear(obstacle, previous, point, ROUTE_MARGIN) { fail .UnsafeRoute }
+        if !segment_clear(obstacle, previous, point, margin) { fail .UnsafeRoute }
         points.push(point)
         previous = point
     }
-    if !segment_clear(obstacle, previous, goal.pose.position, ROUTE_MARGIN) { fail .UnsafeRoute }
-    points.push(goal.pose.position)
+    let goal = goal_point()
+    if !segment_clear(obstacle, previous, goal, margin) { fail .UnsafeRoute }
+    points.push(goal)
 
     // Keep the farthest remaining waypoint reachable by a clear straight
     // segment. The final candidate is the exact goal, not its cell center.
     let route: Vec<bros.geometry_msgs.msg.Point> = []
-    let current = start.pose.position
+    let current = start
     let next: u64 = 0
     while next < points.len() {
         let candidate = points.len() - 1

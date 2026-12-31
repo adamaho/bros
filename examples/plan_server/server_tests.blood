@@ -20,7 +20,7 @@ test "a reachable GetPlan goal keeps the planner route and grid header" {
         goal: pose(0.125, 0.125),
         tolerance: 10.0,
     }
-    let plan = respond(grid, request).plan
+    let plan = respond(grid, request, FOOTPRINT_RADIUS).plan
     assert plan.header.frame_id == "odom" && plan.header.stamp.sec == 0
     assert plan.poses.len() == 5
     assert (plan.poses[0].pose.position.x - 0.025).abs() < 1e-6
@@ -36,19 +36,19 @@ test "GetPlan tolerance uses distance to the nearest footprint-clear center" {
         start: pose(1.775, 1.775),
         goal: pose(1.95, 1.95),
     }
-    assert respond(grid, request).plan.poses.is_empty()
+    assert respond(grid, request, FOOTPRINT_RADIUS).plan.poses.is_empty()
     // Each axis is within 0.10 m, but the Euclidean distance is about 0.106 m.
     request.tolerance = 0.10
-    assert respond(grid, request).plan.poses.is_empty()
+    assert respond(grid, request, FOOTPRINT_RADIUS).plan.poses.is_empty()
     request.tolerance = 0.11
-    let corner = respond(grid, request).plan.poses
+    let corner = respond(grid, request, FOOTPRINT_RADIUS).plan.poses
     assert corner.len() == 5
     let last = corner[4].pose.position
     assert (last.x - 1.875).abs() < 1e-6 && (last.y - 1.875).abs() < 1e-6
 
     request.goal = pose(-2.025, 0.025)
     request.tolerance = 0.151
-    let border = respond(grid, request).plan.poses
+    let border = respond(grid, request, FOOTPRINT_RADIUS).plan.poses
     assert !border.is_empty()
     let end = border[border.len() - 1].pose.position
     assert (end.x + 1.875).abs() < 1e-6 && (end.y - 0.025).abs() < 1e-6
@@ -60,22 +60,40 @@ test "GetPlan returns an empty odom path for invalid tolerance or endpoints" {
     let invalid: [f32; 3] = [-1.0, std.f32.INFINITY, std.f32.NAN]
     for tolerance in invalid {
         request.tolerance = tolerance
-        let plan = respond(grid, request).plan
+        let plan = respond(grid, request, FOOTPRINT_RADIUS).plan
         assert plan.header.frame_id == "odom" && plan.poses.is_empty()
     }
 
     request.tolerance = std.f32.MAX
     request.goal = pose(2.06, 0.0)
-    assert respond(grid, request).plan.poses.is_empty()
+    assert respond(grid, request, FOOTPRINT_RADIUS).plan.poses.is_empty()
     request.goal = pose(1.95, 0.0)
     request.goal.header.frame_id = "map"
-    assert respond(grid, request).plan.poses.is_empty()
+    assert respond(grid, request, FOOTPRINT_RADIUS).plan.poses.is_empty()
     request.goal.header.frame_id = "odom"
     request.goal.pose.position.z = 1.0
-    assert respond(grid, request).plan.poses.is_empty()
+    assert respond(grid, request, FOOTPRINT_RADIUS).plan.poses.is_empty()
     request.goal = pose(0.5, 0.5)
     request.start = pose(1.95, 0.0)
-    assert respond(grid, request).plan.poses.is_empty()
+    assert respond(grid, request, FOOTPRINT_RADIUS).plan.poses.is_empty()
+}
+
+test "GetPlan follower mode is standalone and uses the obstacle and follower footprint" {
+    assert parse_options(["--follower", "--obstacle"]).is_none()
+    assert parse_options(["--blood-peer", "--follower"]).is_none()
+    assert parse_options(["--follower", "--follower"]).is_none()
+    assert parse_options(["--obstacle", "--blood-peer"]) is .Some((.BloodPeer, true))
+    assert parse_options(["--follower"]) is .Some((.Follower, false))
+
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let server = Server.open(194, .Follower)?
+        defer server.close()
+        let request = bros.nav_msgs.srv.GetPlanRequest { start: pose(0.09, 0.025), goal: pose(0.50, 0.0) }
+        assert !respond(server.grid, request, FOOTPRINT_RADIUS).plan.poses.is_empty()
+        assert respond(server.grid, request, server.radius).plan.poses.is_empty()
+        request.start = pose(0.0, 0.0)
+        assert !respond(server.grid, request, server.radius).plan.poses.is_empty()
+    }
 }
 
 priv fn match_client(mut server: Server, mut client: bros.services.SerializedClient)
@@ -91,7 +109,7 @@ priv fn match_client(mut server: Server, mut client: bros.services.SerializedCli
 test "Blood peer receives a typed GetPlan reply after eight malformed requests are discarded" {
     provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
         let domain: u32 = 193
-        let server = Server.open(domain, true)?
+        let server = Server.open(domain, .BloodPeer)?
         defer server.close()
         let client = bros.services.SerializedClient.open(domain, CLIENT_SLOT, SERVER_SLOT, SERVER_SLOT + 1,
             SERVICE, SERVICE_TYPE, 1)?
@@ -151,7 +169,7 @@ priv layer BrokenReceive: std.sys.Net needs { std.sys.Net } {
 test "GetPlan recovers from an abandoned reply but propagates a request poll failure" {
     provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
         let domain: u32 = 192
-        let server = Server.open(domain, true)?
+        let server = Server.open(domain, .BloodPeer)?
         defer server.close()
         let client = bros.services.SerializedClient.open(domain, CLIENT_SLOT, SERVER_SLOT, SERVER_SLOT + 1,
             SERVICE, SERVICE_TYPE, 1)?

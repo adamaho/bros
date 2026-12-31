@@ -6,13 +6,31 @@ priv const RUN_NS: u64 = 9_000_000_000
 priv const STOP_NS: i64 = 100_000_000
 
 @derive(Copy)
+priv struct Options {
+    simulate: bool = false
+    plan_service: bool = false
+}
+
+priv fn parse_options(args: [str]) -> Option<Options> {
+    let options = Options {}
+    for arg in args {
+        match arg {
+            "--simulate" if !options.simulate => options.simulate = true,
+            "--plan-service" if !options.plan_service => options.plan_service = true,
+            _ => return .None,
+        }
+    }
+    .Some(options)
+}
+
+@derive(Copy)
 priv struct Inputs {
     map: bros.Subscription<bros.nav_msgs.msg.OccupancyGrid>
     clock: bros.Subscription<bros.rosgraph_msgs.msg.Clock>
     odom: bros.Subscription<bros.nav_msgs.msg.Odometry>
 }
 
-priv fn Inputs.take_feedback(inputs: Inputs, timer: std.time.Timer, mut feedback: Feedback)
+priv fn take_feedback(inputs: Inputs, timer: std.time.Timer, mut feedback: Feedback)
     -> Option<bros.nav_msgs.msg.Odometry> needs { bros.Transport, std.sys.Clock }
     fails { FollowError, bros.TransportError, std.Malformed } {
     if inputs.clock.take()? is .Some(tick) {
@@ -26,6 +44,23 @@ priv fn Inputs.take_feedback(inputs: Inputs, timer: std.time.Timer, mut feedback
     if stamp < 0 || stamp < feedback.odom.stamp_ns { fail .InvalidOdometry }
     if !update_time(mut feedback.odom, stamp, timer.elapsed_ns()) { return .None }
     .Some(move odom)
+}
+
+priv fn refresh_feedback(inputs: Inputs, timer: std.time.Timer, mut feedback: Feedback)
+    -> bros.geometry_msgs.msg.Point needs { bros.Transport, std.sys.Clock }
+    fails { FollowError, bros.TransportError, std.Malformed } {
+    let clock_before = feedback.clock.stamp_ns
+    let deadline = timer.elapsed_ns() + 2 * FEEDBACK_NS
+    while timer.elapsed_ns() < deadline {
+        if inputs.map.take()?.is_some() { fail .MultipleMaps }
+        let sample = take_feedback(inputs, timer, mut feedback)?
+        if sample is .Some(odom) && feedback.clock.stamp_ns > clock_before &&
+            feedback_ready(feedback, timer.elapsed_ns()) {
+            return odom.pose.pose.position
+        }
+        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+    }
+    fail .FeedbackLost
 }
 
 priv fn send(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, stamp: i64, linear: f64, angular: f64) needs { bros.Transport }
@@ -56,7 +91,7 @@ priv fn follow(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, inputs:
     let stopped: Option<(i64, bros.geometry_msgs.msg.Point, f64)> = .None
     while timer.elapsed_ns() < RUN_NS {
         if inputs.map.take()?.is_some() { fail .MultipleMaps }
-        let sample = inputs.take_feedback(timer, mut feedback)?
+        let sample = take_feedback(inputs, timer, mut feedback)?
         let now = timer.elapsed_ns()
         if now >= RUN_NS { fail .RunTimeout }
         if !feedback_ready(feedback, now) { fail .FeedbackLost }
@@ -101,8 +136,9 @@ priv fn follow(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, inputs:
     fail .RunTimeout
 }
 
-priv fn run(simulate: bool) needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
-    fails { FollowError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
+priv fn run(options: Options) needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { FollowError, bros.NameError, bros.TransportError, std.Malformed,
+        std.Overflow, std.sys.IoError } {
     let node = bros.Node.new("burger_follow", "/")?
     let map = node.create_subscription<bros.nav_msgs.msg.OccupancyGrid>("/map",
         bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(2) })?
@@ -121,15 +157,29 @@ priv fn run(simulate: bool) needs { bros.Transport, std.sys.Clock, std.sys.Stdio
             if room.is_some() { fail .MultipleMaps }
             room = .Some(move grid)
         }
-        let sample = inputs.take_feedback(timer, mut feedback)?
+        let sample = take_feedback(inputs, timer, mut feedback)?
         if feedback_ready(feedback, timer.elapsed_ns()) && room.is_some() && sample.is_some() {
             if map.take()?.is_some() { fail .MultipleMaps }
             let .Some(grid) = move room.take() else { fail .StartupTimeout }
             let .Some(state) = move sample else { fail .StartupTimeout }
             let obstacle = validate_map(grid)?
             let start = bros.geometry_msgs.msg.PoseStamped { header: state.header.clone(), pose: state.pose.pose }
-            let route = make_route(grid, obstacle, start)?
-            if !simulate {
+            let route = if options.plan_service {
+                let deadline = timer.elapsed_ns() + PLAN_NS
+                let request = bros.nav_msgs.srv.GetPlanRequest {
+                    start: start.clone(), goal: plan_goal(grid), tolerance: 0.0,
+                }
+                let path = request_remote_plan(request, inputs, timer, deadline, mut feedback)?
+                let points = checked_service_route(grid, obstacle, start.pose.position, path)?
+                if timer.elapsed_ns() >= deadline { fail .PlanServiceTimeout }
+                let current = refresh_feedback(inputs, timer, mut feedback)?
+                if !segment_clear(obstacle, current, points[0], ROUTE_MARGIN) { fail .UnsafeRoute }
+                std.sys.Stdio.write_out("Verified $PLAN_SERVICE route\n")?
+                move points
+            } else {
+                make_route(grid, obstacle, start)?
+            }
+            if !options.simulate {
                 std.sys.Stdio.write_out("Dry run: verified room and feedback; ${route.len()} clear segments to (0.50, 0) m; no commands published\n")?
                 return
             }
@@ -145,14 +195,12 @@ priv fn run(simulate: bool) needs { bros.Transport, std.sys.Clock, std.sys.Stdio
 
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
-        let args = std.os.args()
-        let simulate = args.len() == 1 && args[0] == "--simulate"
-        if !args.is_empty() && !simulate {
-            std.sys.Stdio.eprintln("Usage: burger_follow [--simulate] (isolated Burger simulator only)")
+        let .Some(options) = parse_options(std.os.args()) else {
+            std.sys.Stdio.eprintln("Usage: burger_follow [--simulate] [--plan-service] (isolated Burger simulator only)")
             return 2
         }
         try {
-            provide { bros.dds.SharedLoopback(0, 0, 1) } { run(simulate)? }
+            provide { bros.dds.SharedLoopback(0, 0, 1) } { run(options)? }
             0
         } catch {
             FollowError.UnexpectedMap | FollowError.MultipleMaps => {
@@ -173,6 +221,18 @@ pub fn main() -> u8 {
             },
             FollowError.PlanFailed(error) => {
                 std.sys.Stdio.eprintln("burger_follow: planning failed: $error")
+                1
+            },
+            FollowError.PlanServiceTimeout => {
+                std.sys.Stdio.eprintln("burger_follow: $PLAN_SERVICE timed out")
+                1
+            },
+            FollowError.InvalidPlanResponse => {
+                std.sys.Stdio.eprintln("burger_follow: invalid $PLAN_SERVICE response")
+                1
+            },
+            FollowError.PlanServiceFailed => {
+                std.sys.Stdio.eprintln("burger_follow: $PLAN_SERVICE exchange failed")
                 1
             },
             FollowError.UnsafeRoute => {
