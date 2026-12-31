@@ -1,0 +1,211 @@
+namespace burger_tracking
+
+priv const LIVE_TIMEOUT_NS: u64 = 8_000_000_000
+priv const POLL_NS: u64 = 2_000_000
+priv const SCAN_NS: i64 = STEP_NS * STEPS_PER_SCAN
+priv const LIVE_SCANS: u64 = 30
+priv const ORACLE_LIMIT: u64 = 50
+priv const MAP_FRAME: str = "odom"
+priv const BASE_FRAME: str = "base_footprint"
+priv const SCAN_FRAME: str = "base_scan"
+
+priv enum LiveError {
+    Invalid { topic: str, detail: str },
+    Timeout { saw_map: bool, scan_ns: i64, wheel_ns: i64, oracle_ns: i64, fits: u64 },
+    MissingOracle { stamp_ns: i64 },
+}
+
+@derive(Copy)
+priv struct Estimate {
+    stamp_ns: i64,
+    baseline: bros.mapping.SensorPose,
+    refined: bros.mapping.SensorPose,
+    accepted: bool,
+}
+
+@derive(Copy)
+priv struct Oracle {
+    stamp_ns: i64,
+    pose: bros.mapping.SensorPose,
+}
+
+priv fn advancing_stamp(stamp: bros.builtin_interfaces.msg.Time, previous: i64, cadence: i64, topic: str)
+    -> i64 fails { LiveError } {
+    let ns = stamp.to_ns() catch {
+        _ => fail .Invalid { topic: topic.clone(), detail: "invalid timestamp" },
+    }
+    if ns <= previous || ns % cadence != 0 {
+        fail .Invalid { topic: topic.clone(), detail: "expected an advancing $cadence ns cadence; got $ns after $previous ns" }
+    }
+    ns
+}
+
+priv fn read_oracle(odom: bros.nav_msgs.msg.Odometry, stamp_ns: i64) -> Oracle fails { LiveError } {
+    let p = odom.pose.pose.position
+    let q = odom.pose.pose.orientation
+    if odom.header.frame_id != MAP_FRAME || odom.child_frame_id != BASE_FRAME ||
+        !p.x.is_finite() || !p.y.is_finite() || p.z != 0.0 ||
+        !(q.x.abs() <= 1e-6 && q.y.abs() <= 1e-6 && (q.z * q.z + q.w * q.w - 1.0).abs() <= 1e-6) {
+        fail .Invalid { topic: "/odom", detail: "expected a finite planar odom -> base_footprint pose" }
+    }
+    Oracle { stamp_ns, pose: wheel_pose(odom) }
+}
+
+priv fn observe_live() -> (Vec<Estimate>, Vec<Oracle>) needs { bros.Transport, std.sys.Clock } fails {
+    bros.NameError, bros.TransportError, std.Malformed, bros.sim.WheelOdometryError, LiveError,
+} {
+    let node = bros.Node.new("burger_tracking", "/")?
+    let retained = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let map_sub = node.create_subscription<bros.nav_msgs.msg.OccupancyGrid>("/map", retained)?
+    defer map_sub.destroy()?
+    let scan_sub = node.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", bros.QoS.sensor_data())?
+    defer scan_sub.destroy()?
+    let joints_sub = node.create_subscription<bros.sensor_msgs.msg.JointState>("/joint_states", bros.QoS.keep_last(32))?
+    defer joints_sub.destroy()?
+    let odom_sub = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", bros.QoS.keep_last(32))?
+    defer odom_sub.destroy()?
+
+    let config = bros.sim.WheelOdometryConfig.burger()
+    let wheels = bros.sim.WheelOdometry.new(config.clone())?
+    let wheel_prediction = ORIGIN
+    let track = new_track()
+    let estimates = Vec.with_capacity<Estimate>(LIVE_SCANS)
+    let oracle = Vec.with_capacity<Oracle>(ORACLE_LIMIT)
+    let grid: Option<bros.nav_msgs.msg.OccupancyGrid> = .None
+    let scan: Option<bros.sensor_msgs.msg.LaserScan> = .None
+    let scan_ns: i64 = 0
+    let wheel_ns: i64 = 0
+    let odom_ns: i64 = 0
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < LIVE_TIMEOUT_NS {
+        if grid.is_none() && map_sub.take()? is .Some(message) {
+            if message.header.frame_id != MAP_FRAME {
+                fail .Invalid { topic: "/map", detail: "expected odom frame" }
+            }
+            grid = .Some(move message)
+        }
+        if estimates.len() < LIVE_SCANS {
+            if scan.is_none() && scan_sub.take()? is .Some(message) {
+                if message.header.frame_id != SCAN_FRAME {
+                    fail .Invalid { topic: "/scan", detail: "expected base_scan frame" }
+                }
+                scan_ns = advancing_stamp(message.header.stamp, scan_ns, SCAN_NS, "/scan")?
+                scan = .Some(move message)
+            }
+            // Initialize immediately. With a pending scan, integrate toward its
+            // stamp without consuming any later joints before fitting it.
+            if (wheel_ns == 0 || (scan.is_some() && wheel_ns < scan_ns)) && joints_sub.take()? is .Some(message) {
+                let ns = advancing_stamp(message.header.stamp, wheel_ns, STEP_NS, "/joint_states")?
+                let joints = biased_joints(move message, config)?
+                if wheels.update(joints)? is .Some(prediction) {
+                    wheel_prediction = wheel_pose(prediction)
+                } else if joints.position.view_of() != [0.0, 0.0] {
+                    fail .Invalid { topic: "/joint_states", detail: "first wheel sample must be at the stopped origin" }
+                }
+                wheel_ns = ns
+            }
+            if wheel_ns > scan_ns {
+                // The exact wheel sample was missing; never use a nearby stamp.
+                scan = .None
+            } else if wheel_ns == scan_ns && grid is .Some(map) && move scan.take() is .Some(laser) {
+                let accepted = advance_track(mut track, wheel_prediction, map, laser).is_none()
+                estimates.push(Estimate { stamp_ns: scan_ns, baseline: track.baseline, refined: track.refined, accepted })
+            }
+        }
+
+        // Keep independent truth for scoring only, at scan cadence. Tracking
+        // and its sample count are determined entirely above.
+        if odom_sub.take()? is .Some(message) {
+            odom_ns = advancing_stamp(message.header.stamp, odom_ns, STEP_NS, "/odom")?
+            if odom_ns % SCAN_NS == 0 {
+                if oracle.len() == ORACLE_LIMIT {
+                    fail .Invalid { topic: "/odom", detail: "oracle sample limit exceeded" }
+                }
+                oracle.push(read_oracle(message, odom_ns)?)
+            }
+        }
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= LIVE_TIMEOUT_NS { break }
+        if estimates.len() == LIVE_SCANS && odom_ns >= scan_ns { return (move estimates, move oracle) }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, LIVE_TIMEOUT_NS - elapsed)))
+    }
+    fail .Timeout { saw_map: grid.is_some(), scan_ns, wheel_ns, oracle_ns: odom_ns, fits: estimates.len() }
+}
+
+priv fn score_live(estimates: [Estimate], oracle: [Oracle]) -> (str, bool) fails { LiveError } {
+    if estimates.is_empty() {
+        fail .Invalid { topic: "/scan", detail: "no synchronized estimates to score" }
+    }
+    let baseline_xy = new_error_metrics()
+    let baseline_yaw = new_error_metrics()
+    let refined_xy = new_error_metrics()
+    let refined_yaw = new_error_metrics()
+    let accepted: u64 = 0
+    let cursor: u64 = 0
+    let first = ORIGIN
+    let last = ORIGIN
+    for i in 0..estimates.len() {
+        let sample = estimates[i]
+        while cursor < oracle.len() && oracle[cursor].stamp_ns < sample.stamp_ns { cursor += 1 }
+        if cursor == oracle.len() || oracle[cursor].stamp_ns != sample.stamp_ns {
+            fail .MissingOracle { stamp_ns: sample.stamp_ns }
+        }
+        let truth = oracle[cursor].pose
+        cursor += 1
+        if i == 0 { first = truth }
+        last = truth
+        let before = pose_error(sample.baseline, truth)
+        let after = pose_error(sample.refined, truth)
+        record_error(mut baseline_xy, before.xy)
+        record_error(mut baseline_yaw, before.yaw)
+        record_error(mut refined_xy, after.xy)
+        record_error(mut refined_yaw, after.yaw)
+        if sample.accepted { accepted += 1 }
+    }
+    let count = estimates.len().to_f64()
+    let displacement = pose_error(first, last).xy
+    let report = "Burger live tracking: retained /map; ${estimates.len()} exact /joint_states–/scan–/odom stamps, ${estimates[0].stamp_ns}–${estimates[estimates.len() - 1].stamp_ns} ns\n"
+    report.push("Oracle displacement: $displacement m; fits: $accepted accepted, ${estimates.len() - accepted} rejected\n")
+    report.push(report_errors(baseline_xy, "Baseline XY (m)", count))
+    report.push(report_errors(refined_xy, "Refined XY (m)", count))
+    report.push(report_errors(baseline_yaw, "Baseline wrapped yaw (rad)", count))
+    report.push(report_errors(refined_yaw, "Refined wrapped yaw (rad)", count))
+    let improved = displacement >= 0.20 && refined_xy.squared_sum < baseline_xy.squared_sum &&
+        refined_yaw.squared_sum < baseline_yaw.squared_sum
+    (move report, improved)
+}
+
+priv fn live_main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    try {
+        provide { bros.dds.SharedLoopback(0, 2, 1) } {
+            let (estimates, oracle) = observe_live()?
+            let (report, improved) = score_live(estimates, oracle)?
+            std.sys.Stdio.write_out(report)?
+            if improved { 0 } else {
+                std.sys.Stdio.eprintln("burger_tracking: expected at least 0.20 m of motion and lower refined XY and yaw RMS")
+                1
+            }
+        }
+    } catch {
+        LiveError.Invalid { topic, detail } => {
+            std.sys.Stdio.eprintln("burger_tracking: $topic: $detail")
+            1
+        },
+        LiveError.Timeout { saw_map, scan_ns, wheel_ns, oracle_ns, fits } => {
+            std.sys.Stdio.eprintln("burger_tracking: timed out; retained /map=$saw_map, /scan=$scan_ns ns, /joint_states=$wheel_ns ns, /odom=$oracle_ns ns, fits=$fits/$LIVE_SCANS")
+            1
+        },
+        LiveError.MissingOracle { stamp_ns } => {
+            std.sys.Stdio.eprintln("burger_tracking: no exact /odom oracle for $stamp_ns ns")
+            1
+        },
+        bros.TransportError.Backend { message } => {
+            std.sys.Stdio.eprintln("burger_tracking: $message")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("burger_tracking: subscription, wheel odometry or message error")
+            1
+        },
+    }
+}

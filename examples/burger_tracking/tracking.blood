@@ -7,6 +7,8 @@ priv const FIRST_DROPOUT_SCAN: i64 = 21
 priv const LAST_DROPOUT_SCAN: i64 = 23
 priv const LEFT_SCALE: f64 = 0.96
 priv const RIGHT_SCALE: f64 = 1.04
+priv const ORIGIN: bros.mapping.SensorPose = bros.mapping.SensorPose { x: 0.0, y: 0.0, yaw: 0.0 }
+priv const INITIAL_PRIOR: bros.mapping.SensorPose = bros.mapping.SensorPose { x: 0.14, y: -0.11, yaw: -0.10 }
 
 @derive(Copy)
 priv enum TrackingError {
@@ -27,6 +29,39 @@ priv struct Sample {
     fit_ns: u64,
 }
 
+priv struct Track {
+    previous_wheels: bros.mapping.SensorPose,
+    baseline: bros.mapping.SensorPose,
+    refined: bros.mapping.SensorPose,
+}
+
+priv fn new_track() -> Track {
+    Track { previous_wheels: ORIGIN, baseline: INITIAL_PRIOR, refined: INITIAL_PRIOR }
+}
+
+priv fn advance_track(
+    mut track: Track,
+    wheels: bros.mapping.SensorPose,
+    grid: bros.nav_msgs.msg.OccupancyGrid,
+    scan: bros.sensor_msgs.msg.LaserScan,
+) -> Option<bros.localization.RefinementError> {
+    track.baseline = propagate(track.baseline, track.previous_wheels, wheels)
+    track.refined = propagate(track.refined, track.previous_wheels, wheels)
+    track.previous_wheels = wheels
+    let prior = bros.localization.StampedSensorPose {
+        header: bros.std_msgs.msg.Header { stamp: scan.header.stamp, frame_id: grid.header.frame_id.clone() },
+        sensor_frame_id: scan.header.frame_id.clone(),
+        pose: track.refined,
+    }
+    match (try bros.localization.refine(grid, scan, prior)) {
+        .Ok(correction) => {
+            track.refined = correction.pose
+            .None
+        },
+        .Err(reason) => .Some(reason),
+    }
+}
+
 priv fn run() -> Vec<Sample> needs { std.sys.Clock } fails {
     TrackingError, bros.sim.RoomDriveError, bros.sim.RoomObstacleError, bros.sim.WheelOdometryError, std.Overflow
 } {
@@ -39,12 +74,11 @@ priv fn run() -> Vec<Sample> needs { std.sys.Clock } fails {
     grid.header.frame_id = "map"
 
     let drive = bros.sim.Drive.new()
-    let wheels = bros.sim.WheelOdometry.new(bros.sim.WheelOdometryConfig.burger())?
-    let _ = wheels.update(biased_joints(drive.joint_state(start)))?
-    let previous_odom = bros.mapping.SensorPose { x: 0.0, y: 0.0, yaw: 0.0 }
-    // A supplied approximate map pose, shared by both estimates.
-    let baseline = bros.mapping.SensorPose { x: 0.14, y: -0.11, yaw: -0.10 }
-    let refined = baseline
+    let config = bros.sim.WheelOdometryConfig.burger()
+    let wheels = bros.sim.WheelOdometry.new(config.clone())?
+    let _ = wheels.update(biased_joints(drive.joint_state(start), config)?)?
+    let track = new_track()
+    let wheel_prediction = ORIGIN
     let samples = Vec.with_capacity<Sample>(SCANS.to_u64())
 
     let step: i64 = 0
@@ -54,14 +88,10 @@ priv fn run() -> Vec<Sample> needs { std.sys.Clock } fails {
             step += 1
             drive.step_with_obstacles(0.18, angular, obstacles[..])?
             let stamp = bros.builtin_interfaces.msg.Time.from_ns(step * STEP_NS)?
-            let .Some(odom) = wheels.update(biased_joints(drive.joint_state(stamp)))? else {
+            let .Some(odom) = wheels.update(biased_joints(drive.joint_state(stamp), config)?)? else {
                 fail .MissingWheelUpdate
             }
-            if step % STEPS_PER_SCAN != 0 { continue }
-            let current_odom = wheel_pose(odom)
-            baseline = propagate(baseline, previous_odom, current_odom)
-            refined = propagate(refined, previous_odom, current_odom)
-            previous_odom = current_odom
+            if step % STEPS_PER_SCAN == 0 { wheel_prediction = wheel_pose(odom) }
         }
 
         // base_scan has only a vertical offset in the Burger description.
@@ -73,29 +103,23 @@ priv fn run() -> Vec<Sample> needs { std.sys.Clock } fails {
                 scan.ranges[i] = std.f32.INFINITY
             }
         }
-        let prior = bros.localization.StampedSensorPose {
-            header: bros.std_msgs.msg.Header { stamp: scan.header.stamp, frame_id: grid.header.frame_id.clone() },
-            sensor_frame_id: scan.header.frame_id.clone(),
-            pose: refined,
-        }
         let started = std.sys.Clock.now()
-        let fit = try bros.localization.refine(grid, scan, prior)
+        let rejection = advance_track(mut track, wheel_prediction, grid, scan)
         let fit_ns = std.sys.Clock.now().saturating_sub(started)
-        let rejection: Option<bros.localization.RefinementError> = match fit {
-            .Ok(correction) => {
-                refined = correction.pose
-                .None
-            },
-            .Err(reason) => .Some(reason),
-        }
-        samples.push(Sample { baseline: pose_error(baseline, truth), refined: pose_error(refined, truth), rejection, fit_ns })
+        samples.push(Sample {
+            baseline: pose_error(track.baseline, truth), refined: pose_error(track.refined, truth), rejection, fit_ns,
+        })
     }
     samples
 }
 
-priv fn biased_joints(move joints: bros.sensor_msgs.msg.JointState) -> bros.sensor_msgs.msg.JointState {
-    joints.position[0] *= LEFT_SCALE
-    joints.position[1] *= RIGHT_SCALE
+priv fn biased_joints(move joints: bros.sensor_msgs.msg.JointState, config: bros.sim.WheelOdometryConfig)
+    -> bros.sensor_msgs.msg.JointState fails { bros.sim.WheelOdometryError } {
+    if joints.name.len() != joints.position.len() { fail .InvalidWheelPositions }
+    for i in 0..joints.name.len() {
+        if joints.name[i] == config.left_joint { joints.position[i] *= LEFT_SCALE }
+        if joints.name[i] == config.right_joint { joints.position[i] *= RIGHT_SCALE }
+    }
     joints
 }
 

@@ -7,57 +7,79 @@ priv struct ErrorMetrics {
     final_error: f64,
 }
 
-priv fn ErrorMetrics.new() -> ErrorMetrics {
+priv fn new_error_metrics() -> ErrorMetrics {
     ErrorMetrics { squared_sum: 0.0, max: 0.0, final_error: 0.0 }
 }
 
-priv fn ErrorMetrics.record(mut metrics: ErrorMetrics, error: f64) {
+priv fn record_error(mut metrics: ErrorMetrics, error: f64) {
     metrics.squared_sum += error * error
     metrics.max = std.f64.max(metrics.max, error)
     metrics.final_error = error
 }
 
-priv fn ErrorMetrics.report(metrics: ErrorMetrics, label: str, count: f64) -> str {
+priv fn report_errors(metrics: ErrorMetrics, label: str, count: f64) -> str {
     let rms = (metrics.squared_sum / count).sqrt()
     "$label: RMS=$rms max=${metrics.max} final=${metrics.final_error}\n"
 }
 
-pub fn main() fails {
+priv fn report_offline() needs { std.sys.Clock, std.sys.Stdio } fails {
     TrackingError, bros.sim.RoomDriveError, bros.sim.RoomObstacleError, bros.sim.WheelOdometryError,
     std.Overflow, std.sys.IoError
 } {
-    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
-        let samples = run()?
-        let baseline_xy = ErrorMetrics.new()
-        let baseline_yaw = ErrorMetrics.new()
-        let refined_xy = ErrorMetrics.new()
-        let refined_yaw = ErrorMetrics.new()
-        let rejected: u64 = 0
-        let total_ns: u64 = 0
-        let max_ns: u64 = 0
-        let report = "Burger scan tracking: ${samples.len()} scans\n"
-        for i in 0..samples.len() {
-            let sample = samples[i]
-            baseline_xy.record(sample.baseline.xy)
-            baseline_yaw.record(sample.baseline.yaw)
-            refined_xy.record(sample.refined.xy)
-            refined_yaw.record(sample.refined.yaw)
-            total_ns += sample.fit_ns
-            max_ns = std.num.max(max_ns, sample.fit_ns)
-            if sample.rejection is .Some(reason) {
-                rejected += 1
-                report.push("Scan ${i + 1} rejected: ${std.text.show(reason)}\n")
+    let samples = run()?
+    let baseline_xy = new_error_metrics()
+    let baseline_yaw = new_error_metrics()
+    let refined_xy = new_error_metrics()
+    let refined_yaw = new_error_metrics()
+    let rejected: u64 = 0
+    let total_ns: u64 = 0
+    let max_ns: u64 = 0
+    let report = "Burger scan tracking: ${samples.len()} scans\n"
+    for i in 0..samples.len() {
+        let sample = samples[i]
+        record_error(mut baseline_xy, sample.baseline.xy)
+        record_error(mut baseline_yaw, sample.baseline.yaw)
+        record_error(mut refined_xy, sample.refined.xy)
+        record_error(mut refined_yaw, sample.refined.yaw)
+        total_ns += sample.fit_ns
+        max_ns = std.num.max(max_ns, sample.fit_ns)
+        if sample.rejection is .Some(reason) {
+            rejected += 1
+            report.push("Scan ${i + 1} rejected: ${std.text.show(reason)}\n")
+        }
+    }
+    let count = samples.len().to_f64()
+    report.push(report_errors(baseline_xy, "Baseline XY (m)", count))
+    report.push(report_errors(refined_xy, "Refined XY (m)", count))
+    report.push(report_errors(baseline_yaw, "Baseline wrapped yaw (rad)", count))
+    report.push(report_errors(refined_yaw, "Refined wrapped yaw (rad)", count))
+    report.push("Fits: ${samples.len() - rejected} accepted, $rejected rejected\n")
+    let mean_ms = total_ns.to_f64() / count / 1_000_000.0
+    let max_ms = max_ns.to_f64() / 1_000_000.0
+    report.push("Prediction and refinement latency per scan (ms): mean=$mean_ms max=$max_ms\n")
+    std.sys.Stdio.write_out(report)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.is_empty() {
+            return try {
+                report_offline()?
+                0
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("burger_tracking: offline tracking failed")
+                    1
+                },
             }
         }
-        let count = samples.len().to_f64()
-        report.push(baseline_xy.report("Baseline XY (m)", count))
-        report.push(refined_xy.report("Refined XY (m)", count))
-        report.push(baseline_yaw.report("Baseline wrapped yaw (rad)", count))
-        report.push(refined_yaw.report("Refined wrapped yaw (rad)", count))
-        report.push("Fits: ${samples.len() - rejected} accepted, $rejected rejected\n")
-        let mean_ms = total_ns.to_f64() / count / 1_000_000.0
-        let max_ms = max_ns.to_f64() / 1_000_000.0
-        report.push("Refinement latency per scan (ms): mean=$mean_ms max=$max_ms\n")
-        std.sys.Stdio.write_out(report)?
+        if args.len() == 1 && args[0] == "--live" {
+            provide { std.sys.Net.Live, std.sys.Random.Live } {
+                return live_main()
+            }
+        }
+        std.sys.Stdio.eprintln("Usage: burger_tracking [--live] (--live only with Burger in an isolated Docker container)")
+        2
     }
 }

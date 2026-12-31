@@ -1,8 +1,11 @@
-# Offline Burger scan tracking
+# Burger scan tracking
 
 This example compares biased wheel odometry with the same odometry corrected
-by `bros.localization.refine` against a known map. Everything runs in one
-process without ROS nodes, transport, or velocity publishers.
+by `bros.localization.refine` against a known map.
+
+## Offline run
+
+The default runs in one process without ROS nodes or transport.
 
 From the workspace root:
 
@@ -42,10 +45,60 @@ absolute shortest angular difference.
 
 47 fits were accepted and 3 rejected for insufficient observations, with
 tracking recovering on scan 24. The example reports mean and maximum
-monotonic duration per `refine` call (including rejected calls; excluding scan
-generation and odometry). These timings depend on the build, machine, and
-load; the test checks repeatable errors and fit decisions independently of
-timing.
+monotonic duration of prediction and refinement (including rejected calls;
+excluding scan generation and odometry). These timings depend on the build,
+machine, and load; the test checks repeatable errors and fit decisions
+independently of timing.
+
+## Live moving run
+
+Run `--live` only in a fresh Docker container with `--network none`.
+The three Blood binaries use DDS domain 0 and loopback peer slots 0
+(`burger_drive`), 1 (`burger_udp`), and 2 (`burger_tracking`). Only the existing
+[`burger_drive --simulate`](../burger_drive/README.md) controller sends commands.
+
+```sh
+mkdir -p .blood/tracking-live
+blood build burger_tracking.main -o .blood/tracking-live/burger_tracking
+blood build burger_udp.main -o .blood/tracking-live/burger_udp
+blood build burger_drive.main -o .blood/tracking-live/burger_drive
+
+docker run --rm --network none \
+  -v "$PWD/.blood/tracking-live:/demo:ro" \
+  ubuntu:26.04 sh -ec '
+    /demo/burger_tracking --live & tracker=$!
+    /demo/burger_udp --map --multi-peer & sim=$!
+    sleep 0.5
+    /demo/burger_drive --simulate & drive=$!
+    wait "$tracker"
+    wait "$drive"
+    wait "$sim"
+  '
+```
+
+The tracker starts with the same approximate pose as the offline run, in the
+simulator map's `odom` frame. It must receive its first `/joint_states` sample
+before the wheels move. The same encoder scales apply to the incoming joint
+positions, and therefore to their increments. The tracker takes one
+transient-local `/map` and integrates wheel measurements up to each `/scan`
+timestamp. If joint stamps pass a scan without an exact sample, it skips that
+scan. Refinement uses the scan and the wheel prediction; rejected fits carry
+the prediction forward.
+
+The tracking run is bounded to 30 estimates and an eight-second observation
+window, with bounded DDS queues, one pending scan and at most 50 oracle
+samples. At scoring time every estimate must have an exact `/odom` timestamp;
+there is no interpolation. The simulator's `/odom` is used only to score
+those completed estimates and verify at least 0.20 m of displacement. Success
+requires lower RMS in both XY and wrapped yaw, including any rejected fits.
+Without `--map` on the simulator the tracker exits nonzero at its deadline
+and reports `retained /map=false`.
+
+In one isolated run, all 30 fits were accepted at exact stamps from 0.4 to
+6.2 simulated seconds. The Burger moved 0.300 m before stopping. XY RMS fell
+from 182.1 mm to 4.3 mm, and wrapped yaw RMS fell from 56.3 mrad to 2.3 mrad.
+Omitting `--map` in a second moving run produced the expected timeout with
+zero fits even though all three stamped topics were received.
 
 ## Limits
 
@@ -57,5 +110,10 @@ timing.
   A longer outage or worse initial prior can leave that window; ambiguous
   geometry can reject a fit or yield an incorrect one. This example provides
   no global relocalization or covariance estimates.
-- These results exercise one scripted path and one encoder bias. They do not
-  establish live accuracy or a real-time deadline.
+- The live run is specific to the Burger simulator's frames, wheel names,
+  unwrapped positions, and 20 ms joint and 200 ms scan cadence. Loss can
+  reduce the number of exact matches and cause timeout; missing intermediate
+  joint updates merge the increments between the remaining samples. The
+  tracker does not handle clock resets, wheel wraps, or a changing map.
+- These runs exercise two simulated paths and one encoder bias. They do not
+  establish real-robot accuracy or a real-time deadline.

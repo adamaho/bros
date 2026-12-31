@@ -224,6 +224,9 @@ seconds. One uses wheel odometry alone. The other refines each prediction
 against a known grid at 5 Hz. Across all 50 scans, including three scripted
 dropouts, RMS position error fell from 293.4 mm to 6.7 mm. Both estimates
 start near the true pose. This experiment uses ideal simulated ranges.
+Its read-only `--live` mode tracks the moving UDP simulator from
+`/joint_states`, `/scan`, and the retained `/map`, using `/odom` only to
+score estimates at exact scan timestamps.
 
 ### Drive the simulator over DDS without ROS
 
