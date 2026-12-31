@@ -68,7 +68,7 @@ priv fn seed_shared_peer(mut peer: Peer, cursor: Peer, changes: [SharedRemoteCha
 }
 
 priv fn observe_shared_remote(mut remote: SharedRemote, raw: [u8])
-    -> (Option<bros.rtps.AckNack>, Option<bros.rtps.AckNack>, [Option<bros.rtps.AckNack>; 2]) fails { std.Malformed } {
+    -> Option<(Option<bros.rtps.AckNack>, Option<bros.rtps.AckNack>, [Option<bros.rtps.AckNack>; 2])> fails { std.Malformed } {
     let publications = remote.publications.reader
     let subscriptions = remote.subscriptions.reader
     let publication_peer = remote.publications.clone()
@@ -76,24 +76,30 @@ priv fn observe_shared_remote(mut remote: SharedRemote, raw: [u8])
     let pub_ack = publication_peer.observe(raw)?
     let sub_ack = subscription_peer.observe(raw)?
     let prefix = if publication_peer.remote().is_some() { publication_peer.remote() } else { subscription_peer.remote() }
-    let repairs = collect_shared_meta(mut remote, raw, prefix, mut publications, mut subscriptions)?
+    let .Some(repairs) = collect_shared_meta(mut remote, raw, prefix, mut publications, mut subscriptions)? else {
+        // Keep both reliable cursors unchanged so the next heartbeat requests
+        // the changes we could not retain. No endpoint should see this packet.
+        return .None
+    }
     remote.publications = move publication_peer
     remote.subscriptions = move subscription_peer
-    (pub_ack, sub_ack, repairs)
+    .Some((pub_ack, sub_ack, repairs))
 }
 
 priv fn collect_shared_meta(mut remote: SharedRemote, raw: [u8], selected: Option<[u8; 12]>,
     mut publications: bros.rtps.ReaderState, mut subscriptions: bros.rtps.ReaderState)
-    -> [Option<bros.rtps.AckNack>; 2] fails { std.Malformed } {
+    -> Option<[Option<bros.rtps.AckNack>; 2]> fails { std.Malformed } {
     let repairs: [Option<bros.rtps.AckNack>; 2] = [.None, .None]
-    let .Some(prefix) = selected else { return repairs }
+    let .Some(prefix) = selected else { return .Some(repairs) }
     let message = bros.rtps.parse_message(raw)?
-    if message.header.guid_prefix != prefix { return repairs }
+    if message.header.guid_prefix != prefix { return .Some(repairs) }
     let local = remote.publications.local
     let destination: [u8; 12] = [0; 12]
     let from_peer = true
     let read_publications = remote.publications.remote().is_some()
     let read_subscriptions = remote.subscriptions.remote().is_some()
+    let publication_changes: Option<Vec<SharedRemoteChange>> = .None
+    let subscription_changes: Option<Vec<SharedRemoteChange>> = .None
     while message.next()? is .Some(sub) {
         if sub.id == PEER_INFO_SRC {
             from_peer = std.bytes.eq(sub.body[8..20], prefix)
@@ -106,9 +112,9 @@ priv fn collect_shared_meta(mut remote: SharedRemote, raw: [u8], selected: Optio
         if !from_peer || (destination != local && destination != [0; 12]) { continue }
         if sub.id == bros.rtps.ACKNACK && destination == local && (read_publications || read_subscriptions) {
             let ack = bros.rtps.parse_acknack(sub)?
-            if ack.writer_id == PEER_PUBLICATIONS_WRITER && ack.reader_id == PEER_PUBLICATIONS_READER {
+            if read_subscriptions && ack.writer_id == PEER_PUBLICATIONS_WRITER && ack.reader_id == PEER_PUBLICATIONS_READER {
                 repairs[0] = .Some(ack)
-            } else if ack.writer_id == PEER_SUBSCRIPTIONS_WRITER && ack.reader_id == PEER_SUBSCRIPTIONS_READER {
+            } else if read_publications && ack.writer_id == PEER_SUBSCRIPTIONS_WRITER && ack.reader_id == PEER_SUBSCRIPTIONS_READER {
                 repairs[1] = .Some(ack)
             }
             continue
@@ -122,18 +128,39 @@ priv fn collect_shared_meta(mut remote: SharedRemote, raw: [u8], selected: Optio
             continue
         }
         if read_publications {
-            collect_shared_change(mut remote.publication_changes, mut publications, sub, prefix,
+            collect_shared_change(remote.publication_changes, mut publication_changes, mut publications, sub, prefix,
                 PEER_PUBLICATIONS_READER, PEER_PUBLICATIONS_WRITER)?
         }
         if read_subscriptions {
-            collect_shared_change(mut remote.subscription_changes, mut subscriptions, sub, prefix,
+            collect_shared_change(remote.subscription_changes, mut subscription_changes, mut subscriptions, sub, prefix,
                 PEER_SUBSCRIPTIONS_READER, PEER_SUBSCRIPTIONS_WRITER)?
         }
     }
-    repairs
+    let pub_base = publications.next_expected()
+    let sub_base = subscriptions.next_expected()
+    if !shared_changes_fit(publication_changes, pub_base) || !shared_changes_fit(subscription_changes, sub_base) {
+        return .None
+    }
+    if move publication_changes is .Some(changes) { remote.publication_changes = move changes }
+    if move subscription_changes is .Some(changes) { remote.subscription_changes = move changes }
+    remote.publication_changes.retain { change => !change.body.is_empty() || change.sn.to_u64() >= pub_base }
+    remote.subscription_changes.retain { change => !change.body.is_empty() || change.sn.to_u64() >= sub_base }
+    .Some(repairs)
 }
 
-priv fn collect_shared_change(mut changes: Vec<SharedRemoteChange>, mut cursor: bros.rtps.ReaderState,
+priv fn shared_changes_fit(staged: Option<Vec<SharedRemoteChange>>, base: u64) -> bool {
+    let .Some(changes) = staged else { return true }
+    let live: u64 = 0
+    let unresolved: u64 = 0
+    for change in changes {
+        if !change.body.is_empty() { live += 1 }
+        else if change.sn.to_u64() >= base { unresolved += 1 }
+    }
+    live <= SHARED_REMOTE_LIVE_LIMIT && unresolved <= SHARED_REMOTE_WINDOW
+}
+
+priv fn collect_shared_change(committed: Vec<SharedRemoteChange>, mut staged: Option<Vec<SharedRemoteChange>>,
+    mut cursor: bros.rtps.ReaderState,
     sub: bros.rtps.Submessage, prefix: [u8; 12], reader: [u8; 4], writer: [u8; 4]) fails { std.Malformed } {
     if sub.id == bros.rtps.GAP {
         let gap = bros.rtps.parse_gap(sub)?
@@ -149,6 +176,11 @@ priv fn collect_shared_change(mut changes: Vec<SharedRemoteChange>, mut cursor: 
         let .Some(change) = bros.rtps.decode_sedp_change(sub, prefix)? else { return }
         let sn = change.writer_sn
         if !cursor.deliver(sn) { return }
+        let changes = match move staged.take() {
+            .Some(current) => move current,
+            .None => committed.clone(),
+        }
+        defer { staged = .Some(move changes) }
         let (guid, body): ([u8; 16], Vec<u8>) = match change.endpoint {
             .Alive { endpoint } => (endpoint.endpoint_guid, sub.body.to_vec()),
             .Retired { guid } => (guid, []),
@@ -157,13 +189,8 @@ priv fn collect_shared_change(mut changes: Vec<SharedRemoteChange>, mut cursor: 
             if changes[i].sn > sn { return }
             let _ = changes.try_remove(i)
         }
-        let base = cursor.next_expected()
-        changes.retain { prior => !prior.body.is_empty() || prior.sn.to_u64() >= base }
         // Retirement markers only need to survive within the reader window.
-        if !body.is_empty() || sn.to_u64() >= base {
-            if changes.len() == SHARED_REMOTE_LIVE_LIMIT + SHARED_REMOTE_WINDOW {
-                let _ = changes.try_remove(0)
-            }
+        if !body.is_empty() || sn.to_u64() >= cursor.next_expected() {
             changes.push(SharedRemoteChange { guid, sn, flags: sub.flags, body })
         }
     }

@@ -2,6 +2,7 @@ namespace bros.dds
 
 priv const SHARED_ENDPOINT_LIMIT: u64 = 16
 priv const SHARED_HISTORY_LIMIT: u64 = 32
+priv const SHARED_RETIRED_PREFIX_LIMIT: u64 = 16
 
 priv struct SharedEndpoint {
     id: u64
@@ -24,6 +25,7 @@ priv struct SharedParticipant {
     sedp: SharedSedp
     disposals: Vec<SedpSample>
     remote: SharedRemote
+    retired_prefixes: Vec<[u8; 12]>
     last_spdp: Option<u64>
     spdp_sn: i64
     next_spdp: u64
@@ -48,7 +50,7 @@ priv fn new_shared_participant(local: [u8; 12], domain: u32, slot: u64, peer_slo
     SharedParticipant {
         domain, slot, peer_slot, peer_meta: std.sys.SocketAddr.localhost(ports.discovery), local,
         ownership, endpoints: [], graph, graph_announcement, sedp, disposals: [],
-        remote: new_shared_remote(local, ports.discovery), last_spdp: .None, spdp_sn: 0,
+        remote: new_shared_remote(local, ports.discovery), retired_prefixes: [], last_spdp: .None, spdp_sn: 0,
         next_spdp: 0, next_sedp: 0, publication_count: 0, subscription_count: 0, ack_counts: [0; 2], replay: true,
         bytes: std.bytes.Bytes.new(),
     }
@@ -126,23 +128,35 @@ priv fn reset_shared_peer(mut state: SharedParticipant) fails { std.Malformed, s
 priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: [u8], now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let prefix = bros.rtps.parse_message(raw)?.header.guid_prefix
-    if prefix == state.local || prefix == [0; 12] { return }
+    if prefix == state.local || prefix == [0; 12] || state.retired_prefixes.contains(prefix) { return }
     let previous = shared_remote_prefix(state.remote)
-    let refresh = false
-    if contains_spdp(raw)? {
-        let candidate = new_shared_remote(state.local, state.peer_meta.port())
-        let _ = candidate.publications.observe(raw)?
-        let _ = candidate.subscriptions.observe(raw)?
-        if shared_remote_prefix(candidate).is_some() {
-            refresh = shared_remote_spdp_sn(candidate) >= shared_remote_spdp_sn(state.remote)
-            if previous.is_some() && previous != .Some(prefix) {
-                reset_shared_peer(mut state)?
-                state.disposals.clear()
-            }
-        }
-    }
     let last_sn = shared_remote_spdp_sn(state.remote)
-    let (pub_ack, sub_ack, repairs) = observe_shared_remote(mut state.remote, raw)?
+    let replacement = previous.is_some() && previous != .Some(prefix)
+    let refresh = replacement
+    let observation = if replacement {
+        // Do not evict an older GUID while the current peer is alive. Once
+        // full, let its lease expire before accepting another replacement.
+        if state.retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT || !contains_spdp(raw)? { return }
+        let candidate = new_shared_remote(state.local, state.peer_meta.port())
+        let observed = observe_shared_remote(mut candidate, raw)?
+        if observed.is_none() || shared_remote_prefix(candidate).is_none() { return }
+        let .Some(retired) = previous else { return }
+        reset_shared_peer(mut state)?
+        state.retired_prefixes.push(retired)
+        state.remote = move candidate
+        state.disposals.clear()
+        for endpoint in mut state.endpoints { endpoint.advertised = false }
+        observed
+    } else {
+        if previous.is_some() && contains_spdp(raw)? {
+            let candidate = new_shared_remote(state.local, state.peer_meta.port())
+            let _ = candidate.publications.observe(raw)?
+            let _ = candidate.subscriptions.observe(raw)?
+            refresh = shared_remote_prefix(candidate).is_some() && shared_remote_spdp_sn(candidate) >= last_sn
+        }
+        observe_shared_remote(mut state.remote, raw)?
+    }
+    let .Some((pub_ack, sub_ack, repairs)) = observation else { return }
     let .Some(remote) = shared_remote_prefix(state.remote) else { return }
     if refresh || shared_remote_spdp_sn(state.remote) > last_sn {
         state.last_spdp = .Some(now)
@@ -178,6 +192,7 @@ priv fn poll_shared_sockets(mut state: SharedParticipant, sockets: LoopbackSocke
     let now = std.sys.Clock.now()
     if state.last_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
         reset_shared_peer(mut state)?
+        state.retired_prefixes.clear()
     }
     let bytes = std.mem.take(mut state.bytes)
     defer { state.bytes = move bytes }

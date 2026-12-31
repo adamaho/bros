@@ -116,5 +116,84 @@ test "shared loopback routes multiple topics and disposes one endpoint without d
         assert !a.endpoints[0].session.matched()
         observe_shared_meta(mut a, a_sockets.meta, spdp, 200)?
         assert a.last_spdp == .Some(200)
+
+        announce_shared_sedp(mut a, a_sockets.meta, 200)?
+        remove_shared_participant_endpoint(mut a, new_first, true)?
+        assert a.disposals.len() == 1
+        let delayed = b.sedp.participant_packet(domain, b_slot, 100)?
+        observe_shared_meta(mut a, a_sockets.meta, delayed, 300)?
+        assert shared_remote_prefix(a.remote) == .Some([23; 12])
+        assert a.last_spdp == .Some(200)
+        assert a.disposals.len() == 1
     }
+}
+
+test "shared loopback publisher-only peer does not retain unsupported publication disposals" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let domain = (216 + std.rand.below(16)?).to_u32()
+        let slot = std.rand.below(60)? * 2
+        let peer_slot = slot + 1
+        let ports = loopback_ports(domain, slot, peer_slot)?
+        let sockets = bind_loopback_primary(ports)?
+        defer close_loopback_sockets(move sockets)
+        let state = new_shared_participant([31; 12], domain, slot, peer_slot, ports.user)?
+        let remote = participant_packet([32; 12], domain, peer_slot, true, 1)?
+        observe_shared_meta(mut state, sockets.meta, remote, 1)?
+        assert shared_remote_prefix(state.remote) == .Some([32; 12])
+        let config = shared_string_config("/partial", bros.QoS.default())
+        for i in 0..(SHARED_HISTORY_LIMIT + 1) {
+            let id = add_shared_participant_endpoint(mut state, config, true, .None)?
+            announce_shared_sedp(mut state, sockets.meta, i + 1)?
+            assert !state.endpoints[0].advertised
+            remove_shared_participant_endpoint(mut state, id, true)?
+        }
+        assert state.disposals.is_empty()
+        let reader = add_shared_participant_endpoint(mut state, config, false, .None)?
+        announce_shared_sedp(mut state, sockets.meta, SHARED_HISTORY_LIMIT + 2)?
+        assert state.endpoints[0].advertised
+        remove_shared_participant_endpoint(mut state, reader, false)?
+        assert state.disposals.len() == 1
+        assert state.disposals[0].kind() is .Subscription
+    }
+}
+
+test "shared loopback rejects SEDP over capacity without advancing ACKs or dropping tombstones" {
+    let domain: u32 = 0
+    let slot: u64 = 1
+    let ports = bros.addressing.unicast_ports(domain.to_u64(), slot)?
+    let local: [u8; 12] = [41; 12]
+    let sedp = SharedSedp.new([42; 12], ports.user)?
+    let remote = new_shared_remote(local, ports.discovery)
+    let spdp = sedp.participant_packet(domain, slot, 1)?
+    assert observe_shared_remote(mut remote, spdp)?.is_some()
+    let config = shared_string_config("/capacity", bros.QoS.default())
+    for i in 0..SHARED_REMOTE_LIVE_LIMIT {
+        let sample = sedp.announce([0, 0, (i + 3).to_u8(), 3], config)?
+        let packets = sedp.packets(local, [sample], .None, .None, SESSION_MAX_DATAGRAM)?
+        assert observe_shared_remote(mut remote, packets[0])?.is_some()
+    }
+    let extra = sedp.announce([0, 0, 100, 3], config)?
+    let retirement = sedp.dispose([0, 0, 3, 3])?
+    let tombstone = sedp.dispose([0, 0, 101, 3])?
+    let tombstone_packets = sedp.packets(local, [tombstone], .None, .None, SESSION_MAX_DATAGRAM)?
+    assert observe_shared_remote(mut remote, tombstone_packets[0])?.is_some()
+    let last = sedp.last_publication
+    let beat = SedpHeartbeat { first_sn: 1, last_sn: last, count: 1 }
+    let packet = sedp.packets(local, [extra.clone()], .Some(beat), .None, SESSION_MAX_DATAGRAM)?
+    assert observe_shared_remote(mut remote, packet[0])?.is_none()
+    assert remote.publications.reader.next_expected() == extra.sequence_number().to_u64()
+    assert remote.publication_changes.len() == SHARED_REMOTE_LIVE_LIMIT + 1
+    assert remote.publication_changes[0].guid == packet_guid([42; 12], [0, 0, 3, 3])
+    assert remote.publication_changes[SHARED_REMOTE_LIVE_LIMIT].body.is_empty()
+    let heartbeat = sedp.packets(local, [], .Some(beat), .None, SESSION_MAX_DATAGRAM)?
+    let .Some((missing, _, _)) = observe_shared_remote(mut remote, heartbeat[0])? else { assert false; return }
+    assert missing is .Some(ack) && ack.reader_sn_state.requests(extra.sequence_number())
+
+    // The retirement can make room in the same repair packet. ACK only when
+    // the replay cache and reliable reader can commit the packet together.
+    let retry = sedp.packets(local, [extra, retirement], .Some(beat), .None, SESSION_MAX_DATAGRAM)?
+    let .Some((ack, _, _)) = observe_shared_remote(mut remote, retry[0])? else { assert false; return }
+    assert ack is .Some(reply) && reply.reader_sn_state.base() == last + 1
+    assert remote.publication_changes.len() == SHARED_REMOTE_LIVE_LIMIT
+    assert remote.publication_changes[SHARED_REMOTE_LIVE_LIMIT - 1].guid == packet_guid([42; 12], [0, 0, 100, 3])
 }
