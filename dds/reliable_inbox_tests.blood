@@ -1,0 +1,161 @@
+namespace bros.dds
+
+priv const RX_LOCAL: [u8; 12] = [1; 12]
+priv const RX_REMOTE: [u8; 12] = [2; 12]
+priv const RX_PORT: u16 = 7411
+
+priv fn rx_writer(key: u8) -> bros.rtps.SedpEndpoint {
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: packet_guid(RX_REMOTE, [0, 0, key, 3]),
+        topic_name: "rt/test",
+        type_name: "example::msg::dds_::Sample_",
+        reliability: .Reliable,
+        durability: .Volatile,
+        unicast: [
+            bros.rtps.Udpv4Locator { address: [192, 0, 2, 1], port: 7410 },
+            bros.rtps.Udpv4Locator { address: PACKET_LOOPBACK, port: RX_PORT + key.to_u16() - 1 },
+        ],
+    }
+}
+
+priv fn rx_data(reader_id: [u8; 4], writer_id: [u8; 4], sn: i64, payload: [u8], qos: Option<[u8]>)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    bros.rtps.encode_data(bros.rtps.Data { reader_id, writer_id, writer_sn: sn, payload, inline_qos: qos }, true)?
+}
+
+priv fn rx_heartbeat(writer_id: [u8; 4], last: i64, count: i32)
+    -> Vec<u8> fails { std.Malformed } {
+    bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: [0; 4], writer_id, first_sn: 1, last_sn: last, count, final_flag: false, liveliness: false,
+    }, true)?
+}
+
+priv fn rx_ack(replies: [ReaderReply], port: u16) -> bros.rtps.AckNack fails { std.Malformed } {
+    assert replies.len() == 1
+    let reply = replies[0]
+    assert reply.port == port
+    let message = bros.rtps.parse_message(reply.packet)?
+    assert message.header.guid_prefix == RX_LOCAL
+    let .Some(destination) = message.next()? else { fail std.Malformed { at: 0 } }
+    assert destination.id == SAMPLE_INFO_DST && std.bytes.eq(destination.body, RX_REMOTE)
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 0 } }
+    let ack = bros.rtps.parse_acknack(sub)?
+    assert message.next()?.is_none()
+    assert ack.reader_id == SAMPLE_READER_ID
+    ack
+}
+
+test "reliable DDS inbox requests only the lost sequence and releases the repair once in order" {
+    let inbox = ReliableInbox.new(10, "example/msg/Sample")
+    let writers = [rx_writer(1)]
+    let one: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+    let two: [u8; 8] = [0, 1, 0, 0, 2, 0, 0, 0]
+    let three: [u8; 8] = [0, 1, 0, 0, 3, 0, 0, 0]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let first = data_packet(RX_REMOTE, reader, 1, one)?
+    let repair = data_packet(RX_REMOTE, reader, 2, two)?
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(first)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 3, 1)?)
+    packet.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 3, three, .None)?)
+    let ack = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert ack.writer_id == SAMPLE_WRITER_ID && ack.count == 1 && !ack.final_flag
+    assert ack.reader_sn_state.base() == 2 && ack.reader_sn_state.num_bits() == 1
+    assert ack.reader_sn_state.requests(2) && !ack.reader_sn_state.requests(3)
+    assert inbox.take() == .Some(one.to_vec())
+    assert inbox.take().is_none()
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take().is_none()
+
+    packet.clear()
+    packet.push_bytes(repair)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 3, 2)?)
+    let complete = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert complete.count == 2 && complete.final_flag
+    assert complete.reader_sn_state.base() == 4 && complete.reader_sn_state.num_bits() == 0
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take() == .Some(two.to_vec())
+    assert inbox.take() == .Some(three.to_vec())
+    assert inbox.take().is_none()
+}
+
+test "reliable DDS inbox filters source destination reader reliability locators and non-live DATA" {
+    let inbox = ReliableInbox.new(10, "example/msg/Sample")
+    let best_effort = rx_writer(2)
+    best_effort.reliability = .BestEffort
+    let no_route = rx_writer(3)
+    no_route.unicast = [bros.rtps.Udpv4Locator { address: PACKET_LOOPBACK, port: 0 }]
+    let writers = [rx_writer(1), best_effort, no_route]
+    let payload: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let foreign = data_packet([9; 12], reader, 1, payload)?
+    assert inbox.receive(foreign, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(data_packet(RX_REMOTE, packet_guid([9; 12], SAMPLE_READER_ID), 1, payload)?)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 1, 1)?)
+    packet.push_bytes([SAMPLE_INFO_DST, 1, 12, 0])
+    packet.push_bytes([0; 12])
+    packet.push_bytes(rx_data([0, 0, 9, 4], SAMPLE_WRITER_ID, 1, payload, .None)?)
+    let disposed: [u8; 12] = [0x71, 0, 4, 0, 0, 0, 0, 1, 1, 0, 0, 0]
+    packet.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 1, payload, .Some(disposed))?)
+    for key in 2..5 {
+        let id: [u8; 4] = [0, 0, key.to_u8(), 3]
+        packet.push_bytes(rx_data([0; 4], id, 1, payload, .None)?)
+        packet.push_bytes(rx_heartbeat(id, 1, 1)?)
+    }
+    packet.push_bytes([SAMPLE_INFO_SRC, 1, 20, 0])
+    packet.push_bytes([0; 20])
+    packet.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 1, payload, .None)?)
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take().is_none()
+}
+
+test "reliable DDS inbox keeps writer state independent and drops buffered data on retirement" {
+    let inbox = ReliableInbox.new(1, "std_msgs/msg/String")
+    let writers = [rx_writer(1), rx_writer(7)]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let first = bros.encode_string("hi")?
+    let lost = bros.encode_string("old")?
+    let padded = first.clone()
+    padded.push(0x99)
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(data_packet(RX_REMOTE, reader, 2, lost)?)
+    packet.push_bytes(rx_data([0; 4], [0, 0, 7, 3], 1, padded, .None)?)
+    packet.push_bytes(rx_heartbeat([0, 0, 7, 3], 1, 1)?)
+    let ack = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT + 6)?
+    assert ack.writer_id == [0, 0, 7, 3] && ack.final_flag && ack.reader_sn_state.base() == 2
+    assert inbox.take() == .Some(first.clone())
+
+    inbox.reconcile(writers[1..2])
+    let replacement = data_packet(RX_REMOTE, reader, 1, padded)?
+    assert inbox.receive(replacement, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take() == .Some(first)
+    assert inbox.take().is_none()
+}
+
+test "reliable DDS inbox applies GAP before replying and rejects malformed packet framing atomically" {
+    let inbox = ReliableInbox.new(10, "example/msg/Sample")
+    let writers = [rx_writer(1)]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let payload: [u8; 8] = [0, 1, 0, 0, 2, 0, 0, 0]
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(data_packet(RX_REMOTE, reader, 2, payload)?)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 2, 1)?)
+    // Contiguous GAP [1, 2), with no bitmap entries.
+    packet.push_bytes([
+        bros.rtps.GAP, 0, 0, 28,
+        0, 0, 1, 4, 0, 0, 1, 3,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 2,
+        0, 0, 0, 0,
+    ])
+    let malformed = packet.view_of().to_vec()
+    malformed.push(0)
+    assert (try inbox.receive(malformed, RX_LOCAL, RX_REMOTE, writers)) is .Err(std.Malformed { .. })
+    assert inbox.take().is_none()
+
+    let ack = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert ack.final_flag && ack.reader_sn_state.base() == 3 && ack.count == 1
+    assert inbox.take() == .Some(payload.to_vec())
+    assert inbox.take().is_none()
+}

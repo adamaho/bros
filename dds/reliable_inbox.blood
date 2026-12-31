@@ -1,0 +1,180 @@
+namespace bros.dds
+
+pub struct ReaderReply {
+    pub port: u16,
+    pub packet: Vec<u8>,
+}
+
+@derive(Copy)
+priv struct ReliableRoute {
+    guid: [u8; 16],
+    port: u16,
+}
+
+priv struct ReliableWriter {
+    guid: [u8; 16],
+    reader: bros.rtps.ReliableReader,
+}
+
+/// Unfragmented reliable user data for one local subscription.
+pub struct ReliableInbox {
+    priv depth: u64,
+    priv string_type: bool,
+    priv writers: Vec<ReliableWriter>,
+    priv samples: std.VecDeque<Vec<u8>>,
+}
+
+pub fn ReliableInbox.new(depth: u64, type_name: str) -> ReliableInbox {
+    ReliableInbox {
+        depth,
+        string_type: type_name == "std_msgs/msg/String",
+        writers: [],
+        samples: std.VecDeque.new(),
+    }
+}
+
+/// Retire protocol state and pending out-of-order data for unmatched writers.
+/// Samples already released into the subscription's KeepLast history remain available.
+pub fn ReliableInbox.reconcile(mut inbox: ReliableInbox, writers: [bros.rtps.SedpEndpoint]) {
+    retain_reliable_writers(mut inbox, reliable_routes(writers))
+}
+
+pub fn ReliableInbox.take(mut inbox: ReliableInbox) -> Option<Vec<u8>> {
+    inbox.samples.pop_front()
+}
+
+/// Ingest one user datagram and return at most one directed reply per matched writer.
+/// Each writer's control reply reflects all applicable submessages in the datagram.
+pub fn ReliableInbox.receive(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
+    writers: [bros.rtps.SedpEndpoint]) -> Vec<ReaderReply> fails { std.Malformed } {
+    if raw.len() > SESSION_MAX_DATAGRAM { fail std.Malformed { at: SESSION_MAX_DATAGRAM } }
+    let message = bros.rtps.parse_message(raw)?
+    if message.header.guid_prefix != remote { return [] }
+    // Check framing before accepting any DATA or scheduling any replies.
+    validate_reliable_framing(message)?
+    let routes = reliable_routes(writers)
+    retain_reliable_writers(mut inbox, routes)
+    let addressed_to_us = true
+    while message.next()? is .Some(sub) {
+        if sub.id == SAMPLE_INFO_SRC { break }
+        if sub.id == SAMPLE_INFO_DST {
+            addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
+            continue
+        }
+        if addressed_to_us { receive_reliable_change(mut inbox, sub, remote, routes)? }
+    }
+
+    let replies: Vec<ReaderReply> = []
+    for writer in mut inbox.writers {
+        let guid = writer.guid
+        if !std.bytes.eq(guid[..12], remote) { continue }
+        let .Some(port) = reliable_port(routes, guid) else { continue }
+        let writer_id: [u8; 4] = [guid[12], guid[13], guid[14], guid[15]]
+        if writer.reader.heartbeat_reply(SAMPLE_READER_ID, writer_id)? is .Some(ack) {
+            replies.push(ReaderReply { port, packet: ack_packet(local, remote, ack) })
+        }
+    }
+    replies
+}
+
+priv fn validate_reliable_framing(message: bros.rtps.Message) fails { std.Malformed } {
+    let cursor = message
+    while cursor.next()? is .Some(sub) {
+        if sub.id == SAMPLE_INFO_SRC { break }
+        if sub.id == SAMPLE_INFO_DST && sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+    }
+}
+
+@derive(Copy)
+priv enum ReliableChange {
+    Data(bros.rtps.Data),
+    Gap(bros.rtps.Gap),
+    Heartbeat(bros.rtps.Heartbeat),
+}
+
+priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange> fails { std.Malformed } {
+    match sub.id {
+        bros.rtps.DATA => {
+            if (sub.flags & 0x1c) != 4 { return .None }
+            let .Some(data) = bros.rtps.parse_live_data(sub)? else { return .None }
+            .Some(.Data(data))
+        },
+        bros.rtps.GAP => .Some(.Gap(bros.rtps.parse_gap(sub)?)),
+        bros.rtps.HEARTBEAT => .Some(.Heartbeat(bros.rtps.parse_heartbeat(sub)?)),
+        _ => .None,
+    }
+}
+
+priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submessage, source: [u8; 12],
+    routes: [ReliableRoute]) fails { std.Malformed } {
+    let .Some(change) = read_reliable_change(sub) ?? .None else { return }
+    let (reader_id, writer_id) = match change {
+        .Data(data) => (data.reader_id, data.writer_id),
+        .Gap(gap) => (gap.reader_id, gap.writer_id),
+        .Heartbeat(beat) => (beat.reader_id, beat.writer_id),
+    }
+    if reader_id != SAMPLE_READER_ID && reader_id != [0; 4] { return }
+    let guid = packet_guid(source, writer_id)
+    if reliable_port(routes, guid).is_none() { return }
+
+    let released = match change {
+        .Data(data) => {
+            let payload = if inbox.string_type {
+                string_sample(data.payload) catch { std.Malformed { .. } => return }
+            } else {
+                data.payload
+            }
+            let i = reliable_writer_slot(mut inbox, guid)
+            inbox.writers[i].reader.on_data(data.writer_sn, payload)
+        },
+        .Gap(gap) => {
+            let i = reliable_writer_slot(mut inbox, guid)
+            inbox.writers[i].reader.on_gap(gap)
+        },
+        .Heartbeat(beat) => {
+            let i = reliable_writer_slot(mut inbox, guid)
+            inbox.writers[i].reader.observe_heartbeat(beat)?
+        },
+    }
+    if inbox.depth == 0 { return }
+    // Each batch is already in writer order; transfer the owned payloads.
+    for sample in mut released {
+        if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
+        inbox.samples.push_back(std.mem.take(mut sample.payload))
+    }
+}
+
+priv fn reliable_routes(writers: [bros.rtps.SedpEndpoint]) -> Vec<ReliableRoute> {
+    // Discovery supplies at most PEER_MAX_ENDPOINTS; enforce the same global slot bound here.
+    let routes: Vec<ReliableRoute> = []
+    for writer in writers[..std.num.min(writers.len(), PEER_MAX_ENDPOINTS)] {
+        if !(writer.reliability is .Reliable) { continue }
+        for locator in writer.unicast {
+            if locator.address == PACKET_LOOPBACK && locator.port != 0 {
+                routes.push(ReliableRoute { guid: writer.endpoint_guid, port: locator.port })
+                break
+            }
+        }
+    }
+    routes
+}
+
+priv fn reliable_port(routes: [ReliableRoute], guid: [u8; 16]) -> Option<u16> {
+    for route in routes {
+        if route.guid == guid { return .Some(route.port) }
+    }
+    .None
+}
+
+priv fn retain_reliable_writers(mut inbox: ReliableInbox, routes: [ReliableRoute]) {
+    inbox.writers.retain { writer => reliable_port(routes, writer.guid).is_some() }
+}
+
+priv fn reliable_writer_slot(mut inbox: ReliableInbox, guid: [u8; 16]) -> u64 {
+    for i in 0..inbox.writers.len() {
+        if inbox.writers[i].guid == guid { return i }
+    }
+    let i = inbox.writers.len()
+    inbox.writers.push(ReliableWriter { guid, reader: bros.rtps.ReliableReader.new() })
+    i
+}
