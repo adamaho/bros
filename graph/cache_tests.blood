@@ -1,0 +1,193 @@
+namespace bros.graph
+
+priv fn fixture_gid(participant: u8, entity: u8, kind: u8) -> bros.rmw_dds_common.msg.Gid {
+    bros.rmw_dds_common.msg.Gid {
+        data: [participant, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, entity, kind],
+    }
+}
+
+priv fn fixture_node(
+    name: str, node_namespace: str, move readers: Vec<bros.rmw_dds_common.msg.Gid>,
+    move writers: Vec<bros.rmw_dds_common.msg.Gid>,
+) -> bros.rmw_dds_common.msg.NodeEntitiesInfo {
+    bros.rmw_dds_common.msg.NodeEntitiesInfo {
+        node_name: name.clone(),
+        node_namespace: node_namespace.clone(),
+        reader_gid_seq: move readers,
+        writer_gid_seq: move writers,
+    }
+}
+
+priv fn fixture_snapshot(
+    participant: u8, move nodes: Vec<bros.rmw_dds_common.msg.NodeEntitiesInfo>,
+) -> bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+    bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: fixture_gid(participant, 1, 0xc1),
+        node_entities_info_seq: move nodes,
+    }
+}
+
+priv fn fixture_endpoint(
+    gid: bros.rmw_dds_common.msg.Gid, topic: str, type_name: str,
+) -> bros.rtps.SedpEndpoint {
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: gid.data,
+        topic_name: topic.clone(),
+        type_name: type_name.clone(),
+        reliability: .Reliable,
+        durability: .Volatile,
+        unicast: [],
+    }
+}
+
+test "graph joins both discovery streams without merging same-named node rows" {
+    let cache = Cache.new()
+    let writer = fixture_gid(1, 2, 3)
+    let other_writer = fixture_gid(2, 2, 3)
+    let foreign_writer = fixture_gid(3, 2, 3)
+    let unknown_writer = fixture_gid(1, 3, 3)
+    let reader = fixture_gid(1, 2, 4)
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/camera", "sensor_msgs::msg::dds_::Image_"))?
+    cache.update_endpoint(.Publication, fixture_endpoint(foreign_writer, "rt/camera", "sensor_msgs::msg::dds_::Image_"))?
+    assert cache.publishers("camera", "/robot").is_empty()
+
+    let first = fixture_snapshot(1, [
+        fixture_node("camera", "/robot", [reader], [writer, writer, unknown_writer, foreign_writer, reader]),
+        fixture_node("camera", "/robot", [], [writer]),
+        fixture_node("camera", "/", [], []),
+    ])
+    let second = fixture_snapshot(2, [fixture_node("camera", "/robot", [], [other_writer])])
+    cache.update_participant(first)?
+    cache.update_participant(second)?
+    assert cache.publishers("camera", "/robot").len() == 1
+    assert cache.subscriptions("camera", "/robot").is_empty()
+
+    cache.update_endpoint(.Publication, fixture_endpoint(other_writer, "rt/camera", "std_msgs::msg::dds_::String_"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(reader, "rt/camera", "sensor_msgs::msg::dds_::Image_"))?
+    let nodes = cache.nodes()
+    assert nodes.len() == 4
+    assert nodes[0].name == "camera"
+    assert nodes[0].node_namespace == "/robot"
+    assert nodes[0].participant_gid.data == first.gid.data
+    assert nodes[1].participant_gid.data == first.gid.data
+    assert nodes[2].node_namespace == "/"
+    assert nodes[3].participant_gid.data == second.gid.data
+
+    let publishers = cache.publishers("camera", "/robot")
+    assert publishers.len() == 2
+    assert publishers[0].gid.data == writer.data
+    assert publishers[0].topic_name == "/camera"
+    assert publishers[0].type_name == "sensor_msgs/msg/Image"
+    assert publishers[1].gid.data == other_writer.data
+    assert publishers[1].type_name == "std_msgs/msg/String"
+    let subscriptions = cache.subscriptions("camera", "/robot")
+    assert subscriptions.len() == 1
+    assert subscriptions[0].gid.data == reader.data
+    assert subscriptions[0].topic_name == "/camera"
+    assert subscriptions[0].type_name == "sensor_msgs/msg/Image"
+    assert cache.publishers("camera", "/").is_empty()
+
+    cache.remove_participant(first.gid)
+    assert cache.nodes().len() == 1
+    let remaining = cache.publishers("camera", "/robot")
+    assert remaining.len() == 1
+    assert remaining[0].gid.data == other_writer.data
+}
+
+test "graph snapshot replacement, endpoint retirement and participant removal are independent" {
+    let cache = Cache.new()
+    let writer = fixture_gid(1, 2, 3)
+    let original = fixture_snapshot(1, [fixture_node("original", "/", [], [writer])])
+    let renamed = fixture_snapshot(1, [fixture_node("renamed", "/", [], [writer])])
+    cache.update_participant(original)?
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/old", "std_msgs::msg::dds_::String_"))?
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/new", "std_msgs::msg::dds_::String_"))?
+    cache.update_participant(renamed)?
+    assert cache.nodes().len() == 1
+    assert cache.publishers("original", "/").is_empty()
+    let updated = cache.publishers("renamed", "/")
+    assert updated.len() == 1
+    assert updated[0].topic_name == "/new"
+
+    cache.remove_endpoint(fixture_gid(1, 99, 3).data)
+    assert cache.publishers("renamed", "/").len() == 1
+    cache.remove_endpoint(writer.data)
+    assert cache.publishers("renamed", "/").is_empty()
+    assert cache.nodes().len() == 1
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/new", "std_msgs::msg::dds_::String_"))?
+
+    cache.update_participant(fixture_snapshot(1, []))?
+    assert cache.nodes().is_empty()
+    cache.update_participant(original)?
+    assert cache.publishers("original", "/").len() == 1
+    cache.remove_participant(fixture_snapshot(2, []).gid)
+    assert cache.publishers("original", "/").len() == 1
+    cache.remove_participant(original.gid)
+    assert cache.nodes().is_empty()
+    cache.update_participant(original)?
+    assert cache.publishers("original", "/").is_empty()
+}
+
+test "graph omits service endpoints and unsupported DDS types" {
+    let cache = Cache.new()
+    let writer = fixture_gid(1, 2, 3)
+    cache.update_participant(fixture_snapshot(1, [fixture_node("server", "/", [], [writer])]))?
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/topics", "std_msgs::msg::dds_::String_"))?
+    assert cache.publishers("server", "/").len() == 1
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rq/serviceRequest", "example::srv::dds_::Echo_Request_"))?
+    assert cache.publishers("server", "/").is_empty()
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/topics", "CustomDDS"))?
+    assert cache.publishers("server", "/").is_empty()
+}
+
+test "graph rejects oversized snapshots without replacing valid state" {
+    let cache = Cache.new()
+    let writer = fixture_gid(1, 2, 3)
+    cache.update_participant(fixture_snapshot(1, [fixture_node("valid", "/", [], [writer])]))?
+    let node = fixture_node("oversized", "/", [], [])
+    let many_nodes = Vec.filled(MAX_NODES_PER_PARTICIPANT + 1, move node)
+    let too_many_nodes: Option<()> = try cache.update_participant(fixture_snapshot(1, move many_nodes))
+    assert too_many_nodes.is_none()
+
+    let repeated = Vec.filled(MAX_REFERENCES_PER_PARTICIPANT, writer)
+    let many_references: Vec<bros.rmw_dds_common.msg.NodeEntitiesInfo> = [
+        fixture_node("oversized", "/", move repeated, []),
+        fixture_node("other", "/", [], [writer]),
+    ]
+    let too_many_references: Option<()> = try cache.update_participant(fixture_snapshot(1, move many_references))
+    assert too_many_references.is_none()
+    let invalid = fixture_snapshot(1, [fixture_node("invalid node", "/", [], [])])
+    let invalid_name: Option<()> = try cache.update_participant(invalid)
+    assert invalid_name.is_none()
+    assert cache.nodes().len() == 1
+    assert cache.nodes()[0].name == "valid"
+}
+
+test "graph bounds participant and endpoint counts and can reuse freed records" {
+    let cache = Cache.new()
+    for id in 1..=MAX_PARTICIPANTS {
+        cache.update_participant(fixture_snapshot(id.to_u8(), [fixture_node("node", "/", [], [])]))?
+    }
+    let extra = fixture_snapshot((MAX_PARTICIPANTS + 1).to_u8(), [fixture_node("extra", "/", [], [])])
+    let participant_limit: Option<()> = try cache.update_participant(extra)
+    assert participant_limit.is_none()
+    assert cache.nodes().len() == MAX_PARTICIPANTS
+
+    let first = fixture_gid(1, 0, 3)
+    cache.update_participant(fixture_snapshot(1, [fixture_node("node", "/", [], [first])]))?
+    for id in 0..MAX_ENDPOINTS {
+        let guid = fixture_gid((id / 256 + 1).to_u8(), (id % 256).to_u8(), 3)
+        cache.update_endpoint(.Publication, fixture_endpoint(guid, "rt/data", "std_msgs::msg::dds_::String_"))?
+    }
+    let extra_writer = fixture_gid(extra.gid.data[0], 1, 3)
+    let extra_endpoint = fixture_endpoint(extra_writer, "rt/data", "std_msgs::msg::dds_::String_")
+    assert (try cache.update_endpoint(.Publication, extra_endpoint)).is_err()
+    cache.update_endpoint(.Publication, fixture_endpoint(first, "rt/updated", "std_msgs::msg::dds_::String_"))?
+    assert cache.publishers("node", "/")[0].topic_name == "/updated"
+
+    cache.remove_participant(fixture_gid(1, 1, 0xc1))
+    cache.update_participant(extra)?
+    cache.update_endpoint(.Publication, extra_endpoint)?
+    cache.update_participant(fixture_snapshot(extra.gid.data[0], [fixture_node("extra", "/", [], [extra_writer])]))?
+    assert cache.publishers("extra", "/").len() == 1
+}
