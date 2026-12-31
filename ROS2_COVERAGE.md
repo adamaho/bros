@@ -202,7 +202,7 @@ observed cumulative ACK bases 2 and 3. Separately, a Blood reader received
 live samples from stock reliable and best-effort writers advertising
 a 10-second lifespan. That stock check covered live delivery only.
 
-### Service type identifiers
+### Service and action type identifiers
 
 The Blood generator's `--type-hash` output matched the Lyrical service
 identifiers for `GetState`, `GetParameters` and `CancelGoal`. The
@@ -211,11 +211,20 @@ the request, response and event identifiers. Its request and response
 both reference `GoalInfo`, so the service description must include that
 dependency only once.
 
+For `tf2_msgs/action/LookupTransform`, the generator matched Lyrical's
+root identifier using the installed `.action` and unmodified `.msg`
+dependencies, including the floating-point defaults in `Quaternion.msg`.
+The [action fixture](rosidl/type_description_tests.blood) checks all 13
+identifiers, including the generated services and their envelopes.
+
 ### Installed package discovery
 
 In an isolated `ros:lyrical-ros-base` container, `bros pkg list` and
 `ros2 pkg list` produced byte-identical output for all 194 installed
 packages. Both CLIs returned the same `pkg prefix --share std_msgs` path.
+`bros pkg executables` matched all 33 lines of `ros2 pkg executables`
+output. In a separate unprivileged run, both CLIs skipped a root-owned
+`0700` executable and included a `0755` executable.
 `bros interface list` and `ros2 interface list` also produced identical
 output (222 lines including section headings).
 These checks exercise lookup against an existing ament index. They do
