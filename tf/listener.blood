@@ -40,6 +40,50 @@ pub fn TransformListener.poll(listener: TransformListener, mut buffer: Buffer) -
     count
 }
 
+/// Consume up to one message per topic, static first. Append diagnostics for
+/// malformed messages and rejected entries, and continue with the next entry
+/// or topic. Transport failures propagate.
+pub fn TransformListener.poll_recovering(
+    listener: TransformListener, mut buffer: Buffer, mut diagnostics: Vec<str>,
+) needs { bros.Transport } fails { bros.TransportError } {
+    poll_topic(listener.static_subscription, mut buffer, true, mut diagnostics)?
+    poll_topic(listener.dynamic_subscription, mut buffer, false, mut diagnostics)?
+}
+
+priv fn poll_topic(
+    subscription: bros.Subscription<bros.tf2_msgs.msg.TFMessage>,
+    mut buffer: Buffer, is_static: bool, mut diagnostics: Vec<str>,
+) needs { bros.Transport } fails { bros.TransportError } {
+    let topic = if is_static { "/tf_static" } else { "/tf" }
+    let sample = subscription.take() catch {
+        std.Malformed { at } => {
+            diagnostics.push("$topic: malformed TF message at byte $at")
+            return
+        },
+        _ => ?,
+    }
+    let .Some(message) = sample else { return }
+    for entry in message.transforms {
+        let reason = try {
+            ingest_entry(mut buffer, entry, is_static)?
+            continue
+        } catch {
+            TransformError.InvalidRotation => "invalid rotation quaternion",
+            IngestError.NaNTranslation => "NaN translation",
+            BufferError.InvalidFrameId { frame_id } => "invalid frame ID '$frame_id'",
+            BufferError.Cycle { .. } => "cycle",
+            BufferError.DynamicReparenting { .. } => "dynamic reparenting",
+            BufferError.EdgeKindConflict { .. } => "static/dynamic conflict",
+            BufferError.CacheError { cause: .TooOld { stamp_ns, latest_ns } } =>
+                "stale transform at $stamp_ns ns (latest is $latest_ns ns)",
+            BufferError.CacheError { .. } => "transform cache rejected the sample",
+            BufferError.UnknownFrame { .. } | BufferError.Disconnected { .. } | BufferError.NoCommonTime { .. } =>
+                "could not insert transform",
+        }
+        diagnostics.push("$topic: transform from '${entry.child_frame_id}' to '${entry.header.frame_id}': $reason")
+    }
+}
+
 /// Unsubscribe from both topics and discard their queued samples.
 pub fn TransformListener.destroy(listener: TransformListener)
     needs { bros.Transport } fails { bros.TransportError } {

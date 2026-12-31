@@ -79,23 +79,30 @@ priv fn stamped_transform(child: str, seconds: i32, rotation_w: f64)
     }
 }
 
-test "tf2_echo reports an invalid transform and still prints the requested pose" {
+test "tf2_echo reports rejected static entries and prints a later pose from the same message" {
     provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let node = bros.Node.new("publisher", "/")?
         let broadcaster = bros.tf.StaticTransformBroadcaster.new(node)?
         defer broadcaster.destroy()?
+        let invalid_translation = stamped_transform("bad_translation", 0, 1.0)
+        invalid_translation.transform.translation.x = std.f64.NAN
         broadcaster.send_transforms([
+            stamped_transform("bad_rotation", 0, 0.0),
+            move invalid_translation,
             stamped_transform("child", 0, 1.0),
-            stamped_transform("unrelated", 0, 0.0),
         ])?
 
         echo(parse_options(["parent", "child", "--once"])?)?
-        assert std.sys.Stdio.Capture.stderr_text()? == "tf2_echo: ignored invalid rotation quaternion\n"
+        let first_diagnostic =
+            "tf2_echo: ignored /tf_static: transform from 'bad_rotation' to 'parent': invalid rotation quaternion"
+        let second_diagnostic =
+            "tf2_echo: ignored /tf_static: transform from 'bad_translation' to 'parent': NaN translation"
+        assert std.sys.Stdio.Capture.stderr_text()? == "$first_diagnostic\n$second_diagnostic\n"
         assert std.sys.Stdio.Capture.stdout_text()?.contains("- Translation: [1.250, 0.000, 0.000]\n")
     }
 }
 
-test "tf2_echo reports stale data and keeps polling for other transforms" {
+test "tf2_echo reports stale dynamic data and applies a later transform from the same message" {
     provide { bros.Transport.Memory, std.sys.Stdio.Capture } {
         let node = bros.Node.new("test_node", "/")?
         let listener = bros.tf.TransformListener.new(node)?
@@ -103,15 +110,16 @@ test "tf2_echo reports stale data and keeps polling for other transforms" {
         let broadcaster = bros.tf.TransformBroadcaster.new(node)?
         defer broadcaster.destroy()?
         broadcaster.send_transforms([stamped_transform("unrelated", 20, 1.0)])?
-        broadcaster.send_transforms([stamped_transform("unrelated", 1, 1.0)])?
-        broadcaster.send_transforms([stamped_transform("child", 21, 1.0)])?
+        broadcaster.send_transforms([
+            stamped_transform("unrelated", 1, 1.0),
+            stamped_transform("child", 21, 1.0),
+        ])?
 
         let buffer = bros.tf.Buffer.new()
         poll_transforms(listener, mut buffer)?
         poll_transforms(listener, mut buffer)?
         assert std.sys.Stdio.Capture.stderr_text()? ==
-            "tf2_echo: ignored stale transform at 1000000000 ns (latest is 20000000000 ns)\n"
-        poll_transforms(listener, mut buffer)?
+            "tf2_echo: ignored /tf: transform from 'unrelated' to 'parent': stale transform at 1000000000 ns (latest is 20000000000 ns)\n"
         let sample = lookup(buffer, parse_options(["parent", "child"])?)?
         assert sample.stamp_ns == .Some(21_000_000_000)
     }
