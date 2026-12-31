@@ -29,6 +29,7 @@ priv fn ParameterEndpoint.close(move endpoint: ParameterEndpoint) needs { std.sy
 /// The six parameter services of one node on loopback UDP.
 pub linear struct ParameterServer {
     priv node: Node
+    priv fully_qualified_name: str
     priv get: ParameterEndpoint
     priv set: ParameterEndpoint
     priv list: ParameterEndpoint
@@ -69,13 +70,13 @@ pub fn ParameterServer.open(move node: Node, domain: u32, slot: u64, peer_reques
     let describe = ParameterEndpoint.open(domain, slot + 10, peer_request_slot, peer_reply_slot,
         base, "describe_parameters", "DescribeParameters", depth)?
     ParameterServer {
-        node: move node, get: move get, set: move set, list: move list, atomic: move atomic,
+        node: move node, fully_qualified_name: move base, get: move get, set: move set, list: move list, atomic: move atomic,
         types: move types, describe: move describe,
     }
 }
 
 pub fn ParameterServer.close(move server: ParameterServer) needs { std.sys.Net } {
-    let ParameterServer { node: _, get, set, list, atomic, types, describe } = move server
+    let ParameterServer { node: _, fully_qualified_name: _, get, set, list, atomic, types, describe } = move server
     describe.close()
     types.close()
     atomic.close()
@@ -186,7 +187,13 @@ priv fn describe_parameter_reply_size(node: Node, request: rcl_interfaces.srv.De
     .Some(offset)
 }
 
-priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node)
+priv struct ParameterChanges {
+    enabled: bool = false
+    individual: Vec<rcl_interfaces.msg.Parameter> = []
+    atomic: Vec<rcl_interfaces.msg.Parameter> = []
+}
+
+priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node, mut changes: ParameterChanges)
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
     match request {
         .Get(decoded) => {
@@ -196,9 +203,25 @@ priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node)
             if size > dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
             node.handle_get_parameters(decoded).encode()?
         },
-        .Set(decoded) => node.handle_set_parameters(decoded).encode()?,
+        .Set(decoded) => {
+            let response = node.handle_set_parameters(decoded)
+            if changes.enabled {
+                for index in 0..response.results.len() {
+                    if response.results[index].successful {
+                        changes.individual.push(decoded.parameters[index].clone())
+                    }
+                }
+            }
+            response.encode()?
+        },
         .List(decoded) => node.handle_list_parameters(decoded).encode()?,
-        .Atomic(decoded) => node.handle_set_parameters_atomically(decoded).encode()?,
+        .Atomic(decoded) => {
+            let response = node.handle_set_parameters_atomically(decoded)
+            if changes.enabled && response.result.successful {
+                changes.atomic = decoded.parameters.clone()
+            }
+            response.encode()?
+        },
         // The response uses one byte per name, so it cannot exceed the request.
         .Types(decoded) => node.handle_get_parameter_types(decoded).encode()?,
         .Describe(decoded) => {
@@ -228,7 +251,8 @@ priv fn ParameterEndpoint.flush_reply(mut endpoint: ParameterEndpoint) -> u64
     1
 }
 
-priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node, service: ParameterService)
+priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node, service: ParameterService,
+    mut changes: ParameterChanges)
     -> u64 needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
     if endpoint.reply.is_some() { return endpoint.flush_reply()? }
     let request = endpoint.server.take_request() catch {
@@ -238,7 +262,7 @@ priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node,
     let .Some(call) = move request else { return 0 }
     let payload = try {
         let decoded = decode_parameter_request(service, call.payload)?
-        decoded.respond(mut node)?
+        decoded.respond(mut node, mut changes)?
     } catch {
         std.Malformed { .. } | std.Overflow { .. } => {
             let _ = endpoint.server.discard_request(call.id)
@@ -258,13 +282,92 @@ priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node,
 /// new request or retries one previous response. Returns the number of replies
 /// sent. Malformed requests and oversized or unencodable replies are dropped. An unavailable
 /// reply is retried on the next two polls, then discarded and reported as an error.
+/// This method does not publish parameter events.
 pub fn ParameterServer.poll(mut server: ParameterServer) -> u64
     needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
-    let get = try server.get.serve(mut server.node, .Get)
-    let set = try server.set.serve(mut server.node, .Set)
-    let list = try server.list.serve(mut server.node, .List)
-    let atomic = try server.atomic.serve(mut server.node, .Atomic)
-    let types = try server.types.serve(mut server.node, .Types)
-    let describe = try server.describe.serve(mut server.node, .Describe)
+    let changes = ParameterChanges {}
+    server.poll_services(mut changes)?
+}
+
+priv fn ParameterServer.poll_services(mut server: ParameterServer, mut changes: ParameterChanges) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
+    let get = try server.get.serve(mut server.node, .Get, mut changes)
+    let set = try server.set.serve(mut server.node, .Set, mut changes)
+    let list = try server.list.serve(mut server.node, .List, mut changes)
+    let atomic = try server.atomic.serve(mut server.node, .Atomic, mut changes)
+    let types = try server.types.serve(mut server.node, .Types, mut changes)
+    let describe = try server.describe.serve(mut server.node, .Describe, mut changes)
     get? + set? + list? + atomic? + types? + describe?
+}
+
+/// The timestamp for parameter events in one poll, either supplied directly
+/// or sampled from the node's clock when there are changes to publish.
+@derive(Copy)
+pub enum ParameterEventTime {
+    Stamp(builtin_interfaces.msg.Time)
+    Clock(time.Clock)
+}
+
+/// Failure to timestamp, encode or publish an accepted parameter change.
+pub enum ParameterEventError {
+    TimestampOutOfRange
+    EncodingOverflow
+    Malformed { at: u64 }
+    Transport { error: TransportError }
+}
+
+/// Poll the services and publish events for accepted service mutations through
+/// the supplied publisher. Each successful SetParameters entry gets its own
+/// event; a successful atomic request gets one event in request order.
+/// Publication is attempted once per event, independently of reply delivery.
+/// Events are not retained for retry, and publication failure does not revert
+/// mutations. If service polling succeeds, the first event failure is returned.
+/// The return value counts service replies, as in `poll`.
+pub fn ParameterServer.poll_with_events(mut server: ParameterServer,
+    publisher: Publisher<rcl_interfaces.msg.ParameterEvent>, event_time: ParameterEventTime,
+) -> u64 needs { std.sys.Net, std.sys.Clock, Transport }
+    fails { services.Error, ParameterEventError } {
+    // At most one request from each mutating service contributes to this poll.
+    let changes = ParameterChanges { enabled: true }
+    let replies = try server.poll_services(mut changes)
+    let published = try changes.publish(publisher, server.fully_qualified_name, event_time)
+    let count = replies?
+    published?
+    count
+}
+
+priv fn ParameterChanges.publish(move changes: ParameterChanges, publisher: Publisher<rcl_interfaces.msg.ParameterEvent>,
+    node: str, event_time: ParameterEventTime,
+) needs { std.sys.Clock, Transport } fails { ParameterEventError } {
+    if changes.individual.is_empty() && changes.atomic.is_empty() { return }
+    let stamp = match event_time {
+        .Stamp(supplied) => supplied,
+        .Clock(clock) => try {
+            builtin_interfaces.msg.Time.from_ns(clock.now_ns()?)?
+        } catch {
+            std.Overflow { .. } => fail .TimestampOutOfRange,
+        },
+    }
+    let first_failure: Option<ParameterEventError> = .None
+    for parameter in changes.individual {
+        let result = try publish_parameter_change(publisher, node, stamp, [parameter.clone()])
+        if move result is .Err(error) && first_failure.is_none() { first_failure = .Some(move error) }
+    }
+    if !changes.atomic.is_empty() {
+        let result = try publish_parameter_change(publisher, node, stamp, move changes.atomic)
+        if move result is .Err(error) && first_failure.is_none() { first_failure = .Some(move error) }
+    }
+    if move first_failure is .Some(error) { fail error }
+}
+
+priv fn publish_parameter_change(publisher: Publisher<rcl_interfaces.msg.ParameterEvent>, node: str,
+    stamp: builtin_interfaces.msg.Time, move changed_parameters: Vec<rcl_interfaces.msg.Parameter>,
+) needs { Transport } fails { ParameterEventError } {
+    publisher.publish(rcl_interfaces.msg.ParameterEvent {
+        stamp, node: node.clone(), new_parameters: [], changed_parameters: move changed_parameters, deleted_parameters: [],
+    }) catch {
+        std.Overflow { .. } => fail .EncodingOverflow,
+        std.Malformed { at } => fail .Malformed { at },
+        error => fail .Transport { error },
+    }
 }

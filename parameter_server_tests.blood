@@ -162,11 +162,15 @@ priv fn measure_parameter_reply(node: Node, request: rcl_interfaces.srv.GetParam
 }
 
 test "parameter server discards a cached in-limit reply after retries to a disconnected peer" {
-    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, Transport.Memory } {
         let slot: u64 = 52
         let peer = slot + 12
         let node = Node.new("live_parameters", "/robot")?
         let _ = node.declare_parameter("tuning.rate", .Integer(1), parameters.Descriptor {})?
+        let publisher = node.create_parameter_event_publisher()?
+        defer publisher.destroy()?
+        let reader = node.create_subscription<rcl_interfaces.msg.ParameterEvent>("/parameter_events", QoS.parameter_events())?
+        defer reader.destroy()?
         let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, peer, peer + 1, 1)?
         defer server.close()
         let request_id = {
@@ -184,11 +188,152 @@ test "parameter server discards a cached in-limit reply after retries to a disco
         assert server.node.get_parameter("tuning.rate")? is .Integer(2)
         server.node.set_parameters_atomically([parameters.Parameter { name: "tuning.rate", value: .Integer(3) }])?
         std.sys.Clock.Test.advance(std.time.millis(6_000))
-        assert server.poll()? == 0
-        assert server.poll()? == 0
-        assert (try server.poll()) is .Err(services.Error.Unavailable)
+        let stamp = ParameterEventTime.Stamp(builtin_interfaces.msg.Time { sec: 1, nanosec: 2 })
+        assert server.poll_with_events(publisher, stamp)? == 0
+        assert server.poll_with_events(publisher, stamp)? == 0
+        let unavailable = try {
+            let _ = server.poll_with_events(publisher, stamp)?
+            false
+        } catch {
+            services.Error.Unavailable => true,
+            error => fail error,
+        }
+        assert unavailable
+        assert reader.take()?.is_none()
         assert server.node.get_parameter("tuning.rate")? is .Integer(3)
         assert !server.set.server.discard_request(request_id)
+    }
+}
+
+test "parameter server publishes only successful updates in request order through Memory" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, Transport.Memory } {
+        let slot: u64 = 104
+        let peer = slot + 12
+        let node = Node.new("live_parameters", "/robot")?
+        let _ = node.declare_parameter("tuning.rate", .Integer(1), parameters.Descriptor {})?
+        let _ = node.declare_parameter("limit", .Integer(2), parameters.Descriptor {})?
+        let publisher = node.create_parameter_event_publisher()?
+        defer publisher.destroy()?
+        let reader = node.create_subscription<rcl_interfaces.msg.ParameterEvent>("/parameter_events", QoS.parameter_events())?
+        defer reader.destroy()?
+        let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, peer, peer + 1, 1)?
+        defer server.close()
+        let rejected = rcl_interfaces.msg.Parameter {
+            name: "absent", value: rcl_interfaces.msg.ParameterValue.from_value(.Integer(4)),
+        }
+        {
+            let client = parameter_test_client(peer, slot + 2, "set_parameters", "SetParameters")?
+            defer client.close()
+            match_parameter_test_client(mut server, mut client)?
+            let silent = rcl_interfaces.srv.SetParametersRequest { parameters: [parameter_test_value(3)] }.encode()?
+            let _ = call_parameter_test_client(mut server, mut client, silent)?
+            assert server.node.get_parameter("tuning.rate")? is .Integer(3)
+            assert reader.take()?.is_none()
+
+            let clock = time.Clock.new(.Ros)
+            clock.enable_ros_time_override(true)?
+            clock.set_ros_time_override(-1)?
+            let request = rcl_interfaces.srv.SetParametersRequest {
+                parameters: [parameter_test_value(5), rejected.clone(), parameter_test_value(6)],
+            }.encode()?
+            let id = client.send_request(request)?
+            assert server.poll_with_events(publisher, .Clock(clock))? == 1
+            let .Some(payload) = client.take_response(id)? else { fail services.Error.UnknownRequest }
+            let response = rcl_interfaces.srv.SetParametersResponse.decode(payload)?
+            assert response.results.len() == 3
+            assert response.results[0].successful && !response.results[1].successful && response.results[2].successful
+            for expected in [5i64, 6i64] {
+                let .Some(event) = reader.take()? else { fail std.Malformed { at: 0 } }
+                assert event.node == "/robot/live_parameters"
+                assert event.stamp.to_ns()? == -1
+                assert event.new_parameters.is_empty() && event.deleted_parameters.is_empty()
+                assert event.changed_parameters.len() == 1
+                assert event.changed_parameters[0].name == "tuning.rate"
+                assert event.changed_parameters[0].value.integer_value == expected
+            }
+            assert reader.take()?.is_none()
+        }
+        {
+            let client = parameter_test_client(peer, slot + 6, "set_parameters_atomically", "SetParametersAtomically")?
+            defer client.close()
+            match_parameter_test_client(mut server, mut client)?
+            let stamp = builtin_interfaces.msg.Time { sec: 23, nanosec: 45 }
+            let invalid = rcl_interfaces.srv.SetParametersAtomicallyRequest {
+                parameters: [parameter_test_value(7), rejected.clone()],
+            }.encode()?
+            let id = client.send_request(invalid)?
+            assert server.poll_with_events(publisher, .Stamp(stamp))? == 1
+            let .Some(payload) = client.take_response(id)? else { fail services.Error.UnknownRequest }
+            assert !rcl_interfaces.srv.SetParametersAtomicallyResponse.decode(payload)?.result.successful
+            assert server.node.get_parameter("tuning.rate")? is .Integer(6)
+            assert reader.take()?.is_none()
+
+            let limit = rcl_interfaces.msg.Parameter {
+                name: "limit", value: rcl_interfaces.msg.ParameterValue.from_value(.Integer(9)),
+            }
+            let request = rcl_interfaces.srv.SetParametersAtomicallyRequest {
+                parameters: [move limit, parameter_test_value(8)],
+            }.encode()?
+            let id = client.send_request(request)?
+            assert server.poll_with_events(publisher, .Stamp(stamp))? == 1
+            let .Some(payload) = client.take_response(id)? else { fail services.Error.UnknownRequest }
+            assert rcl_interfaces.srv.SetParametersAtomicallyResponse.decode(payload)?.result.successful
+            let .Some(event) = reader.take()? else { fail std.Malformed { at: 0 } }
+            assert event.node == "/robot/live_parameters"
+            assert event.stamp.sec == 23 && event.stamp.nanosec == 45
+            assert event.new_parameters.is_empty() && event.deleted_parameters.is_empty()
+            assert event.changed_parameters.len() == 2
+            assert event.changed_parameters[0].name == "limit" && event.changed_parameters[0].value.integer_value == 9
+            assert event.changed_parameters[1].name == "tuning.rate" && event.changed_parameters[1].value.integer_value == 8
+            assert reader.take()?.is_none()
+        }
+    }
+}
+
+test "parameter server reports Memory publication failure without replaying the mutation or reply" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, Transport.Memory } {
+        let slot: u64 = 120
+        let peer = slot + 12
+        let node = Node.new("live_parameters", "/")?
+        let _ = node.declare_parameter("tuning.rate", .Integer(1), parameters.Descriptor {})?
+        let listener = Node.new("listener", "/other")?
+        let stale_publisher = listener.create_parameter_event_publisher()?
+        stale_publisher.destroy()?
+        let publisher = listener.create_parameter_event_publisher()?
+        defer publisher.destroy()?
+        let reader = listener.create_subscription<rcl_interfaces.msg.ParameterEvent>("/parameter_events", QoS.parameter_events())?
+        defer reader.destroy()?
+        let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, peer, peer + 1, 1)?
+        defer server.close()
+        let client = services.SerializedClient.open(PARAMETER_TEST_DOMAIN, peer, slot + 2, slot + 3,
+            "/live_parameters/set_parameters", "rcl_interfaces/srv/SetParameters", 1)?
+        defer client.close()
+        match_parameter_test_client(mut server, mut client)?
+        let request = rcl_interfaces.srv.SetParametersRequest { parameters: [parameter_test_value(2)] }.encode()?
+        let id = client.send_request(request)?
+        let stamp = builtin_interfaces.msg.Time { sec: 1, nanosec: 2 }
+        let rejected = try {
+            let _ = server.poll_with_events(stale_publisher, .Stamp(stamp))?
+            false
+        } catch {
+            ParameterEventError.Transport { error: TransportError.UnknownPublisher } => true,
+            error => fail error,
+        }
+        assert rejected
+        let .Some(payload) = client.take_response(id)? else { fail services.Error.UnknownRequest }
+        assert rcl_interfaces.srv.SetParametersResponse.decode(payload)?.results[0].successful
+        assert server.node.get_parameter("tuning.rate")? is .Integer(2)
+        server.node.set_parameters_atomically([parameters.Parameter { name: "tuning.rate", value: .Integer(3) }])?
+        assert server.poll_with_events(publisher, .Stamp(stamp))? == 0
+        assert reader.take()?.is_none()
+        assert server.node.get_parameter("tuning.rate")? is .Integer(3)
+
+        let _ = client.send_request(request)?
+        assert server.poll_with_events(publisher, .Stamp(stamp))? == 1
+        let .Some(event) = reader.take()? else { fail std.Malformed { at: 0 } }
+        assert event.node == "/live_parameters"
+        assert event.changed_parameters.len() == 1 && event.changed_parameters[0].value.integer_value == 2
+        assert reader.take()?.is_none()
     }
 }
 
