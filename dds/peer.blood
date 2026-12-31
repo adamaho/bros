@@ -119,7 +119,8 @@ pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] {
 }
 
 priv fn Peer.requires_endpoint_route(peer: Peer) -> bool {
-    peer.metadata is .Nodes && (peer.publisher || peer.qos.reliability is .Reliable)
+    (peer.metadata is .Nodes && (peer.publisher || peer.qos.reliability is .Reliable))
+        || (peer.metadata is .NodeTopics && !peer.publisher)
 }
 
 /// Accept metadata from the selected participant and emit at most one ACKNACK.
@@ -132,18 +133,19 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
 /// Report committed match retirements, including same-GUID QoS replacements.
 pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed } {
-    observe_peer(mut peer, raw) catch {
+    let (reply, retired, _) = observe_peer(mut peer, raw) catch {
         TopicDiscoveryCapacity { .. } => fail std.Malformed { at: 0 },
         _ => ?,
     }
+    (reply, move retired)
 }
 
 priv fn observe_peer(mut peer: Peer, raw: [u8])
-    -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed, TopicDiscoveryCapacity } {
+    -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>, bool) fails { std.Malformed, TopicDiscoveryCapacity } {
     let message = bros.rtps.parse_message(raw)?
     let source = message.header.guid_prefix
-    if source == peer.local || source == [0; 12] { return (.None, []) }
-    if peer.remote_prefix is .Some(prefix) && prefix != source { return (.None, []) }
+    if source == peer.local || source == [0; 12] { return (.None, [], false) }
+    if peer.remote_prefix is .Some(prefix) && prefix != source { return (.None, [], false) }
 
     let reader_id = if peer.publisher { PEER_SUBSCRIPTIONS_READER } else { PEER_PUBLICATIONS_READER }
     let writer_id = if peer.publisher { PEER_SUBSCRIPTIONS_WRITER } else { PEER_PUBLICATIONS_WRITER }
@@ -203,9 +205,9 @@ priv fn observe_peer(mut peer: Peer, raw: [u8])
                     .Some(staged) => move staged,
                     .None => peer.matches.clone(),
                 }
-                let limit = if peer.metadata is .Nodes { PEER_MAX_ENDPOINTS } else { PEER_MAX_TOPIC_ENDPOINTS }
-                let change = apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn, reader.next_expected(), limit)
-                if change is .AtCapacity && !(peer.metadata is .Nodes) {
+                let change = apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn,
+                    reader.next_expected(), peer.metadata)
+                if change is .AtCapacity && (peer.metadata is .Topics || peer.metadata is .Services) {
                     fail TopicDiscoveryCapacity { subscriptions: peer.publisher }
                 }
                 if change is .Retired && !retired.contains(guid) { retired.push(guid) }
@@ -242,7 +244,8 @@ priv fn observe_peer(mut peer: Peer, raw: [u8])
 
     let reply: Option<bros.rtps.AckNack> = .None
     if reply_allowed { reply = reader.heartbeat_reply(reader_id, writer_id, reply_required)? }
-    let refresh_routes = peer.requires_endpoint_route() && (default_unicast.is_some() || matches.is_some())
+    let changed = matches.is_some()
+    let refresh_routes = peer.requires_endpoint_route() && (default_unicast.is_some() || changed)
     peer.remote_prefix = remote
     peer.last_spdp_sn = last_spdp_sn
     if default_unicast is .Some(locators) { peer.default_unicast = move locators }
@@ -250,15 +253,16 @@ priv fn observe_peer(mut peer: Peer, raw: [u8])
     peer.announcement = announcement
     if matches is .Some(updated) { peer.matches = move updated }
     if refresh_routes {
-        peer.routable_endpoints = resolve_endpoint_routes(peer.matches.endpoints, peer.default_unicast)
+        peer.routable_endpoints = resolve_endpoint_routes(peer.matches.endpoints, peer.default_unicast, peer.metadata)
     }
-    (reply, move retired)
+    (reply, move retired, changed)
 }
 
-priv fn resolve_endpoint_routes(endpoints: [bros.rtps.SedpEndpoint], defaults: [bros.rtps.Udpv4Locator])
+priv fn resolve_endpoint_routes(endpoints: [bros.rtps.SedpEndpoint], defaults: [bros.rtps.Udpv4Locator], metadata: GraphMetadata)
     -> Vec<bros.rtps.SedpEndpoint> {
     let routed: Vec<bros.rtps.SedpEndpoint> = []
     for endpoint in endpoints {
+        if metadata is .NodeTopics && endpoint.topic_name != GRAPH_TOPIC { continue }
         if endpoint.unicast.is_empty() {
             if defaults.is_empty() { continue }
             let inherited = endpoint.clone()
@@ -291,11 +295,12 @@ priv fn matching_endpoint(
     sub: bros.rtps.Submessage,
     move endpoint: bros.rtps.SedpEndpoint,
 ) -> Option<bros.rtps.SedpEndpoint> fails { std.Malformed } {
-    if peer.metadata is .Topics {
+    if peer.metadata is .Topics || (peer.metadata is .NodeTopics && endpoint.topic_name != GRAPH_TOPIC) {
         let topic: Option<str> = try topic_from_dds(endpoint.topic_name)
         if topic.is_none() { return .None }
         return .Some(move endpoint)
     }
+    if peer.metadata is .NodeTopics && peer.publisher { return .None }
     if peer.metadata is .Services {
         let service: Option<ParsedServiceEndpoint> = try service_from_dds(endpoint.topic_name, endpoint.type_name)
         if service.is_none() { return .None }
@@ -339,7 +344,7 @@ priv fn apply_endpoint_change(
     move endpoint: Option<bros.rtps.SedpEndpoint>,
     sn: i64,
     base: u64,
-    limit: u64,
+    metadata: GraphMetadata,
 ) -> EndpointChange {
     // A newly filled sequence hole can move the base past a newer change.
     // Check ordering before dropping records no longer needed by the window.
@@ -354,16 +359,33 @@ priv fn apply_endpoint_change(
         matches.endpoints.retain { matched => matched.endpoint_guid != guid }
         return if matches.endpoints.len() != before { .Retired } else { .Accepted }
     }
-    for i in 0..matches.endpoints.len() {
-        if matches.endpoints[i].endpoint_guid == guid {
-            // A QoS replacement must start with fresh reliability and replay state.
-            let reliability_changed = (matches.endpoints[i].reliability is .Reliable) != (alive.reliability is .Reliable)
-            let durability_changed = (matches.endpoints[i].durability is .TransientLocal) != (alive.durability is .TransientLocal)
-            matches.endpoints[i] = move alive
-            return if reliability_changed || durability_changed { .Retired } else { .Accepted }
+    let existing = matches.endpoints.find_index { matched => matched.endpoint_guid == guid }
+    let graph = alive.topic_name == GRAPH_TOPIC
+    let changes_group = if existing is .Some(i) {
+        metadata is .NodeTopics && (matches.endpoints[i].topic_name == GRAPH_TOPIC) != graph
+    } else { false }
+    if metadata is .NodeTopics && (existing.is_none() || changes_group) {
+        let limit = if graph { PEER_MAX_ENDPOINTS } else { PEER_MAX_TOPIC_ENDPOINTS }
+        let count = matches.endpoints.count { matched => (matched.topic_name == GRAPH_TOPIC) == graph }
+        if count >= limit {
+            if changes_group {
+                matches.endpoints.retain { matched => matched.endpoint_guid != guid }
+                return .Retired
+            }
+            return .AtCapacity
         }
     }
-    if matches.endpoints.len() == limit { return .AtCapacity }
+    if existing is .Some(i) {
+        // A QoS replacement must start with fresh reliability and replay state.
+        let reliability_changed = (matches.endpoints[i].reliability is .Reliable) != (alive.reliability is .Reliable)
+        let durability_changed = (matches.endpoints[i].durability is .TransientLocal) != (alive.durability is .TransientLocal)
+        matches.endpoints[i] = move alive
+        return if changes_group || reliability_changed || durability_changed { .Retired } else { .Accepted }
+    }
+    if !(metadata is .NodeTopics) {
+        let limit = if metadata is .Nodes { PEER_MAX_ENDPOINTS } else { PEER_MAX_TOPIC_ENDPOINTS }
+        if matches.endpoints.len() >= limit { return .AtCapacity }
+    }
     matches.endpoints.push(move alive)
     .Accepted
 }

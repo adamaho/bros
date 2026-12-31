@@ -3,7 +3,8 @@ namespace bros.graph
 priv const MAX_PARTICIPANTS: u64 = 32
 priv const MAX_NODES_PER_PARTICIPANT: u64 = 64
 priv const MAX_REFERENCES_PER_PARTICIPANT: u64 = 256
-priv const MAX_ENDPOINTS: u64 = 512
+// Eight discovery slots, with up to 256 publications and 256 subscriptions each.
+priv const MAX_ENDPOINTS: u64 = 4096
 priv const MAX_NODE_STRING_BYTES: u64 = 256
 
 pub struct NodeInfo {
@@ -78,23 +79,9 @@ pub fn Cache.remove_participant(mut cache: Cache, participant: bros.rmw_dds_comm
 pub fn Cache.update_endpoint(mut cache: Cache, kind: bros.rtps.SedpKind, endpoint: bros.rtps.SedpEndpoint)
     fails { std.Overflow } {
     let guid = endpoint.endpoint_guid
-    let topic: Option<str> = try bros.dds.topic_from_dds(endpoint.topic_name)
-    let message_type: Option<str> = try bros.dds.type_from_dds(endpoint.type_name)
-    let .Some(topic_name) = topic else {
+    let .Some(matched) = matched_endpoint(kind, endpoint) else {
         cache.remove_endpoint(guid)
         return
-    }
-    let .Some(type_name) = message_type else {
-        cache.remove_endpoint(guid)
-        return
-    }
-    let matched = MatchedEndpoint {
-        kind,
-        info: EndpointInfo {
-            gid: bros.rmw_dds_common.msg.Gid { data: guid },
-            topic_name: move topic_name,
-            type_name: move type_name,
-        },
     }
     let index = cache.endpoints.find_index { entry => entry.info.gid.data == guid }
     if index is .Some(at) {
@@ -103,6 +90,43 @@ pub fn Cache.update_endpoint(mut cache: Cache, kind: bros.rtps.SedpKind, endpoin
         if cache.endpoints.len() == MAX_ENDPOINTS { fail std.Overflow {} }
         cache.endpoints.push(move matched)
     }
+}
+
+/// Replace the supported topic metadata for one participant without changing its nodes.
+/// Supply the current SEDP matches, with one entry per endpoint GID.
+/// An oversized replacement leaves the previous metadata intact.
+pub fn Cache.replace_participant_endpoints(mut cache: Cache, participant: bros.rmw_dds_common.msg.Gid,
+    publications: [bros.rtps.SedpEndpoint], subscriptions: [bros.rtps.SedpEndpoint]) fails { std.Overflow } {
+    let prefix = participant.data[..12]
+    let retained = cache.endpoints.count { entry => entry.info.gid.data[..12] != prefix }
+    let replacement: Vec<MatchedEndpoint> = []
+    for (kind, endpoints) in [(bros.rtps.SedpKind.Publication, publications), (bros.rtps.SedpKind.Subscription, subscriptions)] {
+        for endpoint in endpoints {
+            if endpoint.endpoint_guid[..12] != prefix { continue }
+            if matched_endpoint(kind, endpoint) is .Some(matched) {
+                if retained + replacement.len() == MAX_ENDPOINTS { fail std.Overflow {} }
+                replacement.push(move matched)
+            }
+        }
+    }
+    cache.endpoints.retain { entry => entry.info.gid.data[..12] != prefix }
+    cache.endpoints.append_move(move replacement)
+}
+
+priv fn matched_endpoint(kind: bros.rtps.SedpKind, endpoint: bros.rtps.SedpEndpoint) -> Option<MatchedEndpoint> {
+    let guid = endpoint.endpoint_guid
+    let topic: Option<str> = try bros.dds.topic_from_dds(endpoint.topic_name)
+    let message_type: Option<str> = try bros.dds.type_from_dds(endpoint.type_name)
+    let .Some(topic_name) = move topic else { return .None }
+    let .Some(type_name) = move message_type else { return .None }
+    .Some(MatchedEndpoint {
+        kind,
+        info: EndpointInfo {
+            gid: bros.rmw_dds_common.msg.Gid { data: guid },
+            topic_name: move topic_name,
+            type_name: move type_name,
+        },
+    })
 }
 
 pub fn Cache.remove_endpoint(mut cache: Cache, guid: [u8; 16]) {

@@ -818,6 +818,20 @@ received an announcement while the same publisher was running. Active also
 timed out without a peer. Passive received an announcement when the publisher
 was instead started with `ROS_STATIC_PEERS=127.0.0.1`.
 
+### Observe a node's topics
+
+`bros.dds.GraphReader.open_node_topics` observes one to eight configured
+loopback peers from one local DDS slot. Call `poll` with the same
+`bros.graph.Cache` to read each participant's reliable node snapshots and
+join its SEDP metadata by endpoint GID.
+
+`Cache.nodes()` lists the nodes. `Cache.publishers(name, namespace)` and
+`Cache.subscriptions(name, namespace)` list currently matched ROS topics,
+excluding service endpoints and unsupported ROS message types. Each peer
+contributes up to 256 publications and 256 subscriptions. The reader
+acknowledges excess topic announcements so graph writer discovery can
+progress on the same SEDP stream.
+
 ### One-shot String exchange with stock ROS 2
 
 Use the same container setup above, starting a **fresh container for each

@@ -255,3 +255,157 @@ test "DDS graph reader isolates multiple participants and retires only the expir
         assert cache.nodes().is_empty()
     }
 }
+
+test "DDS joined graph discovery keeps topic and reliable graph traffic on one participant" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 203
+        let remote = GRAPH_TEST_LOCAL
+        let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.discovery))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.user))?
+        defer std.sys.Net.close_quiet(move user)
+        let cache = bros.graph.Cache.new()
+        let reader = GraphReader.open_node_topics(domain, 1, [0])?
+        errdefer reader.close(mut cache)
+        let local = reader.local
+        let meta_addr = std.sys.SocketAddr.localhost(reader.slots.local.discovery)
+        let user_addr = std.sys.SocketAddr.localhost(reader.slots.local.user)
+        let sedp = SharedSedp.new(remote, peer_ports.user)?
+        let reader_id: [u8; 4] = [0, 0, 3, 4]
+        let topic = "rt/camera"
+        let wire_type = "sensor_msgs::msg::dds_::Image_"
+        let publisher = sedp.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, topic.clone(), wire_type.clone())?
+        let subscriber = sedp.announce_named(reader_id, bros.QoS.sensor_data(), topic, wire_type.clone())?
+        let graph = sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
+        let spdp = sedp.participant_packet(domain, 0, 1)?
+        bros.udp.send(meta, meta_addr, spdp)?
+        reader.poll(mut cache)?
+        let participant = bros.rtps.decode_spdp_packet(session_test_datagram(meta)?)?
+        assert participant[0].participant_guid[..12] == local[..]
+        assert participant[0].builtin_endpoint_set == 0x3f
+        let announcement = graph_reader_test_sub(session_test_datagram(meta)?, local, remote)?
+        let .Some(match_info) = bros.rtps.decode_sedp_data(announcement, local)? else { fail std.Malformed { at: 0 } }
+        assert match_info.endpoint.endpoint_guid == packet_guid(local, GRAPH_READER_ID)
+        assert match_info.endpoint.unicast[0].port == user_addr.port()
+
+        let publications = SedpHeartbeat { first_sn: 1, last_sn: 2, count: 1 }
+        let subscriptions = SedpHeartbeat { first_sn: 1, last_sn: 1, count: 1 }
+        for packet in sedp.packets(local, [publisher, graph], .Some(publications), .None, 8192)? {
+            bros.udp.send(meta, meta_addr, packet)?
+        }
+        reader.poll(mut cache)?
+        let meta_ack = bros.rtps.parse_acknack(graph_reader_test_sub(session_test_datagram(meta)?, local, remote)?)?
+        assert meta_ack.writer_id == PEER_PUBLICATIONS_WRITER && meta_ack.reader_sn_state.base() == 3
+        let spare = std.bytes.Bytes.new()
+        assert bros.udp.receive(meta, mut spare, 8192)?.is_none()
+        assert reader.topic_endpoints().len() == 1 && cache.nodes().is_empty()
+
+        let snapshot = graph_test_snapshot("camera")
+        snapshot.node_entities_info_seq[0].reader_gid_seq.push(
+            bros.rmw_dds_common.msg.Gid { data: packet_guid(remote, reader_id) })
+        let payload = snapshot.encode()?
+        bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 1, payload)?)?
+        reader.poll(mut cache)?
+        let user_ack = bros.rtps.parse_acknack(graph_reader_test_sub(session_test_datagram(user)?, local, remote)?)?
+        assert user_ack.writer_id == GRAPH_WRITER_ID && user_ack.reader_sn_state.base() == 2
+        assert cache.publishers("camera", "/robot")[0].topic_name == "/camera"
+        assert cache.subscriptions("camera", "/robot").is_empty()
+
+        for packet in sedp.packets(local, [subscriber], .None, .Some(subscriptions), 8192)? {
+            bros.udp.send(meta, meta_addr, packet)?
+        }
+        reader.poll(mut cache)?
+        let sub_ack = bros.rtps.parse_acknack(graph_reader_test_sub(session_test_datagram(meta)?, local, remote)?)?
+        assert sub_ack.writer_id == PEER_SUBSCRIPTIONS_WRITER && sub_ack.reader_sn_state.base() == 2
+        assert cache.subscriptions("camera", "/robot")[0].type_name == "sensor_msgs/msg/Image"
+
+        // Same GUID metadata changes must be visible; disposal leaves the snapshot live.
+        let updated = sedp.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rt/replaced", wire_type.clone())?
+        let retired = sedp.dispose(reader_id)?
+        for packet in sedp.packets(local, [updated.clone(), retired], .None, .None, 8192)? {
+            bros.udp.send(meta, meta_addr, packet)?
+        }
+        reader.poll(mut cache)?
+        assert cache.publishers("camera", "/robot")[0].topic_name == "/replaced"
+        assert cache.nodes().len() == 1 && cache.subscriptions("camera", "/robot").is_empty()
+
+        let graph_retired = sedp.dispose(GRAPH_WRITER_ID)?
+        for packet in sedp.packets(local, [graph_retired], .None, .None, 8192)? {
+            bros.udp.send(meta, meta_addr, packet)?
+        }
+        reader.poll(mut cache)?
+        assert cache.nodes().is_empty() && reader.topic_endpoints().len() == 1
+
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        reader.poll(mut cache)?
+        assert reader.topic_endpoints().is_empty()
+        cache.update_participant(snapshot)?
+        assert cache.publishers("camera", "/robot").is_empty()
+        cache.remove_participant(snapshot.gid)
+
+        // A new prefix may reuse the slot; a delayed SEDP packet from the old
+        // participant must not restore its data.
+        let replacement = SharedSedp.new(GRAPH_TEST_REMOTE, peer_ports.user)?
+        let fresh = replacement.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rt/fresh", wire_type)?
+        bros.udp.send(meta, meta_addr, replacement.participant_packet(domain, 0, 1)?)?
+        for packet in replacement.packets(local, [fresh], .None, .None, 8192)? {
+            bros.udp.send(meta, meta_addr, packet)?
+        }
+        bros.udp.send(meta, meta_addr, sedp.participant_packet(domain, 0, 2)?)?
+        for packet in sedp.packets(local, [updated], .None, .None, 8192)? {
+            bros.udp.send(meta, meta_addr, packet)?
+        }
+        reader.poll(mut cache)?
+        assert reader.topic_endpoints().len() == 1 && reader.topic_endpoints()[0].topic_name == "rt/fresh"
+        reader.close(mut cache)
+        snapshot.gid = graph_participant_gid(GRAPH_TEST_REMOTE)
+        snapshot.node_entities_info_seq[0].writer_gid_seq[0].data = packet_guid(GRAPH_TEST_REMOTE, SAMPLE_WRITER_ID)
+        let updated: Option<()> = try cache.update_participant(snapshot)
+        assert updated.is_some()
+        assert cache.publishers("camera", "/robot").is_empty()
+    }
+}
+
+test "DDS joined graph discovery reserves writer capacity for snapshots after the topic limit" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 203
+        let remote = GRAPH_TEST_LOCAL
+        let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+        let fd = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.discovery))?
+        defer std.sys.Net.close_quiet(move fd)
+        let cache = bros.graph.Cache.new()
+        let reader = GraphReader.open_node_topics(domain, 1, [0])?
+        defer reader.close(mut cache)
+        let local = reader.local
+        let meta = std.sys.SocketAddr.localhost(reader.slots.local.discovery)
+        let user = std.sys.SocketAddr.localhost(reader.slots.local.user)
+        let sedp = SharedSedp.new(remote, peer_ports.user)?
+        bros.udp.send(fd, meta, sedp.participant_packet(domain, 0, 1)?)?
+        reader.poll(mut cache)?
+        let _ = session_test_datagram(fd)?
+        let _ = session_test_datagram(fd)?
+
+        let topics: Vec<SedpSample> = []
+        for key in 1..=PEER_MAX_TOPIC_ENDPOINTS + 1 {
+            let id: [u8; 4] = [1, (key / 256).to_u8(), (key % 256).to_u8(), 3]
+            topics.push(sedp.announce_named(id, GRAPH_QOS, "rt/topic$key", "std_msgs::msg::dds_::String_")?)
+        }
+        for packet in sedp.packets(local, topics, .None, .None, 8192)? {
+            bros.udp.send(fd, meta, packet)?
+            reader.poll(mut cache)?
+        }
+        let graph = sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
+        let beat = SedpHeartbeat { first_sn: 1, last_sn: graph.sequence_number(), count: 1 }
+        for packet in sedp.packets(local, [graph], .Some(beat), .None, 8192)? {
+            bros.udp.send(fd, meta, packet)?
+        }
+        let snapshot = graph_test_snapshot("full_topics").encode()?
+        bros.udp.send(fd, user, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 1, snapshot)?)?
+        reader.poll(mut cache)?
+        assert reader.topic_endpoints().len() == PEER_MAX_TOPIC_ENDPOINTS
+        assert cache.nodes().len() == 1 && cache.nodes()[0].name == "full_topics"
+        let ack = bros.rtps.parse_acknack(graph_reader_test_sub(session_test_datagram(fd)?, local, remote)?)?
+        assert ack.writer_id == PEER_PUBLICATIONS_WRITER && ack.reader_sn_state.base() == beat.last_sn + 1
+    }
+}
