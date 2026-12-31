@@ -1,0 +1,190 @@
+namespace bros.sensor_msgs.msg
+
+priv fn sample_scan() -> LaserScan {
+    LaserScan {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: -123, nanosec: 987654321 },
+            frame_id: "laser_測xy",
+        },
+        angle_min: -1.25,
+        angle_max: 1.5,
+        angle_increment: 0.5,
+        time_increment: 0.125,
+        scan_time: 0.25,
+        range_min: 0.5,
+        range_max: 16.0,
+        ranges: [
+            1.25,
+            std.f32.from_bits(0x7f80_0000),
+            std.f32.from_bits(0xff80_0000),
+            std.f32.from_bits(0x7fc0_0055),
+            std.f32.from_bits(0x8000_0000),
+        ],
+        intensities: [3.5, 0.125],
+    }
+}
+
+// Stock ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization.
+// Header and Time were also serialized separately and match the prefixes.
+priv fn lyrical_scan() -> [u8; 92] {
+    [
+        0, 1, 0, 0,
+        0x85, 0xff, 0xff, 0xff, 0xb1, 0x68, 0xde, 0x3a,
+        12, 0, 0, 0, 0x6c, 0x61, 0x73, 0x65, 0x72, 0x5f, 0xe6, 0xb8, 0xac, 0x78, 0x79, 0,
+        0, 0, 0xa0, 0xbf, 0, 0, 0xc0, 0x3f, 0, 0, 0, 0x3f, 0, 0, 0, 0x3e,
+        0, 0, 0x80, 0x3e, 0, 0, 0, 0x3f, 0, 0, 0x80, 0x41,
+        5, 0, 0, 0, 0, 0, 0xa0, 0x3f, 0, 0, 0x80, 0x7f, 0, 0, 0x80, 0xff,
+        0x55, 0, 0xc0, 0x7f, 0, 0, 0, 0x80,
+        2, 0, 0, 0, 0, 0, 0x60, 0x40, 0, 0, 0, 0x3e,
+    ]
+}
+
+test "Time, Header and LaserScan match stock ROS Lyrical CDR1 in both directions" {
+    let sample = sample_scan()
+    let fixture = lyrical_scan()
+    assert sample.header.stamp.encode()?.view_of() == fixture[..12]
+    assert sample.header.encode()?.view_of() == fixture[..28]
+    assert sample.encode()?.view_of() == fixture[..]
+
+    let stamp: bros.builtin_interfaces.msg.Time = bros.Message.decode(fixture[..12])?
+    assert stamp.sec == -123 && stamp.nanosec == 987654321
+    let header: bros.std_msgs.msg.Header = bros.Message.decode(fixture[..28])?
+    assert header.stamp.sec == -123 && header.stamp.nanosec == 987654321
+    assert header.frame_id == "laser_測xy"
+
+    let scan: LaserScan = bros.Message.decode(fixture)?
+    assert scan.header.stamp.sec == -123 && scan.header.stamp.nanosec == 987654321
+    assert scan.header.frame_id == "laser_測xy"
+    assert scan.angle_min == -1.25 && scan.angle_max == 1.5 && scan.angle_increment == 0.5
+    assert scan.time_increment == 0.125 && scan.scan_time == 0.25
+    assert scan.range_min == 0.5 && scan.range_max == 16.0
+    assert scan.ranges.len() == 5 && scan.intensities.len() == 2
+    for i in 0..sample.ranges.len() {
+        assert scan.ranges[i].to_bits() == sample.ranges[i].to_bits()
+    }
+    assert scan.intensities.view_of() == sample.intensities.view_of()
+    assert scan.encode()?.view_of() == fixture[..]
+}
+
+test "LaserScan accepts empty sequences and aligns floats after a short frame id" {
+    let sample = sample_scan()
+    sample.header.frame_id = "x"
+    sample.ranges.clear()
+    sample.intensities.clear()
+    let payload = sample.encode()?
+    assert payload.view_of()[12..24] == [2, 0, 0, 0, 0x78, 0, 0, 0, 0, 0, 0xa0, 0xbf]
+    assert payload.view_of()[48..] == [0, 0, 0, 0, 0, 0, 0, 0]
+    let scan: LaserScan = bros.Message.decode(payload)?
+    assert scan.header.frame_id == "x" && scan.angle_min == -1.25
+    assert scan.ranges.is_empty() && scan.intensities.is_empty()
+}
+
+test "Time nested in an unaligned Header uses the enclosing CDR alignment origin" {
+    let header = sample_scan().header
+    let writer = bros.cdr.Writer.new()
+    writer.write_u8(1)
+    header.write_cdr(mut writer)?
+    writer.write_u8(2)
+    let payload = writer.finish()
+    let fixture = lyrical_scan()
+    assert payload.view_of()[4..8] == [1, 0, 0, 0]
+    assert payload.view_of()[8..32] == fixture[4..28]
+    let reader = bros.cdr.Reader.new(payload)?
+    assert reader.read_u8()? == 1
+    let nested = bros.std_msgs.msg.Header.read_cdr(mut reader)?
+    assert nested.stamp.sec == -123 && nested.stamp.nanosec == 987654321
+    assert nested.frame_id == "laser_測xy"
+    assert reader.read_u8()? == 2
+    reader.finish()?
+}
+
+test "LaserScan rejects truncated payloads, trailing bytes and oversized sequences" {
+    let fixture = lyrical_scan()
+    for length in 0..fixture.len() {
+        let result: Result<LaserScan, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert result.is_err()
+    }
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes(fixture)
+    extra.push_byte(0)
+    let trailing: Result<LaserScan, std.Malformed> = try bros.Message.decode(extra)
+    assert trailing is .Err(std.Malformed { at: 92 })
+
+    // Replace each count in turn with u32::MAX and preserve its short body.
+    let count_offsets: [u64; 2] = [56, 80]
+    for at in count_offsets {
+        let invalid = std.bytes.Bytes.new()
+        invalid.push_bytes(fixture[..at])
+        invalid.push_u32_le(std.u32.MAX)
+        invalid.push_bytes(fixture[(at + 4)..])
+        let oversized: Result<LaserScan, std.Malformed> = try bros.Message.decode(invalid)
+        assert oversized is .Err(std.Malformed { at: offset }) && offset == at + 4
+    }
+}
+
+test "Time and Header reject incomplete fields and invalid framing" {
+    let fixture = lyrical_scan()
+    let short_stamp: Result<bros.builtin_interfaces.msg.Time, std.Malformed> =
+        try bros.Message.decode(fixture[..11])
+    assert short_stamp is .Err(std.Malformed { at: 8 })
+    let extra_stamp: Result<bros.builtin_interfaces.msg.Time, std.Malformed> =
+        try bros.Message.decode(fixture[..13])
+    assert extra_stamp is .Err(std.Malformed { at: 12 })
+    let truncated: Result<bros.std_msgs.msg.Header, std.Malformed> =
+        try bros.Message.decode(fixture[..27])
+    assert truncated is .Err(std.Malformed { at: 16 })
+    let extra_header: Result<bros.std_msgs.msg.Header, std.Malformed> =
+        try bros.Message.decode(fixture[..29])
+    assert extra_header is .Err(std.Malformed { at: 28 })
+
+    let invalid = std.bytes.Bytes.new()
+    invalid.push_bytes(fixture[..27])
+    invalid.push_byte(1)
+    let unterminated: Result<bros.std_msgs.msg.Header, std.Malformed> = try bros.Message.decode(invalid)
+    assert unterminated is .Err(std.Malformed { at: 27 })
+}
+
+test "typed Time, Header and LaserScan subscriptions consume stock ROS CDR1 bytes" {
+    provide { bros.Transport.Memory } {
+        let listener = bros.Node.new("listener", "/")?
+        let qos = bros.QoS.sensor_data()
+        let fixture = lyrical_scan()
+        let clock = listener.create_subscription<bros.builtin_interfaces.msg.Time>("/stamp", qos)?
+        defer clock.destroy()?
+        let headers = listener.create_subscription<bros.std_msgs.msg.Header>("/header", qos)?
+        defer headers.destroy()?
+        let scans = listener.create_subscription<LaserScan>("/scan", qos)?
+        defer scans.destroy()?
+
+        let clock_pub = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/stamp", type_name: "builtin_interfaces/msg/Time", qos,
+        })?
+        defer bros.Transport.unadvertise(clock_pub)?
+        let header_pub = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/header", type_name: "std_msgs/msg/Header", qos,
+        })?
+        defer bros.Transport.unadvertise(header_pub)?
+        let scan_pub = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/scan", type_name: "sensor_msgs/msg/LaserScan", qos,
+        })?
+        defer bros.Transport.unadvertise(scan_pub)?
+
+        bros.Transport.publish(clock_pub, fixture[..12])?
+        bros.Transport.publish(header_pub, fixture[..28])?
+        bros.Transport.publish(scan_pub, fixture[..91])?
+        bros.Transport.publish(scan_pub, fixture)?
+
+        assert clock.take()? is .Some(stamp) && stamp.sec == -123 && stamp.nanosec == 987654321
+        assert headers.take()? is .Some(header) && header.frame_id == "laser_測xy"
+        let malformed = try {
+            let _ = scans.take()?
+            false
+        } catch {
+            std.Malformed { at } => at == 84
+            _ => ?
+        }
+        assert malformed
+        assert scans.take()? is .Some(scan) && scan.encode()?.view_of() == fixture[..]
+        assert scans.take()?.is_none()
+    }
+}
