@@ -1,0 +1,140 @@
+namespace bros.dds
+
+priv fn loopback_test_config() -> bros.EndpointConfig {
+    bros.EndpointConfig {
+        topic: "/robot/front_pose",
+        type_name: "geometry_msgs/msg/Pose",
+        qos: bros.QoS.sensor_data(),
+    }
+}
+
+test "loopback permits one live endpoint and rejects stale or wrong-kind IDs" {
+    let config = loopback_test_config()
+    let payload: [u8; 4] = [0, 1, 0, 0]
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, Loopback(208, 2, 3) } {
+        let publisher = bros.Transport.advertise(config)?
+        assert (try bros.Transport.advertise(config)) is .Err(bros.TransportError.Backend { .. })
+        assert (try bros.Transport.subscribe(config)) is .Err(bros.TransportError.Backend { .. })
+        let wrong_sub = bros.SubscriptionId { value: publisher.value }
+        assert (try bros.Transport.take(wrong_sub)) is .Err(bros.TransportError.UnknownSubscription)
+        assert (try bros.Transport.unsubscribe(wrong_sub)) is .Err(bros.TransportError.UnknownSubscription)
+        bros.Transport.publish(publisher, payload)?
+        bros.Transport.publish(publisher, payload)?
+        bros.Transport.unadvertise(publisher)?
+
+        let sub = bros.Transport.subscribe(config)?
+        let wrong_pub = bros.PublisherId { value: sub.value }
+        assert (try bros.Transport.publish(wrong_pub, payload)) is .Err(bros.TransportError.UnknownPublisher)
+        assert (try bros.Transport.unadvertise(wrong_pub)) is .Err(bros.TransportError.UnknownPublisher)
+        assert bros.Transport.take(sub)?.is_none()
+        assert bros.Transport.take(sub)?.is_none()
+        bros.Transport.unsubscribe(sub)?
+
+        let replacement = bros.Transport.advertise(config)?
+        assert replacement.value != publisher.value
+        assert (try bros.Transport.publish(publisher, payload)) is .Err(bros.TransportError.UnknownPublisher)
+        assert (try bros.Transport.unadvertise(publisher)) is .Err(bros.TransportError.UnknownPublisher)
+        assert (try bros.Transport.take(sub)) is .Err(bros.TransportError.UnknownSubscription)
+        assert (try bros.Transport.unsubscribe(sub)) is .Err(bros.TransportError.UnknownSubscription)
+        bros.Transport.publish(replacement, payload)?
+    }
+}
+
+test "loopback rejects unsupported QoS and invalid names before creating an endpoint" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, Loopback(209, 2, 3) } {
+        let config = loopback_test_config()
+        config.qos.durability = .TransientLocal
+        assert (try bros.Transport.subscribe(config)) is .Err(bros.TransportError.UnsupportedDurability)
+        config.qos = bros.QoS.default()
+        assert (try bros.Transport.advertise(config)) is .Err(bros.TransportError.Backend { .. })
+        config.qos = bros.QoS.sensor_data()
+        config.topic = "relative"
+        assert (try bros.Transport.advertise(config)) is .Err(bros.TransportError.Backend { .. })
+        config.topic = "/valid"
+        config.type_name = "BadType"
+        assert (try bros.Transport.subscribe(config)) is .Err(bros.TransportError.Backend { .. })
+        config.type_name = "geometry_msgs/msg/Pose"
+        config.qos.depth = 0
+        let sub = bros.Transport.subscribe(config)?
+        assert bros.Transport.take(sub)?.is_none()
+    }
+}
+
+test "loopback releases discovery socket when binding the user socket fails" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let ports = bros.addressing.unicast_ports(210, 2)?
+        let occupied = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+        defer std.sys.Net.close_quiet(move occupied)
+        let result = try {
+            provide { Loopback(210, 2, 3) } {
+                bros.Transport.advertise(loopback_test_config())?
+            }
+        }
+        assert result is .Err(bros.TransportError.Backend { .. })
+        let discovery = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+        defer std.sys.Net.close_quiet(move discovery)
+    }
+}
+
+test "loopback releases both sockets and invalidates IDs at scope exit" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let config = loopback_test_config()
+        let old = provide { Loopback(211, 2, 3) } {
+            bros.Transport.subscribe(config)?
+        }
+        let failure = try {
+            provide { Loopback(211, 2, 3) } {
+                let current = bros.Transport.subscribe(config)?
+                assert current.value != old.value
+                bros.Transport.unsubscribe(old)?
+            }
+        }
+        assert failure is .Err(bros.TransportError.UnknownSubscription)
+        provide { Loopback(211, 2, 3) } {
+            let current = bros.Transport.subscribe(config)?
+            assert bros.Transport.take(current)?.is_none()
+        }
+    }
+}
+
+test "loopback rejects equal slots and out-of-range local or peer ports" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let config = loopback_test_config()
+        let equal = try {
+            provide { Loopback(212, 2, 2) } { bros.Transport.subscribe(config)? }
+        }
+        let local = try {
+            provide { Loopback(212, std.u64.MAX, 3) } { bros.Transport.subscribe(config)? }
+        }
+        let peer = try {
+            provide { Loopback(212, 2, std.u64.MAX) } { bros.Transport.subscribe(config)? }
+        }
+        assert equal is .Err(bros.TransportError.Backend { .. })
+        assert local is .Err(bros.TransportError.Backend { .. })
+        assert peer is .Err(bros.TransportError.Backend { .. })
+    }
+}
+
+test "loopback GUID prefixes differ across endpoint IDs with fixed randomness" {
+    provide { std.sys.Random.Fixed } {
+        let first = loopback_prefix(1)?
+        let next = loopback_prefix(2)?
+        assert first != next
+    }
+}
+
+priv layer LoopbackNoEntropy: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+test "loopback leaves the endpoint vacant when the injected Random fails" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, LoopbackNoEntropy, Loopback(213, 2, 3) } {
+        let config = loopback_test_config()
+        let publisher = try bros.Transport.advertise(config)
+        let reader = try bros.Transport.subscribe(config)
+        assert publisher is .Err(bros.TransportError.Backend { message: "could not generate loopback RTPS GUID prefix" })
+        assert reader is .Err(bros.TransportError.Backend { message: "could not generate loopback RTPS GUID prefix" })
+    }
+}

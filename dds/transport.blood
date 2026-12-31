@@ -1,0 +1,147 @@
+namespace bros.dds
+
+priv struct LoopbackEndpoint {
+    id: u64
+    publisher: bool
+    session: Session
+}
+
+priv fn loopback_ports(domain: u32, slot: u64, peer_slot: u64) -> bros.addressing.UnicastPorts
+    fails { bros.TransportError } {
+    if slot == peer_slot { fail .Backend { message: "loopback requires distinct local and peer slots" } }
+    let local = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
+        std.Overflow { .. } => fail .Backend { message: "loopback local RTPS ports out of range" },
+    }
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
+        std.Overflow { .. } => fail .Backend { message: "loopback peer RTPS ports out of range" },
+    }
+    local
+}
+
+priv fn bind_loopback_socket(ports: bros.addressing.UnicastPorts, discovery: bool) -> std.os.Fd from {}
+    needs { std.sys.Net } fails { bros.TransportError } {
+    let port = if discovery { ports.discovery } else { ports.user }
+    bros.udp.bind(std.sys.SocketAddr.localhost(port)) catch {
+        std.sys.IoError { kind, .. } => fail .Backend { message: "loopback bind on port $port: ${kind.message()}" },
+    }
+}
+
+priv fn validate_loopback_config(config: bros.EndpointConfig) fails { bros.TransportError } {
+    if config.qos.durability is .TransientLocal { fail .UnsupportedDurability }
+    if config.qos.reliability is .Reliable {
+        fail .Backend { message: "loopback requires best-effort reliability" }
+    }
+    let topic = topic_to_dds(config.topic) catch {
+        std.Malformed { .. } => fail .Backend { message: "invalid loopback ROS topic name" },
+    }
+    let _ = topic_from_dds(topic) catch {
+        std.Malformed { .. } => fail .Backend { message: "invalid loopback ROS topic name" },
+        std.Overflow { .. } => fail .Backend { message: "loopback DDS topic name exceeds the discovery limit" },
+    }
+    let _ = type_to_dds(config.type_name) catch {
+        std.Malformed { .. } => fail .Backend { message: "invalid loopback ROS message type name" },
+        std.Overflow { .. } => fail .Backend { message: "loopback DDS type name exceeds the discovery limit" },
+    }
+}
+
+priv fn loopback_prefix(id: u64) -> [u8; 12] needs { std.sys.Random } fails { bros.TransportError } {
+    let random = std.sys.Random.bytes(12) catch {
+        std.os.Errno { .. } => fail .Backend { message: "could not generate loopback RTPS GUID prefix" },
+    }
+    if random.len() != 12 { fail .Backend { message: "loopback Random returned the wrong byte count" } }
+    let prefix: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..12 { prefix[i] = random[i] }
+    // Separate endpoints even under a deterministic Random that repeats its bytes.
+    for i in 0..8 { prefix[i] ^= (id >> (i * 8)).to_u8() }
+    prefix
+}
+
+priv fn open_loopback_endpoint(
+    mut active: Option<LoopbackEndpoint>,
+    domain: u32,
+    slot: u64,
+    peer_slot: u64,
+    config: bros.EndpointConfig,
+    publisher: bool,
+) -> u64 needs { std.sys.Random } fails { bros.TransportError } {
+    if active.is_some() { fail .Backend { message: "loopback already has an active local endpoint" } }
+    validate_loopback_config(config)?
+    let effective = config.clone()
+    if effective.qos.depth == 0 { effective.qos.depth = bros.QoS.default().depth }
+    let id = std.sync.next_unique_id()
+    let session = Session.new(loopback_prefix(id)?, domain, slot, peer_slot, effective, publisher)?
+    active = .Some(LoopbackEndpoint { id, publisher, session: move session })
+    id
+}
+
+/// Scoped UDPv4 loopback transport with one directly addressed peer and one
+/// local endpoint at a time. Supports volatile best-effort KeepLast QoS; depth
+/// zero uses the default depth. Both unicast sockets stay bound for the scope.
+/// Publish and take poll discovery; samples published before a match are dropped.
+pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
+    let meta: std.os.Fd = bind_loopback_socket(ports, true)?
+    defer std.sys.Net.close_quiet(move meta)
+    let user: std.os.Fd = bind_loopback_socket(ports, false)?
+    defer std.sys.Net.close_quiet(move user)
+    let state: std.sync.Shared<std.sync.Mutex<Option<LoopbackEndpoint>>> = std.sync.Shared.new_mutex(.None)
+
+    fn advertise(config: bros.EndpointConfig) -> bros.PublisherId fails { bros.TransportError } {
+        let value = std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+            try open_loopback_endpoint(mut active, domain, slot, peer_slot, config, true)
+        })?
+        bros.PublisherId { value }
+    }
+
+    fn unadvertise(id: bros.PublisherId) fails { bros.TransportError } {
+        let removed = std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+            let .Some(endpoint) = active else { return false }
+            if endpoint.id != id.value || !endpoint.publisher { return false }
+            active = .None
+            true
+        })
+        if !removed { fail .UnknownPublisher }
+    }
+
+    fn subscribe(config: bros.EndpointConfig) -> bros.SubscriptionId fails { bros.TransportError } {
+        let value = std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+            try open_loopback_endpoint(mut active, domain, slot, peer_slot, config, false)
+        })?
+        bros.SubscriptionId { value }
+    }
+
+    fn unsubscribe(id: bros.SubscriptionId) fails { bros.TransportError } {
+        let removed = std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+            let .Some(endpoint) = active else { return false }
+            if endpoint.id != id.value || endpoint.publisher { return false }
+            active = .None
+            true
+        })
+        if !removed { fail .UnknownSubscription }
+    }
+
+    fn publish(id: bros.PublisherId, payload: [u8]) fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+            try {
+                let previous = active.take()
+                let .Some(endpoint) = move previous else { fail bros.TransportError.UnknownPublisher }
+                defer { active = .Some(move endpoint) }
+                if endpoint.id != id.value || !endpoint.publisher { fail bros.TransportError.UnknownPublisher }
+                endpoint.session.publish(meta, user, payload)?
+            }
+        })?
+    }
+
+    fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+            try {
+                let previous = active.take()
+                let .Some(endpoint) = move previous else { fail bros.TransportError.UnknownSubscription }
+                defer { active = .Some(move endpoint) }
+                if endpoint.id != id.value || endpoint.publisher { fail bros.TransportError.UnknownSubscription }
+                endpoint.session.take(meta, user)?
+            }
+        })?
+    }
+}
