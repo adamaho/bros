@@ -1,0 +1,141 @@
+namespace bros_cli
+
+priv const ROSIDL_INTERFACES: str = "rosidl_interfaces"
+priv const INTERFACE_OPTIONS: str = """
+  -h, --help          show this help message and exit
+  -m, --only-msgs     Print out only the message types
+  -s, --only-srvs     Print out only the service types
+  -a, --only-actions  Print out only the action types
+"""
+
+priv struct InterfaceError { message: str }
+
+priv enum InterfaceCommand {
+    Help(str),
+    Query { package: Option<str>, kinds: Vec<str> },
+}
+
+priv fn parse_interface_command(args: [str]) -> InterfaceCommand fails { UsageError } {
+    let error = UsageError { message: "expected interface list or interface package PACKAGE with optional -m, -s, -a filters" }
+    if args.len() < 2 { fail error }
+    let verb = args[1]
+    match verb {
+        "-h" | "--help" => return .Help("Usage:\n  bros interface list [-m] [-s] [-a]\n  bros interface package PACKAGE [-m] [-s] [-a]\n"),
+        "list" | "package" => {},
+        _ => fail error,
+    }
+
+    let is_package = verb == "package"
+    let package: Option<str> = .None
+    let options = true
+    let flags = ""
+    for arg in args[2..args.len()] {
+        if options && arg.starts_with("--") {
+            match arg {
+                "--" if is_package => options = false,
+                value if value.len() > 2 && "--help".starts_with(value) => flags.push("h"),
+                value if value.starts_with("--only-m") && "--only-msgs".starts_with(value) => flags.push("m"),
+                value if value.starts_with("--only-s") && "--only-srvs".starts_with(value) => flags.push("s"),
+                value if value.starts_with("--only-a") && "--only-actions".starts_with(value) => flags.push("a"),
+                _ => fail error,
+            }
+        } else if options && arg.starts_with("-") && arg.len() > 1 {
+            flags.push(arg[1..arg.len()])
+        } else {
+            if !is_package || package.is_some() || arg.is_empty() { fail error }
+            package = .Some(arg.clone())
+        }
+    }
+    let kinds: Vec<str> = []
+    for index in 0..flags.len() {
+        let flag = flags.byte(index)
+        if flag != 'm' && flag != 's' && flag != 'a' && flag != 'h' { fail error }
+    }
+    if flags.contains("h") {
+        let usage = if is_package { "package [-m] [-s] [-a] PACKAGE" } else { "list [-m] [-s] [-a]" }
+        return .Help("Usage: bros interface $usage\n\nOptions:\n$INTERFACE_OPTIONS\n")
+    }
+    if is_package && package.is_none() { fail error }
+    if flags.contains("m") { kinds.push("msg") }
+    if flags.contains("s") { kinds.push("srv") }
+    if flags.contains("a") { kinds.push("action") }
+    .Query { package, kinds }
+}
+
+priv fn interface_marker(package: str) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs }
+    fails { bros.ament_index.Error, std.sys.IoError, std.Malformed, InterfaceError }
+{
+    if bros.ament_index.has_resource("packages", package)?.is_none() {
+        fail InterfaceError { message: "Unknown package '$package'" }
+    }
+    let resource = bros.ament_index.get_resource(ROSIDL_INTERFACES, package) catch {
+        bros.ament_index.Error.ResourceNotFound { .. } => return [],
+        _ => ?,
+    }
+    resource.content.lines()
+}
+
+priv fn interface_names(lines: [str], kind: str) -> Vec<str> {
+    let prefix = "$kind/"
+    let suffix = ".$kind"
+    let names = std.Set.new<str>()
+    for line in lines {
+        if line.contains("_") { continue }
+        if !kind.is_empty() && (!line.starts_with(prefix) || !(line.ends_with(suffix) || line.ends_with(".idl"))) {
+            continue
+        }
+        let name = line.rfind(".") catch { std.NotFound { .. } => line.len() }
+        let _ = names.insert_str_view(line[..name])
+    }
+    let sorted = names.items()
+    sorted.sort()
+    sorted
+}
+
+priv fn interface_output(command: InterfaceCommand) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { InterfaceError, std.sys.IoError }
+{
+    let .Query { package, kinds } = command else {
+        let .Help(text) = command else { return "" }
+        return text.clone()
+    }
+    let listing = package.is_none()
+    let output = ""
+    try {
+        let sections: Vec<str> = if !kinds.is_empty() { kinds.clone() }
+            else if listing { ["msg", "srv", "action"] }
+            else { [""] }
+        let packages: Vec<str> = if package is .Some(name) { [name.clone()] }
+            else { bros.ament_index.get_resources(ROSIDL_INTERFACES)?.keys_view().to_vec() }
+        packages.sort()
+        let markers: Vec<Vec<str>> = []
+        for name in packages {
+            markers.push(interface_marker(name)?)
+        }
+        for kind in sections {
+            if listing {
+                output.push(match kind {
+                    "msg" => "Messages:\n",
+                    "srv" => "Services:\n",
+                    _ => "Actions:\n",
+                })
+            }
+            for index in 0..packages.len() {
+                let indent = if listing { "    " } else { "" }
+                for name in interface_names(markers[index], kind) {
+                    output.push("$indent${packages[index]}/$name\n")
+                }
+            }
+        }
+    } catch {
+        bros.ament_index.Error.MissingPrefixPath => fail InterfaceError { message: "AMENT_PREFIX_PATH is not set or is empty" },
+        bros.ament_index.Error.InvalidResourceName { name } => fail InterfaceError { message: "Invalid package name '$name'" },
+        std.Malformed { .. } => fail InterfaceError { message: "Invalid ament interface marker" },
+        InterfaceError { message } => fail InterfaceError { message },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail InterfaceError { message: "Could not query the ament interface index" },
+    }
+    output
+}

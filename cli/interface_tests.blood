@@ -1,0 +1,67 @@
+namespace bros_cli
+
+test "interface list groups and sorts installed types across overlays" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let index = "share/ament_index/resource_index"
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay:/underlay")
+        std.sys.Fs.make_dir_all("/overlay/$index/rosidl_interfaces")?
+        std.sys.Fs.make_dir_all("/underlay/$index/rosidl_interfaces")?
+        std.sys.Fs.make_dir_all("/underlay/$index/packages")?
+        std.sys.write_text("/underlay/$index/packages/robot_msgs", "")?
+        std.sys.write_text("/underlay/$index/packages/alpha_msgs", "")?
+        std.sys.write_text("/underlay/$index/rosidl_interfaces/robot_msgs", "msg/Shadowed.msg\n")?
+        std.sys.write_text("/underlay/$index/rosidl_interfaces/alpha_msgs", "msg/Alpha.idl\n")?
+        let interfaces = "srv/Reset.srv\r\nmsg/Zebra.msg\r\naction/Move.action\r\nmsg/Beta.idl\r\nmsg/Zebra.idl\r\n"
+        interfaces.push("action/Move.idl\r\nsrv/Reset_Request.idl\r\nmsg/Hidden_Type.msg\r\nmsg/Ignored.txt\r\n")
+        std.sys.write_text("/overlay/$index/rosidl_interfaces/robot_msgs", interfaces)?
+
+        let all = parse_interface_command(["interface", "list"])?
+        let messages = "Messages:\n    alpha_msgs/msg/Alpha\n    robot_msgs/msg/Beta\n    robot_msgs/msg/Zebra\n"
+        assert interface_output(all)? == "${messages}Services:\n    robot_msgs/srv/Reset\nActions:\n    robot_msgs/action/Move\n"
+        let selected = parse_interface_command(["interface", "list", "-sa", "--only-actions"])?
+        assert interface_output(selected)? == "Services:\n    robot_msgs/srv/Reset\nActions:\n    robot_msgs/action/Move\n"
+        let pkg = parse_interface_command(["interface", "package", "--only-actions", "robot_msgs", "-m"])?
+        assert interface_output(pkg)? == "robot_msgs/msg/Beta\nrobot_msgs/msg/Zebra\nrobot_msgs/action/Move\n"
+        let all_in_pkg = parse_interface_command(["interface", "package", "robot_msgs"])?
+        assert interface_output(all_in_pkg)? ==
+            "robot_msgs/action/Move\nrobot_msgs/msg/Beta\nrobot_msgs/msg/Ignored\nrobot_msgs/msg/Zebra\nrobot_msgs/srv/Reset\n"
+    }
+}
+
+test "interface package distinguishes no interfaces from an unknown package" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let index = "/prefix/share/ament_index/resource_index"
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/prefix")
+        std.sys.Fs.make_dir_all("$index/packages")?
+        std.sys.write_text("$index/packages/no_interfaces", "")?
+        let installed = parse_interface_command(["interface", "package", "no_interfaces", "--only-srvs"])?
+        assert interface_output(installed)? == ""
+        let actions = parse_interface_command(["interface", "list", "-a"])?
+        assert interface_output(actions)? == "Actions:\n"
+        let missing = parse_interface_command(["interface", "package", "missing_msgs"])?
+        let message = interface_output(missing) catch {
+            InterfaceError { message } => message,
+            _ => ?,
+        }
+        assert message == "Unknown package 'missing_msgs'"
+    }
+}
+
+test "interface commands reject unexpected or missing operands" {
+    let invalid: Vec<Vec<str>> = [
+        ["interface"], ["interface", "show"], ["interface", "list", "alpha_msgs"],
+        ["interface", "list", "-mx"], ["interface", "list", "--only-"],
+        ["interface", "package", "-m"], ["interface", "package", "one", "two"],
+    ]
+    for args in invalid {
+        assert (try parse_command(args)).is_err()
+    }
+}
+
+test "interface package help does not require a package or installation" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let help = interface_output(parse_interface_command(["interface", "package", "-h"])?)?
+        assert help.starts_with("Usage: bros interface package")
+        assert help.ends_with("Print out only the action types\n")
+    }
+}

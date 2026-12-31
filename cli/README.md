@@ -199,6 +199,23 @@ matching prefix in search-path order, so an overlay before its underlay wins.
 A missing package or an unset or empty `AMENT_PREFIX_PATH` exits 1.
 Invalid command arguments exit 2.
 
+## List installed interface types
+
+```sh
+.blood/bros interface list
+.blood/bros interface list --only-srvs --only-actions
+.blood/bros interface package std_msgs -m
+```
+
+These commands read installed `rosidl_interfaces` markers in
+`AMENT_PREFIX_PATH`, with the first marker for each package taking precedence.
+`list` prints sorted `Messages:`, `Services:`, and `Actions:` sections.
+`package` prints `PACKAGE/KIND/TYPE` names without headings. Use
+`-m` (`--only-msgs`), `-s` (`--only-srvs`), and `-a` (`--only-actions`)
+alone or together to select interface kinds. `package` sorts names within
+each selected kind, or sorts all names when no filters are given. An installed
+package without matching interfaces prints nothing; an unknown package exits 1.
+
 ## Run an installed executable
 
 ```sh
