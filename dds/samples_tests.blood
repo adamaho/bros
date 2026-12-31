@@ -557,14 +557,11 @@ test "DDS session forgets samples when a writer rematches before the next user d
         let other_first = sample_test_piece(9, 1, SAMPLE_TEST_BYTES[..4])
         other_first.writer_id = [0, 0, 2, 3]
         sample_test_fragment(mut first, other_first)
-        let tail = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
-        sample_test_fragment(mut tail, sample_test_piece(9, 2, SAMPLE_TEST_BYTES[4..]))
         let other_tail = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
         let other_last = sample_test_piece(9, 2, SAMPLE_TEST_BYTES[4..])
         other_last.writer_id = [0, 0, 2, 3]
         sample_test_fragment(mut other_tail, other_last)
         let prior = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 8, SAMPLE_TEST_BYTES)?
-        let restarted = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 1, SAMPLE_TEST_BYTES)?
 
         for loss in [SampleWriterLoss.Expiry, SampleWriterLoss.Replacement,
             SampleWriterLoss.Retirement, SampleWriterLoss.RetirementAndRematch] {
@@ -576,11 +573,18 @@ test "DDS session forgets samples when a writer rematches before the next user d
             assert session.take(meta, user)? == .Some(SAMPLE_TEST_BYTES.to_vec())
             assert session.inbox.pending.len() == 2
 
-            let rematch = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
-            let live = match_sedp(writer, true, [0; 4], 4)?
+            let rematch_prefix: [u8; 12] = if loss is .Replacement { [3; 12] } else { SAMPLE_TEST_REMOTE }
+            let rematch_writer = writer.clone()
+            rematch_writer.endpoint_guid = packet_guid(rematch_prefix, SAMPLE_WRITER_ID)
+            let rematch = sample_test_packet(rematch_prefix, SAMPLE_TEST_LOCAL)
+            let live = match_sedp(rematch_writer, true, [0; 4], 4)?
             match loss {
                 .Expiry => std.sys.Clock.Test.advance(std.time.millis(5_000)),
-                .Replacement => bros.udp.send(sender, meta_addr, participant_packet([3; 12], 100, 1, true, 1)?)?,
+                .Replacement => {
+                    bros.udp.send(sender, meta_addr, participant_packet(rematch_prefix, 100, 1, true, 1)?)?
+                    // The retiring participant's queued DATA and SPDP must not bring it back.
+                    bros.udp.send(sender, user_addr, prior)?
+                },
                 .Retirement => {
                     let retired = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
                     retired.push_bytes(match_retirement(3, 3, .Some(writer.endpoint_guid), []))
@@ -600,13 +604,22 @@ test "DDS session forgets samples when a writer rematches before the next user d
             rematch.push_bytes(live)
             bros.udp.send(sender, meta_addr, announcement)?
             bros.udp.send(sender, meta_addr, rematch)?
+            let tail = sample_test_packet(rematch_prefix, SAMPLE_TEST_LOCAL)
+            sample_test_fragment(mut tail, sample_test_piece(9, 2, SAMPLE_TEST_BYTES[4..]))
             bros.udp.send(sender, user_addr, tail)?
             assert session.take(meta, user)?.is_none()
-            assert session.peer.endpoints().len() >= 1
+            assert session.peer.remote() == .Some(rematch_prefix)
+            assert session.peer.endpoints().any { endpoint => endpoint.endpoint_guid == rematch_writer.endpoint_guid }
+            if loss is .Replacement {
+                assert session.inbox.sequences.is_empty()
+                assert session.inbox.pending.len() == 1
+                assert session.inbox.pending[0].sequence.guid == rematch_writer.endpoint_guid
+            }
             if loss is .Retirement | .RetirementAndRematch {
                 bros.udp.send(sender, user_addr, other_tail)?
                 assert session.take(meta, user)? == .Some(SAMPLE_TEST_BYTES.to_vec())
             }
+            let restarted = data_packet(rematch_prefix, SAMPLE_TEST_READER, 1, SAMPLE_TEST_BYTES)?
             bros.udp.send(sender, user_addr, restarted)?
             assert session.take(meta, user)? == .Some(SAMPLE_TEST_BYTES.to_vec())
         }
