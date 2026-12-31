@@ -1,4 +1,6 @@
-# Manual-by-topic liveliness over DDS
+# Liveliness over DDS loopback
+
+## Manual-by-topic
 
 Two Blood processes exchange `std_msgs/msg/String` on `/liveliness_chatter`
 over UDP loopback. The writer uses DDS participant slot 0 and the reader uses
@@ -62,3 +64,38 @@ The `MultiLoopback` writer on slot 0 waits for both readers before asserting.
 The `Loopback` reader on slot 1 and `SharedLoopback` reader on slot 2 must
 each observe the same three transitions. The writer still counts one loss
 for its single lease.
+
+## Automatic reader with stock Fast DDS
+
+In the pinned Lyrical container, a stock reliable publisher writes one
+sample, then stays idle. The configured Blood `Loopback` subscription
+checks discovery, delivery, and three seconds of liveliness with a
+one-second lease. The harness kills the stock process without discovery
+teardown, so the reader must report that the lease expired while the
+original match is still present.
+
+```sh
+mkdir -p .blood
+blood build liveliness_loopback.main -o .blood/liveliness-loopback
+docker run --init --rm --pull never --network none -i \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST -e PYTHONUNBUFFERED=1 \
+  -v "$PWD/.blood/liveliness-loopback:/live:ro" \
+  ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5 \
+  timeout -k 2s 20s bash -se <<'SH'
+ros2 topic pub /liveliness_chatter std_msgs/msg/String '{data: stock}' \
+  --once --keep-alive 30 --max-wait-time-secs 8 \
+  --qos-liveliness automatic --qos-liveliness-lease-duration-seconds 1 >/tmp/pub.log 2>&1 &
+publisher=$!
+/live reader-automatic >/tmp/reader.log 2>&1 &
+reader=$!
+trap 'kill "$publisher" "$reader" 2>/dev/null || true; cat /tmp/pub.log /tmp/reader.log' EXIT
+until grep -q 'stock writer stayed alive without samples for three leases' /tmp/reader.log; do
+  kill -0 "$publisher" "$reader"
+  sleep 0.05
+done
+kill -KILL "$publisher"
+wait "$publisher" 2>/dev/null || true
+wait "$reader"
+SH
+```

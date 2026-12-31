@@ -10,6 +10,7 @@ priv enum WriterActivity {
 @derive(Copy)
 priv struct ReaderWriterLiveliness {
     guid: [u8; 16]
+    kind: bros.Liveliness
     state: bros.WriterLiveliness
     best_effort_count: Option<u32> = .None
 }
@@ -20,9 +21,9 @@ priv struct ReaderLiveliness {
     changes: bros.LivelinessChangedCounter = bros.LivelinessChangedCounter.new()
 }
 
-priv fn tracked_liveliness_writer(writers: [bros.rtps.SedpEndpoint], guid: [u8; 16]) -> bool {
+priv fn tracked_liveliness_writer(writers: [bros.rtps.SedpEndpoint], guid: [u8; 16], kind: bros.Liveliness) -> bool {
     (writers.find_index { writer =>
-        writer.endpoint_guid == guid && writer.liveliness is .ManualByTopic
+        writer.endpoint_guid == guid && writer.liveliness == kind
             && writer.liveliness_lease_duration_ns.is_some()
     }).is_some()
 }
@@ -30,16 +31,33 @@ priv fn tracked_liveliness_writer(writers: [bros.rtps.SedpEndpoint], guid: [u8; 
 priv fn observe_reader_liveliness(mut liveliness: ReaderLiveliness, writers: [bros.rtps.SedpEndpoint],
     guid: [u8; 16], activity: WriterActivity) needs { std.sys.Clock } {
     let .Some(lease) = liveliness.lease else { return }
-    if !tracked_liveliness_writer(writers, guid) { return }
+    if !tracked_liveliness_writer(writers, guid, .ManualByTopic) { return }
+    let count: Option<u32> = if activity is .BestEffortLiveliness(value) { .Some(value) } else { .None }
+    record_reader_assertion(mut liveliness, guid, .ManualByTopic, lease, count)
+}
+
+priv fn renew_automatic_writers(mut liveliness: ReaderLiveliness, writers: [bros.rtps.SedpEndpoint],
+    prefix: [u8; 12]) needs { std.sys.Clock } {
+    let .Some(lease) = liveliness.lease else { return }
+    for writer in writers {
+        if writer.liveliness is .Automatic && writer.liveliness_lease_duration_ns.is_some()
+            && std.bytes.eq(writer.endpoint_guid[..12], prefix) {
+            record_reader_assertion(mut liveliness, writer.endpoint_guid, .Automatic, lease, .None)
+        }
+    }
+}
+
+priv fn record_reader_assertion(mut liveliness: ReaderLiveliness, guid: [u8; 16], kind: bros.Liveliness,
+    lease: u64, count: Option<u32>) needs { std.sys.Clock } {
     let i = liveliness.writers.find_index { writer => writer.guid == guid } ?? liveliness.writers.len()
     let writer = if i < liveliness.writers.len() { liveliness.writers[i] }
-        else { ReaderWriterLiveliness { guid, state: .Unasserted } }
-    if activity is .BestEffortLiveliness(count) {
+        else { ReaderWriterLiveliness { guid, kind, state: .Unasserted } }
+    if count is .Some(current) {
         if writer.best_effort_count is .Some(previous) {
-            let distance = count.wrapping_sub(previous)
+            let distance = current.wrapping_sub(previous)
             if distance == 0 || distance >= 0x8000_0000 { return }
         }
-        writer.best_effort_count = .Some(count)
+        writer.best_effort_count = count
     }
 
     let now = std.sys.Clock.now()
@@ -68,7 +86,7 @@ priv fn reconcile_reader_liveliness(mut liveliness: ReaderLiveliness, prefix: [u
     let changes = liveliness.changes
     liveliness.writers.retain { writer =>
         if !std.bytes.eq(writer.guid[..12], prefix) { return true }
-        let retained = !retired.contains(writer.guid) && tracked_liveliness_writer(endpoints, writer.guid)
+        let retained = !retired.contains(writer.guid) && tracked_liveliness_writer(endpoints, writer.guid, writer.kind)
         if !retained { changes.record(writer.state, .Unasserted) }
         retained
     }

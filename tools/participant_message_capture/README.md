@@ -56,4 +56,5 @@ endpoints (mask bits `0x400` and `0x800`) and omits
 The [Blood tests](../../participant_liveliness_tests.blood) use two full
 captured WLP datagrams and extracted discovery parameters. They verify the
 static codec and discovery metadata only. The capture does not exercise Blood
-as a DDS participant or establish live interoperability.
+as a DDS participant. The [automatic Loopback reader example](../../examples/liveliness_loopback/README.md#automatic-reader-with-stock-fast-dds)
+exercises live discovery and automatic lease renewal separately.

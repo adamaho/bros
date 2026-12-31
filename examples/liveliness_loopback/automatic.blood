@@ -1,0 +1,73 @@
+namespace liveliness_loopback
+
+priv fn read_automatic()
+    needs { bros.Transport, bros.MatchedEvents, bros.LivelinessEvents, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("automatic_liveliness_reader", "/")?
+    let subscription = node.create_subscription<bros.std_msgs.msg.String>(TOPIC, bros.QoS {
+        liveliness_lease_duration_ns: .Some(LEASE_NS), ..bros.QoS.default()
+    })?
+    defer subscription.destroy()?
+
+    let alive = bros.LivelinessChangedStatus {
+        alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+    }
+    let dead = bros.LivelinessChangedStatus {
+        alive_count: 0, not_alive_count: 1, alive_count_change: -1, not_alive_count_change: 1,
+    }
+    let matched = false
+    let asserted = false
+    let received = false
+    let discovery = std.time.Timer.start()
+    while !matched || !asserted || !received {
+        if discovery.elapsed_ms() >= TIMEOUT_MS {
+            fail bros.TransportError.Backend { message: "automatic discovery timed out (matched=$matched, alive=$asserted, sample=$received)" }
+        }
+        if subscription.take()? is .Some(sample) {
+            if received || sample.data != "stock" {
+                fail bros.TransportError.Backend { message: "unexpected stock sample" }
+            }
+            received = true
+        }
+        if subscription.take_subscription_matched()? is .Some(status) {
+            if matched || status != MATCH {
+                fail bros.TransportError.Backend { message: "expected one stock writer match" }
+            }
+            matched = true
+        }
+        if subscription.take_liveliness_changed()? is .Some(status) {
+            if asserted || status != alive {
+                fail bros.TransportError.Backend { message: "expected one automatic writer alive" }
+            }
+            asserted = true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.write_out("reader: matched one live stock writer and received its only sample\n")?
+
+    let quiet = std.time.Timer.start()
+    while quiet.elapsed_ns() < 3 * LEASE_NS {
+        if subscription.take()?.is_some() || subscription.take_subscription_matched()?.is_some()
+            || subscription.take_liveliness_changed()?.is_some() {
+            fail bros.TransportError.Backend { message: "stock writer did not stay alive and silent on the original match" }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.write_out("reader: stock writer stayed alive without samples for three leases\n")?
+
+    let loss = std.time.Timer.start()
+    while loss.elapsed_ns() < 2 * LEASE_NS {
+        if subscription.take()?.is_some() || subscription.take_subscription_matched()?.is_some() {
+            fail bros.TransportError.Backend { message: "automatic lease ended with an unexpected sample or match change" }
+        }
+        if subscription.take_liveliness_changed()? is .Some(status) {
+            if status != dead {
+                fail bros.TransportError.Backend { message: "expected exactly one automatic writer to become not alive" }
+            }
+            std.sys.Stdio.write_out("reader: automatic lease expired on the original match\n")?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "automatic lease expiry after publisher loss" }
+}

@@ -59,6 +59,7 @@ pub struct Peer {
     priv track_topic_events: bool
     priv remote_prefix: Option<[u8; 12]>
     priv last_spdp_sn: i64
+    priv participant_message_writer: bool = false
     priv default_unicast: Vec<bros.rtps.Udpv4Locator>
     priv reader: bros.rtps.ReaderState
     priv announcement: PeerAnnouncement
@@ -201,6 +202,7 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut events: TopicEvents)
 
     let remote = peer.remote_prefix
     let last_spdp_sn = peer.last_spdp_sn
+    let participant_message_writer = peer.participant_message_writer
     let default_unicast: Option<Vec<bros.rtps.Udpv4Locator>> = .None
     let needs_route = requires_endpoint_route(peer)
     let allows_implicit_route = !needs_route || !peer.default_unicast.is_empty()
@@ -233,10 +235,11 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut events: TopicEvents)
             let data_writer = sub.body[8..12]
             if (sub.flags & 4) != 0 && std.bytes.eq(data_writer, PEER_SPDP_WRITER)
                 && (std.bytes.eq(data_reader, PEER_SPDP_READER) || std.bytes.eq(data_reader, [0; 4])) {
-                if participant_defaults(sub, source, peer.peer_port, required_endpoints)? is .Some((sn, locators))
+                if participant_defaults(sub, source, peer.peer_port, required_endpoints)? is .Some((sn, locators, has_writer))
                     && sn > last_spdp_sn {
                     remote = .Some(source)
                     last_spdp_sn = sn
+                    participant_message_writer = has_writer
                     let allowed = !needs_route || !locators.is_empty()
                     if peer.track_topic_events && allowed != allows_implicit_route {
                         // Earlier SEDP changes in this datagram already use the old defaults.
@@ -304,6 +307,7 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut events: TopicEvents)
     let refresh_routes = needs_route && (default_unicast.is_some() || changed)
     peer.remote_prefix = remote
     peer.last_spdp_sn = last_spdp_sn
+    peer.participant_message_writer = participant_message_writer
     if default_unicast is .Some(locators) { peer.default_unicast = move locators }
     peer.reader = reader
     peer.announcement = announcement
@@ -336,7 +340,7 @@ priv fn resolve_endpoint_routes(endpoints: [bros.rtps.SedpEndpoint], defaults: [
 }
 
 priv fn participant_defaults(sub: bros.rtps.Submessage, source: [u8; 12], peer_port: u16, required: u32)
-    -> Option<(i64, Vec<bros.rtps.Udpv4Locator>)> fails { std.Malformed } {
+    -> Option<(i64, Vec<bros.rtps.Udpv4Locator>, bool)> fails { std.Malformed } {
     let .Some(data) = bros.rtps.parse_live_data(sub)? else { return .None }
     let (spdp, defaults) = bros.rtps.decode_spdp_with_defaults(data.payload)?
     let guid = spdp.participant_guid
@@ -344,7 +348,7 @@ priv fn participant_defaults(sub: bros.rtps.Submessage, source: [u8; 12], peer_p
     for locator in spdp.metatraffic_unicast {
         if locator.address == PEER_LOOPBACK && locator.port == peer_port {
             defaults.retain { locator => locator.address == PEER_LOOPBACK }
-            return .Some((data.writer_sn, move defaults))
+            return .Some((data.writer_sn, move defaults, spdp.has_participant_message_writer()))
         }
     }
     .None

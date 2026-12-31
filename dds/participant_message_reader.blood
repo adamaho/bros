@@ -1,0 +1,73 @@
+namespace bros.dds
+
+priv struct ParticipantMessageReader {
+    state: bros.rtps.ReaderState = bros.rtps.ReaderState.new()
+    heartbeat_count: Option<u32> = .None
+    last_assertion: i64 = 0
+}
+
+priv fn participant_message_pair(reader_id: [u8; 4], writer_id: [u8; 4]) -> bool {
+    writer_id == bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID
+        && (reader_id == bros.rtps.PARTICIPANT_MESSAGE_READER_ID || reader_id == [0; 4])
+}
+
+// Participant assertions have no payload to queue for ordered delivery.
+// Track reliable receipt in the normal 256-sequence window, while only a
+// newer automatic assertion is allowed to update the leases.
+priv fn observe_participant_messages(mut reader: ParticipantMessageReader, raw: [u8], local: [u8; 12], remote: [u8; 12])
+    -> (Option<bros.rtps.AckNack>, bool) fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    if message.header.guid_prefix != remote { return (.None, false) }
+    let staged = reader.clone()
+    let from_peer = true
+    let to_local = true
+    let reply_allowed = false
+    let reply_required = false
+    while message.next()? is .Some(sub) {
+        if sub.id == PEER_INFO_SRC {
+            if sub.body.len() < 20 { fail std.Malformed { at: sub.body.len() } }
+            from_peer = std.bytes.eq(sub.body[8..20], remote)
+            continue
+        }
+        if sub.id == PEER_INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            to_local = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
+            continue
+        }
+        if !from_peer || !to_local { continue }
+        match sub.id {
+            bros.rtps.DATA => {
+                let .Some(assertion) = bros.rtps.parse_participant_liveliness(sub, remote)? else { continue }
+                if staged.state.deliver(assertion.writer_sn) && assertion.kind is .Automatic
+                    && assertion.writer_sn > staged.last_assertion {
+                    staged.last_assertion = assertion.writer_sn
+                }
+            },
+            bros.rtps.GAP => {
+                let gap = bros.rtps.parse_gap(sub)?
+                if participant_message_pair(gap.reader_id, gap.writer_id) { staged.state.on_gap(gap) }
+            },
+            bros.rtps.HEARTBEAT => {
+                let beat = bros.rtps.parse_heartbeat(sub)?
+                if !participant_message_pair(beat.reader_id, beat.writer_id) { continue }
+                let count = beat.count.to_u32()
+                if staged.heartbeat_count is .Some(previous) {
+                    let distance = count.wrapping_sub(previous)
+                    if distance == 0 || distance >= 0x8000_0000 { continue }
+                }
+                staged.state.observe_heartbeat(beat)?
+                staged.heartbeat_count = .Some(count)
+                reply_allowed = reply_allowed || !beat.final_flag || !beat.liveliness
+                reply_required = reply_required || !beat.final_flag
+            },
+            _ => (),
+        }
+    }
+    let ack: Option<bros.rtps.AckNack> = if reply_allowed {
+        staged.state.heartbeat_reply(bros.rtps.PARTICIPANT_MESSAGE_READER_ID,
+            bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID, reply_required)?
+    } else { .None }
+    let renew = staged.last_assertion > reader.last_assertion
+    reader = move staged
+    (ack, renew)
+}

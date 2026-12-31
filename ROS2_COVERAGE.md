@@ -109,15 +109,17 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   checked a one-second manual-by-topic lease with one and two readers.
   Each reader observed an assertion without data, expiry, and recovery
   on the original match. The writer reported one loss in each run.
+- **Configured loopback:** The [automatic reader probe](examples/liveliness_loopback/README.md#automatic-reader-with-stock-fast-dds)
+  uses a reliable `Loopback` subscription and a stock Lyrical Fast DDS 3.6.3
+  publisher with a one-second automatic lease. It checks discovery, lease
+  renewals with no user samples, and expiry on the original match after
+  abrupt publisher loss.
 - **Wire fixture:** The [participant-message capture](tools/participant_message_capture/README.md)
   records automatic and manual-by-participant writer-liveliness DATA from
   unmodified Lyrical Fast DDS peers. Blood decodes both kinds and produces
   byte-identical DATA submessages. SPDP exposes the discovered writer/reader
   flags and reader reliability; the capture also checks the corresponding SEDP
-  liveliness policies. This is static wire support. Blood's live transports
-  do not advertise the participant-message endpoints or exchange their DATA
-  and reliable control traffic. Participant assertions, renewal scheduling and
-  lease events for these DDS modes remain unverified and unsupported over the wire.
+  liveliness policies.
 
 ### Sensor data, mapping and recording
 

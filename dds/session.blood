@@ -39,6 +39,7 @@ pub struct Session {
     priv service_direction: Option<ServiceDirection>
     priv deadline: bros.DeadlineCounter
     priv reader_liveliness: ReaderLiveliness
+    priv participant_messages: Option<ParticipantMessageReader> = .None
     priv writer_liveliness: SessionWriterLiveliness
     priv topic_events: TopicEvents
     priv peer: Peer
@@ -64,7 +65,11 @@ pub struct Session {
 pub fn Session.new(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, config: bros.EndpointConfig, publisher: bool)
     -> Session fails { bros.TransportError } {
     let entity = if publisher { SAMPLE_WRITER_ID } else { SAMPLE_READER_ID }
-    Session.new_shared(local, domain, slot, peer_slot, config, entity)?
+    let session = Session.new_shared(local, domain, slot, peer_slot, config, entity)?
+    if !publisher && config.qos.liveliness is .Automatic && config.qos.liveliness_lease_duration_ns.is_some() {
+        session.participant_messages = .Some(ParticipantMessageReader {})
+    }
+    move session
 }
 
 // The shared participant supplies discovery matches and owns the graph writer.
@@ -517,6 +522,9 @@ priv fn remember_session_peer(mut session: Session, prefix: [u8; 12]) {
 priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12]>, retired: Vec<[u8; 16]>) {
     let remote = session.peer.remote()
     if remote != previous {
+        if session.participant_messages.is_some() {
+            session.participant_messages = .Some(ParticipantMessageReader {})
+        }
         reset_sample_writers(mut session.inbox)
         session.reliable_inbox.reconcile([])
     } else if remote is .Some(prefix) {
@@ -579,6 +587,17 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         if reply is .Some(ack) {
             let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, prefix, ack))?
         }
+        if session.peer.participant_message_writer && session.participant_messages is .Some(current) {
+            let reader = current.clone()
+            let (ack, renew) = observe_participant_messages(mut reader, session.bytes, session.local, prefix) ?? (.None, false)
+            session.participant_messages = .Some(move reader)
+            if renew {
+                renew_automatic_writers(mut session.reader_liveliness, session.peer.endpoints(), prefix)
+            }
+            if ack is .Some(reply) {
+                let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, prefix, reply))?
+            }
+        }
         if move std.mem.take(mut graph) is .Some(graph_writer) {
             defer { graph = .Some(move graph_writer) }
             if (graph_writer.observe_meta(session.bytes, prefix) ?? .None) is .Some(ack) {
@@ -590,10 +609,11 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     if now >= session.next_spdp {
         if session.spdp_sn == std.i64.MAX { fail std.Overflow {} }
         let next_sn = session.spdp_sn + 1
+        let extra = if session.participant_messages.is_some() { bros.rtps.PARTICIPANT_MESSAGE_READER_BIT } else { 0 }
         let packet = if graph is .Some(graph_writer) {
-            graph_writer.participant_packet(session.domain, session.slot, next_sn)?
+            graph_participant_packet(graph_writer, session.domain, session.slot, next_sn, extra)?
         } else {
-            participant_packet(session.local, session.domain, session.slot, session.publisher, next_sn)?
+            topic_participant_packet(session.local, session.domain, session.slot, session.publisher, next_sn, extra)?
         }
         if send_session_packet(meta, session.peer_meta, packet)? {
             session.spdp_sn = next_sn

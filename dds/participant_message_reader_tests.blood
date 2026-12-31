@@ -1,0 +1,138 @@
+namespace bros.dds
+
+priv const WLP_LOCAL: [u8; 12] = [1; 12]
+priv const WLP_REMOTE: [u8; 12] = [2; 12]
+priv const WLP_OTHER: [u8; 12] = [3; 12]
+priv const WLP_READER: [u8; 4] = bros.rtps.PARTICIPANT_MESSAGE_READER_ID
+priv const WLP_WRITER: [u8; 4] = bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID
+
+priv fn test_wlp_data(sn: i64, prefix: [u8; 12] = WLP_REMOTE, kind: bros.rtps.ParticipantLivelinessKind = .Automatic)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    bros.rtps.encode_participant_liveliness(bros.rtps.ParticipantLiveliness { participant_prefix: prefix, kind, writer_sn: sn })?
+}
+
+priv fn test_wlp_heartbeat(first_sn: i64, last_sn: i64, count: i32) -> Vec<u8> fails { std.Malformed } {
+    bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: [0; 4], writer_id: WLP_WRITER, first_sn, last_sn, count, final_flag: false, liveliness: false,
+    }, true)?
+}
+
+test "Participant-message reliable reader bounds holes, handles history jumps and rejects stale control" {
+    let reader = ParticipantMessageReader {}
+    let packet = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+    packet.push_bytes(test_wlp_data(std.i64.MAX)?)
+    packet.push_bytes(test_wlp_heartbeat(1, std.i64.MAX, 3)?)
+    let (reply, asserted) = observe_participant_messages(mut reader, packet, WLP_LOCAL, WLP_REMOTE)?
+    let holes = reply.get()?.reader_sn_state
+    assert !asserted && holes.base() == 1 && holes.num_bits() == 256
+    assert holes.requests(256) && !holes.requests(257)
+
+    let next = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+    next.push_bytes(test_wlp_heartbeat(std.i64.MAX, std.i64.MAX, 2)?)
+    next.push_bytes(test_wlp_data(std.i64.MAX)?)
+    let (reply, asserted) = observe_participant_messages(mut reader, next, WLP_LOCAL, WLP_REMOTE)?
+    assert reply.is_none() && !asserted
+
+    let repair = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+    let gap = bros.rtps.Gap.new(WLP_READER, WLP_WRITER, 1, bros.rtps.SequenceNumberSet.new(std.i64.MAX, [])?)?
+    repair.push_bytes(bros.rtps.encode_gap(gap, true))
+    repair.push_bytes(test_wlp_heartbeat(std.i64.MAX, std.i64.MAX, 4)?)
+    let (reply, asserted) = observe_participant_messages(mut reader, repair, WLP_LOCAL, WLP_REMOTE)?
+    assert !asserted && reply.get()?.reader_sn_state.requests(std.i64.MAX)
+
+    let final = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+    final.push_bytes(test_wlp_data(std.i64.MAX)?)
+    final.push_bytes(test_wlp_heartbeat(std.i64.MAX, std.i64.MAX, 5)?)
+    let (reply, asserted) = observe_participant_messages(mut reader, final, WLP_LOCAL, WLP_REMOTE)?
+    let ack = reply.get()?
+    assert asserted && ack.reader_id == WLP_READER && ack.writer_id == WLP_WRITER
+    assert ack.final_flag && ack.reader_sn_state.base() == std.i64.MAX && ack.reader_sn_state.num_bits() == 0
+    let (reply, asserted) = observe_participant_messages(mut reader, final, WLP_LOCAL, WLP_REMOTE)?
+    assert reply.is_none() && !asserted
+}
+
+test "Configured DDS reader renews only for fresh admitted automatic participant DATA" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(7412))?
+        defer std.sys.Net.close_quiet(move peer)
+        let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(meta)?)
+        let config = session_config()
+        config.qos.liveliness_lease_duration_ns = .Some(10)
+        let reader = Session.new(WLP_LOCAL, 0, 0, 1, config, false)?
+        reader.poll(meta, user)?
+        let announcement = bros.rtps.decode_spdp_packet(session_test_datagram(peer)?)?
+        assert announcement[0].participant_message_reader_reliability() is .Some(.Reliable)
+        assert !announcement[0].has_participant_message_writer()
+
+        let writer = session_test_endpoint(packet_guid(WLP_REMOTE, SAMPLE_WRITER_ID), 7413, .BestEffort)
+        writer.liveliness_lease_duration_ns = .Some(10)
+        let manual = writer.clone()
+        manual.endpoint_guid = packet_guid(WLP_REMOTE, [0, 0, 2, 3])
+        manual.liveliness = .ManualByParticipant
+        session_test_match(mut reader, WLP_REMOTE, [writer.clone(), manual.clone()])?
+        let first = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        first.push_bytes(test_wlp_data(1)?)
+        bros.udp.send(peer, target, first)?
+        reader.poll(meta, user)?
+        assert reader.take_liveliness_changed()?.is_none() // Writer not advertised in SPDP yet.
+
+        let spdp = topic_participant_packet(WLP_REMOTE, 0, 1, true, 2, bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT)?
+        bros.udp.send(peer, target, spdp)?
+        first.push_bytes(test_wlp_heartbeat(1, 1, 1)?)
+        bros.udp.send(peer, target, first)?
+        reader.poll(meta, user)?
+        let ack = session_test_ack(session_test_datagram(peer)?, WLP_LOCAL, WLP_REMOTE)?
+        assert ack.reader_id == WLP_READER && ack.writer_id == WLP_WRITER && ack.reader_sn_state.base() == 2
+        assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+        })
+
+        std.sim.ClockCtrl.advance(8)
+        let renewal = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        renewal.push_bytes(test_wlp_data(3)?)
+        bros.udp.send(peer, target, renewal)?
+        reader.poll(meta, user)?
+        std.sim.ClockCtrl.advance(9)
+        assert reader.take_liveliness_changed()?.is_none()
+
+        let older = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        older.push_bytes(test_wlp_data(2)?)
+        let wrong_destination = directed_discovery_packet(WLP_REMOTE, WLP_OTHER)
+        wrong_destination.push_bytes(test_wlp_data(4)?)
+        let wrong_payload = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        wrong_payload.push_bytes(test_wlp_data(4, WLP_OTHER)?)
+        let wrong_source = directed_discovery_packet(WLP_OTHER, WLP_LOCAL)
+        wrong_source.push_bytes(test_wlp_data(4, WLP_OTHER)?)
+        let redirected = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        redirected.push_bytes([PEER_INFO_SRC, 1, 20, 0, 0, 0, 0, 0, 2, 3, 1, 15])
+        redirected.push_bytes(WLP_OTHER)
+        redirected.push_bytes(test_wlp_data(4, WLP_OTHER)?)
+        let manual_assertion = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        manual_assertion.push_bytes(test_wlp_data(5, WLP_REMOTE, .ManualByParticipant)?)
+        let bad_suffix = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        bad_suffix.push_bytes(test_wlp_data(4)?)
+        bad_suffix.push_bytes(test_wlp_data(6, WLP_OTHER)?)
+        for packet in [older, renewal, wrong_destination, wrong_payload, wrong_source, redirected, manual_assertion, bad_suffix] {
+            bros.udp.send(peer, target, packet)?
+        }
+        reader.poll(meta, user)?
+        std.sim.ClockCtrl.advance(1)
+        assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 1, alive_count_change: -1, not_alive_count_change: 1,
+        })
+        assert reader.matched()
+        assert reader.take(meta, user)?.is_none()
+
+        let recovery = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        recovery.push_bytes(test_wlp_data(4)?)
+        bros.udp.send(peer, target, recovery)?
+        reader.poll(meta, user)?
+        assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: -1,
+        })
+    }
+}

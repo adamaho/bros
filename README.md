@@ -690,22 +690,31 @@ A late TimedMemory reader starts from the last assertion and its own lease.
 Clock-driven Blood tests cover independent leases, first write and assertion,
 loss and recovery, removal, and counter and timer limits.
 
-On DDS, events currently cover finite `.ManualByTopic` writers. An explicit
-assertion sends a directed liveliness HEARTBEAT to matched readers without
-advancing the DATA sequence. It renews the publisher lease even with no
-readers. If a send fails, the transport tries the remaining routes and
-reports the first error without renewing the local lease. Some readers may
-already have received the assertion.
+On DDS, an explicit `.ManualByTopic` assertion sends a directed liveliness
+HEARTBEAT to matched readers without advancing the DATA sequence. It renews
+the publisher lease even with no readers. If a send fails, the transport
+tries the remaining routes and reports the first error without renewing the
+local lease. Some readers may already have received the assertion.
 
 Call `Transport.poll()` to process incoming assertions and discovery changes.
 Taking a status checks elapsed time without reading sockets. A subscription
-with a finite lease tracks each matched manual writer from its first accepted
-sample or liveliness HEARTBEAT. Automatic participant heartbeats and
-`.ManualByParticipant` assertions are still unsupported.
+with a finite lease tracks each matched `.ManualByTopic` writer from its
+first accepted sample or liveliness HEARTBEAT.
+
+A configured `dds.Loopback` subscription with finite `.Automatic` QoS also
+tracks compatible finite automatic writers from their first accepted
+participant-message assertion. A fresh assertion from the configured peer's
+advertised built-in writer restarts the subscription's lease timer for each
+such writer. HEARTBEAT and GAP control messages do not renew leases. This
+automatic support is specific to the configured `Loopback` subscription;
+it does not add automatic DDS publisher assertions or `.ManualByParticipant`
+events.
 
 The [DDS liveliness loopback example](examples/liveliness_loopback/README.md)
 uses `LivelinessEvents` on two live UDP peers to check an assertion without
-data, lease expiry, and recovery by writing on the existing match.
+data, lease expiry, and recovery by writing on the existing match. Its
+[stock Fast DDS run](examples/liveliness_loopback/README.md#automatic-reader-with-stock-fast-dds)
+exercises automatic lease renewal while the publisher is idle.
 
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `IncompatibleQoSEvents`. For a publisher
