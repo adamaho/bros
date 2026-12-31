@@ -1190,6 +1190,13 @@ number of decimal places for translation, quaternion, Euler angles and the
 4×4 matrix. Blood accepts 0–18 places and defaults to 3. The timestamp
 always uses the ROS seconds and nanoseconds fields.
 
+On Linux, `tf2_echo --discover-peers` discovers up to eight loopback
+participants in domain 0. Leave local slot 9 free. The same
+participant receives `/tf` and retained `/tf_static` data throughout the
+lookup. For example, with `burger_udp --discover-peers` running in the
+same isolated network namespace, use
+`tf2_echo odom base_scan --discover-peers --once` to check the scanner pose.
+
 To test action requests, start a fresh container with the same mounts and run:
 
 ```sh

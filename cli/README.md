@@ -583,10 +583,16 @@ discovery or writing to stdout.
 monotonic deadline to discovery, goal acceptance, and the result. The
 default is **10 seconds**, whereas stock `ros2` waits indefinitely by
 default and applies an explicit timeout separately to the phases.
-`--timeout 0` gives discovery no time to wait. `--feedback` / `-f`
-and interrupt-driven cancellation are unsupported. A client
+`--timeout 0` gives discovery no time to wait. Interrupt-driven
+cancellation is unsupported. A client
 timeout or interruption does not cancel a goal already accepted by the
 server.
+
+`--feedback` / `-f` prints feedback for the accepted goal UUID while
+waiting for its result. `LookupTransform` has an empty feedback payload,
+so each matching sample prints `Feedback:` followed by `{}`. The Blood
+buffer server sends no feedback by default. The subscription uses an
+additional local slot: 7 for a stock server or 0 with `--blood-peer`.
 
 The CLI prints the goal, its accepted ID, the TF2 result, and the action
 status. Like stock, it exits 0 for a terminal result (including `ABORTED`
