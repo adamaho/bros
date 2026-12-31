@@ -122,7 +122,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
     if message.header.guid_prefix != remote { return }
     let addressed_to_us = true
     let time = SampleTime { now }
-    inbox.pending.retain { entry => !sample_expired(entry.expires_at, now) }
+    expire_sample_fragments(mut inbox, now)
     while message.next()? is .Some(sub) {
         // Only consume direct samples from the source in the RTPS header.
         if sub.id == SAMPLE_INFO_SRC { break }
@@ -180,6 +180,7 @@ pub fn Inbox.take_at(mut inbox: Inbox, now: i64) -> Option<Vec<u8>> {
 }
 
 priv fn take_sample_payload(mut inbox: Inbox, now: Option<i64>) -> Option<Vec<u8>> {
+    expire_sample_fragments(mut inbox, now)
     while inbox.samples.pop_front() is .Some(sample) {
         if !sample_expired(sample.expires_at, now) { return .Some(std.mem.take(mut sample.sample)) }
     }
@@ -258,6 +259,17 @@ priv fn record_sample_sequence(mut inbox: Inbox, index: u64, sequence: SampleSeq
     inbox.pending.retain { entry => entry.sequence.guid != sequence.guid || entry.sequence.sn > sequence.sn }
 }
 
+priv fn expire_sample_fragments(mut inbox: Inbox, now: Option<i64>) {
+    if now.is_none() { return }
+    while (inbox.pending.find_index { entry => sample_expired(entry.expires_at, now) }) is .Some(at) {
+        let sequence = inbox.pending[at].sequence
+        let index = sample_sequence_index(inbox, sequence.guid)
+        // Resolve an expired sample like expired DATA. The writer watermark
+        // remembers it after reassembly storage is freed.
+        record_sample_sequence(mut inbox, index, sequence)
+    }
+}
+
 priv fn store_sample(mut inbox: Inbox, move payload: Vec<u8>, expires_at: Option<i64>, now: Option<i64>) {
     if inbox.samples.len() == inbox.depth && sample_expired(inbox.next_expiry, now) {
         inbox.next_expiry = .None
@@ -282,13 +294,15 @@ priv fn pending_sample_index(inbox: Inbox, sequence: SampleSequence) -> Option<u
 
 priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.rtps.DataFrag, time: SampleTime,
     lifespan: Option<u64>) -> Option<TimedSample<Vec<u8>>> {
-    if pending_sample_index(inbox, sequence) is .Some(at) {
-        let first = fragment_sample_time(inbox.pending[at].time, time)
-        let expires_at = sample_expiry(first, lifespan)
-        if sample_expired(expires_at, time.now) {
-            let _ = inbox.pending.try_remove(at)
-            return .None
-        }
+    let pending = pending_sample_index(inbox, sequence)
+    let first = if pending is .Some(at) { fragment_sample_time(inbox.pending[at].time, time) } else { time }
+    let expires_at = sample_expiry(first, lifespan)
+    if sample_expired(expires_at, time.now) {
+        let index = sample_sequence_index(inbox, sequence.guid)
+        record_sample_sequence(mut inbox, index, sequence)
+        return .None
+    }
+    if pending is .Some(at) {
         let .Ok(result) = try inbox.pending[at].assembly.insert(sequence.guid, frag) else { return .None }
         if move result is .Some(payload) {
             let _ = inbox.pending.try_remove(at)
@@ -298,9 +312,6 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
         inbox.pending[at].expires_at = expires_at
         return .None
     }
-    let expires_at = sample_expiry(time, lifespan)
-    if sample_expired(expires_at, time.now) { return .None }
-
     // Match Reassembly's two exact-size buffers, including the rounded-up bitmap.
     let size = frag.sample_size.to_u64()
     let bits = (size + frag.fragment_size.to_u64() - 1) / frag.fragment_size.to_u64()

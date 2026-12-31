@@ -31,6 +31,7 @@ priv struct ReliableWriter {
     fragment_heartbeat_count: Option<u32>,
     nack_frag_count: u32,
     fragment_heartbeats: Vec<bros.rtps.HeartbeatFrag>,
+    fragment_times: Vec<ReliableFragmentTime>,
 }
 
 priv const FRAGMENT_STALL_ATTEMPTS: u64 = 64
@@ -42,8 +43,13 @@ priv struct ReliableAssembly {
     bytes: u64,
     blocked_admissions: u64,
     assembly: bros.rtps.Reassembly,
-    time: SampleTime,
-    expires_at: Option<i64>,
+}
+
+@derive(Copy)
+priv struct ReliableFragmentTime {
+    sn: i64
+    time: SampleTime
+    expires_at: Option<i64>
 }
 
 /// Reliable user data for one local subscription.
@@ -273,9 +279,9 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
             let related = bros.rtps.parse_related_sample_identity(data.inline_qos, little, source.vendor_id) catch {
                 std.Malformed { .. } => return
             }
-            let sequence = SampleSequence { guid, sn: data.writer_sn }
-            let first = if reliable_fragment_index(inbox, sequence) is .Some(at) {
-                fragment_sample_time(inbox.fragments[at].time, time)
+            let first = if (inbox.writers.find_index { writer => writer.guid == guid }) is .Some(i)
+                && reliable_fragment_time_index(inbox.writers[i], data.writer_sn) is .Some(at) {
+                fragment_sample_time(inbox.writers[i].fragment_times[at].time, time)
             } else { time }
             let expires_at = sample_expiry(first, route.lifespan)
             let payload: [u8] = if retired || sample_expired(expires_at, time.now) {
@@ -436,15 +442,13 @@ priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.r
     -> Vec<bros.rtps.ReliableSample> {
     if !inbox.writers[i].reader.awaits_fragment(frag.writer_sn) { return [] }
     let sequence = SampleSequence { guid: inbox.writers[i].guid, sn: frag.writer_sn }
-    let index = reliable_fragment_index(inbox, sequence)
-    let first = if index is .Some(at) { fragment_sample_time(inbox.fragments[at].time, time) } else { time }
-    let expires_at = sample_expiry(first, lifespan)
+    let expires_at = remember_reliable_fragment_time(mut inbox.writers[i], sequence.sn, time, lifespan)
     if sample_expired(expires_at, time.now) {
         let released = inbox.writers[i].reader.on_data(sequence.sn, [])
         prune_reliable_fragments(mut inbox, i)
         return released
     }
-    let .Some(payload) = assemble_reliable_fragment(mut inbox, sequence, frag, index, first, expires_at) else { return [] }
+    let .Some(payload) = assemble_reliable_fragment(mut inbox, sequence, frag) else { return [] }
     if inbox.string_type {
         let normalized = string_sample(payload) catch { std.Malformed { .. } => return [] }
         payload.truncate(normalized.len())
@@ -465,25 +469,39 @@ priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.r
     released
 }
 
-priv fn reliable_fragment_index(inbox: ReliableInbox, sequence: SampleSequence) -> Option<u64> {
-    inbox.fragments.find_index { entry =>
-        entry.sequence.guid == sequence.guid && entry.sequence.sn == sequence.sn
-    }
+priv fn reliable_fragment_time_index(writer: ReliableWriter, sn: i64) -> Option<u64> {
+    writer.fragment_times.find_index { entry => entry.sn == sn }
 }
 
-priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSequence, frag: bros.rtps.DataFrag,
-    index: Option<u64>, time: SampleTime, expires_at: Option<i64>) -> Option<Vec<u8>> {
+priv fn remember_reliable_fragment_time(mut writer: ReliableWriter, sn: i64, time: SampleTime,
+    lifespan: Option<u64>) -> Option<i64> {
+    if time.now.is_none() || lifespan.is_none() { return .None }
+    let index = reliable_fragment_time_index(writer, sn)
+    let first = if index is .Some(at) { fragment_sample_time(writer.fragment_times[at].time, time) } else { time }
+    let expires_at = sample_expiry(first, lifespan)
+    let entry = ReliableFragmentTime { sn, time: first, expires_at }
+    // Keep timing even if memory pressure rejects or evicts the payload. The
+    // caller admits only missing sequences in this writer's receive window.
+    if index is .Some(at) {
+        writer.fragment_times[at] = entry
+    } else {
+        writer.fragment_times.push(entry)
+    }
+    expires_at
+}
+
+priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSequence, frag: bros.rtps.DataFrag)
+    -> Option<Vec<u8>> {
+    let index = inbox.fragments.find_index { entry =>
+        entry.sequence.guid == sequence.guid && entry.sequence.sn == sequence.sn
+    }
     if index is .Some(at) {
         let remaining = inbox.fragments[at].assembly.fragments_remaining()
         let .Ok(result) = try inbox.fragments[at].assembly.insert(sequence.guid, frag) else { return .None }
         if result.is_some() {
             let _ = inbox.fragments.try_remove(at)
-        } else {
-            inbox.fragments[at].time = time
-            inbox.fragments[at].expires_at = expires_at
-            if inbox.fragments[at].assembly.fragments_remaining() < remaining {
-                inbox.fragments[at].blocked_admissions = 0
-            }
+        } else if inbox.fragments[at].assembly.fragments_remaining() < remaining {
+            inbox.fragments[at].blocked_admissions = 0
         }
         return result
     }
@@ -518,21 +536,24 @@ priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSeq
     let assembly = bros.rtps.Reassembly.new(frag.sample_size)
     let .Ok(result) = try assembly.insert(sequence.guid, frag) else { return .None }
     if result.is_none() {
-        inbox.fragments.push(ReliableAssembly { sequence, bytes, blocked_admissions: 0, assembly: move assembly, time, expires_at })
+        inbox.fragments.push(ReliableAssembly { sequence, bytes, blocked_admissions: 0, assembly: move assembly })
     }
     result
 }
 
 priv fn expire_reliable_fragments(mut inbox: ReliableInbox, now: Option<i64>) {
     if now.is_none() { return }
-    while (inbox.fragments.find_index { entry => sample_expired(entry.expires_at, now) }) is .Some(at) {
-        let sequence = inbox.fragments[at].sequence
-        let _ = inbox.fragments.try_remove(at)
-        let .Some(i) = inbox.writers.find_index { writer => writer.guid == sequence.guid } else { continue }
-        // An expired incomplete change is irrelevant: stop both whole-sample
-        // and fragment repair and let later received changes advance.
-        let released = inbox.writers[i].reader.on_data(sequence.sn, [])
-        release_reliable_history(mut inbox, sequence.guid, move released, now)
+    for i in 0..inbox.writers.len() {
+        let guid = inbox.writers[i].guid
+        while (inbox.writers[i].fragment_times.find_index { entry => sample_expired(entry.expires_at, now) }) is .Some(at) {
+            let sn = inbox.writers[i].fragment_times[at].sn
+            let _ = inbox.writers[i].fragment_times.try_remove(at)
+            // Resolve expired sequences even if their payload was rejected or
+            // evicted, so neither repair nor later delivery stalls.
+            let released = inbox.writers[i].reader.on_data(sn, [])
+            prune_reliable_fragments(mut inbox, i)
+            release_reliable_history(mut inbox, guid, move released, now)
+        }
     }
 }
 
@@ -546,6 +567,7 @@ priv fn reliable_fragment_is_next(writers: [ReliableWriter], sequence: SampleSeq
 priv fn prune_reliable_fragments(mut inbox: ReliableInbox, i: u64) {
     let guid = inbox.writers[i].guid
     let reader: view bros.rtps.ReliableReader = inbox.writers[i].reader
+    inbox.writers[i].fragment_times.retain { entry => reader.awaits_fragment(entry.sn) }
     inbox.fragments.retain { entry =>
         entry.sequence.guid != guid || reader.awaits_fragment(entry.sequence.sn)
     }
@@ -598,7 +620,7 @@ priv fn reliable_writer_slot(mut inbox: ReliableInbox, guid: [u8; 16]) -> u64 {
     let i = inbox.writers.len()
     inbox.writers.push(ReliableWriter {
         guid, reader: bros.rtps.ReliableReader.new(), fragment_heartbeat_count: .None,
-        nack_frag_count: 0, fragment_heartbeats: [],
+        nack_frag_count: 0, fragment_heartbeats: [], fragment_times: [],
     })
     i
 }
