@@ -1,0 +1,146 @@
+namespace bros.rosgraph_msgs.msg
+
+/// Parameters and communication endpoints of a ROS graph node.
+pub struct Node {
+    pub name: str = ""
+    pub parameters: Vec<bros.rcl_interfaces.msg.ParameterDescriptor> = []
+    /// When present, values correspond to descriptors at the same index.
+    pub parameter_values: Vec<bros.rcl_interfaces.msg.ParameterValue> = []
+    pub publishers: Vec<Topic> = []
+    pub subscriptions: Vec<Topic> = []
+    pub service_clients: Vec<Service> = []
+    pub service_servers: Vec<Service> = []
+    pub action_clients: Vec<Action> = []
+    pub action_servers: Vec<Action> = []
+}
+
+priv fn write_graph_sequence<T>(mut writer: bros.cdr.Writer, items: [T],
+    write: (T, mut bros.cdr.Writer) -> () fails E) fails { std.Overflow, E } {
+    if items.len() > std.u32.MAX.to_u64() { fail std.Overflow {} }
+    writer.write_u32(items.len().to_u32())
+    for item in items { write(item, mut writer)? }
+}
+
+priv fn read_graph_count(mut reader: bros.cdr.Reader) -> u64 fails { std.Malformed } {
+    let count = reader.read_u32()?.to_u64()
+    // Each element consumes at least one byte. Do not allocate from the wire count.
+    let probe = reader
+    let _ = probe.read_bytes(count)?
+    count
+}
+
+pub fn Node.write_cdr(message: Node, mut writer: bros.cdr.Writer) fails { std.Overflow, std.Malformed } {
+    writer.write_string(message.name)?
+    write_graph_sequence(mut writer, message.parameters, bros.rcl_interfaces.msg.ParameterDescriptor.write_cdr)?
+    write_graph_sequence(mut writer, message.parameter_values, bros.rcl_interfaces.msg.ParameterValue.write_cdr)?
+    write_graph_sequence(mut writer, message.publishers, Topic.write_cdr)?
+    write_graph_sequence(mut writer, message.subscriptions, Topic.write_cdr)?
+    write_graph_sequence(mut writer, message.service_clients, Service.write_cdr)?
+    write_graph_sequence(mut writer, message.service_servers, Service.write_cdr)?
+    write_graph_sequence(mut writer, message.action_clients, Action.write_cdr)?
+    write_graph_sequence(mut writer, message.action_servers, Action.write_cdr)?
+}
+
+pub fn Node.read_cdr(mut reader: bros.cdr.Reader) -> Node fails { std.Malformed } {
+    let (node, _) = read_graph_node(mut reader)?
+    node
+}
+
+priv fn read_graph_node(mut reader: bros.cdr.Reader) -> (Node, u64) fails { std.Malformed } {
+    let name = reader.read_string()?
+    let parameter_count = read_graph_count(mut reader)?
+    let parameters: Vec<bros.rcl_interfaces.msg.ParameterDescriptor> = []
+    for _ in 0..parameter_count { parameters.push(bros.rcl_interfaces.msg.ParameterDescriptor.read_cdr(mut reader)?) }
+    let value_count = read_graph_count(mut reader)?
+    let parameter_values: Vec<bros.rcl_interfaces.msg.ParameterValue> = []
+    for _ in 0..value_count { parameter_values.push(bros.rcl_interfaces.msg.ParameterValue.read_cdr(mut reader)?) }
+    let after_parameters = reader.remaining()
+    let publishers = read_graph_topics(mut reader)?
+    let subscriptions = read_graph_topics(mut reader)?
+    let service_clients = read_graph_services(mut reader)?
+    let service_servers = read_graph_services(mut reader)?
+    let action_clients = read_graph_actions(mut reader)?
+    let action_servers = read_graph_actions(mut reader)?
+    (Node {
+        name, parameters, parameter_values, publishers, subscriptions,
+        service_clients, service_servers, action_clients, action_servers,
+    }, after_parameters)
+}
+
+priv fn read_graph_nodes(mut reader: bros.cdr.Reader, body_size: Option<u64>) -> Vec<Node> fails { std.Malformed } {
+    let count = read_graph_count(mut reader)?
+    let stock_end: u64 = 4
+    let nodes: Vec<Node> = []
+    for _ in 0..count {
+        let (node, after_parameters) = read_graph_node(mut reader)?
+        if body_size.is_some() {
+            stock_end = bros.rcl_interfaces.srv.stock_graph_node_end(stock_end, node, after_parameters - reader.remaining())
+        }
+        nodes.push(move node)
+    }
+    if body_size is .Some(size) && reader.remaining() != 0 && size != stock_end { reader.finish()? }
+    nodes
+}
+
+priv fn read_graph_topics(mut reader: bros.cdr.Reader) -> Vec<Topic> fails { std.Malformed } {
+    let count = read_graph_count(mut reader)?
+    let topics: Vec<Topic> = []
+    for _ in 0..count { topics.push(Topic.read_cdr(mut reader)?) }
+    topics
+}
+
+priv fn read_graph_services(mut reader: bros.cdr.Reader) -> Vec<Service> fails { std.Malformed } {
+    let count = read_graph_count(mut reader)?
+    let services: Vec<Service> = []
+    for _ in 0..count { services.push(Service.read_cdr(mut reader)?) }
+    services
+}
+
+priv fn read_graph_actions(mut reader: bros.cdr.Reader) -> Vec<Action> fails { std.Malformed } {
+    let count = read_graph_count(mut reader)?
+    let actions: Vec<Action> = []
+    for _ in 0..count { actions.push(Action.read_cdr(mut reader)?) }
+    actions
+}
+
+impl bros.Message for Node {
+    fn type_name() -> str { "rosgraph_msgs/msg/Node" }
+
+    fn encode(message: Node) -> Vec<u8> fails { std.Overflow, std.Malformed } {
+        let writer = bros.cdr.Writer.new()
+        message.write_cdr(mut writer)?
+        writer.finish()
+    }
+
+    fn decode(payload: [u8]) -> Node fails { std.Malformed } {
+        let reader = bros.cdr.Reader.new(payload)?
+        let body_size = reader.remaining()
+        let (message, after_parameters) = read_graph_node(mut reader)?
+        if reader.remaining() != 0 &&
+            body_size != bros.rcl_interfaces.srv.stock_graph_node_end(0, message, after_parameters - reader.remaining()) {
+            reader.finish()?
+        }
+        message
+    }
+}
+
+namespace bros.rcl_interfaces.srv
+
+// Fast DDS calculates extra alignment for empty wide ParameterValue sequences.
+// Separately account for the advertised size of each node's parameter prefix;
+// endpoint fields use at most four-byte alignment and can use their actual span.
+priv fn stock_graph_node_end(offset: u64, node: bros.rosgraph_msgs.msg.Node, endpoint_bytes: u64) -> u64 {
+    let end = align_parameter_offset(stock_string_end(offset, node.name), 4) + 4
+    for descriptor in node.parameters {
+        end = stock_string_end(end, descriptor.name) + 1
+        end = stock_string_end(end, descriptor.description)
+        end = stock_string_end(end, descriptor.additional_constraints) + 2
+        end = align_parameter_offset(end, 4) + 4
+        if !descriptor.floating_point_range.is_empty() { end = align_parameter_offset(end, 8) + 24 }
+        end = align_parameter_offset(end, 4) + 4
+        if !descriptor.integer_range.is_empty() { end = align_parameter_offset(end, 8) + 24 }
+    }
+    end = align_parameter_offset(end, 4) + 4
+    for value in node.parameter_values { end = stock_parameter_value_end(end, value) }
+    end + endpoint_bytes
+}

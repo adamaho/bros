@@ -917,6 +917,32 @@ in the background with the same topic and message type. Then run
 field values, including the NaN altitude, scalar temperature and individual
 cell readings.
 
+The `rosgraph_msgs` bindings include all nine Lyrical messages. To exchange
+a `Graph` with nested parameters and QoS, use fresh containers with the same
+isolated setup. For stock → Blood:
+
+```sh
+timeout 13s ros2 topic pub -r 10 /probe/graph rosgraph_msgs/msg/Graph \
+  '{nodes: [{name: /probe, parameters: [{name: rate, type: 2}],
+    parameter_values: [{type: 2, integer_value: 27}],
+    publishers: [{name: /data, type: {name: std_msgs/msg/String},
+      qos: {depth: 11, deadline: {sec: 1, nanosec: 23},
+        lifespan: {sec: 2, nanosec: 34}, history: 1, reliability: 2,
+        durability: 1, liveliness: 3, liveliness_lease_duration: {sec: 3, nanosec: 45}}}],
+    action_servers: [{name: /act, send_goal: {name: /act/_action/send_goal},
+      get_result: {name: /act/_action/get_result}, cancel_goal: {name: /act/_action/cancel_goal},
+      feedback: {name: /act/_action/feedback}, status: {name: /act/_action/status}}]}]}' \
+  >/dev/null &
+/typed --receive-graph --reliable
+```
+
+Expect `verified all Graph fields`. For Blood → stock:
+
+```sh
+/typed --send-graph --reliable &
+timeout 12s ros2 topic echo --no-daemon --once /probe/graph rosgraph_msgs/msg/Graph
+```
+
 ### AddTwoInts over UDP
 
 `bros.services.AddTwoIntsTransport.Loopback` provides one client or
