@@ -726,6 +726,23 @@ the event order for configuration, activation and error recovery.
 Invalid requests produce no edges. A timestamp or publication failure
 is reported on stderr and callbacks continue.
 
+`bros.lifecycle.LifecycleServer` hosts `get_state`, `change_state`,
+`get_available_states`, `get_available_transitions` and
+`get_transition_graph` under a fully qualified node name. The server
+uses ten consecutive local DDS slots, one request/reply pair per service
+in that order. Choose a disjoint peer allocation:
+
+| Constructor | Remote DDS slots |
+| --- | --- |
+| `open` | One stock ROS participant |
+| `open_client_pair` | Two slots reused by a Blood client for sequential calls |
+| `open_paired` | Ten slots for five dedicated Blood client pairs |
+
+Call `poll_observed()` with the observer layer to publish transition
+events, or `poll()` for silent operation. Both require `TransitionCallbacks`.
+Retries send the cached response without repeating callbacks or events.
+Close the server with `defer server.close()` after opening it.
+
 ## Graph interoperability checks
 
 1. Run the [three-process example](cli/README.md) to check discovery
