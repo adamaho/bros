@@ -31,11 +31,11 @@ and per-channel counts. Playback scans uncompressed records in file order.
 ## Check stock Lyrical interoperability
 
 From the repository root, generate a standalone bag with a String and a Clock
-sample using [the Blood probe](writer_probe.blood):
+sample using [the Blood probe](../examples/bag_writer_probe/main.blood):
 
 ```sh
 mkdir -p .blood
-blood build bros.bag.writer_probe.main -o .blood/bag-writer-probe
+blood build bag_writer_probe.main -o .blood/bag-writer-probe
 .blood/bag-writer-probe > .blood/writer-probe.mcap
 docker run --rm --init --pull never --network none \
   -v "$PWD/.blood/writer-probe.mcap:/probe.mcap:ro" \
