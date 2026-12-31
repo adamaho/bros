@@ -1,0 +1,67 @@
+namespace burger_scene
+
+priv fn verify_scripted_scene(include_match: bool) -> str needs { bros.Transport, std.sys.Clock } fails {
+    bros.NameError, bros.TransportError, std.Malformed, std.Overflow, bros.sim.RoomObstacleError, SceneError,
+} {
+    let node = bros.Node.new("scene_test", "/")?
+    let retained = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let sensors = bros.QoS.sensor_data()
+    let reliable = bros.QoS.default()
+    let map_pub = node.create_publisher<bros.nav_msgs.msg.OccupancyGrid>("/map", retained)?
+    defer map_pub.destroy()?
+    let scan_pub = node.create_publisher<bros.sensor_msgs.msg.LaserScan>("/scan", sensors)?
+    defer scan_pub.destroy()?
+    let points_pub = node.create_publisher<bros.sensor_msgs.msg.PointCloud2>("/points", sensors)?
+    defer points_pub.destroy()?
+    let odom_pub = node.create_publisher<bros.nav_msgs.msg.Odometry>("/odom", reliable)?
+    defer odom_pub.destroy()?
+
+    let grid = bros.sim.room_map(bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })
+    let obstacle = bros.sim.RoomObstacle.add_cell(mut grid, COLUMN, ROW)?
+    map_pub.publish(grid)?
+    let map_sub = node.create_subscription<bros.nav_msgs.msg.OccupancyGrid>("/map", retained)?
+    defer map_sub.destroy()?
+    let scan_sub = node.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", sensors)?
+    defer scan_sub.destroy()?
+    let points_sub = node.create_subscription<bros.sensor_msgs.msg.PointCloud2>("/points", sensors)?
+    defer points_sub.destroy()?
+    let odom_sub = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", reliable)?
+    defer odom_sub.destroy()?
+
+    // 200 ms lacks points, 400 ms lacks odometry, and 420 ms is off cadence.
+    // The newer 800 ms cloud must not displace the match at 600 ms.
+    let drive = bros.sim.Drive.new()
+    for ns in [200_000_000u32, 400_000_000, 420_000_000, 600_000_000, 800_000_000] {
+        let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: ns }
+        if ns != 400_000_000 && ns != 800_000_000 { odom_pub.publish(drive.odometry(stamp))? }
+        if ns == 420_000_000 { continue }
+        let scan = bros.sim.room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, [obstacle])?
+        if ns != 800_000_000 { scan_pub.publish(scan)? }
+        if ns == 400_000_000 || (ns == 600_000_000 && include_match) || ns == 800_000_000 {
+            points_pub.publish(bros.laser_geometry.project_laser(scan)?)?
+        }
+    }
+    verify_live_scene(map_sub, scan_sub, points_sub, odom_sub)?
+}
+
+test "live scene joins the first common stamp after skipped samples" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let report = verify_scripted_scene(true)?
+        assert report.contains("agree at 600000000 ns")
+    }
+}
+
+test "live scene times out when every stream has data but no stamp is shared" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        assert try {
+            let _ = verify_scripted_scene(false)?
+            false
+        } catch {
+            SceneError.Invalid { topic, detail } => topic == "scene" &&
+                detail.starts_with("timed out; retained map: true") &&
+                detail.contains("/scan: 600000000 ns, /points: 800000000 ns, /odom at scan cadence: 600000000 ns"),
+            _ => ?,
+        }
+        assert std.sys.Clock.Test.reading() == TIMEOUT_NS
+    }
+}
