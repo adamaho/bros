@@ -15,14 +15,15 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --field 'ranges.[0]' --peer-slot 1
 .blood/bros topic echo /clock rosgraph_msgs/msg/Clock --once --field clock.nanosec --peer-slot 1
 .blood/bros topic echo /joint_states sensor_msgs/msg/JointState --once --field 'position.[0]' --peer-slot 1
+.blood/bros topic echo /joint_states sensor_msgs/msg/JointState --once --no-arr --peer-slot 1
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
 Both commands accept fully qualified topic names and `std_msgs/msg/String`.
 `echo` also accepts `nav_msgs/msg/Odometry`, `geometry_msgs/msg/Twist`,
 `geometry_msgs/msg/TwistStamped`, `sensor_msgs/msg/LaserScan`,
-`rosgraph_msgs/msg/Clock`, and `sensor_msgs/msg/JointState`. Both commands use volatile,
-best-effort KeepLast QoS with depth 5 by default:
+`rosgraph_msgs/msg/Clock`, and `sensor_msgs/msg/JointState`. Both commands use
+volatile, best-effort KeepLast QoS with depth 5 by default:
 
 - `--qos-reliability reliable|best_effort`
 - `--qos-durability volatile|transient_local`
@@ -43,18 +44,21 @@ Odometry value, supply one `--field PATH`: `pose.pose.position.x`,
 or `twist.twist.angular.z`. Twist output includes both vectors; TwistStamped
 output also includes the header. Use `--field` with `linear.x`, `linear.y`,
 `linear.z`, `angular.x`, `angular.y`, or `angular.z` for Twist, adding the
-`twist.` prefix for TwistStamped. LaserScan prints the full arrays by default.
-Use `--no-arr` to show the element type and length of each array, or select a
-single `--field`: a scalar such as `range_min` or `header.frame_id`, a sequence
-such as `ranges` or `intensities`, or a zero-based element such as `ranges.[0]`.
-Selected arrays use stock Lyrical's `array('f', [...])` representation and
-are unaffected by `--no-arr`. An out-of-range index exits 1. Echo exits 1
+`twist.` prefix for TwistStamped. Clock supports `clock.sec` and `clock.nanosec`.
+
+For LaserScan and JointState message output, arrays longer than 128 elements
+end with a separate `'...'` item after the first 128. A `header.frame_id` or
+joint name longer than 128 Unicode characters is shortened to 128 plus `...`.
+Use `--no-arr` to print the element type and original length of each array.
+An explicit `--field` bypasses truncation and `--no-arr`: for LaserScan,
+select a scalar such as `range_min`, an element such as `ranges.[0]`, or a
+sequence such as `ranges` or `intensities` (printed in full as `array('f', [...])`).
+For JointState, select `header.stamp.sec`, `header.stamp.nanosec`,
+`header.frame_id`, or an element of `name`, `position`, `velocity`, or `effort`
+using zero-based `.[index]` syntax. An out-of-range index exits 1. Echo exits 1
 after 10 seconds without a sample.
 
-Clock supports `clock.sec` and `clock.nanosec`. JointState supports
-`header.frame_id`, `header.stamp.sec`, `header.stamp.nanosec`, and indexed
-elements of `name`, `position`, `velocity`, and `effort`. Use `--no-arr`
-to summarize all four arrays. Full JointState output quotes joint names.
+Full JointState output quotes joint names.
 
 `pub` requires a positive `--times` and accepts an integer
 `--rate` from 1 to 1000 Hz (default 1). The publication schedule may span
