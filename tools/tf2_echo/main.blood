@@ -1,0 +1,157 @@
+namespace tf2_echo
+
+priv const USAGE: str = "Usage: tf2_echo SOURCE TARGET [--once]\nPrint the pose of TARGET in SOURCE at 1 Hz.\n  --once  Print one transform and exit; time out after 5 seconds.\n"
+priv const ONCE_TIMEOUT_MS: u64 = 5_000
+priv const POLL_MS: u64 = 10
+priv const ECHO_PERIOD_MS: u64 = 1_000
+
+priv struct Options {
+    source: str,
+    target: str,
+    once: bool,
+}
+
+@derive(Copy)
+priv enum EchoError {
+    Usage,
+    Timeout,
+}
+
+priv fn parse_options(args: [str]) -> Options fails { EchoError } {
+    let frames: Vec<str> = []
+    let once = false
+    for arg in args {
+        if arg == "--once" && !once {
+            once = true
+        } else if arg.is_empty() || arg.starts_with("/") || arg.starts_with("-") {
+            fail .Usage
+        } else {
+            frames.push(arg.clone())
+        }
+    }
+    if frames.len() != 2 { fail .Usage }
+    Options { source: frames[0].clone(), target: frames[1].clone(), once }
+}
+
+priv fn lookup(buffer: bros.tf.Buffer, options: Options) -> bros.tf.TimedTransform
+    fails { bros.tf.BufferError } {
+    // Lyrical's SOURCE is the reference frame, i.e. the buffer's target_frame.
+    buffer.lookup_transform_latest(options.source, options.target)?
+}
+
+priv fn roll_pitch_yaw(q: [f64; 4]) -> [f64; 3] {
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let scale = 2.0 / (x * x + y * y + z * z + w * w)
+    let matrix_zx = x * (z * scale) - w * (y * scale)
+    let matrix_zy = y * (z * scale) + w * (x * scale)
+    let matrix_zz = 1.0 - (x * (x * scale) + y * (y * scale))
+    let roll = std.f64.atan2(matrix_zy, matrix_zz)
+    if matrix_zx.abs() >= 1.0 {
+        // Stock tf2's first Euler solution fixes yaw to zero at gimbal lock.
+        return [roll, std.f64.copysign(std.f64.HALF_PI, -matrix_zx), 0.0]
+    }
+    let matrix_yx = x * (y * scale) + w * (z * scale)
+    let matrix_xx = 1.0 - (y * (y * scale) + z * (z * scale))
+    [roll, -std.f64.asin(matrix_zx), std.f64.atan2(matrix_yx, matrix_xx)]
+}
+
+priv fn append_values(mut out: str, label: str, values: [f64]) {
+    out.push(label)
+    out.push("[")
+    for index in 0..values.len() {
+        if index > 0 { out.push(", ") }
+        out.push_f64_ties_even(values[index], 3)
+    }
+    out.push("]\n")
+}
+
+priv fn format_transform(timed: bros.tf.TimedTransform) -> str {
+    let stamp = timed.stamp_ns ?? 0
+    let seconds = stamp / 1_000_000_000
+    let nanoseconds = stamp % 1_000_000_000
+    if nanoseconds < 0 {
+        seconds -= 1
+        nanoseconds += 1_000_000_000
+    }
+    let out = "At time $seconds.$nanoseconds\n"
+    let translation = timed.transform.translation()
+    let rotation = timed.transform.rotation_xyzw()
+    let radians = roll_pitch_yaw(rotation)
+    let to_degrees = 180.0 / std.f64.PI
+    let degrees: [f64; 3] = [radians[0] * to_degrees, radians[1] * to_degrees, radians[2] * to_degrees]
+    append_values(mut out, "- Translation: ", translation)
+    append_values(mut out, "- Rotation: in Quaternion (xyzw) ", rotation)
+    append_values(mut out, "- Rotation: in RPY (radian) ", radians)
+    append_values(mut out, "- Rotation: in RPY (degree) ", degrees)
+    out
+}
+
+priv fn echo(options: Options) needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { EchoError, bros.NameError, bros.TransportError, std.Malformed, bros.tf.BufferError,
+        bros.tf.TransformError, bros.tf.IngestError, std.sys.IoError } {
+    let node = bros.Node.new("tf2_echo", "/")?
+    let listener = bros.tf.TransformListener.new(node)?
+    defer listener.destroy()?
+    let buffer = bros.tf.Buffer.new()
+    let timer = std.time.Timer.start()
+    let next_echo_ms: u64 = 0
+    while true {
+        let elapsed = timer.elapsed_ms()
+        if options.once && elapsed >= ONCE_TIMEOUT_MS { fail .Timeout }
+        let _ = listener.poll(mut buffer)?
+        if elapsed >= next_echo_ms {
+            let sample = try lookup(buffer, options)
+            if sample is .Ok(timed) {
+                std.sys.Stdio.write_out(format_transform(timed))?
+                if options.once { return }
+            } else if !options.once {
+                std.sys.Stdio.eprintln("Waiting for transform ${options.source} -> ${options.target}")
+            }
+            if !options.once { next_echo_ms = elapsed + ECHO_PERIOD_MS }
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS.to_i64()))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        try {
+            if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+                std.sys.Stdio.write_out(USAGE)?
+                return 0
+            }
+            let options = parse_options(args)?
+            provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+                provide { bros.dds.Loopback(0, 1, 0) } {
+                    echo(options)?
+                }
+            }
+            0
+        } catch {
+            EchoError.Usage => {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            },
+            EchoError.Timeout => {
+                std.sys.Stdio.eprintln("tf2_echo: timed out waiting for transform")
+                1
+            },
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("tf2_echo: $message")
+                1
+            },
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("tf2_echo: ${kind.message()}")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("tf2_echo: failed to listen for transforms")
+                1
+            },
+        }
+    }
+}
