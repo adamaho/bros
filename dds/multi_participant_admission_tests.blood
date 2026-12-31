@@ -1,10 +1,12 @@
 namespace bros.dds
 
-priv fn expect_admission_replay(state: MultiParticipant, socket: std.os.Fd, prefix: [u8; 12])
+priv fn expect_admission_replay(state: MultiParticipant, socket: std.os.Fd, prefix: [u8; 12],
+    expected_retired: [[u8; 16]] = [])
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
     let raw = std.bytes.Bytes.new()
     let spdp = false
     let announced: Vec<[u8; 16]> = []
+    let retired: Vec<[u8; 16]> = []
     while bros.udp.receive(socket, mut raw, SESSION_MAX_DATAGRAM)? is .Some(received) {
         assert received.addr == std.sys.SocketAddr.localhost(state.slots.local.discovery)
         let msg = bros.rtps.parse_message(raw)?
@@ -17,8 +19,10 @@ priv fn expect_admission_replay(state: MultiParticipant, socket: std.os.Fd, pref
                 continue
             }
             let .Some(change) = bros.rtps.decode_sedp_change(sub, state.local)? else { continue }
-            let .Alive { endpoint } = change.endpoint else { fail std.Malformed { at: 0 } }
-            announced.push(endpoint.endpoint_guid)
+            match change.endpoint {
+                .Alive { endpoint } => announced.push(endpoint.endpoint_guid),
+                .Retired { guid } => retired.push(guid),
+            }
         }
         raw.clear()
     }
@@ -26,6 +30,8 @@ priv fn expect_admission_replay(state: MultiParticipant, socket: std.os.Fd, pref
     assert announced.len() == state.endpoints.len() + 1
     assert announced.contains(packet_guid(state.local, GRAPH_WRITER_ID))
     for endpoint in state.endpoints { assert announced.contains(endpoint.session.endpoint_guid()) }
+    assert retired.len() == expected_retired.len()
+    for guid in expected_retired { assert retired.contains(guid) }
 }
 
 test "dynamic multi immediately replays registered endpoints and graph to each late peer" {
@@ -38,6 +44,9 @@ test "dynamic multi immediately replays registered endpoints and graph to each l
         let _ = add_multi_endpoint(mut state, config, true, .None)?
         let _ = add_multi_endpoint(mut state, config, false, .None)?
         let removed = add_multi_endpoint(mut state, config, true, .None)?
+        let removed_guid = state.endpoints[2].session.endpoint_guid()
+        let removed_during_expiry = add_multi_endpoint(mut state, config, true, .None)?
+        let removed_during_expiry_guid = state.endpoints[3].session.endpoint_guid()
         assert state.slots.peers.is_empty() && state.peers.is_empty()
         assert state.endpoints[0].matches.is_empty()
 
@@ -67,22 +76,33 @@ test "dynamic multi immediately replays registered endpoints and graph to each l
         assert state.endpoints[0].matches[0].endpoints().len() == 1
         remove_multi_endpoint(mut state, removed, true)?
         assert state.disposals[0].pending == 3
-        expire_multi_peers(mut state, 10 + PEER_IDLE_NS)
+        let expired_at = 10 + PEER_IDLE_NS
+        expire_multi_peers(mut state, expired_at)
         assert state.peers[0].last_spdp.is_none() && state.peers[1].last_spdp == .Some(20)
-        assert state.peers[0].ack_counts == [0; 2]
         assert state.endpoints[0].matches[0].remote().is_none()
         assert state.endpoints[0].matches[0].endpoints().is_empty()
         assert state.endpoints[0].matches[1].remote() == .Some(second)
-        assert state.endpoints[0].advertised == 2 && state.disposals[0].pending == 2
+        assert state.endpoints[0].advertised == 3 && state.disposals[0].pending == 3
+        remove_multi_endpoint(mut state, removed_during_expiry, true)?
+        assert state.disposals.len() == 2 && state.disposals[1].pending == 3
+        assert admit_multi_peer(mut state, local, 1, first_spdp, expired_at)? == .Some(0)
+        expect_admission_replay(state, a, first, [removed_guid, removed_during_expiry_guid])?
+        assert state.disposals[0].pending == 3 && state.disposals[1].pending == 3
+        assert state.peers[0].publication_count == 2 && state.peers[0].ack_counts[1] == 1
 
+        observe_multi_meta(mut state, local, 1, second, second_spdp, expired_at + 1)?
+        let replaced_at = expired_at + PEER_IDLE_NS
+        expire_multi_peers(mut state, replaced_at)
         let replacement: [u8; 12] = [93; 12]
         let replacement_spdp = participant_packet_with_endpoints(replacement, domain, 1, 0x3f, 1)?
-        assert admit_multi_peer(mut state, local, 1, replacement_spdp, 10 + PEER_IDLE_NS)? == .Some(0)
+        assert admit_multi_peer(mut state, local, 1, replacement_spdp, replaced_at)? == .Some(0)
         expect_admission_replay(state, a, replacement)?
-        assert state.endpoints[0].advertised == 3 && state.disposals[0].pending == 2
-        assert admit_multi_peer(mut state, local, 1, first_spdp, 10 + PEER_IDLE_NS)?.is_none()
+        assert state.endpoints[0].advertised == 3
+        assert state.disposals[0].pending == 2 && state.disposals[1].pending == 2
+        assert state.peers[0].publication_count == 1 && state.peers[0].ack_counts == [0; 2]
+        assert admit_multi_peer(mut state, local, 1, first_spdp, replaced_at)?.is_none()
         let moved_spdp = participant_packet_with_endpoints(first, domain, 3, 0x3f, 2)?
-        assert admit_multi_peer(mut state, local, 3, moved_spdp, 10 + PEER_IDLE_NS)?.is_none()
+        assert admit_multi_peer(mut state, local, 3, moved_spdp, replaced_at)?.is_none()
     }
 }
 
