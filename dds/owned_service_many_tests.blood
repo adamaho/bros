@@ -20,6 +20,97 @@ priv fn owned_test_client_ready(client: MultiParticipant) -> bool from {} {
     client.endpoints[0].session.writer is .Some(writer) && writer.readers.len() == 1
 }
 
+priv layer RejectWriterPacket(writer: [u8; 4], kind: u8, rejected: std.sync.Shared<std.sync.Mutex<bool>>):
+    std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let message = bros.rtps.parse_message(bytes) catch {
+            std.Malformed { .. } => return std.sys.Net.send_to(fd, addr, bytes)?,
+        }
+        while (message.next() ?? .None) is .Some(sub) {
+            if sub.id == kind && sub.body.len() >= 12 {
+                // Both submessages put the writer entity after the reader entity.
+                let offset: u64 = if kind == bros.rtps.DATA { 8 } else { 4 }
+                if std.bytes.eq(sub.body[offset..offset + 4], writer) {
+                    std.sync.Shared.with_mutex(rejected, |mut hit: bool| { hit = true })
+                    fail std.sys.io(.Denied, "test writer send failure")
+                }
+            }
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+test "owned service survives event heartbeat and repair send failures but reports reply writer failures" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let domain: u32 = 183
+        let server_slot: u64 = 31
+        let client_slot: u64 = 32
+        let config = bros.EndpointConfig { topic: "/map", type_name: "nav_msgs/srv/GetMap", qos: bros.QoS.keep_last(2) }
+        let event = bros.EndpointConfig { topic: "/map/_service_event", type_name: "nav_msgs/srv/GetMap_Event", qos: bros.QoS.keep_last(2) }
+        let owner = bros.EndpointOwner { name: "map", node_namespace: "/" }
+        let state = new_owned_service_participant(domain, server_slot, [], config.topic, config.type_name,
+            2, owner, false, false, true, .Some(event.clone()))?
+        let server = bind_owned_service(move state)?
+        defer server.close()
+        let (client, sockets) = move owned_service_test_client(domain, client_slot, server_slot, [9; 12], config)?
+        defer close_loopback_sockets(move sockets)
+        let reader = add_multi_endpoint(mut client, event, false, .None)?
+        let reader_index = find_multi_endpoint(client, reader, false)?
+        let spdp = client.sedp.participant_packet(domain, client_slot, 1)?
+        assert observe_discovered_peer(mut server.state, server.sockets.meta, client_slot, client.local, spdp, std.sys.Clock.now())?
+        let event_index = find_multi_endpoint(server.state, server.state.service_event_writer.get()?, true)?
+        for _ in 0..20 {
+            poll_multi_participant(mut client, sockets)?
+            let matched = server.poll()?
+            if matched && owned_test_client_ready(client) &&
+                (server.state.endpoints[event_index].session.writer is .Some(writer) && writer.readers.len() == 1) { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let event_writer = server.state.endpoints[event_index].session.entity
+        let reply_writer = server.state.endpoints[1].session.entity
+        let rejected = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move rejected)
+        server.publish_event([0, 1, 0, 0, 11])?
+        std.sys.Clock.sleep(std.time.nanos(USER_HEARTBEAT_NS))
+
+        let related = bros.services.request_related_identity(client.endpoints[1].session.endpoint_guid())
+        let payload: [u8; 5] = [0, 1, 0, 0, 22]
+        assert send_session_sample(mut client.endpoints[0].session, sockets.user, payload, .Some(related))? == .Some(1)
+        provide { RejectWriterPacket(event_writer, bros.rtps.HEARTBEAT, rejected) } {
+            assert server.poll()?
+        }
+        assert std.sync.Shared.with_mutex(rejected, |mut hit: bool| { std.mem.replace(mut hit, false) })
+        let call = server.take_request().get()?
+        assert call.payload == payload
+
+        let ack = bros.rtps.AckNack {
+            reader_id: client.endpoints[reader_index].session.entity, writer_id: event_writer,
+            reader_sn_state: bros.rtps.SequenceNumberSet.new(1, [1])?, count: 100, final_flag: false,
+        }
+        let dest = std.sys.SocketAddr.localhost(server.state.slots.local.user)
+        assert send_session_packet(sockets.user, dest, ack_packet(client.local, server.state.local, ack))?
+        let correlation = bros.rtps.SampleIdentity {
+            writer_guid: owned_request_related(call).get()?.writer_guid, sequence_number: call.identity.sequence_number,
+        }
+        provide { RejectWriterPacket(event_writer, bros.rtps.DATA, rejected) } {
+            assert server.poll()?
+            server.send_response(payload, correlation)?
+        }
+        assert std.sync.Shared.with_mutex(rejected, |mut hit: bool| { std.mem.replace(mut hit, false) })
+        assert server.take_request().is_none()
+
+        std.sys.Clock.sleep(std.time.nanos(USER_HEARTBEAT_NS))
+        provide { RejectWriterPacket(reply_writer, bros.rtps.HEARTBEAT, rejected) } {
+            assert (try server.poll()).is_err()
+        }
+        assert std.sync.Shared.with_mutex(rejected, |mut hit: bool| { hit })
+        poll_multi_participant(mut client, sockets)?
+        let reply = client.endpoints[1].session.reliable_inbox.take_sample().get()?
+        owned_test_reply(client, reply, 22, 1, true)
+    }
+}
+
 test "owned serialized service correlates concurrent clients with the same request sequence" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
         let domain: u32 = 182
