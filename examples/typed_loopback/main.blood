@@ -1,0 +1,111 @@
+namespace typed_loopback
+
+// Run a matching volatile, best-effort peer in domain 0, slot 0.
+priv const RUN_MS: u64 = 10_000
+priv const SEND_MS: u64 = 50
+priv const POLL_MS: u64 = 10
+
+@derive(Copy)
+priv enum Mode { Send, Receive, SendTwist, ReceiveTwist }
+
+priv fn send<M: bros.Message>(topic: str, sample: (u64) -> M)
+    needs { bros.Transport, std.sys.Clock }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
+    let node = bros.Node.new("typed_talker", "/")?
+    let publisher = node.create_publisher<M>(topic, bros.QoS.sensor_data())?
+    defer publisher.destroy()?
+
+    let timer = std.time.Timer.start()
+    let sequence: u64 = 1
+    while true {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= RUN_MS { break }
+        publisher.publish(sample(sequence))?
+        sequence += 1
+        let next = std.num.min(elapsed + SEND_MS, RUN_MS)
+        let now = timer.elapsed_ms()
+        if now < next {
+            std.sys.Clock.sleep(std.time.millis((next - now).to_i64()))
+        }
+    }
+}
+
+priv fn receive<M: bros.Message>(topic: str, format: (M) -> str)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("typed_listener", "/")?
+    let subscription = node.create_subscription<M>(topic, bros.QoS.sensor_data())?
+    defer subscription.destroy()?
+
+    let timer = std.time.Timer.start()
+    let received = false
+    while true {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= RUN_MS { break }
+        if subscription.take()? is .Some(message) {
+            std.sys.Stdio.write_out("$topic: ${format(message)}\n")?
+            received = true
+        }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(POLL_MS, RUN_MS - elapsed).to_i64()))
+    }
+    if !received {
+        fail std.sys.IoError { kind: .TimedOut, path: topic.clone() }
+    }
+}
+
+priv fn twist_sample(sequence: u64) -> bros.geometry_msgs.msg.Twist {
+    bros.geometry_msgs.msg.Twist {
+        linear: bros.geometry_msgs.msg.Vector3 { x: sequence.to_f64() / 100.0, y: 0.0, z: 0.0 },
+        angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: -0.5 },
+    }
+}
+
+priv fn format_twist(message: bros.geometry_msgs.msg.Twist) -> str {
+    let linear = message.linear
+    let angular = message.angular
+    "linear=(${linear.x}, ${linear.y}, ${linear.z}) angular=(${angular.x}, ${angular.y}, ${angular.z})"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let extra = std.sys.Env.arg(1).is_some()
+        let mode = match std.sys.Env.arg(0) {
+            .Some(arg) if arg == "--send" && !extra => Mode.Send,
+            .Some(arg) if arg == "--receive" && !extra => Mode.Receive,
+            .Some(arg) if arg == "--send-twist" && !extra => Mode.SendTwist,
+            .Some(arg) if arg == "--receive-twist" && !extra => Mode.ReceiveTwist,
+            _ => {
+                std.sys.Stdio.eprintln("Usage: typed-loopback --send|--receive|--send-twist|--receive-twist")
+                return 2
+            },
+        }
+        try {
+            provide { bros.dds.Loopback(0, 1, 0) } {
+                match mode {
+                    .Send => send<bros.std_msgs.msg.String>("/chatter", |sequence: u64| {
+                        bros.std_msgs.msg.String { data: "hello $sequence" }
+                    })?,
+                    .Receive => receive<bros.std_msgs.msg.String>(
+                        "/chatter", |message: bros.std_msgs.msg.String| message.data.clone(),
+                    )?,
+                    .SendTwist => send<bros.geometry_msgs.msg.Twist>("/cmd_vel", twist_sample)?,
+                    .ReceiveTwist => receive<bros.geometry_msgs.msg.Twist>("/cmd_vel", format_twist)?,
+                }
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("typed-loopback: $message")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("typed-loopback: ${kind.message()} ($path)")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("typed-loopback: endpoint or message error")
+                1
+            },
+        }
+    }
+}
