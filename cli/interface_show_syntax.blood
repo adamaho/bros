@@ -1,0 +1,238 @@
+namespace bros_cli
+
+priv struct InterfaceSyntax { reason: str }
+
+@derive(Copy)
+priv enum InterfaceArray {
+    Scalar,
+    Unbounded,
+    Fixed(u64),
+    Bounded(u64),
+}
+
+priv fn interface_digits(text: str, radix: u8) -> bool {
+    let previous_digit = false
+    for at in 0..text.len() {
+        let byte = text.byte(at)
+        if byte == '_' && previous_digit {
+            previous_digit = false
+        } else if std.num.digit_value(byte) < radix {
+            previous_digit = true
+        } else {
+            return false
+        }
+    }
+    previous_digit
+}
+
+priv fn interface_bound(text: str) -> u64 fails { InterfaceSyntax } {
+    let digits = if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let error = InterfaceSyntax { reason: "expected a positive decimal bound" }
+    if !interface_digits(digits, 10) { fail error }
+    // A larger bound has the same effect on every value in a bounded input file.
+    let bound = std.num.parse_u64(digits.replace("_", "")) catch {
+        std.Overflow { .. } => std.u64.MAX,
+        _ => fail error,
+    }
+    if bound == 0 { fail error }
+    bound
+}
+
+priv fn interface_array(suffix: str) -> InterfaceArray fails { InterfaceSyntax } {
+    if suffix.is_empty() { return .Scalar }
+    if !suffix.ends_with("]") { fail InterfaceSyntax { reason: "array type is missing its closing ']'" } }
+    let bound = suffix[1..suffix.len() - 1]
+    if bound.is_empty() { return .Unbounded }
+    if bound.starts_with("<=") { return .Bounded(interface_bound(bound[2..bound.len()])?) }
+    .Fixed(interface_bound(bound)?)
+}
+
+priv fn valid_interface_member(name: str, constant: bool) -> bool {
+    if name.is_empty() || name.ends_with("_") || name.contains("__") { return false }
+    let first = name.byte(0)
+    if constant && !std.text.is_ascii_upper(first) || !constant && !std.text.is_ascii_lower(first) {
+        return false
+    }
+    for at in 1..name.len() {
+        let byte = name.byte(at)
+        let letter = if constant { std.text.is_ascii_upper(byte) } else { std.text.is_ascii_lower(byte) }
+        if !letter && byte != '_' && !std.text.is_ascii_digit(byte) { return false }
+    }
+    true
+}
+
+priv fn valid_nested_interface_name(name: str) -> bool {
+    let start: u64 = if name.starts_with("Sample_") { 7 } else { 0 }
+    let end = name.len()
+    for suffix in ["_Request", "_Response", "_Goal", "_Result", "_Feedback"] {
+        if name[start..end].ends_with(suffix) { end -= suffix.len() }
+    }
+    if end == start || !interface_identifier_part(name, false) || !std.text.is_ascii_upper(name.byte(start)) {
+        return false
+    }
+    for at in start + 1..end {
+        if !std.text.is_ascii_alnum(name.byte(at)) { return false }
+    }
+    true
+}
+
+priv fn interface_primitive(base: str) -> bool {
+    match base {
+        "bool" | "byte" | "char" | "float32" | "float64" | "int8" | "uint8" | "int16" | "uint16"
+        | "int32" | "uint32" | "int64" | "uint64" | "string" | "wstring" | "time" | "duration" => true,
+        _ => false,
+    }
+}
+
+priv fn valid_interface_integer(value: str, base: str) -> bool {
+    let negative = value.starts_with("-")
+    let start: u64 = if negative || value.starts_with("+") { 1 } else { 0 }
+    let digits = value[start..value.len()].clone()
+    let prefix = std.text.ascii_lower_str(digits)
+    let radix: u8 = if prefix.starts_with("0x") { 16 }
+        else if prefix.starts_with("0o") { 8 }
+        else if prefix.starts_with("0b") { 2 }
+        else { 10 }
+    let at: u64 = if radix == 10 { 0 } else if digits.len() > 2 && digits.byte(2) == '_' { 3 } else { 2 }
+    let magnitude = digits[at..digits.len()].clone()
+    if !interface_digits(magnitude, radix) { return false }
+    let number = std.num.parse_u64_radix(magnitude.replace("_", ""), radix) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return false,
+    }
+    let maximum: u64 = match base {
+        "byte" | "char" | "uint8" => 255,
+        "uint16" => 65535,
+        "uint32" => 4294967295,
+        "uint64" => std.u64.MAX,
+        "int8" => if negative { 128 } else { 127 },
+        "int16" => if negative { 32768 } else { 32767 },
+        "int32" => if negative { 2147483648 } else { 2147483647 },
+        "int64" => if negative { 9223372036854775808 } else { 9223372036854775807 },
+        _ => return false,
+    }
+    number <= maximum && (!negative || number == 0 || base.starts_with("int"))
+}
+
+priv fn valid_interface_scalar(value: str, base: str, string_bound: u64) -> bool {
+    match base {
+        "bool" => {
+            let lower = std.text.ascii_lower_str(value)
+            lower == "true" || lower == "false" || lower == "0" || lower == "1"
+        },
+        "float32" | "float64" => {
+            for at in 0..value.len() {
+                if value.byte(at) == '_' && (at == 0 || at + 1 == value.len()
+                    || !std.text.is_ascii_digit(value.byte(at - 1)) || !std.text.is_ascii_digit(value.byte(at + 1))) {
+                    return false
+                }
+            }
+            (try std.num.parse_f64(value.replace("_", ""))).is_ok()
+        },
+        "string" | "wstring" => {
+            let count: u64 = 0
+            let quoted = !value.is_empty() && (value.byte(0) == '"' || value.byte(0) == '\'')
+                && value.byte(0) == value.byte(value.len() - 1)
+            let at: u64 = if quoted { 1 } else { 0 }
+            let end = if quoted { value.len() - 1 } else { value.len() }
+            while at < end {
+                let byte = value.byte(at)
+                if quoted && byte == value.byte(0) { return false }
+                if quoted && byte == '\\' && at + 1 < end && value.byte(at + 1) == value.byte(0) { at += 1 }
+                if value.is_char_boundary(at) { count += 1 }
+                at += 1
+            }
+            count <= string_bound
+        },
+        _ => valid_interface_integer(value, base),
+    }
+}
+
+priv fn valid_interface_default(value: str, base: str, array: InterfaceArray, string_bound: u64) -> bool {
+    if array is .Scalar { return valid_interface_scalar(value, base, string_bound) }
+    if !value.starts_with("[") || !value.ends_with("]") { return false }
+    let elements = value[1..value.len() - 1].clone()
+    let strings = base == "string" || base == "wstring"
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < elements.len() {
+        let rest = std.text.trim_start(elements[at..elements.len()])
+        if rest.is_empty() || rest.starts_with(",") { return false }
+        let comma = rest.find(",") ?? rest.len()
+        let end = comma
+        if strings && (rest.byte(0) == '"' || rest.byte(0) == '\'') {
+            end = 1
+            while end < rest.len() && (rest.byte(end) != rest.byte(0) || rest.byte(end - 1) == '\\') {
+                end += 1
+            }
+            if end == rest.len() { return false }
+            end += 1
+        }
+        if !valid_interface_scalar(rest[..end].trim(), base, string_bound) { return false }
+        count += 1
+        let tail = std.text.trim_start(rest[end..rest.len()])
+        if tail.is_empty() { break }
+        if !tail.starts_with(",") || (!strings && tail.len() == 1) { return false }
+        at = elements.len() - tail.len() + 1
+    }
+    match array {
+        .Fixed(size) => count == size,
+        .Bounded(size) => count <= size,
+        _ => true,
+    }
+}
+
+priv fn interface_field_type(declaration: str, owner: str) -> Option<InterfaceType>
+    fails { InterfaceSyntax }
+{
+    if declaration.is_empty() { return .None }
+    let normalized = declaration.replace("\t", " ")
+    let field = if normalized.starts_with("@optional") {
+        std.text.trim_start(normalized[9..normalized.len()])
+    } else { normalized.clone() }
+    if field.is_empty() { return .None }
+    let gap = field.find(" ") ?? field.len()
+    if gap == 0 || gap == field.len() {
+        fail InterfaceSyntax { reason: "expected a type and a field or constant name" }
+    }
+    let token = field[..gap].clone()
+    let tail = std.text.trim_start(field[gap..field.len()])
+    let equals = tail.find("=") ?? tail.len()
+    if equals < tail.len() {
+        if !valid_interface_member(tail[..equals].trim(), true) || !interface_primitive(token)
+            || !valid_interface_scalar(tail[equals + 1..tail.len()].trim(), token, std.u64.MAX) {
+            fail InterfaceSyntax { reason: "invalid primitive constant declaration" }
+        }
+        return .None
+    }
+    let name_end = tail.find(" ") ?? tail.len()
+    if !valid_interface_member(tail[..name_end], false) {
+        fail InterfaceSyntax { reason: "invalid field name" }
+    }
+    let value = std.text.trim_start(tail[name_end..tail.len()])
+    let bracket = token.find("[") ?? token.len()
+    let array = interface_array(token[bracket..token.len()])?
+    let base = token[..bracket].clone()
+    let limit_at = base.find("<=") ?? base.len()
+    let primitive = base[..limit_at].clone()
+    if interface_primitive(primitive) {
+        let string_bound = std.u64.MAX
+        if limit_at < base.len() {
+            if primitive != "string" && primitive != "wstring" {
+                fail InterfaceSyntax { reason: "only string and wstring types can have a string bound" }
+            }
+            string_bound = interface_bound(base[limit_at + 2..base.len()])?
+        }
+        if !value.is_empty() && !valid_interface_default(value, primitive, array, string_bound) {
+            fail InterfaceSyntax { reason: "invalid default value for field type '$token'" }
+        }
+        return .None
+    }
+    let parts = base.split("/")
+    let package = if parts.len() == 1 { owner.clone() } else { parts[0].clone() }
+    let name = if parts.len() == 1 { parts[0].clone() } else { parts[1].clone() }
+    if parts.len() > 2 || package.len() > 240 || !valid_interface_member(package, false) || !valid_nested_interface_name(name) {
+        fail InterfaceSyntax { reason: "invalid field type '$token'" }
+    }
+    if !value.is_empty() { fail InterfaceSyntax { reason: "nested messages cannot have default values" } }
+    .Some(InterfaceType { package, kind: "msg", name })
+}

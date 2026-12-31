@@ -110,8 +110,9 @@ priv fn read_interface_file(prefix: str, relative: str, scope: str, limit: u64) 
     if !safe_interface_relative_path(canonical) {
         fail InterfaceError { message: "Unsafe interface path '$path'" }
     }
-    // Resolve in-install symlinks, then walk the resolved components relative to
-    // a pinned prefix so a replaced directory or file cannot redirect the read.
+    // Prefixes and their ancestors are trusted and must stay stable across
+    // resolution and opening. Walk the resolved descendants without following
+    // any symlinks introduced after resolution.
     let fd = open_interface_file(root, canonical.split("/")) catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
     }
@@ -153,36 +154,6 @@ priv fn interface_source(id: InterfaceType) -> str
         return read_interface_file(package_prefix, "$share/$entry", share, INTERFACE_FILE_LIMIT)?
     }
     fail InterfaceError { message: "Interface '${id.kind}/${id.name}' not found in package '$package'" }
-}
-
-priv fn interface_field_type(declaration: str, id: InterfaceType) -> Option<InterfaceType>
-    fails { InterfaceError }
-{
-    let field = if declaration.starts_with("@optional") {
-        declaration[9..declaration.len()].trim()
-    } else { declaration.clone() }
-    if field.is_empty() || field == "---" { return .None }
-    let error = InterfaceError { message: "Invalid declaration in '${id.package}/${id.kind}/${id.name}': $declaration" }
-    let words = std.text.split_whitespace(field)
-    if words.len() < 2 { fail error }
-    // Constants have no nested type. Keep their original spelling and values.
-    let token = words[0]
-    if field[token.len()..field.len()].contains("=") { return .None }
-    let bracket = token.find("[") ?? token.len()
-    let base = token[..bracket].clone()
-    match base {
-        "bool" | "byte" | "char" | "float32" | "float64" | "int8" | "uint8" | "int16" | "uint16"
-        | "int32" | "uint32" | "int64" | "uint64" | "string" | "wstring" | "time" | "duration" => return .None,
-        _ => {},
-    }
-    if base.starts_with("string<=") || base.starts_with("wstring<=") { return .None }
-    let parts = base.split("/")
-    let package = if parts.len() == 1 { id.package.clone() } else { parts[0].clone() }
-    let name = if parts.len() == 1 { parts[0].clone() } else { parts[1].clone() }
-    if parts.len() > 2 || !interface_identifier_part(package, true) || !interface_identifier_part(name, false) {
-        fail error
-    }
-    .Some(InterfaceType { package, kind: "msg", name })
 }
 
 priv fn nested_interface_line(line: str, comment_at: u64) -> str {
@@ -228,22 +199,31 @@ priv fn expand_interface(id: InterfaceType, indent: str, mut state: InterfaceExp
     state.stack.push(key.clone())
     let source = interface_source(id)?
     let at: u64 = 0
+    let line_number: u64 = 0
     while at < source.len() {
         let end = source.find_from("\n", at) ?? source.len()
         let line = std.text.trim_end(source[at..end])
         at = end + 1
+        line_number += 1
         let comment_at = line.find("#") ?? line.len()
-        let declaration = line[..comment_at].trim()
+        let declaration = std.text.trim_end(line[..comment_at])
         if !indent.is_empty() && declaration.is_empty() { continue }
+        let nested: Option<InterfaceType> = if line == "---" { .None } else {
+            interface_field_type(declaration, id.package) catch {
+                InterfaceSyntax { reason } =>
+                    fail InterfaceError { message: "Invalid declaration in '$key' at line $line_number: $reason" },
+            }
+        }
         let text = if indent.is_empty() { line.clone() } else { nested_interface_line(line, comment_at) }
-        if state.output.len() + indent.len() + text.len() + 1 > INTERFACE_OUTPUT_LIMIT {
+        let padding = if text.is_empty() { 0 } else { indent.len() }
+        if state.output.len() + padding + text.len() + 1 > INTERFACE_OUTPUT_LIMIT {
             fail InterfaceError { message: "Interface output limit reached at '$key'" }
         }
-        if !text.is_empty() { state.output.push(indent) }
+        if padding > 0 { state.output.push(indent) }
         state.output.push(text)
         state.output.push("\n")
-        if interface_field_type(declaration, id)? is .Some(nested) {
-            expand_interface(nested, "$indent\t", mut state)?
+        if nested is .Some(child) {
+            expand_interface(child, "$indent\t", mut state)?
         }
     }
     let _ = state.stack.pop() ?? ""

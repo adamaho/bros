@@ -437,11 +437,15 @@ under its field with tab indentation. It uses the first matching resource
 marker and first matching package prefix in `AMENT_PREFIX_PATH` order, just
 like `ros2 interface show`. It works offline and does not need the ROS daemon.
 The installation must include the original definition; an `.idl` alone is
-insufficient. Marker entries must stay within the package's share directory,
-and symbolic links to files outside the installation are rejected. `show`
-rejects cycles and limits expansion to 32 levels, 256 definitions, and 4 MiB
-of output. Invalid command arguments exit 2; lookup and expansion errors
-exit 1.
+insufficient. Use trusted `AMENT_PREFIX_PATH` entries: each installation
+prefix, its ancestor directories, and any symbolic links used to resolve
+them must stay unchanged while the command runs. Resolved marker and
+definition files must remain strictly inside their respective index or
+package share directories.
+`show` rejects malformed declarations and cycles. Limits are 1 MiB per
+interface marker, 256 KiB per definition, 32 levels, 256 definitions, and
+4 MiB of output. Invalid command arguments exit 2; lookup, syntax, and
+expansion errors exit 1.
 
 ## Run an installed executable
 

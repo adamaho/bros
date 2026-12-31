@@ -57,12 +57,18 @@ test "interface show rejects escaping files and recursive definitions" {
         defer { std.r#test.TempDir.close_quiet(move temp) }
         let prefix = temp.join("prefix")?
         let escaped = temp.join("outside")?
-        write_show_fixture(prefix, "demo", "msg/Loop.msg\nmsg/Link.msg\n../Escape.msg\nmsg/Huge.msg\nmsg/Invalid.msg\n")?
+        write_show_fixture(prefix, "demo", "msg/Loop.msg\nmsg/Link.msg\n../Escape.msg\nmsg/Huge.msg\nmsg/Invalid.msg\nmsg/Bad.msg\nmsg/Base.msg\n")?
+        write_show_fixture(prefix, "root_alias", "msg/Root.msg\n")?
         let dir = "$prefix/share/demo/msg"
         std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("$prefix/msg")?
+        std.sys.write_text("$prefix/msg/Root.msg", "int32 private\n")?
+        std.sys.Fs.symlink(prefix, "$prefix/share/root_alias")?
         std.sys.write_text(escaped, "int32 private\n")?
         std.sys.Fs.symlink(escaped, "$dir/Link.msg")?
+        std.sys.Fs.symlink("$prefix/share/demo", "$dir/Base.msg")?
         std.sys.write_text("$dir/Loop.msg", "Loop[] children\n")?
+        std.sys.write_text("$dir/Bad.msg", "# first line\nint32[bad] value\n")?
         std.sys.Fs.write("$dir/Huge.msg", Vec.filled(INTERFACE_FILE_LIMIT + 1, 'a'))?
         std.sys.Fs.write("$dir/Invalid.msg", [255u8])?
         provide { std.sys.Env.Test } {
@@ -71,15 +77,122 @@ test "interface show rejects escaping files and recursive definitions" {
                 "Recursive interface reference: demo/msg/Loop -> demo/msg/Loop"
             for (name, expected) in [
                 ("demo/msg/Link", "escapes its installation directory"),
+                ("demo/msg/Base", "escapes its installation directory"),
+                ("root_alias/msg/Root", "escapes its installation directory"),
                 ("demo/msg/Escape", "Unsafe interface marker path"),
                 ("demo/msg/Huge", "exceeds"),
                 ("demo/msg/Invalid", "not valid UTF-8"),
+                ("demo/msg/Bad", "Invalid declaration in 'demo/msg/Bad' at line 2: expected a positive decimal bound"),
                 ("demo/msg/Missing", "not found in package 'demo'"),
                 ("absent/msg/Missing", "Unknown package 'absent'"),
             ] {
                 let error = show_fixture(name) catch { InterfaceError { message } => message, _ => ? }
                 assert error.contains(expected)
             }
+        }
+    }
+}
+
+test "interface show validates Lyrical field and constant declarations" {
+    for declaration in [
+        "int32", " int32 value", "int32 Upper", "int32 bad__name", "int32 bad_",
+        "int32[bad] value", "int32[0] value", "int32[<=0] value", "int32[-1] value",
+        "int32[<=] value", "int32[2 value", "int32[2][3] value", "int32[2]extra value",
+        "string<=bad value", "wstring<=0 value", "int32<=4 value", "string<=2 value abc",
+        "int32 value text", "int32[2] value [1]", "int32[<=1] value [1,2]",
+        "int32[] value [1,]", "uint8 VALUE=256", "int32 lower=2",
+        "int32[2] NUMBERS=[1,2]", "Point BAD=1", "demo/msg/Point value",
+        "demo/Bad_Name value", "Point value 3",
+    ] {
+        assert (try interface_field_type(declaration, "demo")).is_err()
+    }
+    for declaration in [
+        "int32[] values", "int32[2] values [1, -2]", "uint8[<=3] values [0xFF, 0o20]",
+        "int32[+1_000] values", "int32[18446744073709551616] values",
+        "wstring<=2[<=3] values [\"x,\", 'é', z]", "uint64 MAX=18446744073709551615",
+        "int64 MIN=-9223372036854775808", "string EMPTY=", "bool enabled True",
+        "float64 value -1.25e-4", "float64 value Inf", "float64 value 1_000.0",
+    ] {
+        assert interface_field_type(declaration, "demo")?.is_none()
+    }
+    let .Some(point) = interface_field_type("@optional demo/Point[<=2]\tpoints", "local")? else {
+        assert false
+        return
+    }
+    assert point.package == "demo" && point.kind == "msg" && point.name == "Point"
+}
+
+test "interface show accepts exact file and output limits and rejects one byte over" {
+    if std.path.host_flavor() != .Posix { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("interface-show-size")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let prefix = temp.join("prefix")?
+        let entries = "msg/Root.msg\nmsg/Leaf.msg\n"
+        let marker_padding = std.text.repeat("x", INTERFACE_MARKER_LIMIT - entries.len())
+        let marker = "$entries$marker_padding"
+        write_show_fixture(prefix, "demo", marker)?
+        let marker_path = "$prefix/$INTERFACE_INDEX/$ROSIDL_INTERFACES/demo"
+        let dir = "$prefix/share/demo/msg"
+        std.sys.Fs.make_dir_all(dir)?
+        let comment = std.text.repeat("x", INTERFACE_FILE_LIMIT - 2)
+        let full_line = "#$comment\n"
+        std.sys.write_text("$dir/Root.msg", full_line)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("AMENT_PREFIX_PATH", prefix)
+            assert show_fixture("demo/msg/Root")?.len() == INTERFACE_FILE_LIMIT
+            std.sys.write_text(marker_path, "${marker}x")?
+            let marker_error = show_fixture("demo/msg/Root") catch { InterfaceError { message } => message, _ => ? }
+            assert marker_error.ends_with("exceeds $INTERFACE_MARKER_LIMIT bytes")
+            std.sys.write_text(marker_path, entries)?
+
+            let repeats = INTERFACE_OUTPUT_LIMIT / INTERFACE_FILE_LIMIT + 1
+            let root = ""
+            for i in 0..repeats { root.push("Leaf item$i\n") }
+            let each = (INTERFACE_OUTPUT_LIMIT - root.len()) / repeats
+            let field = "string value "
+            let leaf = std.text.repeat("x", each - field.len() - 2)
+            std.sys.write_text("$dir/Leaf.msg", "$field$leaf\n")?
+            let padding = std.text.repeat("\n", INTERFACE_OUTPUT_LIMIT - root.len() - each * repeats)
+            std.sys.write_text("$dir/Root.msg", "$root$padding")?
+            assert show_fixture("demo/msg/Root")?.len() == INTERFACE_OUTPUT_LIMIT
+            std.sys.write_text("$dir/Root.msg", "$root$padding\n")?
+            let error = show_fixture("demo/msg/Root") catch { InterfaceError { message } => message, _ => ? }
+            assert error == "Interface output limit reached at 'demo/msg/Root'"
+        }
+    }
+}
+
+test "interface show caps nesting depth and repeated expansion independently" {
+    if std.path.host_flavor() != .Posix { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("interface-show-expansion")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let prefix = temp.join("prefix")?
+        let dir = "$prefix/share/demo/msg"
+        std.sys.Fs.make_dir_all(dir)?
+        let entries = "msg/Root.msg\nmsg/Leaf.msg\n"
+        for i in 0..INTERFACE_DEPTH_LIMIT {
+            entries.push("msg/Depth$i.msg\n")
+            let field = if i + 1 < INTERFACE_DEPTH_LIMIT { "Depth${i + 1} child\n" } else { "int32 value\n" }
+            std.sys.write_text("$dir/Depth$i.msg", field)?
+        }
+        write_show_fixture(prefix, "demo", entries)?
+        std.sys.write_text("$dir/Leaf.msg", "int32 value\n")?
+        let root = ""
+        for i in 0..INTERFACE_EXPANSION_LIMIT - 1 { root.push("Leaf item$i\n") }
+        std.sys.write_text("$dir/Root.msg", root)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("AMENT_PREFIX_PATH", prefix)
+            let indent = std.text.repeat("\t", INTERFACE_DEPTH_LIMIT - 1)
+            assert show_fixture("demo/msg/Depth0")?.ends_with("${indent}int32 value\n")
+            std.sys.write_text("$dir/Depth${INTERFACE_DEPTH_LIMIT - 1}.msg", "Leaf child\n")?
+            let depth = show_fixture("demo/msg/Depth0") catch { InterfaceError { message } => message, _ => ? }
+            assert depth == "Interface expansion limit reached at 'demo/msg/Leaf'"
+            assert show_fixture("demo/msg/Root")?.lines().len() == 2 * (INTERFACE_EXPANSION_LIMIT - 1)
+            std.sys.write_text("$dir/Root.msg", "${root}Leaf last\n")?
+            let count = show_fixture("demo/msg/Root") catch { InterfaceError { message } => message, _ => ? }
+            assert count == "Interface expansion limit reached at 'demo/msg/Leaf'"
         }
     }
 }
