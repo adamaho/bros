@@ -1,0 +1,76 @@
+namespace burger_follow
+
+test "Burger follow accepts only the expected retained obstacle room" {
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let grid = bros.sim.room_map(zero)
+    assert (try validate_map(grid)) is .Err(.UnexpectedMap)
+    let _ = bros.sim.RoomObstacle.add_cell(mut grid, 45, 41)?
+    assert (try validate_map(grid)).is_ok()
+    grid.info.origin.position.x += 0.001
+    assert (try validate_map(grid)) is .Err(.UnexpectedMap)
+    grid = bros.sim.room_map(zero)
+    let _ = bros.sim.RoomObstacle.add_cell(mut grid, 45, 41)?
+    let _ = bros.sim.RoomObstacle.add_cell(mut grid, 46, 41)?
+    assert (try validate_map(grid)) is .Err(.UnexpectedMap)
+}
+
+test "Burger follow compresses the detour without skipping endpoint clearance" {
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let grid = bros.sim.room_map(zero)
+    let obstacle = bros.sim.RoomObstacle.add_cell(mut grid, 45, 41)?
+    let start = bros.geometry_msgs.msg.PoseStamped {
+        header: grid.header.clone(),
+        pose: bros.geometry_msgs.msg.Pose {
+            position: bros.geometry_msgs.msg.Point { x: 0.0, y: 0.0, z: 0.0 },
+            orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+    let route = make_route(grid, obstacle, start)?
+    assert route.len() > 1 && route.len() <= 4
+    let previous = start.pose.position
+    assert !segment_clear(obstacle, previous, goal_point(), 0.0)
+    for point in route {
+        assert segment_clear(obstacle, previous, point, ROUTE_MARGIN)
+        previous = point
+    }
+    assert separation(previous, goal_point()) == 0.0
+    start.pose.position.x = obstacle.left
+    assert (try make_route(grid, obstacle, start)) is .Err(.PlanFailed(.StartBlocked))
+}
+
+test "Burger follow requires independent advancing feedback and duplicate stamps cannot keep it fresh" {
+    let feedback = Feedback {}
+    assert update_time(mut feedback.clock, 20_000_000, 0)
+    assert update_time(mut feedback.odom, 20_000_000, 0)
+    assert !feedback_ready(feedback, 0)
+    assert update_time(mut feedback.clock, 40_000_000, 20_000_000)
+    assert !feedback_ready(feedback, 20_000_000)
+    assert update_time(mut feedback.odom, 40_000_000, 20_000_000)
+    assert feedback_ready(feedback, 20_000_000)
+    assert !update_time(mut feedback.clock, 40_000_000, 165_000_000)
+    assert !update_time(mut feedback.odom, 20_000_000, 165_000_000)
+    assert feedback_ready(feedback, 169_999_999)
+    assert !feedback_ready(feedback, 170_000_000)
+    assert update_time(mut feedback.clock, 200_000_000, 171_000_000)
+    assert update_time(mut feedback.odom, 100_000_000, 171_000_000)
+    assert !feedback_ready(feedback, 171_000_000)
+    assert update_time(mut feedback.clock, 220_000_000, 191_000_000)
+    assert update_time(mut feedback.odom, 120_000_000, 191_000_000)
+    assert !feedback_ready(feedback, 191_000_000)
+}
+
+test "Burger follow separates rotation and translation and rejects unsafe live segments" {
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let grid = bros.sim.room_map(zero)
+    let obstacle = bros.sim.RoomObstacle.add_cell(mut grid, 45, 41)?
+    let start = bros.geometry_msgs.msg.Point { x: 0.0, y: 0.0, z: 0.0 }
+    let clear = bros.geometry_msgs.msg.Point { x: 0.0, y: -0.25, z: 0.0 }
+    assert (try approach(obstacle, start, 0.0, goal_point())) is .Err(.UnsafeRoute)
+    assert approach(obstacle, start, 0.0, clear)? == (0.0, -MAX_ANGULAR)
+    assert approach(obstacle, start, -std.f64.HALF_PI, clear)? == (MAX_LINEAR, 0.0)
+    let near = bros.geometry_msgs.msg.Point { x: 0.08, y: 0.0, z: 0.0 }
+    assert segment_clear(obstacle, start, near, 0.0)
+    let before = bros.geometry_msgs.msg.Point { x: 0.07, y: 0.0, z: 0.0 }
+    let end = bros.geometry_msgs.msg.Point { x: 0.085, y: 0.0, z: 0.0 }
+    assert (try approach(obstacle, before, 0.0, end)) is .Err(.UnsafeRoute)
+}

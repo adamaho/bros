@@ -1,0 +1,87 @@
+namespace burger_follow
+
+priv const BASE_FRAME: str = "base_footprint"
+priv const FEEDBACK_NS: u64 = 150_000_000
+priv const STAMP_SKEW_NS: i64 = 60_000_000
+priv const GOAL_METRES: f64 = 0.015
+priv const GOAL_RADIANS: f64 = 0.05
+priv const WAYPOINT_METRES: f64 = 0.010
+priv const MAX_LINEAR: f64 = 0.18
+priv const MAX_ANGULAR: f64 = 2.0
+// burger_udp can hold the last command for 500 ms. Include one drive tick.
+priv const HOLD_SECONDS: f64 = 0.52
+
+@derive(Copy)
+priv struct FeedbackTime {
+    stamp_ns: i64 = -1
+    received_ns: u64 = 0
+    advancing: bool = false
+}
+
+priv fn FeedbackTime.fresh(time: FeedbackTime, now: u64) -> bool {
+    time.stamp_ns >= 0 && now >= time.received_ns && now - time.received_ns < FEEDBACK_NS
+}
+
+priv fn update_time(mut time: FeedbackTime, stamp_ns: i64, now: u64) -> bool {
+    // Repeats do not extend the watchdog.
+    if stamp_ns <= time.stamp_ns { return false }
+    time = FeedbackTime { stamp_ns, received_ns: now, advancing: time.fresh(now) }
+    true
+}
+
+@derive(Copy)
+priv struct Feedback {
+    clock: FeedbackTime = FeedbackTime {}
+    odom: FeedbackTime = FeedbackTime {}
+}
+
+priv fn feedback_ready(feedback: Feedback, now: u64) -> bool {
+    feedback.clock.advancing && feedback.odom.advancing && feedback.clock.fresh(now) &&
+        feedback.odom.fresh(now) && (feedback.clock.stamp_ns - feedback.odom.stamp_ns).abs() <= STAMP_SKEW_NS
+}
+
+priv fn odom_yaw(odom: bros.nav_msgs.msg.Odometry) -> f64 fails { FollowError } {
+    let pose = odom.pose.pose
+    let p = pose.position
+    let q = pose.orientation
+    let twist = odom.twist.twist
+    if odom.header.frame_id != "odom" || odom.child_frame_id != BASE_FRAME ||
+        !p.x.is_finite() || !p.y.is_finite() || p.z != 0.0 ||
+        q.x != 0.0 || q.y != 0.0 || !((q.z * q.z + q.w * q.w - 1.0).abs() <= 1e-6) ||
+        !(twist.linear.x.abs() <= 0.22 && twist.angular.z.abs() <= 2.84) ||
+        twist.linear.y != 0.0 || twist.linear.z != 0.0 || twist.angular.x != 0.0 || twist.angular.y != 0.0 {
+        fail .InvalidOdometry
+    }
+    let (sin, cos) = (2.0 * q.w * q.z, 1.0 - 2.0 * q.z * q.z)
+    std.f64.atan2(sin, cos)
+}
+
+priv fn separation(a: bros.geometry_msgs.msg.Point, b: bros.geometry_msgs.msg.Point) -> f64 {
+    std.f64.hypot(a.x - b.x, a.y - b.y)
+}
+
+priv fn turn_error(target: f64, yaw: f64) -> f64 {
+    let (sin, cos) = std.f64.sin_cos(target - yaw)
+    std.f64.atan2(sin, cos)
+}
+
+priv fn rotate(turn: f64) -> (f64, f64) {
+    (0.0, std.f64.clamp(9.0 * turn, -MAX_ANGULAR, MAX_ANGULAR))
+}
+
+priv fn approach(obstacle: bros.sim.RoomObstacle, position: bros.geometry_msgs.msg.Point, yaw: f64,
+    target: bros.geometry_msgs.msg.Point)
+    -> (f64, f64) fails { FollowError } {
+    if !segment_clear(obstacle, position, target, 0.0) { fail .UnsafeRoute }
+    let turn = turn_error(std.f64.atan2(target.y - position.y, target.x - position.x), yaw)
+    if turn.abs() > 0.035 { return rotate(turn) }
+    let speed = std.f64.min(MAX_LINEAR, 8.0 * separation(position, target))
+    let (sin, cos) = std.f64.sin_cos(yaw)
+    let held_end = bros.geometry_msgs.msg.Point {
+        x: position.x + cos * speed * HOLD_SECONDS,
+        y: position.y + sin * speed * HOLD_SECONDS,
+        z: 0.0,
+    }
+    if !segment_clear(obstacle, position, held_end, 0.0) { fail .UnsafeRoute }
+    (speed, 0.0)
+}

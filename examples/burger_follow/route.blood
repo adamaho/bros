@@ -1,0 +1,97 @@
+namespace burger_follow
+
+priv const ROOM_LIMIT: f64 = 1.90
+priv const ROUTE_MARGIN: f64 = 0.010
+priv const PLAN_RADIUS: f64 = 0.12
+priv fn goal_point() -> bros.geometry_msgs.msg.Point {
+    bros.geometry_msgs.msg.Point { x: 0.50, y: 0.0, z: 0.0 }
+}
+
+@derive(Copy)
+priv enum FollowError {
+    UnexpectedMap
+    MultipleMaps
+    InvalidClock
+    InvalidOdometry
+    FeedbackLost
+    StartupTimeout
+    RunTimeout
+    PlanFailed(bros.navigation.PlanError)
+    UnsafeRoute
+    StopFailed
+}
+
+priv fn validate_map(grid: bros.nav_msgs.msg.OccupancyGrid) -> bros.sim.RoomObstacle fails { FollowError } {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let expected = bros.sim.room_map(stamp)
+    let obstacle = bros.sim.RoomObstacle.add_cell(mut expected, 45, 41) catch { _ => fail .UnexpectedMap }
+    let origin = grid.info.origin.position
+    let orientation = grid.info.origin.orientation
+    if grid.header.frame_id != expected.header.frame_id ||
+        grid.header.stamp.sec != 0 || grid.header.stamp.nanosec != 0 ||
+        grid.info.map_load_time.sec != 0 || grid.info.map_load_time.nanosec != 0 ||
+        grid.info.width != expected.info.width || grid.info.height != expected.info.height ||
+        grid.info.resolution != expected.info.resolution ||
+        origin.x != expected.info.origin.position.x || origin.y != expected.info.origin.position.y || origin.z != 0.0 ||
+        orientation.x != 0.0 || orientation.y != 0.0 || orientation.z != 0.0 || orientation.w != 1.0 ||
+        grid.data.len() != expected.data.len() {
+        fail .UnexpectedMap
+    }
+    for i in 0..expected.data.len() {
+        if grid.data[i] != expected.data[i] { fail .UnexpectedMap }
+    }
+    obstacle
+}
+
+priv fn segment_clear(obstacle: bros.sim.RoomObstacle, start: bros.geometry_msgs.msg.Point,
+    end: bros.geometry_msgs.msg.Point, margin: f64) -> bool {
+    let limit = ROOM_LIMIT - margin
+    if !(start.x.abs() < limit && start.y.abs() < limit && end.x.abs() < limit && end.y.abs() < limit) {
+        return false
+    }
+    // The room inset is convex. Expand the obstacle by the tracking margin
+    // before checking the simulator's circular footprint.
+    let padded = bros.sim.RoomObstacle {
+        left: obstacle.left - margin, right: obstacle.right + margin,
+        bottom: obstacle.bottom - margin, top: obstacle.top + margin,
+    }
+    padded.segment_clear(start, end)
+}
+
+priv fn make_route(grid: bros.nav_msgs.msg.OccupancyGrid, obstacle: bros.sim.RoomObstacle,
+    start: bros.geometry_msgs.msg.PoseStamped) -> Vec<bros.geometry_msgs.msg.Point> fails { FollowError } {
+    let goal = bros.geometry_msgs.msg.PoseStamped {
+        header: grid.header.clone(),
+        pose: bros.geometry_msgs.msg.Pose {
+            position: goal_point(),
+            orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+    let path = bros.navigation.plan(grid, start, goal, PLAN_RADIUS) catch { e => fail .PlanFailed(e) }
+    let points = Vec.with_capacity<bros.geometry_msgs.msg.Point>(path.poses.len() + 1)
+    let previous = start.pose.position
+    for waypoint in path.poses {
+        let point = waypoint.pose.position
+        if !segment_clear(obstacle, previous, point, ROUTE_MARGIN) { fail .UnsafeRoute }
+        points.push(point)
+        previous = point
+    }
+    if !segment_clear(obstacle, previous, goal.pose.position, ROUTE_MARGIN) { fail .UnsafeRoute }
+    points.push(goal.pose.position)
+
+    // Keep the farthest remaining waypoint reachable by a clear straight
+    // segment. The final candidate is the exact goal, not its cell center.
+    let route: Vec<bros.geometry_msgs.msg.Point> = []
+    let current = start.pose.position
+    let next: u64 = 0
+    while next < points.len() {
+        let candidate = points.len() - 1
+        while candidate > next && !segment_clear(obstacle, current, points[candidate], ROUTE_MARGIN) {
+            candidate -= 1
+        }
+        current = points[candidate]
+        route.push(current)
+        next = candidate + 1
+    }
+    route
+}

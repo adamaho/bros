@@ -1,0 +1,192 @@
+namespace burger_follow
+
+priv const POLL_NS: u64 = 10_000_000
+priv const STARTUP_NS: u64 = 2_000_000_000
+priv const RUN_NS: u64 = 9_000_000_000
+priv const STOP_NS: i64 = 100_000_000
+
+@derive(Copy)
+priv struct Inputs {
+    map: bros.Subscription<bros.nav_msgs.msg.OccupancyGrid>
+    clock: bros.Subscription<bros.rosgraph_msgs.msg.Clock>
+    odom: bros.Subscription<bros.nav_msgs.msg.Odometry>
+}
+
+priv fn Inputs.take_feedback(inputs: Inputs, timer: std.time.Timer, mut feedback: Feedback)
+    -> Option<bros.nav_msgs.msg.Odometry> needs { bros.Transport, std.sys.Clock }
+    fails { FollowError, bros.TransportError, std.Malformed } {
+    if inputs.clock.take()? is .Some(tick) {
+        let stamp = tick.to_ns() ?? -1
+        if stamp < 0 || stamp < feedback.clock.stamp_ns { fail .InvalidClock }
+        update_time(mut feedback.clock, stamp, timer.elapsed_ns())
+    }
+    let .Some(odom) = move inputs.odom.take()? else { return .None }
+    odom_yaw(odom)?
+    let stamp = bros.rosgraph_msgs.msg.Clock { clock: odom.header.stamp }.to_ns() ?? -1
+    if stamp < 0 || stamp < feedback.odom.stamp_ns { fail .InvalidOdometry }
+    if !update_time(mut feedback.odom, stamp, timer.elapsed_ns()) { return .None }
+    .Some(move odom)
+}
+
+priv fn send(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, stamp: i64, linear: f64, angular: f64) needs { bros.Transport }
+    fails { bros.TransportError, std.Malformed, std.Overflow } {
+    cmd.publish(bros.geometry_msgs.msg.TwistStamped {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time.from_ns(stamp)?, frame_id: BASE_FRAME,
+        },
+        twist: bros.geometry_msgs.msg.Twist {
+            linear: bros.geometry_msgs.msg.Vector3 { x: linear, y: 0.0, z: 0.0 },
+            angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: angular },
+        },
+    })?
+}
+
+priv fn follow(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, inputs: Inputs, timer: std.time.Timer,
+    mut feedback: Feedback, obstacle: bros.sim.RoomObstacle, route: [bros.geometry_msgs.msg.Point])
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { FollowError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
+    errdefer {
+        for _ in 0..5 {
+            send(cmd, feedback.clock.stamp_ns, 0.0, 0.0) ?? ()
+            std.sys.Clock.sleep(std.time.nanos(20_000_000))
+        }
+    }
+    let next: u64 = 0
+    let stopping = false
+    let stopped: Option<(i64, bros.geometry_msgs.msg.Point, f64)> = .None
+    while timer.elapsed_ns() < RUN_NS {
+        if inputs.map.take()?.is_some() { fail .MultipleMaps }
+        let sample = inputs.take_feedback(timer, mut feedback)?
+        let now = timer.elapsed_ns()
+        if now >= RUN_NS { fail .RunTimeout }
+        if !feedback_ready(feedback, now) { fail .FeedbackLost }
+        if sample is .Some(odom) {
+            let pos = odom.pose.pose.position
+            let yaw = odom_yaw(odom)?
+            if !segment_clear(obstacle, pos, pos, 0.0) { fail .UnsafeRoute }
+            while next + 1 < route.len() && separation(pos, route[next]) <= WAYPOINT_METRES {
+                next += 1
+            }
+            let distance = separation(pos, goal_point())
+            let at_final_position = next + 1 == route.len() && distance <= WAYPOINT_METRES
+            if stopping {
+                if distance > GOAL_METRES || yaw.abs() > GOAL_RADIANS { fail .StopFailed }
+                let twist = odom.twist.twist
+                if twist.linear.x != 0.0 || twist.angular.z != 0.0 {
+                    stopped = .None
+                } else if stopped is .Some((stamp, start, heading)) {
+                    if separation(pos, start) > 1e-8 || turn_error(heading, yaw).abs() > 1e-8 {
+                        fail .StopFailed
+                    }
+                    if feedback.odom.stamp_ns - stamp >= STOP_NS {
+                        std.sys.Stdio.write_out("Burger follow: x=${pos.x} m, y=${pos.y} m, yaw=$yaw rad; zero twist and stationary pose verified\n")?
+                        return
+                    }
+                } else {
+                    stopped = .Some((feedback.odom.stamp_ns, pos, yaw))
+                }
+                send(cmd, feedback.clock.stamp_ns, 0.0, 0.0)?
+            } else if at_final_position && yaw.abs() <= 0.035 {
+                stopping = true
+                send(cmd, feedback.clock.stamp_ns, 0.0, 0.0)?
+            } else {
+                let (linear, angular) = if at_final_position { rotate(-yaw) } else {
+                    approach(obstacle, pos, yaw, route[next])?
+                }
+                send(cmd, feedback.clock.stamp_ns, linear, angular)?
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+    }
+    fail .RunTimeout
+}
+
+priv fn run(simulate: bool) needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { FollowError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let node = bros.Node.new("burger_follow", "/")?
+    let map = node.create_subscription<bros.nav_msgs.msg.OccupancyGrid>("/map",
+        bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(2) })?
+    defer map.destroy()?
+    let clock = node.create_subscription<bros.rosgraph_msgs.msg.Clock>("/clock",
+        bros.QoS { reliability: .BestEffort, ..bros.QoS.keep_last(1) })?
+    defer clock.destroy()?
+    let odom = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", bros.QoS.keep_last(1))?
+    defer odom.destroy()?
+    let inputs = Inputs { map, clock, odom }
+    let timer = std.time.Timer.start()
+    let feedback = Feedback {}
+    let room: Option<bros.nav_msgs.msg.OccupancyGrid> = .None
+    while timer.elapsed_ns() < STARTUP_NS {
+        if move map.take()? is .Some(grid) {
+            if room.is_some() { fail .MultipleMaps }
+            room = .Some(move grid)
+        }
+        let sample = inputs.take_feedback(timer, mut feedback)?
+        if feedback_ready(feedback, timer.elapsed_ns()) && room.is_some() && sample.is_some() {
+            if map.take()?.is_some() { fail .MultipleMaps }
+            let .Some(grid) = move room.take() else { fail .StartupTimeout }
+            let .Some(state) = move sample else { fail .StartupTimeout }
+            let obstacle = validate_map(grid)?
+            let start = bros.geometry_msgs.msg.PoseStamped { header: state.header.clone(), pose: state.pose.pose }
+            let route = make_route(grid, obstacle, start)?
+            if !simulate {
+                std.sys.Stdio.write_out("Dry run: verified room and feedback; ${route.len()} clear segments to (0.50, 0) m; no commands published\n")?
+                return
+            }
+            let cmd = node.create_publisher<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", bros.QoS.keep_last(1))?
+            defer cmd.destroy()?
+            follow(cmd, inputs, timer, mut feedback, obstacle, route.view_of())?
+            return
+        }
+        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+    }
+    fail .StartupTimeout
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let simulate = args.len() == 1 && args[0] == "--simulate"
+        if !args.is_empty() && !simulate {
+            std.sys.Stdio.eprintln("Usage: burger_follow [--simulate] (isolated Burger simulator only)")
+            return 2
+        }
+        try {
+            provide { bros.dds.SharedLoopback(0, 0, 1) } { run(simulate)? }
+            0
+        } catch {
+            FollowError.UnexpectedMap | FollowError.MultipleMaps => {
+                std.sys.Stdio.eprintln("burger_follow: expected one retained map of the Burger obstacle room")
+                1
+            },
+            FollowError.InvalidClock | FollowError.InvalidOdometry | FollowError.FeedbackLost => {
+                std.sys.Stdio.eprintln("burger_follow: invalid or stale simulator feedback")
+                1
+            },
+            FollowError.StartupTimeout => {
+                std.sys.Stdio.eprintln("burger_follow: timed out waiting for the retained map and advancing simulator feedback")
+                1
+            },
+            FollowError.RunTimeout | FollowError.StopFailed => {
+                std.sys.Stdio.eprintln("burger_follow: failed to reach and verify a stop at the goal")
+                1
+            },
+            FollowError.PlanFailed(error) => {
+                std.sys.Stdio.eprintln("burger_follow: planning failed: $error")
+                1
+            },
+            FollowError.UnsafeRoute => {
+                std.sys.Stdio.eprintln("burger_follow: unsafe segment")
+                1
+            },
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("burger_follow: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("burger_follow: endpoint, message, or output error")
+                1
+            },
+        }
+    }
+}
