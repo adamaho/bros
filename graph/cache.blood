@@ -26,7 +26,15 @@ priv enum EndpointRole { Publisher, Subscription, ServiceServer, ServiceClient }
 @derive(Eq)
 priv struct MatchedEndpoint {
     role: EndpointRole
-    info: EndpointInfo
+    gid: bros.rmw_dds_common.msg.Gid
+    topic_name: str
+    // A valid DDS topic still contributes to counts if its type cannot be decoded.
+    type_name: Option<str>
+}
+
+priv fn MatchedEndpoint.typed_info(matched: MatchedEndpoint) -> Option<EndpointInfo> {
+    let .Some(type_name) = matched.type_name else { return .None }
+    .Some(EndpointInfo { gid: matched.gid, topic_name: matched.topic_name.clone(), type_name: type_name.clone() })
 }
 
 /// In-memory view of the latest node snapshot per participant and matched SEDP metadata.
@@ -138,7 +146,7 @@ pub fn Cache.remove_participant(mut cache: Cache, participant: bros.rmw_dds_comm
     let guid = participant.data
     let before = cache.participants.len() + cache.endpoints.len()
     cache.participants.retain { snapshot => snapshot.gid.data != guid }
-    cache.endpoints.retain { matched => matched.info.gid.data[..12] != guid[..12] }
+    cache.endpoints.retain { matched => matched.gid.data[..12] != guid[..12] }
     if cache.participants.len() + cache.endpoints.len() != before { cache.changed = true }
 }
 
@@ -151,7 +159,7 @@ pub fn Cache.update_endpoint(mut cache: Cache, kind: bros.rtps.SedpKind, endpoin
         cache.remove_endpoint(guid)
         return
     }
-    let index = cache.endpoints.find_index { entry => entry.info.gid.data == guid }
+    let index = cache.endpoints.find_index { entry => entry.gid.data == guid }
     if index is .Some(at) {
         if cache.endpoints[at] == matched { return }
         let _ = std.mem.replace(mut cache.endpoints[at], move matched)
@@ -168,7 +176,7 @@ pub fn Cache.update_endpoint(mut cache: Cache, kind: bros.rtps.SedpKind, endpoin
 pub fn Cache.replace_participant_endpoints(mut cache: Cache, participant: bros.rmw_dds_common.msg.Gid,
     publications: [bros.rtps.SedpEndpoint], subscriptions: [bros.rtps.SedpEndpoint]) fails { std.Overflow } {
     let prefix = participant.data[..12]
-    let retained = cache.endpoints.count { entry => entry.info.gid.data[..12] != prefix }
+    let retained = cache.endpoints.count { entry => entry.gid.data[..12] != prefix }
     let replacement: Vec<MatchedEndpoint> = []
     for (kind, endpoints) in [(bros.rtps.SedpKind.Publication, publications), (bros.rtps.SedpKind.Subscription, subscriptions)] {
         for endpoint in endpoints {
@@ -182,13 +190,13 @@ pub fn Cache.replace_participant_endpoints(mut cache: Cache, participant: bros.r
     if cache.endpoints.len() == retained + replacement.len() {
         let at: u64 = 0
         for entry in cache.endpoints {
-            if entry.info.gid.data[..12] != prefix { continue }
+            if entry.gid.data[..12] != prefix { continue }
             if entry != replacement[at] { break }
             at += 1
         }
         if at == replacement.len() { return }
     }
-    cache.endpoints.retain { entry => entry.info.gid.data[..12] != prefix }
+    cache.endpoints.retain { entry => entry.gid.data[..12] != prefix }
     cache.endpoints.append_move(move replacement)
     cache.changed = true
 }
@@ -197,26 +205,25 @@ priv fn matched_endpoint(kind: bros.rtps.SedpKind, endpoint: bros.rtps.SedpEndpo
     let gid = bros.rmw_dds_common.msg.Gid { data: endpoint.endpoint_guid }
     let topic: Option<str> = try bros.dds.topic_from_dds(endpoint.topic_name)
     if move topic is .Some(topic_name) {
-        let message_type: Option<str> = try bros.dds.type_from_dds(endpoint.type_name)
-        let .Some(type_name) = move message_type else { return .None }
+        let type_name: Option<str> = try bros.dds.type_from_dds(endpoint.type_name)
         return .Some(MatchedEndpoint {
             role: if kind is .Publication { .Publisher } else { .Subscription },
-            info: EndpointInfo { gid, topic_name: move topic_name, type_name: move type_name },
+            gid, topic_name: move topic_name, type_name: move type_name,
         })
     }
     if kind is .Publication { return .None }
-    let service: Option<bros.dds.ParsedServiceEndpoint> = try bros.dds.service_from_dds(endpoint.topic_name, endpoint.type_name)
-    let .Some(parsed) = move service else { return .None }
-    let bros.dds.ParsedServiceEndpoint { service_name, service_type, direction } = move parsed
+    let service: Option<(str, bros.dds.ServiceDirection)> = try bros.dds.service_topic_from_dds(endpoint.topic_name)
+    let .Some((topic_name, direction)) = move service else { return .None }
+    let type_name: Option<str> = try bros.dds.service_type_from_dds(endpoint.type_name, direction)
     .Some(MatchedEndpoint {
         role: if direction is .Request { .ServiceServer } else { .ServiceClient },
-        info: EndpointInfo { gid, topic_name: move service_name, type_name: move service_type },
+        gid, topic_name: move topic_name, type_name: move type_name,
     })
 }
 
 pub fn Cache.remove_endpoint(mut cache: Cache, guid: [u8; 16]) {
     let before = cache.endpoints.len()
-    cache.endpoints.retain { matched => matched.info.gid.data != guid }
+    cache.endpoints.retain { matched => matched.gid.data != guid }
     if cache.endpoints.len() != before { cache.changed = true }
 }
 
@@ -235,8 +242,12 @@ pub fn Cache.nodes(cache: Cache) -> Vec<NodeInfo> {
     nodes
 }
 
-/// Owner of a discovered endpoint, if its participant snapshot identifies one node.
+/// Owner of an endpoint if its participant snapshot identifies one node.
+/// Cached endpoints whose DDS type cannot be decoded are available only to counts.
 pub fn Cache.endpoint_owner(cache: Cache, guid: [u8; 16], kind: bros.rtps.SedpKind) -> Option<NodeInfo> {
+    if (cache.endpoints.any { matched => matched.gid.data == guid && matched.type_name.is_none() }) {
+        return .None
+    }
     let owner: Option<NodeInfo> = .None
     for snapshot in cache.participants {
         if snapshot.gid.data[..12] != guid[..12] { continue }
@@ -289,7 +300,7 @@ pub fn Cache.count_services(cache: Cache, service_name: str) -> u64 {
 }
 
 priv fn count_endpoints(cache: Cache, name: str, role: EndpointRole) -> u64 {
-    cache.endpoints.count { matched => matched.role == role && matched.info.topic_name == name }
+    cache.endpoints.count { matched => matched.role == role && matched.topic_name == name }
 }
 
 /// Matched request readers for this node, once per GID. `topic_name` and
@@ -329,9 +340,9 @@ pub fn Cache.first_node_endpoints(cache: Cache, name: str, node_namespace: str,
     let endpoints: Vec<EndpointInfo> = []
     for matched in cache.endpoints {
         if matched.role != role { continue }
-        let guid = matched.info.gid.data
+        let guid = matched.gid.data
         if guid[..12] == snapshot.gid.data[..12] && (gids.any { gid => gid.data == guid }) {
-            endpoints.push(matched.info.clone())
+            if matched.typed_info() is .Some(info) { endpoints.push(move info) }
         }
     }
     endpoints
@@ -342,7 +353,7 @@ priv fn endpoints_by_node(cache: Cache, name: str, node_namespace: str, role: En
     for matched in cache.endpoints {
         if matched.role != role { continue }
         if (cache.participants.any { snapshot => snapshot_has_endpoint(snapshot, name, node_namespace, matched) }) {
-            endpoints.push(matched.info.clone())
+            if matched.typed_info() is .Some(info) { endpoints.push(move info) }
         }
     }
     endpoints
@@ -351,7 +362,7 @@ priv fn endpoints_by_node(cache: Cache, name: str, node_namespace: str, role: En
 priv fn snapshot_has_endpoint(
     snapshot: bros.rmw_dds_common.msg.ParticipantEntitiesInfo, name: str, node_namespace: str, matched: MatchedEndpoint,
 ) -> bool {
-    let guid = matched.info.gid.data
+    let guid = matched.gid.data
     if snapshot.gid.data[..12] != guid[..12] { return false }
     for node in snapshot.node_entities_info_seq {
         if node.node_name != name || node.node_namespace != node_namespace { continue }

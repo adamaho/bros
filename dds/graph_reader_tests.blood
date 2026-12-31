@@ -509,6 +509,54 @@ test "DDS joined graph retries an overflow after a later peer frees cache capaci
     }
 }
 
+test "DDS joined graph counts nonstandard types until participant expiry" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 97
+        let remote = GRAPH_TEST_LOCAL
+        let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+        let fd = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.discovery))?
+        defer std.sys.Net.close_quiet(move fd)
+        let cache = bros.graph.Cache.new()
+        let reader = GraphReader.open_node_endpoints(domain, 1, [0])?
+        defer reader.close(mut cache)
+        let local = reader.local
+        let meta = std.sys.SocketAddr.localhost(reader.slots.local.discovery)
+        let user = std.sys.SocketAddr.localhost(reader.slots.local.user)
+        let sedp = SharedSedp.new(remote, peer_ports.user)?
+        let reader_id: [u8; 4] = [0, 0, 3, 4]
+        let request_id: [u8; 4] = [0, 0, 4, 4]
+        let reply_id: [u8; 4] = [0, 0, 5, 4]
+        let writer = sedp.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rt/data", "VendorData")?
+        let subscriber = sedp.announce_named(reader_id, GRAPH_QOS, "rt/data", "VendorData")?
+        let request = sedp.announce_named(request_id, GRAPH_QOS, "rq/_resetRequest", "VendorRequest")?
+        let reply = sedp.announce_named(reply_id, GRAPH_QOS, "rr/_resetReply", "VendorReply")?
+        let graph = sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
+        bros.udp.send(fd, meta, sedp.participant_packet(domain, 0, 1)?)?
+        for packet in sedp.packets(local, [graph, writer, subscriber, request, reply], .None, .None, 8192)? {
+            bros.udp.send(fd, meta, packet)?
+        }
+        let snapshot = graph_test_snapshot("raw_node")
+        for id in [reader_id, request_id, reply_id] {
+            snapshot.node_entities_info_seq[0].reader_gid_seq.push(
+                bros.rmw_dds_common.msg.Gid { data: packet_guid(remote, id) })
+        }
+        bros.udp.send(fd, user, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 1, snapshot.encode()?)?)?
+        reader.poll(mut cache)?
+        assert cache.nodes().len() == 1
+        assert cache.count_publishers("/data") == 1 && cache.count_subscribers("/data") == 1
+        assert cache.count_services("/_reset") == 1 && cache.count_clients("/_reset") == 1
+        assert cache.publishers("raw_node", "/robot").is_empty()
+        assert cache.service_servers("raw_node", "/robot").is_empty()
+        assert cache.endpoint_owner(packet_guid(remote, reply_id), .Subscription).is_none()
+
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        reader.poll(mut cache)?
+        assert cache.nodes().is_empty()
+        assert cache.count_publishers("/data") == 0 && cache.count_subscribers("/data") == 0
+        assert cache.count_services("/_reset") == 0 && cache.count_clients("/_reset") == 0
+    }
+}
+
 priv fn test_joined_graph_overflow(services: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.Malformed, std.Overflow, bros.TransportError, bros.NameError } {

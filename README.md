@@ -1509,27 +1509,29 @@ acknowledges excess topic announcements so graph writer discovery can
 progress on the same SEDP stream.
 
 Use `cache.count_publishers("/scan")` or `cache.count_subscribers("/scan")`
-for a fully qualified topic. These count cached endpoints across message
-types, including endpoints whose node snapshot has yet to arrive. They
-exclude service endpoints. `node.count_publishers(cache, "scan")?` and
-`node.count_subscribers(cache, "~/scan")?` also expand relative and private
-names without applying remaps. None of these calls polls DDS. To count
-compatible writers for one subscription, use `subscription.publisher_count()`.
+for a fully qualified topic. Like Lyrical Fast DDS, the graph counts by
+exact DDS topic name, including endpoints with nonstandard DDS types or
+no node snapshot. Topic counts exclude service endpoints. The corresponding
+`node.count_publishers(cache, "scan")?` and `node.count_subscribers(cache, "~/scan")?`
+expand relative and private names without applying remaps. None of these calls
+polls DDS. To count compatible writers for one subscription, use
+`subscription.publisher_count()`.
 
 Use `GraphReader.open_node_endpoints` to include services in the cache.
 `cache.count_services("/map")` counts request readers and
-`cache.count_clients("/map")` counts reply readers. Each count spans
-service types and does not require a node snapshot. The corresponding
-`node.count_services(cache, "map")?` and `node.count_clients(cache, "map")?`
+`cache.count_clients("/map")` counts reply readers. They also include
+readers with nonstandard DDS types and do not require a node snapshot.
+The corresponding `node.count_services(cache, "map")?` and `node.count_clients(cache, "map")?`
 expand names without remapping. A reader count alone cannot confirm that
 both directions of a service call are available.
 
-For service ownership, use `GraphReader.open_node_endpoints` with the
-same arguments. `Cache.service_servers(name, namespace)` matches request
+`Cache.service_servers(name, namespace)` lists request
 readers and `Cache.service_clients(name, namespace)` matches response
 readers. Each result carries the ROS service name in `topic_name` and
-service type in `type_name`. In this mode, topics and services share the
-256-endpoint limit per direction per peer. Both joined modes acknowledge
+service type in `type_name`. Counted endpoints whose DDS type cannot be
+decoded are omitted from typed listings and owner lookups. In this mode,
+topics and services share the 256-endpoint limit per direction per peer,
+including count-only endpoints. Both joined modes acknowledge
 and omit excess endpoints, so large participants can produce partial
 listings. The [node info command](cli/README.md#inspect-a-node) uses the
 combined mode.
