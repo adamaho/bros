@@ -926,6 +926,8 @@ Playback retains already-played samples for reliable,
 transient-local readers while the respective publisher is open.
 
 Playback shares one DDS participant across up to 16 topic publishers.
+Repeated topic names count once. The CLI rejects larger selections before
+opening the bag or advertising any topics.
 It uses `ROS_DOMAIN_ID` and the same `--local-slot` and `--peer-slot`
 options as `topic pub`. It defaults to local slot 1 and peer slot 0. Setting
 `--peer-slot 1` selects local slot 0 unless you supply another distinct slot.
