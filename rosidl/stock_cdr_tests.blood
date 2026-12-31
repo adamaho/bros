@@ -1,0 +1,124 @@
+namespace bros.rosidl
+
+test "generated bindings match stock Lyrical CDR" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("rosidl-stock-cdr")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.write_text("$dir/package.blood", "Package { name: \"bros\" }\n")?
+        // Compile with the real CDR runtime, without the handwritten message bindings.
+        for path in ["message.blood", "cdr.blood", "rosidl/nested_cdr.blood"] {
+            let filename = std.path.file_name_in(std.path.host_flavor(), path)?
+            std.sys.Fs.write("$dir/$filename", std.sys.Fs.read(path)?)?
+        }
+
+        // Stock Lyrical .msg declarations with comments and excess whitespace removed.
+        let schemas = [
+            ("builtin_interfaces", "Time", "int32 sec\nuint32 nanosec\n"),
+            ("std_msgs", "Header", "builtin_interfaces/Time stamp\nstring frame_id\n"),
+            ("sensor_msgs", "CameraInfo", """
+std_msgs/Header header
+uint32 height
+uint32 width
+string distortion_model
+float64[] d
+float64[9] k
+float64[9] r
+float64[12] p
+uint32 binning_x
+uint32 binning_y
+RegionOfInterest roi
+"""),
+            ("sensor_msgs", "RegionOfInterest", "uint32 x_offset\nuint32 y_offset\nuint32 height\nuint32 width\nbool do_rectify\n"),
+            ("geometry_msgs", "PolygonStamped", "std_msgs/Header header\nPolygon polygon\n"),
+            ("geometry_msgs", "Polygon", "Point32[] points\n"),
+            ("geometry_msgs", "Point32", "float32 x\nfloat32 y\nfloat32 z\n"),
+        ]
+        for (package_name, name, source) in schemas {
+            let message = parse_message(package_name, name, source)?
+            std.sys.write_text("$dir/${package_name}_$name.blood", generate_message(message)?)?
+        }
+
+        // Raw MCAP message data from unmodified ros:lyrical-ros-base
+        // (ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5).
+        // In Docker --network none with rmw_fastrtps_cpp, ros2 bag record -s mcap
+        // recorded one ros2 topic pub --once sample on each of /camera_info and /polygon.
+        // The Blood MCAP reader extracted the CDR bytes unchanged. Assertions give the
+        // independent publish values, with the matrices and point sequence in wire order.
+        let verify = """
+namespace verify
+
+test "CameraInfo fixed arrays, double sequence, and nested fields match stock" {
+    let stock = std.enc.hex_decode_vec(std.text.join([
+        "00010000e9ffffff140c3a1b0a000000e382abe383a1e383a9000000e0010000800200000a000000",
+        "706c756d625f626f620000000500000000000000000000000000d0bf000000000000c03f00000000",
+        "0000a03f000000000000b0bf000000000000e03f0000000000587f40000000000000000000000000",
+        "0064734000000000000000000000000000687f400000000000986b40000000000000000000000000",
+        "00000000000000000000f03f000000000000f03f0000000000000000000000000000000000000000",
+        "00000000000000000000f03f00000000000000000000000000000000000000000000000000000000",
+        "0000f03f0000000000787f400000000000000000000000000074734000000000004040c000000000",
+        "000000000000000000887f400000000000b86b400000000000000000000000000000000000000000",
+        "00000000000000000000f03f000000000000000002000000030000000b000000160000007b000000",
+        "ea00000001000000",
+    ], ""))?
+    // Fast DDS rounded the serialized sample past the final ROI bool to a
+    // four-byte boundary without setting the encapsulation padding option.
+    // Remove only those three terminal zeros; retain all interior CDR alignment.
+    assert stock.len() == 368
+    let padding: [u8; 3] = [0, 0, 0]
+    assert stock[365..] == padding[..]
+    let cdr = stock[..365]
+    let camera = bros.sensor_msgs.msg.CameraInfo.decode(cdr)?
+    assert camera.header.stamp.sec == -23
+    assert camera.header.stamp.nanosec == 456789012
+    assert camera.header.frame_id == "カメラ"
+    assert camera.height == 480
+    assert camera.width == 640
+    assert camera.distortion_model == "plumb_bob"
+    let d: [f64; 5] = [-0.25, 0.125, 0.03125, -0.0625, 0.5]
+    let k: [f64; 9] = [501.5, 0.0, 310.25, 0.0, 502.5, 220.75, 0.0, 0.0, 1.0]
+    let r: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let p: [f64; 12] = [503.5, 0.0, 311.25, -32.5, 0.0, 504.5, 221.75, 0.0, 0.0, 0.0, 1.0, 0.0]
+    assert camera.d.view_of() == d[..]
+    assert camera.k[..] == k[..]
+    assert camera.r[..] == r[..]
+    assert camera.p[..] == p[..]
+    assert camera.binning_x == 2
+    assert camera.binning_y == 3
+    assert camera.roi.x_offset == 11
+    assert camera.roi.y_offset == 22
+    assert camera.roi.height == 123
+    assert camera.roi.width == 234
+    assert camera.roi.do_rectify
+    assert bros.sensor_msgs.msg.CameraInfo.encode(camera)?.view_of() == cdr
+}
+
+test "PolygonStamped sequence of nested messages matches stock" {
+    let stock = std.enc.hex_decode_vec(std.text.join([
+        "0001000011000000b168de3a070000006d61705fc3a90000020000000000a03f",
+        "000020c000007040000090c00000a8400000c440",
+    ], ""))?
+    let polygon = bros.geometry_msgs.msg.PolygonStamped.decode(stock)?
+    assert polygon.header.stamp.sec == 17
+    assert polygon.header.stamp.nanosec == 987654321
+    assert polygon.header.frame_id == "map_é"
+    let points = polygon.polygon.points.view_of()
+    assert points.len() == 2
+    assert points[0].x == 1.25 && points[0].y == -2.5 && points[0].z == 3.75
+    assert points[1].x == -4.5 && points[1].y == 5.25 && points[1].z == 6.125
+    assert bros.geometry_msgs.msg.PolygonStamped.encode(polygon)?.view_of() == stock.view_of()
+}
+"""
+        std.sys.write_text("$dir/verify_tests.blood", verify)?
+        let command = std.sys.command("blood")
+        std.sys.in_dir(mut command, dir)
+        std.sys.arg(mut command, "test")
+        std.sys.arg(mut command, "verify_tests.blood")
+        let output = std.sys.Process.run_status(command)?
+        if !(output.status is .Code { code: 0 }) {
+            dbg(output.stdout.clone())
+            dbg(output.stderr.clone())
+            fail std.sys.Nonzero { output }
+        }
+    }
+}
