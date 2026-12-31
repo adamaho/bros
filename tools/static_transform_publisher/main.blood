@@ -4,12 +4,20 @@ priv const USAGE: str = """
     Usage: static_transform_publisher --frame-id FRAME --child-frame-id CHILD
         [--x X] [--y Y] [--z Z]
         [--roll ROLL] [--pitch PITCH] [--yaw YAW] or [--qx X] [--qy Y] [--qz Z] [--qw W]
-        [--ros-args ...]
+        [--discover-peers] [--ros-args ...]
     Publish a static transform in meters and radians. Omitted values default to identity.
+    --discover-peers discovers late subscribers over Linux loopback.
     """
+
+priv const LOCAL_SLOT: u64 = 1
 
 priv struct UsageError {
     message: str
+}
+
+priv struct Options {
+    transform: bros.geometry_msgs.msg.TransformStamped,
+    discover_peers: bool,
 }
 
 priv fn number(flag: str, text: str) -> f64 fails { UsageError } {
@@ -19,7 +27,7 @@ priv fn number(flag: str, text: str) -> f64 fails { UsageError } {
     value
 }
 
-priv fn parse_transform(args: [str]) -> Option<bros.geometry_msgs.msg.TransformStamped> fails { UsageError } {
+priv fn parse_options(args: [str]) -> Option<Options> fails { UsageError } {
     let frame = ""
     let child = ""
     let translation = bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -29,6 +37,7 @@ priv fn parse_transform(args: [str]) -> Option<bros.geometry_msgs.msg.TransformS
     let yaw: f64 = 0.0
     let has_quaternion = false
     let has_rpy = false
+    let discover_peers = false
     let help = false
     let at: u64 = 0
     while at < args.len() {
@@ -36,6 +45,10 @@ priv fn parse_transform(args: [str]) -> Option<bros.geometry_msgs.msg.TransformS
         at += 1
         if flag == "--help" || flag == "-h" {
             help = true
+            continue
+        }
+        if flag == "--discover-peers" {
+            discover_peers = true
             continue
         }
         if at == args.len() || args[at] == "-h" || args[at].starts_with("--") {
@@ -84,7 +97,7 @@ priv fn parse_transform(args: [str]) -> Option<bros.geometry_msgs.msg.TransformS
         [translation.x, translation.y, translation.z], [rotation.x, rotation.y, rotation.z, rotation.w],
     ) catch { _ => fail UsageError { message: "rotation quaternion must have unit length" } }
 
-    .Some(bros.geometry_msgs.msg.TransformStamped {
+    let transform = bros.geometry_msgs.msg.TransformStamped {
         header: bros.std_msgs.msg.Header {
             frame_id: move frame,
             stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
@@ -96,7 +109,8 @@ priv fn parse_transform(args: [str]) -> Option<bros.geometry_msgs.msg.TransformS
                 x: rotation.x, y: rotation.y, z: rotation.z, w: rotation.w,
             },
         },
-    })
+    }
+    .Some(Options { transform: move transform, discover_peers })
 }
 
 priv fn parse_domain(value: Option<str>) -> u32 fails { UsageError } {
@@ -104,11 +118,12 @@ priv fn parse_domain(value: Option<str>) -> u32 fails { UsageError } {
     let error = UsageError { message: "ROS_DOMAIN_ID must be a decimal integer from 0 to 232" }
     if std.text.skip_bytes(text, 0, std.text.is_ascii_digit) != text.len() { fail error }
     let domain = std.num.parse_u64(text) catch { _ => fail error }
-    let _ = bros.addressing.unicast_ports(domain, 1) catch { _ => fail error }
+    let _ = bros.addressing.unicast_ports(domain, LOCAL_SLOT) catch { _ => fail error }
     domain.to_u32()
 }
 
-priv fn broadcast(node: bros.Node, move transform: bros.geometry_msgs.msg.TransformStamped)
+priv fn broadcast(node: bros.Node, move transform: bros.geometry_msgs.msg.TransformStamped,
+    poll: () -> Result<(), bros.TransportError>)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Overflow, std.Malformed } {
     let broadcaster = bros.tf.StaticTransformBroadcaster.new(node)?
@@ -117,7 +132,7 @@ priv fn broadcast(node: bros.Node, move transform: bros.geometry_msgs.msg.Transf
     std.sys.Stdio.eprintln("Publishing static transform from '${transform.header.frame_id}' to '${transform.child_frame_id}' until stopped")
     broadcaster.send_transforms([move transform])?
     while true {
-        bros.Transport.poll()?
+        poll()?
         std.sys.Clock.sleep(std.time.millis(10))
     }
 }
@@ -126,15 +141,24 @@ pub fn main() -> u8 {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
         try {
             let args = bros.parse_ros_arguments_with_files(std.os.args())?
-            let .Some(transform) = parse_transform(args.non_ros)? else {
+            let .Some(Options { transform, discover_peers }) = parse_options(args.non_ros)? else {
                 std.sys.Stdio.write_out("$USAGE\n")?
                 return 0
             }
             let node = bros.Node.with_ros_arguments("static_transform_publisher", "/", args)?
             let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
             provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
-                provide { bros.dds.SharedLoopback(domain, 1, 0) } {
-                    broadcast(node, move transform)?
+                if discover_peers {
+                    provide { std.os.Libc, bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(domain, LOCAL_SLOT, []) } {
+                        let listener = bros.rtps.LoopbackSpdpListener.open(domain, LOCAL_SLOT)?
+                        defer bros.rtps.LoopbackSpdpListener.close(move listener)
+                        bros.dds.enable_shared_spdp_multicast()?
+                        broadcast(node, move transform) { try bros.dds.MultiDiscovery.poll_peers(mut listener) }?
+                    }
+                } else {
+                    provide { bros.dds.SharedLoopback(domain, LOCAL_SLOT, 0) } {
+                        broadcast(node, move transform) { try bros.Transport.poll() }?
+                    }
                 }
             }
             0
@@ -149,6 +173,10 @@ pub fn main() -> u8 {
             },
             bros.TransportError.Backend { message } => {
                 std.sys.Stdio.eprintln("static_transform_publisher: $message")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("static_transform_publisher: ${kind.message()} ($path)")
                 1
             },
             _ => {

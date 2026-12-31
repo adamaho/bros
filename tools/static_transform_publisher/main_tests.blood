@@ -1,9 +1,10 @@
 namespace static_transform_publisher
 
 test "static_transform_publisher defaults omitted components to identity" {
-    let message = parse_transform(["--frame-id", "map", "--child-frame-id", "lidar"])?
-    assert message.is_some()
-    if message is .Some(sample) {
+    let options = parse_options(["--frame-id", "map", "--child-frame-id", "lidar"])?
+    assert options.is_some()
+    if options is .Some(Options { transform: sample, discover_peers }) {
+        assert !discover_peers
         assert sample.header.frame_id == "map"
         assert sample.child_frame_id == "lidar"
         let t = sample.transform.translation
@@ -14,20 +15,27 @@ test "static_transform_publisher defaults omitted components to identity" {
 }
 
 test "static_transform_publisher help is a standalone flag and still checks option operands" {
-    assert parse_transform(["--help"])?.is_none()
-    assert parse_transform(["-h", "--roll", "0", "--qw", "1"])?.is_none()
-    assert (try parse_transform(["--frame-id", "map", "--child-frame-id", "-h"])).is_err()
-    assert (try parse_transform(["--frame-id", "map", "--child-frame-id", "--help"])).is_err()
-    assert (try parse_transform(["--help", "--x", "bad"])).is_err()
+    assert parse_options(["--help"])?.is_none()
+    assert parse_options(["-h", "--roll", "0", "--qw", "1"])?.is_none()
+    assert (try parse_options(["--frame-id", "map", "--child-frame-id", "-h"])).is_err()
+    assert (try parse_options(["--frame-id", "map", "--child-frame-id", "--help"])).is_err()
+    assert (try parse_options(["--help", "--x", "bad"])).is_err()
+}
+
+test "static_transform_publisher discovers peers only with the standalone non-ROS flag" {
+    assert parse_options(["--discover-peers", "--help"])?.is_none()
+    assert (try parse_options(["--frame-id", "map", "--child-frame-id", "--discover-peers"])).is_err()
+    assert (try parse_options(["--discover-peers", "true", "--frame-id", "map", "--child-frame-id", "lidar"])).is_err()
+    assert (try bros.parse_ros_arguments(["--ros-args", "--discover-peers"])).is_err()
 }
 
 test "static_transform_publisher uses fixed-axis roll pitch yaw in radians" {
-    let message = parse_transform([
+    let options = parse_options([
         "--y", "-2e0", "--pitch", "-0.3", "--frame-id", "map",
         "--roll", "0.2", "--child-frame-id", "lidar", "--yaw", "0.7",
     ])?
-    assert message.is_some()
-    if message is .Some(sample) {
+    assert options.is_some()
+    if options is .Some(Options { transform: sample, .. }) {
         let q = sample.transform.rotation
         assert sample.transform.translation.y == -2.0
         assert (q.x - 0.14371374164799117).abs() < 1e-12
@@ -38,13 +46,13 @@ test "static_transform_publisher uses fixed-axis roll pitch yaw in radians" {
 }
 
 test "static_transform_publisher keeps quaternion order and last repeated value" {
-    let message = parse_transform([
+    let options = parse_options([
         "--frame-id", "/map", "--child-frame-id", "lidar",
         "--qx", "0.5", "--qy", "-0.5", "--qz", "-0.5", "--qw", "0.5",
         "--qz", "0.5",
     ])?
-    assert message.is_some()
-    if message is .Some(sample) {
+    assert options.is_some()
+    if options is .Some(Options { transform: sample, .. }) {
         let q = sample.transform.rotation
         assert sample.header.frame_id == "/map"
         assert q.x == 0.5 && q.y == -0.5 && q.z == 0.5 && q.w == 0.5
@@ -67,7 +75,7 @@ test "static_transform_publisher rejects invalid frames, values, and mixed rotat
         ["--frame-id", "map", "--child-frame-id", "lidar", "--unknown", "0"],
     ]
     for args in invalid {
-        assert (try parse_transform(args)).is_err()
+        assert (try parse_options(args)).is_err()
     }
 }
 
@@ -75,15 +83,18 @@ test "static_transform_publisher accepts ROS argument blocks and the loopback do
     let args = bros.parse_ros_arguments([
         "--frame-id", "map", "--ros-args", "-r", "__node:=mount_tf",
         "-r", "__ns:=/robot", "-r", "/tf_static:=/robot/tf_static", "--",
-        "--child-frame-id", "lidar",
+        "--discover-peers", "--child-frame-id", "lidar",
     ])?
-    let message = parse_transform(args.non_ros)?
+    let options = parse_options(args.non_ros)?
     let node = bros.Node.with_ros_arguments("static_transform_publisher", "/", args)?
     provide { bros.Transport.Memory } {
         let broadcaster = bros.tf.StaticTransformBroadcaster.new(node)?
         defer broadcaster.destroy()?
-        assert message.is_some()
-        if message is .Some(sample) { broadcaster.send_transforms([sample])? }
+        assert options.is_some()
+        if options is .Some(Options { transform: sample, discover_peers }) {
+            assert discover_peers
+            broadcaster.send_transforms([sample])?
+        }
         let reader = bros.Node.new("reader", "/")?
         let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
         let subscription = reader.create_subscription<bros.tf2_msgs.msg.TFMessage>("/robot/tf_static", qos)?
