@@ -1,0 +1,54 @@
+namespace frame_graph_client
+
+priv const WAIT_NS: u64 = 5_000_000_000
+priv const POLL_MS: i64 = 10
+
+priv struct ProbeError { message: str }
+
+priv fn request_frames() -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.TransportError, bros.services.Error, std.Malformed, ProbeError } {
+    let client = bros.services.SerializedClient.open(0, 3, 0, 0, "/tf2_frames", "tf2_msgs/srv/FrameGraph", 1)?
+    defer client.close()
+    let timer = std.time.Timer.start()
+    while !client.poll()? && timer.elapsed_ns() < WAIT_NS {
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    let request = bros.tf2_msgs.srv.FrameGraphRequest {}.encode()
+    let .Some(id) = client.send_request_before(request, timer, WAIT_NS)? else {
+        fail ProbeError { message: "/tf2_frames discovery timed out" }
+    }
+    while timer.elapsed_ns() < WAIT_NS {
+        if move client.take_response(id)? is .Some(payload) {
+            let response = bros.tf2_msgs.srv.FrameGraphResponse.decode(payload)?
+            return move response.frame_yaml
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    fail ProbeError { message: "/tf2_frames reply timed out" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let yaml = request_frames()?
+            if !yaml.contains("probe_base: \n  parent: 'probe_map'\n") {
+                fail ProbeError { message: "expected probe_map → probe_base, got: $yaml" }
+            }
+            std.sys.Stdio.write_out(yaml)?
+            0
+        } catch {
+            ProbeError { message } | bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("frame_graph_client: $message")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("frame_graph_client: invalid reply CDR at byte $at")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("frame_graph_client: service exchange failed")
+                1
+            },
+        }
+    }
+}

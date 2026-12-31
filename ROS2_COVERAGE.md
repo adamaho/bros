@@ -462,6 +462,12 @@ dependencies, including the floating-point defaults in `Quaternion.msg`.
 The [action fixture](rosidl/type_description_tests.blood) checks all 13
 identifiers, including the generated services and their envelopes.
 
+The [FrameGraph fixture](type_hash_frame_graph_tests.blood) checks the service,
+request, response and event hashes against Lyrical `tf2_msgs` 0.45.12.
+The [FrameGraph client](examples/frame_graph_client/README.md) calls the stock
+`view_frames` service and checks the returned YAML against a published
+static transform in isolated Docker loopback.
+
 The [rosbag2 interface fixtures](rosbag2_interfaces/type_hash_tests.blood)
 check the four message hashes and the service, request, response and event
 hashes for all 17 services against stock Lyrical `rosbag2_interfaces` 0.33.5.
