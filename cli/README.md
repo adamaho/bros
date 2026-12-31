@@ -22,6 +22,8 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic echo /joint_states sensor_msgs/msg/JointState --once --no-arr --peer-slot 1
 .blood/bros topic echo /imu --discover-peers --once --timeout 4 --field angular_velocity.z
 .blood/bros topic echo /imu sensor_msgs/msg/Imu --discover-peers --once --timeout 4 --field 'orientation_covariance.[0]'
+.blood/bros topic echo /points --discover-peers --once --timeout 4 --field 'fields.[0].name'
+.blood/bros topic echo /points sensor_msgs/msg/PointCloud2 --discover-peers --once --timeout 4 --no-arr
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
@@ -29,7 +31,8 @@ Both commands accept
 `std_msgs/msg/String`, `geometry_msgs/msg/Twist`, and
 `geometry_msgs/msg/TwistStamped`. `echo` also accepts
 `nav_msgs/msg/Odometry`, `nav_msgs/msg/OccupancyGrid`, `sensor_msgs/msg/LaserScan`,
-`rosgraph_msgs/msg/Clock`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`, and the
+`rosgraph_msgs/msg/Clock`, `sensor_msgs/msg/JointState`, `sensor_msgs/msg/Imu`,
+`sensor_msgs/msg/PointCloud2`, and the
 [standard scalar messages](#publish-standard-scalar-messages). `pub` also
 accepts these scalars and requires a
 fully qualified topic name and an explicit type. `echo` can infer any of its
@@ -95,6 +98,11 @@ Use `--no-arr` to print the element type and original length of each array.
 An explicit `--field` bypasses truncation and `--no-arr`: for LaserScan,
 select a scalar such as `range_min`, an element such as `ranges.[0]`, or a
 sequence such as `ranges` or `intensities` (printed in full as `array('f', [...])`).
+For PointCloud2, `fields.[0].name` selects the first field's name and
+`data.[0]` reads the first unsigned byte. Full message output shows up to
+128 entries per sequence. `--no-arr` summarizes the sequences. Explicitly
+selecting `data` or `fields` prints the entire sequence.
+
 For Imu, select quaternion or vector components such as `orientation.w`
 and `linear_acceleration.x`. The three covariance arrays use zero-based
 indexes from 0 through 8. Use `--no-arr` to show their type and length
@@ -1268,7 +1276,7 @@ used by their messages. Files without these optional indexes are supported.
 
 `bag play` accepts the same standalone files and directories as `bag info`.
 It requires at least one fully qualified topic name after `--topics` and
-publishes only those topics. Before creating publishers it checks topic presence,
+replays only those recorded topics. Before creating publishers it checks topic presence,
 schema names and CDR encapsulation. It forwards serialized message bodies
 without decoding them. Each publisher uses the agreed reliability, durability, deadline,
 liveliness kind and lease duration from its MCAP channel offers, plus the
@@ -1299,7 +1307,20 @@ the allowlist. Playback includes selected samples at the cutoff and preserves
 the wait from the cutoff to the first selected sample after it. If no selected
 samples remain, playback succeeds without publishing any messages. An offset
 or cutoff outside the unsigned 64-bit nanosecond range is an error. Without the
-option, playback starts immediately at the first selected sample.
+option, playback starts immediately at the first selected sample unless
+`--clock-topics-all` is enabled.
+
+Use `bros bag play capture --topics /odom /scan --clock-topics-all` to
+publish the current playback time on `/clock` immediately before each
+selected message. This mode starts at the earliest bag timestamp by default.
+Running playback can be ahead of the message timestamp. A paused `PlayNext`
+publishes the clock position before stepping to the next sample.
+
+The generated publisher uses best effort, volatile durability and depth 1,
+leaving room for 15 distinct recorded topics. If you explicitly select a
+recorded `/clock` too, both clock streams are published. Omit `/clock`
+from `--topics` to receive only the generated stream. Generated timestamps
+must fit the signed 32-bit seconds field of ROS Time.
 
 `-r` (`--rate`) sets a positive finite playback rate. The default `1.0`
 preserves exact log-time spacing. `2` plays twice as fast; `0.5` plays half as
