@@ -915,8 +915,9 @@ It requires at least one fully qualified topic name after `--topics` and
 publishes only those topics. Before creating publishers it checks topic presence,
 schema names and CDR encapsulation. It forwards serialized message bodies
 without decoding them. Playback preserves the selected messages' log-time
-spacing. Each publisher uses the agreed reliability, durability and deadline
-from its MCAP channel offers, plus the first offer's lifespan. Like ROS 2
+spacing. Each publisher uses the agreed reliability, durability, deadline,
+liveliness kind and lease duration from its MCAP channel offers, plus the
+first offer's lifespan. DDS uses liveliness for matching only. Like ROS 2
 Lyrical, playback uses KeepLast depth 10 and falls back to reliable, volatile
 QoS when offers are missing, empty or disagree on compatibility policies.
 Offer metadata on selected channels must be valid YAML with at most 32 KiB

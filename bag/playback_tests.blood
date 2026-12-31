@@ -189,7 +189,8 @@ test "MCAP playback reads legacy RMW policy IDs and finite recorded durations" {
     let legacy = DURABLE_PROFILE.replace("history: unknown", "history: 1")
         .replace("reliability: reliable", "reliability: 1")
         .replace("durability: transient_local", "durability: 1")
-        .replace("liveliness: unknown", "liveliness: 1")
+        .replace("liveliness: unknown", "liveliness: 3")
+        .replace("liveliness_lease_duration: {sec: 0, nsec: 0}", "liveliness_lease_duration: {sec: 3, nsec: 7}")
         .replace("deadline: {sec: 9223372036, nsec: 854775807}", "deadline: {sec: 1, nsec: 5}")
         .replace("lifespan: {sec: 0, nsec: 0}", "lifespan: {sec: 2, nsec: 6}")
     set_clock_offers(mut bag, 1, "[$legacy]")
@@ -199,6 +200,32 @@ test "MCAP playback reads legacy RMW policy IDs and finite recorded durations" {
     assert qos.durability is .TransientLocal
     assert qos.deadline_ns == .Some(1_000_000_005)
     assert qos.lifespan_ns == .Some(2_000_000_006)
+    assert qos.liveliness is .ManualByTopic
+    assert qos.liveliness_lease_duration_ns == .Some(3_000_000_007)
+}
+
+test "MCAP playback advertises a common liveliness lease and resets mixed leases" {
+    let bag = clock_bag()
+    let manual = DURABLE_PROFILE.replace("liveliness: unknown", "liveliness: manual_by_topic")
+        .replace("liveliness_lease_duration: {sec: 0", "liveliness_lease_duration: {sec: 1")
+    set_clock_offers(mut bag, 1, "[$manual]")
+    let uniform = Plan.new(bag.clone(), ["/clock"])?
+    let offered = recorded_qos(uniform.topics[0].offers, bros.QoS.default())
+    assert offered.liveliness is .ManualByTopic
+    assert offered.liveliness_lease_duration_ns == .Some(1_000_000_000)
+    let requested = bros.QoS {
+        liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(1_000_000_000),
+        ..bros.QoS.default()
+    }
+    assert bros.qos_check_compatible(offered, requested)
+    let second = manual.replace("liveliness_lease_duration: {sec: 1", "liveliness_lease_duration: {sec: 2")
+    set_clock_offers(mut bag, 2, "[$second]")
+    let mixed = Plan.new(move bag, ["/clock"])?
+    let fallback = recorded_qos(mixed.topics[0].offers, bros.QoS.default())
+    assert fallback.liveliness is .Automatic
+    assert fallback.liveliness_lease_duration_ns.is_none()
+    assert !bros.qos_check_compatible(fallback, requested)
+    assert fallback.durability is .Volatile
 }
 
 priv fn set_clock_offers(mut bag: bros.bag.mcap.Bag, id: u16, offers: str) {
