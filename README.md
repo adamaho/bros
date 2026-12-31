@@ -1083,8 +1083,13 @@ ros2 run tf2_ros static_transform_publisher --x 1 --y 2 --z 3 \
 ```
 
 Expect translation `[1.000, 2.000, 3.000]` and an identity quaternion.
-Without `--once`, the listener prints at 1 Hz. To test action requests,
-start a fresh container with the same mounts and run:
+The listener looks up the latest transform by default. Use `-t TIME` for a
+fixed lookup at a positive timestamp in seconds; zero and negative values use
+the latest transform. Without `--once`, it echoes at 1 Hz by default; use
+`-r RATE` to set the rate in Hz (for example, `-r 2.5`). `--once` waits up to
+five seconds for one result regardless of the rate.
+
+To test action requests, start a fresh container with the same mounts and run:
 
 ```sh
 ros2 run tf2_ros buffer_server &

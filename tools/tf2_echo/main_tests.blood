@@ -5,11 +5,56 @@ test "tf2_echo parses source, target, and an optional once flag" {
     assert normal.source == "parent"
     assert normal.target == "child"
     assert !normal.once
+    assert normal.time_ns.is_none()
+    assert normal.period_ns == 1_000_000_000
     assert parse_options(["parent", "child", "--once"])?.once
     assert parse_options(["--once", "parent", "child"])?.once
     assert (try parse_options(["parent"])) is .Err(.Usage)
     assert (try parse_options(["parent", "child", "--once", "--once"])) is .Err(.Usage)
     assert (try parse_options(["parent", "/child"])) is .Err(.Usage)
+}
+
+test "tf2_echo parses a fixed time in seconds and a fractional rate in Hz" {
+    let options = parse_options(["parent", "child", "-t", "1.25", "--once", "-r", "2.5"])?
+    assert options.time_ns == .Some(1_250_000_000)
+    assert options.period_ns == 400_000_000
+    assert options.once
+    assert parse_options(["parent", "child", "-t", "0"])?.time_ns.is_none()
+    assert parse_options(["parent", "child", "-t", "-0.25"])?.time_ns.is_none()
+    assert parse_options(["parent", "child", "-t", "0.0000000019"])?.time_ns == .Some(1)
+    assert parse_options(["parent", "child", "-t", "0.0000000009"])?.time_ns.is_none()
+
+    for flag in ["-t", "-r"] {
+        assert (try parse_options(["parent", "child", flag.clone()])) is .Err(.Usage)
+        for value in ["xyz", "1junk", "nan", "inf"] {
+            assert (try parse_options(["parent", "child", flag.clone(), value.clone()])) is .Err(.Usage)
+        }
+    }
+    assert (try parse_options(["parent", "child", "-t", "1e20"])) is .Err(.Usage)
+    for rate in ["0", "-1", "1e-20"] {
+        assert (try parse_options(["parent", "child", "-r", rate.clone()])) is .Err(.Usage)
+    }
+}
+
+test "tf2_echo looks up an interpolated pose at the requested time" {
+    let buffer = bros.tf.Buffer.new()
+    let early = bros.tf.Transform.new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    let late = bros.tf.Transform.new([3.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_dynamic("parent", "child", 1_000_000_000, early)?
+    buffer.set_transform_dynamic("parent", "child", 2_000_000_000, late)?
+    buffer.set_transform_static("parent", "static_child", early)?
+
+    let fixed = lookup(buffer, parse_options(["parent", "child", "-t", "1.25"])?)?
+    assert fixed.stamp_ns == .Some(1_250_000_000)
+    assert fixed.transform.translation() == [1.5, 0.0, 0.0]
+    let latest = lookup(buffer, parse_options(["parent", "child", "-t", "0"])?)?
+    assert latest.stamp_ns == .Some(2_000_000_000)
+    assert latest.transform.translation() == [3.0, 0.0, 0.0]
+    let static_sample = lookup(buffer, parse_options(["parent", "static_child", "-t", "4"])?)?
+    assert static_sample.stamp_ns == .Some(4_000_000_000)
+
+    let future = parse_options(["parent", "child", "-t", "3"])?
+    assert (try lookup(buffer, future)) is .Err(.CacheError { cause: .FutureExtrapolation { .. } })
 }
 
 test "tf2_echo renders the target in the source frame with stock field formatting" {
@@ -61,7 +106,7 @@ test "tf2_echo renders a dynamic timestamp with stock seconds.nanoseconds" {
 test "tf2_echo bounds once mode when no transform arrives" {
     provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.SystemStdio } {
         let timer = std.time.Timer.start()
-        let options = parse_options(["parent", "child", "--once"])?
+        let options = parse_options(["parent", "child", "-t", "10", "-r", "0.01", "--once"])?
         let timed_out = try {
             echo(options)?
             false
