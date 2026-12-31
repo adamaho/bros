@@ -266,6 +266,15 @@ Blood. Two nodes exchange all seven topic groups in the table below plus
 IMU readings and 20 scans. It uses a simplified robot and room. The stock
 Gazebo comparison and navigation scenarios remain open.
 
+`burger_sim --local-scan` moves lidar samples through a single-consumer
+Blood queue. The [simulation test](examples/burger_sim/bag_tests.blood)
+compares the complete MCAP output with the default serialized run. Stock
+Lyrical played and re-recorded `burger_sim --local-scan --mcap` on isolated
+loopback. A three-topic run of the replay comparison verified the CDR bytes
+in order for all 200 `/clock`, 200 `/odom` and 20 `/scan` messages.
+The local queue itself has no DDS endpoints; this checks the recording
+boundary.
+
 Separate loopback tests cover [lost DATA and repair](dds/repair_integration_tests.blood),
 [fragmented Images](dds/image_loopback_tests.blood) and
 [late static TF delivery](dds/static_tf_loopback_tests.blood).
