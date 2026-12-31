@@ -64,26 +64,43 @@ test "two nodes exchange String on /chatter" {
 ### Live participant announcement
 
 The [one-shot probe](examples/discover_once/main.blood) listens on
-`127.0.0.1:7412` (DDS domain 0, participant slot 1). It passively decodes
-PL_CDR_LE SPDP announcements only. It prints the first participant GUID and
-exits, or reports a timeout after five seconds.
+`127.0.0.1:7412` (DDS domain 0, participant slot 1). It is passive by default.
+With `--active`, it creates a fresh GUID and sends PL_CDR_LE SPDP announcements
+from that socket to `127.0.0.1:7410` every 250 ms while waiting for an
+announcement from a different participant. It advertises only the SPDP
+announcer and detector. Either mode prints the discovered GUID and exits 0,
+or times out after five seconds and exits 1.
 
-From the repository root, build and start the probe:
+From the repository root, build the probe and start an isolated container:
 
 ```sh
 blood build discover_once.main -o .blood/discover-once
-.blood/discover-once
+docker run --rm -it --network none \
+  --mount "type=bind,src=$PWD/.blood/discover-once,dst=/discover-once,readonly" \
+  ros:lyrical-ros-base bash
 ```
 
-Start stock ROS 2 Lyrical in another terminal in the same network namespace:
+Inside the container, start stock ROS 2 Lyrical:
 
 ```sh
-ROS_DOMAIN_ID=0 ROS_STATIC_PEERS=127.0.0.1 RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
-  ros2 topic pub /bros_spdp std_msgs/msg/String '{data: probe}'
+unset ROS_STATIC_PEERS
+ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  ros2 topic pub /bros_spdp std_msgs/msg/String '{data: probe}' &
 ```
 
-For an isolated run, mount the built probe into a `ros:lyrical-ros-base`
-container started with Docker `--network none` and run both processes there.
+Once the publisher prints `publishing #1`, run:
+
+```sh
+/discover-once           # negative control: times out
+/discover-once --active  # receives the publisher's SPDP announcement
+```
+
+With stock Lyrical Fast DDS 3.6.3 in this setup, passive timed out and active
+received an announcement while the same publisher was running. Active also
+timed out without a peer. Passive received an announcement when the publisher
+was instead started with `ROS_STATIC_PEERS=127.0.0.1`. This exercises SPDP
+participant discovery on loopback only; it does not establish endpoint
+matching or ROS message exchange.
 
 ## Benchmarks
 

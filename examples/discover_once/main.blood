@@ -1,26 +1,69 @@
 namespace discover_once
 
-// Passive PL_CDR_LE SPDP probe on IPv4 loopback, domain 0, participant slot 1.
+// PL_CDR_LE SPDP probe on IPv4 loopback, domain 0, participant slot 1.
 
 priv const WAIT_MS: u64 = 5_000
+priv const ANNOUNCE_MS: u64 = 250
 priv const MAX_UDP_BYTES: u64 = 65_507
+priv const LOOPBACK: [u8; 4] = [127, 0, 0, 1]
+// DISC_BUILTIN_ENDPOINT_PARTICIPANT_ANNOUNCER | PARTICIPANT_DETECTOR
+priv const SPDP_ENDPOINTS: u32 = 0x00000003
 
-priv fn discover() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Overflow, std.Malformed } {
+priv fn announcement(port: u16) -> bros.rtps.SpdpAnnouncement needs { std.sys.Random } fails { std.os.Errno } {
+    let prefix = std.sys.Random.bytes(12)?
+    let guid: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xc1]
+    for i in 0..12 {
+        guid[i] = prefix[i]
+    }
+    bros.rtps.SpdpAnnouncement {
+        participant: bros.rtps.SpdpParticipant {
+            participant_guid: guid,
+            builtin_endpoint_set: SPDP_ENDPOINTS,
+            metatraffic_unicast: [bros.rtps.Udpv4Locator { address: LOOPBACK, port }],
+        },
+        domain_id: 0,
+        lease_ms: WAIT_MS,
+        metatraffic_multicast: [],
+        default_unicast: [],
+        default_multicast: [],
+    }
+}
+
+priv fn discover(active: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Overflow, std.Malformed } {
     let ports = bros.addressing.unicast_ports(0, 1)?
     let address = std.sys.SocketAddr.localhost(ports.discovery)
+    let peer = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(0, 0)?.discovery)
     let fd = bros.udp.bind(address)?
     defer std.sys.Net.close_quiet(move fd)
 
+    let own: Option<bros.rtps.SpdpAnnouncement> = if active { .Some(announcement(ports.discovery)?) } else { .None }
     let bytes = std.bytes.Bytes.with_capacity(MAX_UDP_BYTES)
     let timer = std.time.Timer.start()
-    while timer.elapsed_ms() < WAIT_MS {
+    let next_announcement: u64 = 0
+    let sequence: i64 = 1
+    while true {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= WAIT_MS { break }
+        if own is .Some(local) && elapsed >= next_announcement {
+            let packet = bros.rtps.encode_spdp_packet(local, sequence)?
+            bros.udp.send(fd, peer, packet)?
+            sequence += 1
+            next_announcement = elapsed + ANNOUNCE_MS
+        }
+        bytes.clear()
         let .Some(datagram) = bros.udp.receive(fd, mut bytes, MAX_UDP_BYTES)? else {
-            std.sys.Clock.sleep(std.time.millis(10))
+            std.sys.Clock.sleep(std.time.millis(std.num.min(10, WAIT_MS - elapsed).to_i64()))
             continue
         }
-        let participants = bros.rtps.decode_spdp_packet(bytes)?
-        if !participants.is_empty() {
-            let participant = participants[0]
+        if active && datagram.addr.ip() != peer.ip() { continue }
+        let participants = bros.rtps.decode_spdp_packet(bytes) catch {
+            std.Malformed { .. } if active => continue,
+            err => fail err,
+        }
+        for participant in participants {
+            if own is .Some(local) && participant.participant_guid == local.participant.participant_guid {
+                continue
+            }
             let guid = std.enc.hex_str(participant.participant_guid)
             let source = datagram.addr.text()
             let locators = participant.metatraffic_unicast.len()
@@ -28,15 +71,23 @@ priv fn discover() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { s
             std.sys.Stdio.write_out("SPDP participant $guid from $source (builtin endpoint mask=$endpoints, UDPv4 metatraffic unicast locators=$locators)\n")?
             return
         }
-        bytes.clear()
     }
     fail std.sys.IoError { kind: .TimedOut, path: "waiting for SPDP on ${address.text()}" }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Random.Live } {
+        let active = if std.sys.Env.arg(0) is .Some(arg) {
+            if arg != "--active" || std.sys.Env.arg(1).is_some() {
+                std.sys.Stdio.eprintln("Usage: discover-once [--active]")
+                return 2
+            }
+            true
+        } else {
+            false
+        }
         try {
-            discover()?
+            discover(active)?
             0
         } catch {
             std.sys.IoError { kind, path } => {
@@ -44,11 +95,16 @@ pub fn main() -> u8 {
                 1
             },
             std.Overflow { .. } => {
-                std.sys.Stdio.eprintln("SPDP discovery: invalid discovery port")
+                std.sys.Stdio.eprintln("SPDP discovery: discovery port or announcement out of range")
                 1
             },
             std.Malformed { at } => {
-                std.sys.Stdio.eprintln("SPDP discovery: decoder rejected datagram (reported offset $at)")
+                let codec = if active { "encoder" } else { "decoder" }
+                std.sys.Stdio.eprintln("SPDP discovery: $codec rejected datagram (reported offset $at)")
+                1
+            },
+            std.os.Errno { .. } => {
+                std.sys.Stdio.eprintln("SPDP discovery: could not generate participant GUID")
                 1
             },
         }
