@@ -43,8 +43,9 @@ taskset -c 3 "$run/bag-writer-benchmark" "$capture/burger.mcap" "$run/bags" \
   | tee "$run/timings.log"
 ```
 
-Each mode writes 50 files per batch, with six batches and alternating mode
-order. The benchmark reports average nanoseconds per file for each batch.
+Each mode overwrites one file 50 times per batch, with six batches and
+alternating mode order. The benchmark verifies the final write and reports
+average nanoseconds per write for each batch.
 This measures open/truncate through close on the `TMPDIR` filesystem,
 excluding input parsing and output verification; it includes the effect of
 writing fewer bytes.
