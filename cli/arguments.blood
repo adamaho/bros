@@ -31,7 +31,9 @@ Usage:
   bros action send_goal NAME tf2_msgs/action/LookupTransform (--stdin | YAML) [-t | --timeout N] [--blood-peer]
   bros bag info PATH
   bros bag record -o PATH --topics TOPIC [TOPIC ...] --duration SECONDS [--max-cache-size 0] [--spin-time SECONDS] [--discover-peers | --peer-slot SLOT ...] [--local-slot SLOT]
-  bros bag play PATH --topics TOPIC [TOPIC ...] [-r RATE | --rate RATE] [--start-offset SECONDS] [--local-slot SLOT] [--peer-slot SLOT]
+  bros bag play PATH --topics TOPIC [TOPIC ...] [-r RATE | --rate RATE] [--start-offset SECONDS]
+               [--playback-duration SECONDS] [--playback-until-sec SECONDS | --playback-until-nsec NANOSECONDS]
+               [--local-slot SLOT] [--peer-slot SLOT]
   bros param get NODE NAME [--blood-peer]
   bros param list NODE [--blood-peer]
   bros param dump NODE [--blood-peer]
@@ -136,6 +138,8 @@ priv struct BagPlayback {
     topics: Vec<str>,
     start_offset_ns: Option<u64>,
     rate: f64 = 1.0,
+    playback_duration_ns: Option<u64> = .None,
+    playback_until_ns: Option<u64> = .None,
     local_slot: u64 = 1,
     peer_slot: u64 = 0,
 }
@@ -191,12 +195,34 @@ priv fn parse_playback_rate(text: str) -> f64 fails { UsageError } {
     rate
 }
 
+priv fn parse_playback_limit(flag: str, text: str) -> Option<u64> fails { UsageError } {
+    let range = UsageError { message: "$flag is out of range for signed 64-bit nanoseconds" }
+    if flag == "--playback-until-nsec" {
+        let value = std.num.parse_i64(text.trim()) catch {
+            std.Malformed { .. } => fail UsageError { message: "$flag requires integer nanoseconds" },
+            std.Overflow { .. } => fail range,
+        }
+        return if value <= 0 { .None } else { .Some(value.to_u64()) }
+    }
+    let invalid = UsageError { message: "$flag requires finite seconds" }
+    let seconds = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => fail invalid }
+    if !seconds.is_finite() { fail invalid }
+    let nanos = seconds * 1_000_000_000.0
+    if nanos < -9_223_372_036_854_775_808.0 || nanos >= 9_223_372_036_854_775_808.0 { fail range }
+    if flag == "--playback-until-sec" && seconds <= 0.0 { return .None }
+    let value = nanos.to_i64()
+    if value < 0 { .None } else { .Some(value.to_u64()) }
+}
+
 priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
-    let usage = UsageError { message: "expected bag play PATH --topics TOPIC [TOPIC ...] [-r RATE | --rate RATE] [--start-offset SECONDS] [--local-slot SLOT] [--peer-slot SLOT]" }
+    let usage = UsageError { message: "expected bag play PATH --topics TOPIC [TOPIC ...] [PLAYBACK OPTIONS]" }
     if args.len() < 3 || args[2].is_empty() { fail usage }
     let topics: Vec<str> = []
     let start_offset_ns: Option<u64> = .None
     let rate: f64 = 1.0
+    let playback_duration_ns: Option<u64> = .None
+    let playback_until_ns: Option<u64> = .None
+    let until_flag = ""
     let local_slot: Option<u64> = .None
     let peer_slot: Option<u64> = .None
     let at: u64 = 3
@@ -249,12 +275,38 @@ priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
                 rate = parse_playback_rate(option[2..option.len()])?
                 at += 1
             },
-            _ => fail usage,
+            option => {
+                let equals = option.find("=") catch { NotFound => option.len() }
+                let flag = option[0..equals]
+                if flag != "--playback-duration" && flag != "--playback-until-sec" && flag != "--playback-until-nsec" {
+                    fail usage
+                }
+                let limit = if equals < option.len() {
+                    at += 1
+                    parse_playback_limit(flag, option[(equals + 1)..option.len()])?
+                } else {
+                    if at + 1 == args.len() { fail UsageError { message: "$flag requires a value" } }
+                    at += 2
+                    parse_playback_limit(flag, args[at - 1])?
+                }
+                if flag == "--playback-duration" {
+                    playback_duration_ns = limit
+                } else {
+                    if !until_flag.is_empty() && until_flag != flag {
+                        fail UsageError { message: "--playback-until-sec and --playback-until-nsec are mutually exclusive" }
+                    }
+                    until_flag = flag.clone()
+                    playback_until_ns = limit
+                }
+            },
         }
     }
     if topics.is_empty() { fail usage }
     let (local_slot, peer_slot) = topic_slots(local_slot, peer_slot)?
-    BagPlayback { path: args[2].clone(), topics: move topics, start_offset_ns, rate, local_slot, peer_slot }
+    BagPlayback {
+        path: args[2].clone(), topics: move topics, start_offset_ns, rate,
+        playback_duration_ns, playback_until_ns, local_slot, peer_slot,
+    }
 }
 
 priv fn parse_command(args: [str]) -> Command fails { UsageError } {

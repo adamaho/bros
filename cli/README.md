@@ -1172,6 +1172,16 @@ nanosecond, so rounding does not accumulate between samples. A scaled
 delay outside the unsigned 64-bit nanosecond range is rejected before
 advertising.
 
+`--playback-duration` bounds playback in bag time from the earliest log
+timestamp plus the start offset, regardless of topic selection or rate.
+`--playback-until-sec` and `--playback-until-nsec` instead take an absolute
+log timestamp since the Unix epoch. Use the nanosecond form for exact
+timestamps. The two `--playback-until-*` options are mutually exclusive.
+When a duration and a timestamp are both enabled, the later cutoff wins.
+Samples exactly at a positive cutoff are included. Negative values disable
+their limit. An absolute timestamp of zero is disabled; a duration of zero
+publishes nothing unless a positive absolute cutoff also applies.
+
 ## Message argument
 
 Pass a single-line flow mapping with exactly one unquoted `data` key:

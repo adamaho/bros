@@ -42,6 +42,11 @@ pub struct Plan {
 pub struct Options {
     start_offset_ns: Option<u64> = .None,
     rate: f64 = 1.0,
+    /// Bag time from the first log timestamp plus the start offset.
+    /// Zero stops playback unless a positive absolute cutoff is also set.
+    playback_duration_ns: Option<u64> = .None,
+    /// Inclusive absolute log timestamp. When both limits are set, the later wins.
+    playback_until_ns: Option<u64> = .None,
 }
 
 /// Validate an explicit set of fully qualified topic names before any transport
@@ -62,8 +67,8 @@ pub fn Plan.with_start_offset(move bag: bros.bag.mcap.Bag, topics: [str], offset
     Plan.with_options(move bag, topics, Options { start_offset_ns: offset_ns })?
 }
 
-/// Apply the start offset in bag time, then scale the remaining sample delays
-/// by the positive finite rate. Reject delays outside the elapsed clock's range.
+/// Validate all selected streams, apply the playback window in bag time, then
+/// scale the remaining delays by the positive finite rate.
 pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Options) -> Plan fails { Error } {
     let rate = options.rate
     if !rate.is_finite() || rate <= 0.0 { fail .InvalidRate }
@@ -128,19 +133,34 @@ pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Op
     }
     // Stable sort preserves file order for equal log timestamps.
     samples.sort_by_key { sample => sample.log_time_ns }
-    let start_log_time_ns: u64 = 0
-    let first_sample: u64 = 0
-    if options.start_offset_ns is .Some(offset) && !bag.messages.is_empty() {
-        start_log_time_ns = std.u64.checked_add(bag_start_ns, offset) catch {
+    let offset = options.start_offset_ns ?? 0
+    let bag_cutoff_ns = if bag.messages.is_empty() { 0 } else {
+        std.u64.checked_add(bag_start_ns, offset) catch {
             std.Overflow { .. } => fail .StartOffsetOutOfRange,
         }
+    }
+    let start_log_time_ns: u64 = 0
+    let first_sample: u64 = 0
+    if options.start_offset_ns.is_some() {
+        start_log_time_ns = bag_cutoff_ns
         while first_sample < samples.len() && samples[first_sample].log_time_ns < start_log_time_ns {
             first_sample += 1
         }
     } else if !samples.is_empty() {
         start_log_time_ns = samples[0].log_time_ns
     }
+    let stop_log_time_ns = options.playback_until_ns
+    if options.playback_duration_ns is .Some(duration) {
+        // An end beyond the largest representable timestamp admits all samples.
+        let duration_cutoff = if duration == 0 { 0 } else { bag_cutoff_ns.saturating_add(duration) }
+        stop_log_time_ns = .Some(std.num.max(duration_cutoff, stop_log_time_ns ?? 0))
+    }
+    let stop = stop_log_time_ns ?? std.u64.MAX
     for index in first_sample..samples.len() {
+        if stop == 0 || samples[index].log_time_ns > stop {
+            samples.truncate(index)
+            break
+        }
         let elapsed_ns = samples[index].log_time_ns - start_log_time_ns
         samples[index].due_ns = scale_delay(elapsed_ns, rate)?
     }

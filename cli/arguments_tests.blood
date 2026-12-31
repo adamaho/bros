@@ -256,6 +256,7 @@ test "bag play requires an explicit allowlist of absolute topics" {
     assert playback.topics == ["/clock", "/odom", "/scan"]
     assert playback.start_offset_ns.is_none()
     assert playback.rate == 1.0
+    assert playback.playback_duration_ns.is_none() && playback.playback_until_ns.is_none()
     assert (try parse_command(["bag", "play", "recording.mcap"])).is_err()
     assert (try parse_command(["bag", "play", "recording.mcap", "--topics"])).is_err()
     assert (try parse_command(["bag", "play", "", "--topics", "/odom"])).is_err()
@@ -332,6 +333,43 @@ test "bag play parses both positive finite rate options around the topic list" {
             && message.contains("positive finite")
     }
     assert (try parse_command(["bag", "play", "capture", "--topics", "/clock", "-r"])).is_err()
+}
+
+test "bag play parses optional duration and absolute cutoffs" {
+    let .BagPlay(exact) = parse_command(["bag", "play", "capture", "--playback-duration=.5", "--topics", "/clock",
+        "--playback-until-nsec", "9007199254740993", "--start-offset", "1", "--rate", "2"])? else { assert false; return }
+    assert exact.playback_duration_ns == .Some(500_000_000)
+    assert exact.playback_until_ns == .Some(9_007_199_254_740_993)
+    assert exact.start_offset_ns == .Some(1_000_000_000) && exact.rate == 2.0
+    let .BagPlay(seconds) = parse_command(["bag", "play", "capture", "--topics", "/clock",
+        "--playback-duration", "0", "--playback-until-sec=2.5e0"])? else { assert false; return }
+    assert seconds.playback_duration_ns == .Some(0) && seconds.playback_until_ns == .Some(2_500_000_000)
+    let .BagPlay(disabled) = parse_command(["bag", "play", "capture", "--topics", "/clock",
+        "--playback-duration", "-1", "--playback-until-nsec", "0"])? else { assert false; return }
+    assert disabled.playback_duration_ns.is_none() && disabled.playback_until_ns.is_none()
+    assert parse_playback_limit("--playback-until-sec", "0")?.is_none()
+    assert parse_playback_limit("--playback-until-sec", "-1")?.is_none()
+    assert parse_playback_limit("--playback-until-sec", "0.0000000001")? == .Some(0)
+    assert parse_playback_limit("--playback-duration", "-0.0000000001")? == .Some(0)
+}
+
+test "bag play rejects malformed or unrepresentable playback cutoffs" {
+    let prefix: Vec<str> = ["bag", "play", "capture", "--topics", "/clock"]
+    let conflicting = prefix.clone()
+    for arg in ["--playback-until-sec", "-1", "--playback-until-nsec", "0"] { conflicting.push(arg.clone()) }
+    assert (try parse_command(conflicting)) is .Err(UsageError { message }) && message.contains("mutually exclusive")
+    for flag in ["--playback-duration", "--playback-until-sec", "--playback-until-nsec"] {
+        let missing = prefix.clone()
+        missing.push(flag.clone())
+        assert (try parse_command(missing)).is_err()
+        for value in ["", "nan", "inf", "bad"] {
+            assert (try parse_playback_limit(flag, value)).is_err()
+        }
+    }
+    assert (try parse_playback_limit("--playback-until-nsec", "1.5")).is_err()
+    assert (try parse_playback_limit("--playback-until-nsec", "9223372036854775808")).is_err()
+    assert (try parse_playback_limit("--playback-until-sec", "9223372036.854776")).is_err()
+    assert (try parse_playback_limit("--playback-duration", "1e100")).is_err()
 }
 
 test "invalid topics, types, modes, and options fail validation" {

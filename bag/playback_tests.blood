@@ -373,6 +373,60 @@ test "MCAP playback scales absolute delays from a bag-time cutoff" {
     }
 }
 
+test "MCAP playback uses the later inclusive cutoff in bag time before rate scaling" {
+    let bag = clock_bag()
+    bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/other_clock", message_encoding: "cdr" })
+    let data = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+    })?
+    bag.messages.push(sample(1, 201, data))
+    bag.messages.push(sample(2, 100, data))
+    bag.messages.push(sample(1, 150, data))
+    bag.messages.push(sample(1, 200, data))
+    bag.messages.push(sample(1, 200, data))
+
+    let before_first = Plan.with_options(bag.clone(), ["/clock"], Options { playback_duration_ns: .Some(49) })?
+    assert before_first.samples.is_empty()
+    let first = Plan.with_options(bag.clone(), ["/clock"], Options { playback_duration_ns: .Some(50) })?
+    assert first.samples.len() == 1 && first.samples[0].log_time_ns == 150
+    let before_boundary = Plan.with_options(bag.clone(), ["/clock"], Options { playback_until_ns: .Some(199) })?
+    assert before_boundary.samples.len() == 1
+    let seek_after_end = Plan.with_options(bag.clone(), ["/clock"], Options {
+        start_offset_ns: .Some(102), playback_duration_ns: .Some(0),
+    })?
+    assert seek_after_end.first_sample == seek_after_end.samples.len()
+
+    for (duration, until) in [(50u64, 199u64), (49u64, 200u64), (0u64, 200u64)] {
+        for (rate, wait) in [(0.5f64, 100u64), (2.0f64, 25u64)] {
+            let plan = Plan.with_options(bag.clone(), ["/clock"], Options {
+                start_offset_ns: .Some(50), playback_duration_ns: .Some(duration), playback_until_ns: .Some(until), rate,
+            })?
+            assert plan.samples.len() == 3
+            assert plan.samples[1].log_time_ns == 200 && plan.samples[1].due_ns == wait
+            assert plan.samples[2].log_time_ns == 200 && plan.samples[2].due_ns == wait
+        }
+    }
+}
+
+test "MCAP playback stop bounds avoid overflow but still validate excluded samples" {
+    let bag = clock_bag()
+    let data = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+    })?
+    bag.messages.push(sample(1, 0, data))
+    bag.messages.push(sample(1, std.u64.MAX, data))
+    let stopped = Plan.with_options(bag.clone(), ["/clock"], Options { playback_duration_ns: .Some(0) })?
+    assert stopped.samples.is_empty()
+    let bounded = Plan.with_options(bag.clone(), ["/clock"], Options { playback_until_ns: .Some(1), rate: 0.5 })?
+    assert bounded.samples.len() == 1 && bounded.samples[0].due_ns == 0
+    let near_end = Plan.with_options(bag.clone(), ["/clock"], Options {
+        start_offset_ns: .Some(std.u64.MAX), playback_duration_ns: .Some(1),
+    })?
+    assert near_end.samples[near_end.first_sample].log_time_ns == std.u64.MAX
+    bag.messages.push(sample(1, 2, b"\0\x01\0"))
+    assert (try Plan.with_options(move bag, ["/clock"], Options { playback_until_ns: .Some(1) })) is .Err(Error.InvalidCdr { .. })
+}
+
 test "MCAP playback rejects unrepresentable scaled delays during planning" {
     let bag = clock_bag()
     let data = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
