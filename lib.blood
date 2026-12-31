@@ -1,0 +1,45 @@
+namespace bros
+
+// Compatibility probe: std_msgs/msg/String, unpadded little-endian CDR1.
+pub fn encode_string(data: str) -> Vec<u8> fails { std.Overflow } {
+    if data.len() >= std.u32.MAX.to_u64() { fail std.Overflow {} }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(256) // Encapsulation: 00 01 00 00
+    out.push_u32_le((data.len() + 1).to_u32())
+    out.push_str(data)
+    out.push_byte(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_string(raw: [u8]) -> str fails { std.Malformed } {
+    if raw.len() < 9 { fail std.Malformed { at: raw.len() } }
+    if std.bytes.load_u32_le(raw, 0) != 256 { fail std.Malformed { at: 0 } }
+    let size = std.bytes.load_u32_le(raw, 4).to_u64()
+    if size != raw.len() - 8 { fail std.Malformed { at: 4 } }
+    let end = raw.len() - 1
+    if raw[end] != 0 { fail std.Malformed { at: end } }
+    std.text.from_utf8_slice(raw[8..end]) catch {
+        std.Malformed { at } => fail std.Malformed { at: 8 + at }
+    }
+}
+
+// rosbags 0.11.11, Stores.ROS2_LYRICAL, serialize_cdr.
+priv fn fixture(text: str, expected: Vec<u8>) fails { std.Overflow, std.Malformed } {
+    assert encode_string(text)? == expected
+    assert decode_string(expected)? == text
+}
+
+test "Lyrical String counts UTF-8 bytes including the terminator" {
+    fixture("", [0, 1, 0, 0, 1, 0, 0, 0, 0])?
+    fixture("bros", [0, 1, 0, 0, 5, 0, 0, 0, 98, 114, 111, 115, 0])?
+    fixture("🤖", [0, 1, 0, 0, 5, 0, 0, 0, 240, 159, 164, 150, 0])?
+}
+
+test "reject truncated, inconsistent or unterminated payloads" {
+    let short: Vec<u8> = []
+    let bad_size: Vec<u8> = [0, 1, 0, 0, 2, 0, 0, 0, 0]
+    let bad_end: Vec<u8> = [0, 1, 0, 0, 1, 0, 0, 0, 1]
+    assert (try decode_string(short)).is_err()
+    assert (try decode_string(bad_size)).is_err()
+    assert (try decode_string(bad_end)).is_err()
+}
