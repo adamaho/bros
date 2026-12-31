@@ -1,10 +1,10 @@
 namespace burger_launch
 
 test "Burger detour publishes the obstacle map and defaults to planning only" {
-    let .Some(dry) = parse_plans(["./sim", "./follow", "--detour"]) else { assert false }
+    let .Some(Launch { plans: dry, .. }) = parse_plans(["./sim", "./follow", "--detour"]) else { assert false }
     assert dry[0].argv == ["./sim", "--multi-peer", "--map", "--obstacle"]
     assert dry[1].argv == ["./follow"]
-    let .Some(live) = parse_plans(["./sim", "./follow", "--detour", "--simulate"]) else { assert false }
+    let .Some(Launch { plans: live, .. }) = parse_plans(["./sim", "./follow", "--detour", "--simulate"]) else { assert false }
     assert live[0].argv == dry[0].argv
     assert live[1].argv == ["./follow", "--simulate"]
     assert parse_plans(["./sim", "./follow", "--detour", "--turn-left"]).is_none()
@@ -12,7 +12,7 @@ test "Burger detour publishes the obstacle map and defaults to planning only" {
 }
 
 test "Burger scene enables the map and cloud without forwarding motion options" {
-    let .Some(scene) = parse_plans(["./sim", "./probe", "--scene"]) else { assert false }
+    let .Some(Launch { plans: scene, .. }) = parse_plans(["./sim", "./probe", "--scene"]) else { assert false }
     assert scene[0].argv == ["./sim", "--multi-peer", "--map", "--obstacle", "--points"]
     assert scene[1].argv == ["./probe"]
     assert parse_plans(["./sim", "./probe", "--scene", "--simulate"]).is_none()
@@ -22,21 +22,99 @@ test "Burger scene enables the map and cloud without forwarding motion options" 
 test "Burger launch passes literal paths and defaults to dry run" {
     let simulator = "/demo path/burger;udp"
     let driver = "./demo path/burger$(drive)"
-    let .Some(dry_run) = parse_plans([simulator.clone(), driver.clone()]) else { assert false }
+    let .Some(Launch { plans: dry_run, .. }) = parse_plans([simulator.clone(), driver.clone()]) else { assert false }
     assert dry_run[0].argv == [simulator.clone(), "--multi-peer"]
     assert dry_run[1].argv == [driver.clone()]
-    let .Some(simulate) = parse_plans([simulator, driver.clone(), "--simulate"]) else { assert false }
+    let .Some(Launch { plans: simulate, .. }) = parse_plans([simulator, driver.clone(), "--simulate"]) else { assert false }
     assert simulate[0].argv == dry_run[0].argv
     assert simulate[1].argv == [driver, "--simulate"]
 }
 
 test "Burger launch only forwards a turn after explicit simulation opt-in" {
-    let .Some(turn) = parse_plans(["./sim", "./drive", "--simulate", "--turn-left"]) else { assert false }
+    let .Some(Launch { plans: turn, .. }) = parse_plans(["./sim", "./drive", "--simulate", "--turn-left"]) else { assert false }
     assert turn[0].argv == ["./sim", "--multi-peer"]
     assert turn[1].argv == ["./drive", "--simulate", "--turn-left"]
     assert parse_plans(["./sim", "./drive", "--turn-left"]).is_none()
     assert parse_plans(["./sim", "./drive", "--turn-left", "--simulate"]).is_none()
     assert parse_plans(["./sim", "./drive", "--simulate", "--turn-left", "--turn-left"]).is_none()
+}
+
+test "Burger plan service starts a separate planner and defaults to planning only" {
+    let .Some(dry) = parse_plans(["./sim", "./follow", "./plan server", "--plan-service"]) else { assert false }
+    assert !dry.observer
+    assert dry.planner == .Some(1)
+    assert dry.plans.len() == 3
+    assert dry.plans[0].argv == ["./sim", "--multi-peer", "--map", "--obstacle"]
+    assert dry.plans[1].argv == ["./plan server", "--follower"]
+    assert dry.plans[2].argv == ["./follow", "--plan-service"]
+    let .Some(live) = parse_plans(["./sim", "./follow", "./plan server", "--plan-service", "--simulate"]) else { assert false }
+    assert !live.observer
+    assert live.plans.len() == 3
+    assert live.plans[2].argv == ["./follow", "--plan-service", "--simulate"]
+}
+
+test "Burger plan service orders the requested observer before the follower and only accepts it with motion" {
+    let .Some(live) = parse_plans([
+        "./sim", "./follow", "./planner", "--plan-service", "--simulate", "--verify-detour", "./observer;literal",
+    ]) else { assert false }
+    assert live.observer
+    assert live.plans.len() == 4
+    assert live.plans[2].argv == ["./observer;literal", "--verify-detour"]
+    assert live.plans[3].argv == ["./follow", "--plan-service", "--simulate"]
+    assert parse_plans(["./sim", "./follow", "--plan-service"]).is_none()
+    assert parse_plans(["./sim", "./follow", "planner", "--plan-service"]).is_none()
+    assert parse_plans(["./sim", "./follow", "./planner", "--plan-service", "--verify-detour", "./observer"]).is_none()
+    assert parse_plans(["./sim", "./follow", "./planner", "--plan-service", "--simulate", "--verify-detour"]).is_none()
+    assert parse_plans(["./sim", "./follow", "./planner", "--plan-service", "--simulate", "--verify-detour", "observer"]).is_none()
+    assert parse_plans(["./sim", "./follow", "./planner", "--plan-service", "--simulate", "--turn-left"]).is_none()
+}
+
+test "Burger plan service reaps its planner once the required children succeed" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.read_text("/proc/thread-self/children")?
+        assert supervise(Launch { planner: .Some(1), observer: true, plans: [
+            bros.launch.Plan { argv: ["/bin/true"] },
+            bros.launch.Plan { argv: ["/bin/sleep", "30"] },
+            bros.launch.Plan { argv: ["/bin/true"] },
+            bros.launch.Plan { argv: ["/bin/true"] },
+        ] })?
+        assert std.sys.Fs.read_text("/proc/thread-self/children")? == before
+    }
+}
+
+test "Burger plan service reaps the peers when the follower fails to spawn" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.read_text("/proc/thread-self/children")?
+        let failed_at_follower = try {
+            let _ = supervise(Launch { planner: .Some(1), observer: false, plans: [
+                bros.launch.Plan { argv: ["/bin/sleep", "30"] },
+                bros.launch.Plan { argv: ["/bin/sleep", "30"] },
+                bros.launch.Plan { argv: [] },
+            ] })?
+            false
+        } catch {
+            bros.launch.StartError { index, .. } => index == 2,
+            _ => ?,
+        }
+        assert failed_at_follower
+        assert std.sys.Fs.read_text("/proc/thread-self/children")? == before
+    }
+}
+
+test "Burger plan service reaps both batches when the launch times out" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Test } {
+        let before = std.sys.Fs.read_text("/proc/thread-self/children")?
+        assert !supervise(Launch { planner: .Some(1), observer: false, plans: [
+            bros.launch.Plan { argv: ["/bin/sleep", "30"] },
+            bros.launch.Plan { argv: ["/bin/sleep", "30"] },
+            bros.launch.Plan { argv: ["/bin/sleep", "30"] },
+        ] })?
+        assert std.sys.Clock.Test.reading() == TIMEOUT_NS
+        assert std.sys.Fs.read_text("/proc/thread-self/children")? == before
+    }
 }
 
 test "Burger launch requires two paths and rejects extra or misplaced arguments" {

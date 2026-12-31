@@ -2,15 +2,41 @@ namespace burger_launch
 
 priv const TIMEOUT_NS: u64 = 15_000_000_000
 priv const POLL_NS: u64 = 20_000_000
+priv const OBSERVER_HEAD_START_NS: u64 = 500_000_000
 
-priv fn parse_plans(args: [str]) -> Option<Vec<bros.launch.Plan>> {
-    if args.len() < 2 || args.len() > 4 { return .None }
+priv struct Launch {
+    plans: Vec<bros.launch.Plan>,
+    planner: Option<u64>,
+    observer: bool,
+}
+
+priv fn parse_plan_service(args: [str]) -> Option<Launch> {
+    if args.len() < 4 || !args[2].contains("/") { return .None }
+    let motion = args.len() >= 5 && args[4] == "--simulate"
+    let verify = args.len() == 7 && motion && args[5] == "--verify-detour" && args[6].contains("/")
+    if args.len() != 4 && !(args.len() == 5 && motion) && !verify { return .None }
+
+    let plans: Vec<bros.launch.Plan> = [
+        bros.launch.Plan { argv: [args[0].clone(), "--multi-peer", "--map", "--obstacle"] },
+        bros.launch.Plan { argv: [args[2].clone(), "--follower"] },
+    ]
+    if verify { plans.push(bros.launch.Plan { argv: [args[6].clone(), "--verify-detour"] }) }
+    let follower: Vec<str> = [args[1].clone(), "--plan-service"]
+    if motion { follower.push("--simulate") }
+    plans.push(bros.launch.Plan { argv: move follower })
+    .Some(Launch { plans: move plans, planner: .Some(1), observer: verify })
+}
+
+priv fn parse_plans(args: [str]) -> Option<Launch> {
+    if args.len() < 2 { return .None }
     if !args[0].contains("/") || !args[1].contains("/") { return .None }
+    if args.len() >= 4 && args[3] == "--plan-service" { return parse_plan_service(args) }
+    if args.len() > 4 { return .None }
     if args.len() == 3 && args[2] == "--scene" {
-        return .Some([
+        return .Some(Launch { planner: .None, observer: false, plans: [
             bros.launch.Plan { argv: [args[0].clone(), "--multi-peer", "--map", "--obstacle", "--points"] },
             bros.launch.Plan { argv: [args[1].clone()] },
-        ])
+        ] })
     }
     if args.len() >= 3 && args[2] == "--detour" {
         let follower: Vec<str> = [args[1].clone()]
@@ -18,10 +44,10 @@ priv fn parse_plans(args: [str]) -> Option<Vec<bros.launch.Plan>> {
             if args[3] != "--simulate" { return .None }
             follower.push("--simulate")
         }
-        return .Some([
+        return .Some(Launch { planner: .None, observer: false, plans: [
             bros.launch.Plan { argv: [args[0].clone(), "--multi-peer", "--map", "--obstacle"] },
             bros.launch.Plan { argv: move follower },
-        ])
+        ] })
     }
     let drive_args: Vec<str> = [args[1].clone()]
     if args.len() >= 3 {
@@ -32,55 +58,90 @@ priv fn parse_plans(args: [str]) -> Option<Vec<bros.launch.Plan>> {
         if args[3] != "--turn-left" { return .None }
         drive_args.push("--turn-left")
     }
-    .Some([
+    .Some(Launch { planner: .None, observer: false, plans: [
         bros.launch.Plan { argv: [args[0].clone(), "--multi-peer"] },
         bros.launch.Plan { argv: move drive_args },
-    ])
+    ] })
 }
 
-priv fn supervise(plans: [bros.launch.Plan]) -> bool
+// None means a child failed; Some reports whether all required children exited.
+priv fn poll_children(mut supervisor: bros.launch.Supervisor, plans: [bros.launch.Plan], planner: Option<u64>) -> Option<bool>
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let complete = true
+    let statuses = supervisor.poll()?
+    for index in 0..statuses.len() {
+        let .Some(status) = statuses[index] else {
+            if planner != .Some(index) { complete = false }
+            continue
+        }
+        if status == (std.sys.Exit.Code { code: 0 }) { continue }
+        let reason = match status {
+            .Code { code } => "exited with code $code",
+            .Signal { number } => "terminated by signal $number",
+            .Unknown => "exited with unknown status",
+        }
+        std.sys.Stdio.eprintln("${plans[index].argv[0]}: $reason")
+        return .None
+    }
+    .Some(complete)
+}
+
+priv fn supervise(launch: Launch) -> bool
     needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
     fails { bros.launch.StartError, std.sys.IoError }
 {
     let timer = std.time.Timer.start()
-    let supervisor = bros.launch.Supervisor.start(plans)?
+    let plans = launch.plans.view_of()
+    let controller_index = plans.len() - 1
+    let peers = plans[0..controller_index]
+    let controller = plans[controller_index..plans.len()]
+    let supervisor = bros.launch.Supervisor.start(peers)?
     defer supervisor.shutdown()
-    loop {
-        let statuses = supervisor.poll()?
-        for index in 0..statuses.len() {
-            let .Some(status) = statuses[index] else { continue }
-            if status == (std.sys.Exit.Code { code: 0 }) { continue }
-            let reason = match status {
-                .Code { code } => "exited with code $code",
-                .Signal { number } => "terminated by signal $number",
-                .Unknown => "exited with unknown status",
-            }
-            std.sys.Stdio.eprintln("${plans[index].argv[0]}: $reason")
-            return false
+    if launch.observer {
+        // The observer has no readiness signal. Allow DDS discovery and
+        // stationary odometry before starting the follower.
+        let warmup = std.time.Timer.start()
+        loop {
+            if poll_children(mut supervisor, peers, launch.planner)?.is_none() { return false }
+            let elapsed = warmup.elapsed_ns()
+            if elapsed >= OBSERVER_HEAD_START_NS { break }
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, OBSERVER_HEAD_START_NS - elapsed)))
         }
+    }
+    let driver = try {
+        bros.launch.Supervisor.start(controller)?
+    } catch {
+        bros.launch.StartError { cause, .. } => fail bros.launch.StartError { index: controller_index, cause },
+    }
+    defer driver.shutdown()
+    loop {
+        let .Some(peers_done) = poll_children(mut supervisor, peers, launch.planner)? else { return false }
+        let .Some(controller_done) = poll_children(mut driver, controller, .None)? else { return false }
         let elapsed = timer.elapsed_ns()
         if elapsed >= TIMEOUT_NS {
             std.sys.Stdio.eprintln("burger_launch: timed out after 15 seconds")
             return false
         }
-        if statuses[0].is_some() && statuses[1].is_some() { return true }
+        if peers_done && controller_done { return true }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, TIMEOUT_NS - elapsed)))
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
-        let .Some(plans) = parse_plans(std.os.args()) else {
+        let .Some(launch) = parse_plans(std.os.args()) else {
             std.sys.Stdio.eprintln("Usage: burger_launch /path/to/burger_udp /path/to/burger_drive [--simulate [--turn-left]]")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_scene --scene")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_follow --detour [--simulate]")
+            std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_follow /path/to/plan_server --plan-service [--simulate [--verify-detour /path/to/burger_observer]]")
             return 2
         }
         try {
-            if supervise(plans)? { 0 } else { 1 }
+            if supervise(launch)? { 0 } else { 1 }
         } catch {
             bros.launch.StartError { index, .. } => {
-                std.sys.Stdio.eprintln("burger_launch: could not start ${plans[index].argv[0]}")
+                std.sys.Stdio.eprintln("burger_launch: could not start ${launch.plans[index].argv[0]}")
                 1
             },
             std.sys.IoError { path, .. } => {

@@ -1,7 +1,7 @@
 # Supervised Burger simulation
 
 `burger_launch` starts `burger_udp --multi-peer` and `burger_drive` as
-separate supervised processes. It accepts two explicit executable paths
+separate supervised processes. It accepts explicit executable paths
 (absolute or relative paths containing `/`) and passes them directly to
 Blood's process API. The controller runs in dry-run mode unless you pass
 `--simulate` after the executable paths. Append `--turn-left` to turn
@@ -11,6 +11,16 @@ For a stationary sensor check, pass the [scene probe](../burger_scene/README.md)
 as the second executable and append `--scene`. This starts the simulator
 with the obstacle, map and point cloud enabled. The probe checks the scan,
 map, odometry and cloud together. This mode rejects `--simulate`.
+
+To request the detour from `/make_plan`, pass `burger_follow`, a third
+executable path for `plan_server`, and `--plan-service`. The launcher
+starts the simulator with the obstacle map, runs `plan_server --follower`,
+and runs `burger_follow --plan-service`. It defaults to a dry run: the
+follower validates the service response without sending velocity commands.
+With `--simulate`, you can add `--verify-detour /path/to/burger_observer`.
+The launcher starts that observer with `--verify-detour` and gives it
+half a second to discover the simulator and see stationary odometry
+before starting the follower.
 
 Run each mode on Linux in a fresh `ubuntu:26.04` container with
 `--network none`. The programs use DDS domain 0 and communicate over the
@@ -26,8 +36,17 @@ blood build burger_udp.main -o .blood/burger_launch/burger_udp
 blood build burger_drive.main -o .blood/burger_launch/burger_drive
 blood build burger_scene.main -o .blood/burger_launch/burger_scene
 blood build burger_follow.main -o .blood/burger_launch/burger_follow
+blood build plan_server.main -o .blood/burger_launch/plan_server
+blood build burger_observer.main -o .blood/burger_launch/burger_observer
 
-# Plan a detour around the obstacle and drive to (0.50 m, 0).
+# Drive the service-planned detour and independently verify clearance and stop.
+# Omit both --simulate and --verify-detour /demo/burger_observer for a dry run.
+docker run --rm --network none \
+  -v "$PWD/.blood/burger_launch:/demo:ro" \
+  ubuntu:26.04 /demo/burger_launch /demo/burger_udp /demo/burger_follow \
+  /demo/plan_server --plan-service --simulate --verify-detour /demo/burger_observer
+
+# Plan the detour locally and drive to (0.50 m, 0).
 # Omit --simulate to validate the map and plan without sending commands.
 docker run --rm --network none \
   -v "$PWD/.blood/burger_launch:/demo:ro" \
@@ -60,9 +79,12 @@ sent zero velocity. The simulator finishes near `x=0.30 m` at rest.
 With `--simulate --turn-left`, expect zero XY displacement, yaw near
 1.571 radians and zero final velocity.
 
-The launcher succeeds only after both children exit with code zero. It
-reports spawn errors, failed child exits, or a 15-second timeout as failures,
-and stops and reaps any remaining children. Child output is inherited.
+The launcher succeeds after the simulator, controller, and any observer
+exit with code zero. In service mode it then stops and reaps a still-running
+planner, so there is no need to wait for the planner's 30-second run.
+Spawn errors, failed child exits (including the planner), and a 15-second
+timeout cause failure and stop and reap the remaining children. Child
+output is inherited.
 
 ## Observe the turn from a third DDS participant
 
