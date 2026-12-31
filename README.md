@@ -67,6 +67,10 @@ Typed codecs include `Time`, `Header`, `Image`, `LaserScan`, `Imu`,
 apply `/clock` samples to a ROS clock and its timers. The one-shot user
 message probe exchanges `String`.
 
+[Subscription topic statistics](topic_statistics/README.md) collect message
+age and period and return typed `statistics_msgs/msg/MetricsMessage` reports
+for publication.
+
 `lib.blood` emits unpadded little-endian CDR1 and accepts that representation
 and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
 0.11.11 (`Stores.ROS2_LYRICAL`) and were independently confirmed with

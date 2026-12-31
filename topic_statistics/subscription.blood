@@ -1,0 +1,126 @@
+namespace bros.topic_statistics
+
+@derive(Copy)
+priv struct Measurements {
+    count: u64
+    mean: f64
+    min: f64
+    max: f64
+    squared_deviations: f64
+}
+
+priv fn Measurements.empty() -> Measurements {
+    Measurements { count: 0, mean: 0.0, min: std.f64.MAX, max: -std.f64.MAX, squared_deviations: 0.0 }
+}
+
+priv fn Measurements.record(mut measurements: Measurements, value: f64) {
+    measurements.count += 1
+    // Welford's online update keeps constant space and avoids subtracting large squares.
+    let delta = value - measurements.mean
+    measurements.mean += delta / measurements.count.to_f64()
+    measurements.squared_deviations += delta * (value - measurements.mean)
+    measurements.min = std.num.min(measurements.min, value)
+    measurements.max = std.num.max(measurements.max, value)
+}
+
+priv fn Measurements.points(measurements: Measurements) -> Vec<bros.statistics_msgs.msg.StatisticDataPoint> {
+    let empty = measurements.count == 0
+    let count = measurements.count.to_f64()
+    [
+        bros.statistics_msgs.msg.StatisticDataPoint {
+            data_type: bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_AVERAGE,
+            data: if empty { std.f64.NAN } else { measurements.mean },
+        },
+        bros.statistics_msgs.msg.StatisticDataPoint {
+            data_type: bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_MAXIMUM,
+            data: if empty { std.f64.NAN } else { measurements.max },
+        },
+        bros.statistics_msgs.msg.StatisticDataPoint {
+            data_type: bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_MINIMUM,
+            data: if empty { std.f64.NAN } else { measurements.min },
+        },
+        bros.statistics_msgs.msg.StatisticDataPoint {
+            data_type: bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_SAMPLE_COUNT,
+            data: count,
+        },
+        bros.statistics_msgs.msg.StatisticDataPoint {
+            data_type: bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_STDDEV,
+            data: if empty { std.f64.NAN } else { std.f64.sqrt(measurements.squared_deviations / count) },
+        },
+    ]
+}
+
+/// One subscription's window of message age and period measurements.
+pub struct SubscriptionTopicStatistics {
+    priv node_name: str
+    priv window_start: bros.builtin_interfaces.msg.Time
+    priv last_receive_ns: i64
+    priv age: Measurements
+    priv period: Measurements
+}
+
+/// Open the first window using the injected system wall clock.
+pub fn SubscriptionTopicStatistics.new(node_name: str) -> SubscriptionTopicStatistics
+    needs { std.sys.Clock } fails { std.Overflow } {
+    let window_start = bros.builtin_interfaces.msg.Time.from_ns(std.sys.Clock.wall().ns)?
+    SubscriptionTopicStatistics {
+        node_name: node_name.clone(),
+        window_start,
+        last_receive_ns: 0,
+        age: Measurements.empty(),
+        period: Measurements.empty(),
+    }
+}
+
+priv fn elapsed_ms(end_ns: i64, start_ns: i64) -> f64 {
+    // Compute the distance before converting to double, preserving small
+    // intervals at epoch scale. The distance between two i64s fits in a u64.
+    if end_ns < start_ns {
+        return -start_ns.wrapping_sub(end_ns).cast_unsigned().to_f64() / 1_000_000.0
+    }
+    end_ns.wrapping_sub(start_ns).cast_unsigned().to_f64() / 1_000_000.0
+}
+
+/// Record a delivery at the current wall time. Pass the middleware's source
+/// timestamp in Unix-epoch nanoseconds, or zero when unavailable.
+pub fn SubscriptionTopicStatistics.record(mut collector: SubscriptionTopicStatistics, source_timestamp_ns: i64)
+    needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    if source_timestamp_ns != 0 && now_ns != 0 {
+        collector.age.record(elapsed_ms(now_ns, source_timestamp_ns))
+    }
+    if collector.last_receive_ns != 0 {
+        collector.period.record(elapsed_ms(now_ns, collector.last_receive_ns))
+    }
+    collector.last_receive_ns = now_ns
+}
+
+priv fn SubscriptionTopicStatistics.metrics(
+    collector: SubscriptionTopicStatistics,
+    metric: str,
+    window_stop: bros.builtin_interfaces.msg.Time,
+    move statistics: Vec<bros.statistics_msgs.msg.StatisticDataPoint>,
+) -> bros.statistics_msgs.msg.MetricsMessage {
+    bros.statistics_msgs.msg.MetricsMessage {
+        measurement_source_name: collector.node_name.clone(),
+        metrics_source: metric.clone(),
+        unit: "ms",
+        window_start: collector.window_start,
+        window_stop,
+        statistics: move statistics,
+    }
+}
+
+/// Close the window and return (message_age, message_period), even when empty.
+/// The next window retains the last receive time so periods can span windows.
+pub fn SubscriptionTopicStatistics.finish_window(mut collector: SubscriptionTopicStatistics)
+    -> (bros.statistics_msgs.msg.MetricsMessage, bros.statistics_msgs.msg.MetricsMessage)
+    needs { std.sys.Clock } fails { std.Overflow } {
+    let window_stop = bros.builtin_interfaces.msg.Time.from_ns(std.sys.Clock.wall().ns)?
+    let age = collector.metrics("message_age", window_stop, collector.age.points())
+    let period = collector.metrics("message_period", window_stop, collector.period.points())
+    collector.window_start = window_stop
+    collector.age = Measurements.empty()
+    collector.period = Measurements.empty()
+    (move age, move period)
+}

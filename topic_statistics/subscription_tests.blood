@@ -1,0 +1,95 @@
+namespace bros.topic_statistics
+
+priv fn assert_points(message: bros.statistics_msgs.msg.MetricsMessage, expected: [f64]) {
+    let types = [
+        bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_AVERAGE,
+        bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_MAXIMUM,
+        bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_MINIMUM,
+        bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_SAMPLE_COUNT,
+        bros.statistics_msgs.msg.STATISTICS_DATA_TYPE_STDDEV,
+    ]
+    assert message.statistics.len() == types.len()
+    for i in 0..types.len() {
+        assert message.statistics[i].data_type == types[i]
+        let actual = message.statistics[i].data
+        if std.f64.is_nan(expected[i]) {
+            assert std.f64.is_nan(actual)
+        } else {
+            assert actual == expected[i]
+        }
+    }
+}
+
+test "subscription statistics reset measurements but retain period history across empty windows" {
+    provide { std.sys.Clock.Test } {
+        let collector = SubscriptionTopicStatistics.new("listener")?
+        let nan = std.f64.NAN
+        let empty = [nan, nan, nan, 0.0, nan]
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        let (age, period) = collector.finish_window()?
+        assert age.measurement_source_name == "listener"
+        assert period.measurement_source_name == "listener"
+        assert age.metrics_source == "message_age"
+        assert period.metrics_source == "message_period"
+        assert age.unit == "ms" && period.unit == "ms"
+        assert age.window_start.to_ns()? == 0
+        assert age.window_stop.to_ns()? == 10_000_000
+        assert_points(age, empty)
+        assert_points(period, empty)
+
+        collector.record(8_000_000)
+        let (age, period) = collector.finish_window()?
+        assert_points(age, [2.0, 2.0, 2.0, 1.0, 0.0])
+        assert_points(period, empty)
+
+        std.sys.Clock.Test.advance(std.time.millis(4))
+        collector.record(0)
+        std.sys.Clock.Test.advance(std.time.millis(6))
+        collector.record(15_000_000)
+        let (age, period) = collector.finish_window()?
+        assert age.window_start.to_ns()? == 10_000_000
+        assert age.window_stop.to_ns()? == 20_000_000
+        assert period.window_start.to_ns()? == 10_000_000
+        assert period.window_stop.to_ns()? == 20_000_000
+        assert_points(age, [5.0, 5.0, 5.0, 1.0, 0.0])
+        assert_points(period, [5.0, 6.0, 4.0, 2.0, 1.0])
+
+        std.sys.Clock.Test.advance(std.time.millis(5))
+        let (age, period) = collector.finish_window()?
+        assert_points(age, empty)
+        assert_points(period, empty)
+
+        std.sys.Clock.Test.advance(std.time.millis(5))
+        collector.record(33_000_000)
+        let (age, period) = collector.finish_window()?
+        assert period.window_start.to_ns()? == 25_000_000
+        assert period.window_stop.to_ns()? == 30_000_000
+        assert_points(age, [-3.0, -3.0, -3.0, 1.0, 0.0])
+        assert_points(period, [10.0, 10.0, 10.0, 1.0, 0.0])
+    }
+}
+
+test "zero receive time is an unset period origin and unavailable for age" {
+    provide { std.sys.Clock.Test } {
+        let collector = SubscriptionTopicStatistics.new("listener")?
+        collector.record(1)
+        std.sys.Clock.Test.advance(std.time.millis(3))
+        collector.record(4_000_000)
+        std.sys.Clock.Test.advance(std.time.millis(3))
+        collector.record(3_000_000)
+        let (age, period) = collector.finish_window()?
+        assert_points(age, [1.0, 3.0, -1.0, 2.0, 2.0])
+        assert_points(period, [3.0, 3.0, 3.0, 1.0, 0.0])
+    }
+}
+
+test "age subtracts nanoseconds before converting to milliseconds" {
+    provide { std.sys.Clock.Test } {
+        let now_ns: i64 = 1_800_000_000_000_000_000
+        std.sys.Clock.Test.advance(std.time.Duration { ns: now_ns })
+        let collector = SubscriptionTopicStatistics.new("listener")?
+        collector.record(now_ns - 1)
+        let (age, _) = collector.finish_window()?
+        assert_points(age, [0.000001, 0.000001, 0.000001, 1.0, 0.0])
+    }
+}
