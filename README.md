@@ -500,6 +500,10 @@ Each returns `None` if nothing new has happened, or a status with lifetime
 `total_count` and `total_count_change` since the last successful event take.
 Taking clears only the change and does not consume samples.
 
+The [deadline listener example](examples/deadline_listener) shows a typed Blood
+subscription detecting a missed deadline and continuing to receive from a
+stock ROS 2 publisher.
+
 For a positive finite interval, tracking starts at the first successful write or first
 accepted reception (including transient-local replay), respectively. Each
 subsequent write or reception restarts that endpoint's interval; reading

@@ -1,0 +1,60 @@
+namespace deadline_listener
+
+priv const TOPIC: str = "/deadline_chatter"
+priv const TIMEOUT_MS: u64 = 10_000
+
+priv fn listen()
+    needs { bros.Transport, bros.DeadlineEvents, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("deadline_listener", "/")?
+    let qos = bros.QoS { deadline_ns: .Some(250_000_000), ..bros.QoS.sensor_data() }
+    let subscription = node.create_subscription<bros.std_msgs.msg.String>(TOPIC, qos)?
+    defer subscription.destroy()?
+
+    let timer = std.time.Timer.start()
+    let received = false
+    let missed = false
+    while timer.elapsed_ms() < TIMEOUT_MS {
+        if subscription.take()? is .Some(message) {
+            if missed {
+                std.sys.Stdio.write_out("Received after deadline miss: ${message.data}\n")?
+                return
+            }
+            std.sys.Stdio.write_out("Received: ${message.data}\n")?
+            received = true
+        } else if received && !missed {
+            if subscription.take_requested_deadline_missed()? is .Some(status) {
+                std.sys.Stdio.write_out(
+                    "Requested deadline missed: total_count=${status.total_count}, total_count_change=${status.total_count_change}\n",
+                )?
+                missed = true
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: TOPIC }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        try {
+            provide { bros.dds.Loopback(0, 1, 0) } {
+                listen()?
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("deadline-listener: $message")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("deadline-listener: ${kind.message()} ($path)")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("deadline-listener: endpoint or message error")
+                1
+            },
+        }
+    }
+}
