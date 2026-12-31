@@ -416,6 +416,8 @@ wait "$talker"
 
 Look for `/typed_talker`. To check the subscription, repeat in a fresh
 container with `--receive` and look for `/typed_listener`.
+The listener times out and exits with status 1 after ten seconds in this
+graph-only check because `ros2 node list` sends no `/chatter` samples.
 
 ## Next milestone: ROS graph visibility and lifecycle
 
