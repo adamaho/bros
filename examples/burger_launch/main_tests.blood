@@ -21,11 +21,28 @@ test "Burger scene enables the map and cloud without forwarding motion options" 
 
 test "Burger discovery telemetry gates the observer on the simulator's retained map write" {
     let .Some(launch) = parse_plans(["./sim", "./observer", "--discover-telemetry"]) else { assert false }
-    assert launch.wait_for_ready
+    assert launch.ready_gate == .Some(.File)
     assert launch.planner.is_none()
     assert launch.plans[0].argv == ["./sim", "--discover-peers", "--map"]
     assert launch.plans[1].argv == ["./observer", "--discover-peers"]
     assert parse_plans(["./sim", "./observer", "--discover-telemetry", "--simulate"]).is_none()
+}
+
+test "Burger discovery motion waits for the simulator's moving tick and requires explicit simulation" {
+    let .Some(live) = parse_plans([
+        "./sim", "./drive", "./observer", "--discover-motion", "--simulate",
+    ]) else { assert false }
+    assert live.ready_gate == .Some(.MotionStamp)
+    assert live.planner.is_none()
+    assert live.plans[0].argv == ["./drive", "--simulate", "--announce-participant"]
+    assert live.plans[1].argv == ["./sim", "--discover-peers"]
+    assert live.plans[2].argv == ["./observer", "--discover-peers", "--verify-wheels"]
+    let .Some(turn) = parse_plans([
+        "./sim", "./drive", "./observer", "--discover-motion", "--simulate", "--turn-left",
+    ]) else { assert false }
+    assert turn.plans[0].argv == ["./drive", "--simulate", "--turn-left", "--announce-participant"]
+    assert parse_plans(["./sim", "./drive", "./observer", "--discover-motion"]).is_none()
+    assert parse_plans(["./sim", "./drive", "./observer", "--discover-motion", "--turn-left"]).is_none()
 }
 
 test "Burger launch passes literal paths and defaults to dry run" {
@@ -50,14 +67,14 @@ test "Burger launch only forwards a turn after explicit simulation opt-in" {
 
 test "Burger plan service starts a separate planner and defaults to planning only" {
     let .Some(dry) = parse_plans(["./sim", "./follow", "./plan server", "--plan-service"]) else { assert false }
-    assert !dry.wait_for_ready
+    assert dry.ready_gate.is_none()
     assert dry.planner == .Some(1)
     assert dry.plans.len() == 3
     assert dry.plans[0].argv == ["./sim", "--multi-peer", "--map", "--obstacle"]
     assert dry.plans[1].argv == ["./plan server", "--follower"]
     assert dry.plans[2].argv == ["./follow", "--plan-service"]
     let .Some(live) = parse_plans(["./sim", "./follow", "./plan server", "--plan-service", "--simulate"]) else { assert false }
-    assert !live.wait_for_ready
+    assert live.ready_gate.is_none()
     assert live.plans.len() == 3
     assert live.plans[2].argv == ["./follow", "--plan-service", "--simulate"]
 }
@@ -66,7 +83,7 @@ test "Burger plan service orders the requested observer before the follower and 
     let .Some(live) = parse_plans([
         "./sim", "./follow", "./planner", "--plan-service", "--simulate", "--verify-detour", "./observer;literal",
     ]) else { assert false }
-    assert live.wait_for_ready
+    assert live.ready_gate == .Some(.File)
     assert live.plans.len() == 4
     assert live.plans[2].argv == ["./observer;literal", "--verify-detour"]
     assert live.plans[3].argv == ["./follow", "--plan-service", "--simulate"]
@@ -82,7 +99,7 @@ test "Burger plan service reaps its planner once the required children succeed" 
     if !(std.os.target() is .Linux) { return }
     provide { std.sys.Host } {
         let before = std.sys.Fs.read_text("/proc/thread-self/children")?
-        assert supervise(Launch { planner: .Some(1), wait_for_ready: false, plans: [
+        assert supervise(Launch { planner: .Some(1), ready_gate: .None, plans: [
             bros.launch.Plan { argv: ["/bin/true"] },
             bros.launch.Plan { argv: ["/bin/sleep", "30"] },
             bros.launch.Plan { argv: ["/bin/true"] },
@@ -96,7 +113,7 @@ test "Burger plan service reaps the peers when the follower fails to spawn" {
     provide { std.sys.Host } {
         let before = std.sys.Fs.read_text("/proc/thread-self/children")?
         let failed_at_follower = try {
-            let _ = supervise(Launch { planner: .Some(1), wait_for_ready: false, plans: [
+            let _ = supervise(Launch { planner: .Some(1), ready_gate: .None, plans: [
                 bros.launch.Plan { argv: ["/bin/sleep", "30"] },
                 bros.launch.Plan { argv: ["/bin/sleep", "30"] },
                 bros.launch.Plan { argv: [] },
@@ -168,7 +185,7 @@ test "Burger plan service refuses to start the follower if the observer exits su
     if !(std.os.target() is .Linux) { return }
     provide { std.sys.Host } {
         let before = std.sys.Fs.read_text("/proc/thread-self/children")?
-        assert !supervise(Launch { planner: .Some(1), wait_for_ready: true, plans: [
+        assert !supervise(Launch { planner: .Some(1), ready_gate: .Some(.File), plans: [
             bros.launch.Plan { argv: ["/bin/sleep", "30"] },
             bros.launch.Plan { argv: ["/bin/sleep", "30"] },
             bros.launch.Plan { argv: ["/bin/true"] },

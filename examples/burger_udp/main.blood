@@ -73,7 +73,7 @@ priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool, ready_
         if obstacle { obstacles.push(bros.sim.add_demo_obstacle(mut grid)?) }
         if map is .Some(publisher) { publisher.publish(grid)? }
     }
-    if ready_file is .Some(path) {
+    if publish_map && ready_file is .Some(path) {
         // The launcher starts the observer only after this one-time map write.
         let marker = std.sys.Fs.open(path, .CreateNew)?
         std.sys.Fs.close(move marker)?
@@ -84,6 +84,7 @@ priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool, ready_
     let command = DriveCommand { linear: 0.0, angular: 0.0, expires_ns: 0 }
     let velocity: (f64, f64) = (0.0, 0.0)
     let steps: u64 = 0
+    let motion_announced = false
     while timer.elapsed_ns() < RUN_NS {
         poll_discovery()?
         let sample = command_sub.take()?
@@ -112,6 +113,13 @@ priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool, ready_
                 publisher.publish(bros.laser_geometry.project_laser(sample)?)?
             }
         }
+        if !publish_map && !motion_announced && velocity != (0.0, 0.0) && ready_file is .Some(path) {
+            // Publish the marker atomically so a late observer can read the first moving tick.
+            let pending = "$path.pending"
+            std.sys.write_text(pending, "${steps * STEP_NS}")?
+            std.sys.Fs.rename(pending, path)?
+            motion_announced = true
+        }
 
         // Stay on the wall-clock cadence without racing to catch up after a delay.
         let next_tick = (elapsed / STEP_NS + 1) * STEP_NS
@@ -132,7 +140,7 @@ pub fn main() -> u8 {
         let obstacle = false
         let ready_file: Option<str> = .None
         let expect_path = false
-        let usage = "Usage: burger_udp [--map] [--points] [--multi-peer | --discover-peers] [--obstacle] [--ready-file PATH (requires --map --discover-peers)]"
+        let usage = "Usage: burger_udp [--map] [--points] [--multi-peer | --discover-peers] [--obstacle] [--ready-file PATH (requires --discover-peers)]"
         for arg in std.os.args() {
             match arg {
                 path if expect_path && !path.is_empty() && !path.starts_with("--") => {
@@ -155,7 +163,7 @@ pub fn main() -> u8 {
                 },
             }
         }
-        if expect_path || (multi_peer && discover_peers) || (ready_file.is_some() && !(publish_map && discover_peers)) {
+        if expect_path || (multi_peer && discover_peers) || (ready_file.is_some() && !discover_peers) {
             std.sys.Stdio.eprintln(usage)
             return 2
         }

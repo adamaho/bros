@@ -24,6 +24,12 @@ realigns after a gap in joint stamps, since the published twist describes
 a single tick. This mode requires verified motion and a verified stopped
 sample at least 200 ms into the zero-twist interval.
 
+Combine `--discover-peers --verify-wheels` for dynamic discovery without
+the retained `/map` check. In the [supervised late-motion run](../burger_launch/README.md#discover-the-simulator-during-motion),
+the launcher supplies `--after-stamp-file PATH`, which contains the first
+moving simulation tick in nanoseconds. Every observed stream must have
+timestamps strictly newer than that tick.
+
 Start `burger_observer --verify-detour` before motion. Run the simulator
 with `burger_udp --multi-peer --map --obstacle` and the controller with
 `burger_follow --simulate`. This includes the wheel checks. The first

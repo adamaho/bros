@@ -113,6 +113,49 @@ The observer checks the retained room map and advancing timestamps on
 timestamp common to all six. It reports success only after both checks
 pass; the launcher exits nonzero if either process fails.
 
+## Discover the simulator during motion
+
+`--discover-motion --simulate` starts the controller and the dynamic
+`burger_udp --discover-peers` simulator. The controller uses fixed DDS
+slots 0 (local) and 1 (simulator). It announces its participant through
+loopback multicast SPDP so the simulator can find it; `/cmd_vel` is still
+matched and sent only to the configured simulator peer.
+
+The simulator writes the payload timestamp of its first moving tick to a
+readiness file. Only then does the launcher start the read-only
+`burger_observer --discover-peers --verify-wheels` on slot 2 with no
+preconfigured peers. The observer requires each of its six live streams to
+start after that timestamp and to advance, with a timestamp shared by all
+six. It compares wheel-derived pose and twist against `/odom` at matching
+timestamps during motion and again at least 200 ms into the stop. All
+three processes must succeed.
+
+Run from the workspace root:
+
+```sh
+export BLOOD_JOBS=1 TMPDIR=/home/adam/github.com/adamaho/bros/.blood/tmp
+mkdir -p .blood/late-motion
+blood build burger_launch.main -o .blood/late-motion/burger_launch
+blood build burger_udp.main -o .blood/late-motion/burger_udp
+blood build burger_drive.main -o .blood/late-motion/burger_drive
+blood build burger_observer.main -o .blood/late-motion/burger_observer
+
+docker run --init --rm --pull never --network none \
+  -v "$PWD/.blood/late-motion:/demo:ro" ubuntu:26.04 \
+  /demo/burger_launch /demo/burger_udp /demo/burger_drive /demo/burger_observer \
+  --discover-motion --simulate
+
+docker run --init --rm --pull never --network none \
+  -v "$PWD/.blood/late-motion:/demo:ro" ubuntu:26.04 \
+  /demo/burger_launch /demo/burger_udp /demo/burger_drive /demo/burger_observer \
+  --discover-motion --simulate --turn-left
+```
+
+In the isolated runs, the simulator stopped at `x = 0.300060 m` going
+straight and `yaw = 1.570899 rad` turning left. The observer compared
+wheel-derived pose and twist at 144 and 147 matching stamps, respectively.
+Sample counts vary with discovery timing.
+
 ## Observe the turn from a third DDS participant
 
 After building the three programs above, add the Blood CLI. The driver

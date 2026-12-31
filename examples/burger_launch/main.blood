@@ -4,10 +4,13 @@ priv const TIMEOUT_NS: u64 = 15_000_000_000
 priv const POLL_NS: u64 = 20_000_000
 priv const READY_TIMEOUT_NS: u64 = 2_000_000_000
 
+@derive(Copy, Eq)
+priv enum ReadyGate { File, MotionStamp }
+
 priv struct Launch {
     plans: Vec<bros.launch.Plan>,
     planner: Option<u64>,
-    wait_for_ready: bool,
+    ready_gate: Option<ReadyGate>,
 }
 
 priv fn parse_plan_service(args: [str]) -> Option<Launch> {
@@ -24,22 +27,36 @@ priv fn parse_plan_service(args: [str]) -> Option<Launch> {
     let follower: Vec<str> = [args[1].clone(), "--plan-service"]
     if motion { follower.push("--simulate") }
     plans.push(bros.launch.Plan { argv: move follower })
-    .Some(Launch { plans: move plans, planner: .Some(1), wait_for_ready: verify })
+    .Some(Launch { plans: move plans, planner: .Some(1), ready_gate: if verify { .Some(.File) } else { .None } })
 }
 
 priv fn parse_plans(args: [str]) -> Option<Launch> {
     if args.len() < 2 { return .None }
     if !args[0].contains("/") || !args[1].contains("/") { return .None }
     if args.len() >= 4 && args[3] == "--plan-service" { return parse_plan_service(args) }
+    if args.len() >= 4 && args[3] == "--discover-motion" {
+        if args.len() < 5 || !args[2].contains("/") || args[4] != "--simulate" { return .None }
+        let drive: Vec<str> = [args[1].clone(), "--simulate"]
+        if args.len() != 5 {
+            if args.len() != 6 || args[5] != "--turn-left" { return .None }
+            drive.push("--turn-left")
+        }
+        drive.push("--announce-participant")
+        return .Some(Launch { planner: .None, ready_gate: .Some(.MotionStamp), plans: [
+            bros.launch.Plan { argv: move drive },
+            bros.launch.Plan { argv: [args[0].clone(), "--discover-peers"] },
+            bros.launch.Plan { argv: [args[2].clone(), "--discover-peers", "--verify-wheels"] },
+        ] })
+    }
     if args.len() > 4 { return .None }
     if args.len() == 3 && args[2] == "--discover-telemetry" {
-        return .Some(Launch { planner: .None, wait_for_ready: true, plans: [
+        return .Some(Launch { planner: .None, ready_gate: .Some(.File), plans: [
             bros.launch.Plan { argv: [args[0].clone(), "--discover-peers", "--map"] },
             bros.launch.Plan { argv: [args[1].clone(), "--discover-peers"] },
         ] })
     }
     if args.len() == 3 && args[2] == "--scene" {
-        return .Some(Launch { planner: .None, wait_for_ready: false, plans: [
+        return .Some(Launch { planner: .None, ready_gate: .None, plans: [
             bros.launch.Plan { argv: [args[0].clone(), "--multi-peer", "--map", "--obstacle", "--points"] },
             bros.launch.Plan { argv: [args[1].clone()] },
         ] })
@@ -50,7 +67,7 @@ priv fn parse_plans(args: [str]) -> Option<Launch> {
             if args[3] != "--simulate" { return .None }
             follower.push("--simulate")
         }
-        return .Some(Launch { planner: .None, wait_for_ready: false, plans: [
+        return .Some(Launch { planner: .None, ready_gate: .None, plans: [
             bros.launch.Plan { argv: [args[0].clone(), "--multi-peer", "--map", "--obstacle"] },
             bros.launch.Plan { argv: move follower },
         ] })
@@ -64,7 +81,7 @@ priv fn parse_plans(args: [str]) -> Option<Launch> {
         if args[3] != "--turn-left" { return .None }
         drive_args.push("--turn-left")
     }
-    .Some(Launch { planner: .None, wait_for_ready: false, plans: [
+    .Some(Launch { planner: .None, ready_gate: .None, plans: [
         bros.launch.Plan { argv: [args[0].clone(), "--multi-peer"] },
         bros.launch.Plan { argv: move drive_args },
     ] })
@@ -96,7 +113,7 @@ priv fn supervise(launch: Launch) -> bool
     needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs }
     fails { bros.launch.StartError, std.sys.IoError }
 {
-    if !launch.wait_for_ready { return supervise_plans(launch.plans, launch.planner, .None)? }
+    let .Some(ready_gate) = launch.ready_gate else { return supervise_plans(launch.plans, launch.planner, .None)? }
     let (directory, complete) = {
         let directory = std.r#test.TempDir.with_prefix("burger-launch")?
         errdefer std.r#test.TempDir.close_quiet(move directory)
@@ -106,6 +123,10 @@ priv fn supervise(launch: Launch) -> bool
         let ready_child = plans.len() - 2
         plans[ready_child].argv.push("--ready-file")
         plans[ready_child].argv.push(ready_file.clone())
+        if ready_gate == .MotionStamp {
+            plans[ready_child + 1].argv.push("--after-stamp-file")
+            plans[ready_child + 1].argv.push(ready_file.clone())
+        }
         let complete = supervise_plans(plans, launch.planner, .Some(move ready_file))?
         (move directory, complete)
     }
@@ -167,6 +188,7 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Usage: burger_launch /path/to/burger_udp /path/to/burger_drive [--simulate [--turn-left]]")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_scene --scene")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_observer --discover-telemetry")
+            std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_drive /path/to/burger_observer --discover-motion --simulate [--turn-left]")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_follow --detour [--simulate]")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_follow /path/to/plan_server --plan-service [--simulate [--verify-detour /path/to/burger_observer]]")
             return 2

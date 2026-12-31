@@ -3,7 +3,7 @@ namespace burger_observer
 priv const TIMEOUT_NS: u64 = 12_000_000_000
 
 priv fn observe(verify_wheels: bool, verify_detour: bool, ready_file: Option<str>,
-    verify_map: bool, poll_discovery: () -> Result<(), bros.TransportError>) -> bool
+    discover_peers: bool, after_stamp: i64, poll_discovery: () -> Result<(), bros.TransportError>) -> bool
     needs { bros.Transport, bros.SubscriptionReadiness, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, TelemetryError,
         bros.RosArgumentError, bros.ContextError, bros.WaitSetError, std.Overflow } {
@@ -24,6 +24,7 @@ priv fn observe(verify_wheels: bool, verify_detour: bool, ready_file: Option<str
     defer imu.destroy()?
     let joints = node.create_subscription<bros.sensor_msgs.msg.JointState>("/joint_states", reliable)?
     defer joints.destroy()?
+    let verify_map = discover_peers && !verify_wheels
     let map: Option<bros.Subscription<bros.nav_msgs.msg.OccupancyGrid>> = if verify_map {
         let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
         .Some(node.create_subscription<bros.nav_msgs.msg.OccupancyGrid>("/map", qos)?)
@@ -39,6 +40,7 @@ priv fn observe(verify_wheels: bool, verify_detour: bool, ready_file: Option<str
     if map is .Some(sub) { ids.push(sub.wait_id()) }
     let steady = bros.time.Clock.new(.Steady)
     let state = new_telemetry()
+    state.after_stamp = after_stamp
     let wheels: Option<WheelVerification> = if verify_wheels || verify_detour { .Some(new_wheel_verification()?) } else { .None }
     let detour: Option<DetourVerification> = if verify_detour { .Some(new_detour_verification()?) } else { .None }
     let announced_ready = false
@@ -48,10 +50,10 @@ priv fn observe(verify_wheels: bool, verify_detour: bool, ready_file: Option<str
         poll_discovery()?
         let remaining = TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
         // The wait set polls unicast; return periodically to poll multicast, too.
-        let wait_ns = if verify_map { std.num.min(remaining, 20_000_000) } else { remaining }
+        let wait_ns = if discover_peers { std.num.min(remaining, 20_000_000) } else { remaining }
         let active = match set.wait_with_subscriptions(ids, [], steady, std.time.nanos(wait_ns))? {
             .Ready(ready) => ready.subscriptions,
-            .TimedOut if verify_map => continue,
+            .TimedOut if discover_peers => continue,
             _ => break,
         }
         if active.contains(TOPICS.len()) && map is .Some(sub) && sub.take()? is .Some(message) {
@@ -117,6 +119,9 @@ priv fn observe(verify_wheels: bool, verify_detour: bool, ready_file: Option<str
             if verify_detour {
                 std.sys.Stdio.write_out("Burger observer: verified 20 ms /odom clearance past obstacle cell (45, 41) and 200 ms stopped at the detour goal\n")?
             }
+            if after_stamp > 0 {
+                std.sys.Stdio.write_out("Burger observer: all six streams started after the first moving tick at $after_stamp ns\n")?
+            }
             std.sys.Stdio.write_out("Burger observer: six advancing streams shared stamp ${state.shared_stamp} ns; valid 360-beam scan and 200 ms of clock ticks during zero odometry twist after motion\n")?
             return true
         }
@@ -140,29 +145,41 @@ pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv,
         std.sys.SystemFs } {
         let args = std.os.args()
-        let discover_peers = args.len() == 1 && args[0] == "--discover-peers"
-        let verify_wheels = args.len() == 1 && args[0] == "--verify-wheels"
+        let motion_stamp_file: Option<str> = if args.len() == 4 && args[0] == "--discover-peers" &&
+            args[1] == "--verify-wheels" && args[2] == "--after-stamp-file" && !args[3].is_empty() {
+            .Some(args[3].clone())
+        } else { .None }
+        let dynamic_wheels = motion_stamp_file.is_some() ||
+            (args.len() == 2 && args[0] == "--discover-peers" && args[1] == "--verify-wheels")
+        let discover_peers = dynamic_wheels || (args.len() == 1 && args[0] == "--discover-peers")
+        let verify_wheels = dynamic_wheels || (args.len() == 1 && args[0] == "--verify-wheels")
         let ready_file: Option<str> = if args.len() == 3 && args[0] == "--verify-detour" &&
             args[1] == "--ready-file" && !args[2].is_empty() { .Some(args[2].clone()) } else { .None }
         let verify_detour = (args.len() == 1 && args[0] == "--verify-detour") || ready_file.is_some()
         if !args.is_empty() && !discover_peers && !verify_wheels && !verify_detour {
-            std.sys.Stdio.eprintln("Usage: burger_observer [--discover-peers | --verify-wheels | --verify-detour [--ready-file PATH]] (isolated Burger simulator only)")
+            std.sys.Stdio.eprintln("Usage: burger_observer [--discover-peers [--verify-wheels [--after-stamp-file PATH]] | --verify-wheels | --verify-detour [--ready-file PATH]] (isolated Burger simulator only)")
             return 2
         }
         try {
             if discover_peers {
+                let after_stamp: i64 = if motion_stamp_file is .Some(path) {
+                    std.num.parse_i64(std.sys.Fs.read_text(path)?)?
+                } else { 0 }
+                if motion_stamp_file.is_some() && (after_stamp <= 0 || after_stamp % STEP_NS != 0) {
+                    fail TelemetryError.Invalid { topic: "/clock", detail: "invalid first moving tick" }
+                }
                 provide { std.os.Libc, bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(0, 2, []) } {
                     let listener = bros.rtps.LoopbackSpdpListener.open(0, 2)?
                     defer bros.rtps.LoopbackSpdpListener.close(move listener)
                     bros.dds.enable_shared_spdp_multicast()?
-                    let verified = observe(false, false, .None, true) {
+                    let verified = observe(verify_wheels, false, .None, true, after_stamp) {
                         try bros.dds.MultiDiscovery.poll_peers(mut listener)
                     }?
                     return if verified { 0 } else { 1 }
                 }
             }
             provide { bros.dds.SharedLoopback(0, 2, 1) } {
-                let verified = observe(verify_wheels, verify_detour, ready_file, false) { .Ok(()) }?
+                let verified = observe(verify_wheels, verify_detour, ready_file, false, 0) { .Ok(()) }?
                 if verified { 0 } else { 1 }
             }
         } catch {
