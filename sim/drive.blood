@@ -1,0 +1,132 @@
+namespace bros.sim
+
+priv const WHEEL_RADIUS: f64 = 0.033
+priv const WHEEL_SEPARATION: f64 = 0.160
+priv const ODOM_FRAME: str = "odom"
+priv const BASE_FRAME: str = "base_footprint"
+
+@derive(Copy)
+pub enum DriveError {
+    NonFiniteCommand,
+    NonFiniteState,
+}
+
+/// Ideal, no-slip TurtleBot3 Burger drive. Position is in meters in `odom`;
+/// yaw and both wheel angles are unwrapped radians.
+@derive(Copy)
+pub struct Drive {
+    pub x: f64,
+    pub y: f64,
+    pub yaw: f64,
+    pub left_angle: f64,
+    pub right_angle: f64,
+    priv linear: f64,
+    priv angular: f64,
+}
+
+/// Starts at rest at the odometry origin, facing +X.
+pub fn Drive.new() -> Drive {
+    Drive {
+        x: 0.0,
+        y: 0.0,
+        yaw: 0.0,
+        left_angle: 0.0,
+        right_angle: 0.0,
+        linear: 0.0,
+        angular: 0.0,
+    }
+}
+
+/// Integrates a constant body-forward velocity (m/s) and yaw rate (rad/s).
+/// A zero-duration step leaves the last sample unchanged. Failures leave the
+/// entire state unchanged, including the last accepted velocities.
+pub fn Drive.step(mut drive: Drive, linear: f64, angular: f64, dt_ns: u64) fails { DriveError } {
+    if !linear.is_finite() || !angular.is_finite() { fail .NonFiniteCommand }
+    if dt_ns == 0 { return }
+
+    let dt = dt_ns.to_f64() / 1_000_000_000.0
+    let turn = angular * dt
+    let yaw = drive.yaw + turn
+    if !yaw.is_finite() { fail .NonFiniteState }
+
+    // The exact arc chord points along the midpoint heading. This form
+    // tends to straight-line motion without subtracting nearly equal trig values.
+    let half_turn = turn * 0.5
+    let chord_scale = if half_turn == 0.0 { 1.0 } else { half_turn.sin() / half_turn }
+    let chord = linear * dt * chord_scale
+    let (sin_heading, cos_heading) = std.f64.sin_cos(drive.yaw + half_turn)
+    let x = drive.x + chord * cos_heading
+    let y = drive.y + chord * sin_heading
+
+    let (left_velocity, right_velocity) = wheel_velocities(linear, angular)
+    let left_angle = drive.left_angle + left_velocity * dt
+    let right_angle = drive.right_angle + right_velocity * dt
+    if !x.is_finite() || !y.is_finite() ||
+        !left_angle.is_finite() || !right_angle.is_finite() {
+        fail .NonFiniteState
+    }
+
+    drive.x = x
+    drive.y = y
+    drive.yaw = yaw
+    drive.left_angle = left_angle
+    drive.right_angle = right_angle
+    drive.linear = linear
+    drive.angular = angular
+}
+
+/// Perfect pose and body-frame twist for the most recent nonzero-duration step.
+pub fn Drive.odometry(drive: Drive, stamp: bros.builtin_interfaces.msg.Time) -> bros.nav_msgs.msg.Odometry {
+    bros.nav_msgs.msg.Odometry {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: ODOM_FRAME },
+        child_frame_id: BASE_FRAME,
+        pose: bros.geometry_msgs.msg.PoseWithCovariance {
+            pose: bros.geometry_msgs.msg.Pose {
+                position: bros.geometry_msgs.msg.Point { x: drive.x, y: drive.y, z: 0.0 },
+                orientation: yaw_rotation(drive.yaw),
+            },
+            covariance: [0.0; 36],
+        },
+        twist: bros.geometry_msgs.msg.TwistWithCovariance {
+            twist: bros.geometry_msgs.msg.Twist {
+                linear: bros.geometry_msgs.msg.Vector3 { x: drive.linear, y: 0.0, z: 0.0 },
+                angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: drive.angular },
+            },
+            covariance: [0.0; 36],
+        },
+    }
+}
+
+/// Transform from `base_footprint` coordinates into `odom` coordinates.
+pub fn Drive.transform(drive: Drive, stamp: bros.builtin_interfaces.msg.Time) -> bros.geometry_msgs.msg.TransformStamped {
+    bros.geometry_msgs.msg.TransformStamped {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: ODOM_FRAME },
+        child_frame_id: BASE_FRAME,
+        transform: bros.geometry_msgs.msg.Transform {
+            translation: bros.geometry_msgs.msg.Vector3 { x: drive.x, y: drive.y, z: 0.0 },
+            rotation: yaw_rotation(drive.yaw),
+        },
+    }
+}
+
+/// Wheel position and velocity in left/right order. The model has no effort data.
+pub fn Drive.joint_state(drive: Drive, stamp: bros.builtin_interfaces.msg.Time) -> bros.sensor_msgs.msg.JointState {
+    let (left_velocity, right_velocity) = wheel_velocities(drive.linear, drive.angular)
+    bros.sensor_msgs.msg.JointState {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: "" },
+        name: ["wheel_left_joint", "wheel_right_joint"],
+        position: [drive.left_angle, drive.right_angle],
+        velocity: [left_velocity, right_velocity],
+        effort: [],
+    }
+}
+
+priv fn yaw_rotation(yaw: f64) -> bros.geometry_msgs.msg.Quaternion {
+    let (z, w) = std.f64.sin_cos(yaw * 0.5)
+    bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z, w }
+}
+
+priv fn wheel_velocities(linear: f64, angular: f64) -> (f64, f64) {
+    let turn_speed = angular * (WHEEL_SEPARATION * 0.5)
+    ((linear - turn_speed) / WHEEL_RADIUS, (linear + turn_speed) / WHEEL_RADIUS)
+}

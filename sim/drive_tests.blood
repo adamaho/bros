@@ -1,0 +1,113 @@
+namespace bros.sim
+
+test "Burger drives straight, turns in place, and pauses" {
+    let drive = Drive.new()
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 4, nanosec: 125 }
+    let origin = drive.transform(stamp)
+    assert origin.transform.rotation.z == 0.0
+    assert origin.transform.rotation.w == 1.0
+
+    drive.step(0.1, 0.0, 2_000_000_000)?
+    assert drive.x == 0.2
+    assert drive.y == 0.0
+    assert drive.yaw == 0.0
+    assert (drive.left_angle - 0.2 / 0.033).abs() < 1e-12
+    assert drive.left_angle == drive.right_angle
+    assert drive.odometry(stamp).twist.twist.linear.x == 0.1
+
+    drive.step(0.0, 0.5, 2_000_000_000)?
+    assert drive.x == 0.2
+    assert drive.y == 0.0
+    assert drive.yaw == 1.0
+    assert (drive.left_angle - 0.12 / 0.033).abs() < 1e-12
+    assert (drive.right_angle - 0.28 / 0.033).abs() < 1e-12
+
+    let odom = drive.odometry(stamp)
+    let tf = drive.transform(stamp)
+    let joints = drive.joint_state(stamp)
+    assert odom.header.stamp.sec == 4 && odom.header.stamp.nanosec == 125
+    assert tf.header.stamp.sec == 4 && tf.header.stamp.nanosec == 125
+    assert joints.header.stamp.sec == 4 && joints.header.stamp.nanosec == 125
+    assert odom.header.frame_id == "odom" && tf.header.frame_id == "odom"
+    assert odom.child_frame_id == "base_footprint" && tf.child_frame_id == "base_footprint"
+    assert joints.header.frame_id == ""
+    assert odom.pose.pose.position.x == tf.transform.translation.x
+    assert odom.pose.pose.position.y == tf.transform.translation.y
+    assert odom.pose.pose.position.z == 0.0 && tf.transform.translation.z == 0.0
+    assert odom.pose.pose.orientation.z == tf.transform.rotation.z
+    assert odom.pose.pose.orientation.w == tf.transform.rotation.w
+    assert (tf.transform.rotation.z - 0.479_425_538_604_203).abs() < 1e-12
+    assert (tf.transform.rotation.w - 0.877_582_561_890_373).abs() < 1e-12
+    assert odom.twist.twist.linear.x == 0.0
+    assert odom.twist.twist.angular.z == 0.5
+    assert joints.name.view_of() == ["wheel_left_joint", "wheel_right_joint"]
+    assert joints.position.view_of() == [drive.left_angle, drive.right_angle]
+    assert (joints.velocity[0] + 0.04 / 0.033).abs() < 1e-12
+    assert (joints.velocity[1] - 0.04 / 0.033).abs() < 1e-12
+    assert joints.effort.is_empty()
+
+    drive.step(1.0, 1.0, 0)?
+    assert drive.x == 0.2 && drive.y == 0.0 && drive.yaw == 1.0
+    assert drive.joint_state(stamp).position.view_of() == joints.position.view_of()
+    assert drive.odometry(stamp).twist.twist.angular.z == 0.5
+
+    drive.step(0.0, 0.0, 1_000_000_000)?
+    assert drive.x == 0.2 && drive.y == 0.0 && drive.yaw == 1.0
+    assert drive.joint_state(stamp).position.view_of() == joints.position.view_of()
+    assert drive.joint_state(stamp).velocity.view_of() == [0.0, 0.0]
+    assert drive.odometry(stamp).twist.twist.angular.z == 0.0
+}
+
+test "Burger integrates finite arcs and stays accurate near straight motion" {
+    let drive = Drive.new()
+    drive.step(0.0, std.f64.HALF_PI, 1_000_000_000)?
+    drive.step(0.1, 0.5, 2_000_000_000)?
+    assert (drive.x + 0.091_939_538_826_372).abs() < 1e-12
+    assert (drive.y - 0.168_294_196_961_579).abs() < 1e-12
+    assert drive.yaw == std.f64.HALF_PI + 1.0
+
+    drive.step(-0.1, -0.5, 2_000_000_000)?
+    assert drive.x.abs() < 1e-12
+    assert drive.y.abs() < 1e-12
+    assert drive.yaw == std.f64.HALF_PI
+
+    let shallow = Drive.new()
+    shallow.step(0.1, 1e-12, 2_000_000_000)?
+    assert (shallow.x - 0.2).abs() < 1e-12
+    assert (shallow.y - 2e-13).abs() < 1e-25
+}
+
+test "Burger keeps unwrapped angles through multiple turns and reverses" {
+    let drive = Drive.new()
+    let two_turns = 2.0 * std.f64.TAU
+    drive.step(0.0, -std.f64.TAU, 2_000_000_000)?
+    assert drive.x == 0.0 && drive.y == 0.0
+    assert drive.yaw == -two_turns
+    let turned_left = 0.080 * two_turns / 0.033
+    assert (drive.left_angle - turned_left).abs() < 1e-12
+    assert (drive.right_angle + turned_left).abs() < 1e-12
+
+    drive.step(-0.1, 0.0, 2_000_000_000)?
+    assert (drive.x + 0.2).abs() < 1e-12
+    assert drive.y.abs() < 1e-12
+    assert drive.yaw == -two_turns
+    assert (drive.left_angle - (turned_left - 0.2 / 0.033)).abs() < 1e-12
+    assert (drive.right_angle - (-turned_left - 0.2 / 0.033)).abs() < 1e-12
+}
+
+test "Burger rejects nonfinite commands and overflowing motion atomically" {
+    let drive = Drive.new()
+    drive.step(0.1, 0.5, 1_000_000_000)?
+    let before = drive
+
+    assert (try drive.step(std.f64.NAN, 0.0, 0)) is .Err(.NonFiniteCommand)
+    assert (try drive.step(0.0, std.f64.INFINITY, 1)) is .Err(.NonFiniteCommand)
+    assert (try drive.step(-std.f64.INFINITY, 0.0, 1)) is .Err(.NonFiniteCommand)
+    assert (try drive.step(std.f64.MAX, 0.0, 1)) is .Err(.NonFiniteState)
+    assert (try drive.step(0.0, std.f64.MAX, std.u64.MAX)) is .Err(.NonFiniteState)
+    assert drive.x == before.x && drive.y == before.y && drive.yaw == before.yaw
+    assert drive.left_angle == before.left_angle && drive.right_angle == before.right_angle
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 }
+    let twist = drive.odometry(stamp).twist.twist
+    assert twist.linear.x == 0.1 && twist.angular.z == 0.5
+}
