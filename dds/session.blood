@@ -66,7 +66,7 @@ pub fn Session.new(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, conf
     -> Session fails { bros.TransportError } {
     let entity = if publisher { SAMPLE_WRITER_ID } else { SAMPLE_READER_ID }
     let session = Session.new_shared(local, domain, slot, peer_slot, config, entity)?
-    if !publisher && config.qos.liveliness is .Automatic && config.qos.liveliness_lease_duration_ns.is_some() {
+    if !publisher && config.qos.liveliness != .ManualByTopic && config.qos.liveliness_lease_duration_ns.is_some() {
         session.participant_messages = .Some(ParticipantMessageReader {})
     }
     move session
@@ -589,10 +589,13 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         }
         if session.peer.participant_message_writer && session.participant_messages is .Some(current) {
             let reader = current.clone()
-            let (ack, renew) = observe_participant_messages(mut reader, session.bytes, session.local, prefix) ?? (.None, false)
+            let (ack, automatic, manual) = observe_participant_messages(mut reader, session.bytes, session.local, prefix) ??
+                (.None, false, false)
             session.participant_messages = .Some(move reader)
-            if renew {
-                renew_automatic_writers(mut session.reader_liveliness, session.peer.endpoints(), prefix)
+            // Fast DDS renews automatic readers on both kinds of participant
+            // message, and manual-by-participant readers on manual messages.
+            if manual || (automatic && session.config.qos.liveliness is .Automatic) {
+                renew_participant_writers(mut session.reader_liveliness, session.peer.endpoints(), prefix)
             }
             if ack is .Some(reply) {
                 let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, prefix, reply))?

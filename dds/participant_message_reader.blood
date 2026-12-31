@@ -3,7 +3,8 @@ namespace bros.dds
 priv struct ParticipantMessageReader {
     state: bros.rtps.ReaderState = bros.rtps.ReaderState.new()
     heartbeat_count: Option<u32> = .None
-    last_assertion: i64 = 0
+    last_automatic: i64 = 0
+    last_manual: i64 = 0
 }
 
 priv fn participant_message_pair(reader_id: [u8; 4], writer_id: [u8; 4]) -> bool {
@@ -12,12 +13,12 @@ priv fn participant_message_pair(reader_id: [u8; 4], writer_id: [u8; 4]) -> bool
 }
 
 // Participant assertions have no payload to queue for ordered delivery.
-// Track reliable receipt in the normal 256-sequence window, while only a
-// newer automatic assertion is allowed to update the leases.
+// Reliable receipt is shared, but automatic and manual updates are separate
+// keyed instances. An older change for an instance cannot renew its leases.
 priv fn observe_participant_messages(mut reader: ParticipantMessageReader, raw: [u8], local: [u8; 12], remote: [u8; 12])
-    -> (Option<bros.rtps.AckNack>, bool) fails { std.Malformed } {
+    -> (Option<bros.rtps.AckNack>, bool, bool) fails { std.Malformed } {
     let message = bros.rtps.parse_message(raw)?
-    if message.header.guid_prefix != remote { return (.None, false) }
+    if message.header.guid_prefix != remote { return (.None, false, false) }
     let staged = reader.clone()
     let from_peer = true
     let to_local = true
@@ -38,9 +39,11 @@ priv fn observe_participant_messages(mut reader: ParticipantMessageReader, raw: 
         match sub.id {
             bros.rtps.DATA => {
                 let .Some(change) = bros.rtps.parse_participant_message(sub, remote)? else { continue }
-                if staged.state.deliver(change.writer_sn) && change.liveliness is .Some(.Automatic)
-                    && change.writer_sn > staged.last_assertion {
-                    staged.last_assertion = change.writer_sn
+                if !staged.state.deliver(change.writer_sn) { continue }
+                match change.liveliness {
+                    .Some(.Automatic) => staged.last_automatic = std.num.max(staged.last_automatic, change.writer_sn),
+                    .Some(.ManualByParticipant) => staged.last_manual = std.num.max(staged.last_manual, change.writer_sn),
+                    .None => (),
                 }
             },
             bros.rtps.GAP => {
@@ -67,7 +70,8 @@ priv fn observe_participant_messages(mut reader: ParticipantMessageReader, raw: 
         staged.state.heartbeat_reply(bros.rtps.PARTICIPANT_MESSAGE_READER_ID,
             bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID, reply_required)?
     } else { .None }
-    let renew = staged.last_assertion > reader.last_assertion
+    let automatic = staged.last_automatic > reader.last_automatic
+    let manual = staged.last_manual > reader.last_manual
     reader = move staged
-    (ack, renew)
+    (ack, automatic, manual)
 }
