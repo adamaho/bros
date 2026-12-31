@@ -172,9 +172,20 @@ Stock Lyrical waits indefinitely unless given a deadline and defaults to one
 match for `--times` as well as `--once`. For compatibility with existing
 `bros` usage, `--times` with neither wait option starts immediately for
 best effort and polls for discovery for two seconds for reliable QoS,
-without requiring a match. Both QoS modes poll between writes. After the
-last write, reliable publishers poll for acknowledgments and repairs for half a
-second; best-effort publishers exit directly. Stock defaults to a 0.1 second
+without requiring a match. Both QoS modes poll between writes.
+
+`--keep-alive SECONDS` keeps the publisher available after its last write
+for discovery and reliable repairs. It accepts decimal seconds from 0 to 60.
+Zero exits immediately after writing. For example, to give a late reader
+three seconds to discover a retained message:
+
+```sh
+.blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --once -w 0 \
+  --discover-peers --qos-durability transient_local --keep-alive 3
+```
+
+Without this option, reliable publishers poll for acknowledgments and repairs
+for half a second; best-effort publishers exit directly. Stock defaults to a 0.1 second
 keep-alive and prints reports; `bros` is silent on success. A reliable
 transient-local publisher can replay retained samples to a matching late
 reader while it is alive; best effort only sends live samples. Usage errors
