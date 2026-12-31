@@ -5,6 +5,7 @@ priv const RAY_COUNT: u64 = 360
 priv const ANGLE_MAX: f64 = 6.28
 priv const RANGE_MIN: f64 = 0.12
 priv const RANGE_MAX: f64 = 3.5
+priv const ROUNDING_TOLERANCE: f64 = 8.0 * std.f64.EPSILON
 
 /// A finite wall segment in world XY coordinates, in meters.
 @derive(Copy)
@@ -27,8 +28,9 @@ pub fn lidar_scan(x: f64, y: f64, yaw: f64, stamp: bros.builtin_interfaces.msg.T
             let distance = hit_distance(x, y, dx, dy, wall)
             nearest = std.f64.min(nearest, distance)
         }
-        let range = if nearest >= RANGE_MIN && nearest <= RANGE_MAX {
-            nearest.to_f32()
+        let range = if nearest >= RANGE_MIN * (1.0 - ROUNDING_TOLERANCE) &&
+            nearest <= RANGE_MAX * (1.0 + ROUNDING_TOLERANCE) {
+            std.f64.clamp(nearest, RANGE_MIN, RANGE_MAX).to_f32()
         } else {
             std.f32.INFINITY
         }
@@ -60,22 +62,39 @@ pub fn room_scan(x: f64, y: f64, yaw: f64, stamp: bros.builtin_interfaces.msg.Ti
 }
 
 priv fn hit_distance(x: f64, y: f64, dx: f64, dy: f64, wall: Segment) -> f64 {
-    let offset_x = wall.start[0] - x
-    let offset_y = wall.start[1] - y
-    let segment_x = wall.end[0] - wall.start[0]
-    let segment_y = wall.end[1] - wall.start[1]
-    let determinant = dx * segment_y - dy * segment_x
-    let offset_cross_ray = offset_x * dy - offset_y * dx
-    if determinant == 0.0 {
-        if offset_cross_ray != 0.0 { return std.f64.INFINITY }
+    let start_x = wall.start[0] - x
+    let start_y = wall.start[1] - y
+    let end_x = wall.end[0] - x
+    let end_y = wall.end[1] - y
+    let start_side = ray_side(dx, dy, start_x, start_y)
+    let end_side = ray_side(dx, dy, end_x, end_y)
+    let start = start_x * dx + start_y * dy
+    let end = end_x * dx + end_y * dy
+    if start_side == 0.0 && end_side == 0.0 {
         // Collinear: project both endpoints and take the start of the overlap.
-        let start = offset_x * dx + offset_y * dy
-        let end = (wall.end[0] - x) * dx + (wall.end[1] - y) * dy
         if std.f64.max(start, end) < 0.0 { return std.f64.INFINITY }
         return std.f64.max(0.0, std.f64.min(start, end))
     }
-    let distance = (offset_x * segment_y - offset_y * segment_x) / determinant
-    let fraction = offset_cross_ray / determinant
-    if distance >= 0.0 && fraction >= 0.0 && fraction <= 1.0 { return distance }
+    let distance = if start_side == 0.0 {
+        start
+    } else if end_side == 0.0 {
+        end
+    } else {
+        if (start_side < 0.0) == (end_side < 0.0) { return std.f64.INFINITY }
+        // The endpoints straddle the ray's line. Interpolate their projections
+        // at the crossing using the perpendicular offsets as weights.
+        let fraction = start_side / (start_side - end_side)
+        start * (1.0 - fraction) + end * fraction
+    }
+    if distance >= 0.0 { return distance }
     std.f64.INFINITY
+}
+
+priv fn ray_side(dx: f64, dy: f64, x: f64, y: f64) -> f64 {
+    let side = dx * y - dy * x
+    // For a unit ray, the cross product's rounding error scales with the
+    // endpoint offset. This also absorbs the residue from sin(pi).
+    let scale = std.f64.max(x.abs(), y.abs())
+    if side.abs() <= ROUNDING_TOLERANCE * scale { return 0.0 }
+    side
 }
