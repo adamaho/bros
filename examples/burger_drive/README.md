@@ -27,12 +27,13 @@ docker run --rm --network none \
 ```
 
 In the dry run the simulator stays at its initial pose. With `--simulate`,
-the controller waits for fresh odometry and advancing `/clock`, and sends
+the controller waits for fresh, advancing `/odom` and `/clock`, and sends
 `TwistStamped` on `/cmd_vel` with forward speed capped at 0.1 m/s. It slows
 near 0.3 m and sends zero once the XY displacement from the first observed
 pose reaches that distance. A small overshoot is possible between samples.
 Unusable feedback means a zero command: `/odom` must have the `odom` and
 `base_footprint` frames and finite XY coordinates, and both streams must
-have valid timestamps and advance within the 150 ms watchdog. The
+have valid timestamps and advance within the 150 ms watchdog. Each stream
+needs two samples with increasing timestamps at startup and after expiring. The
 controller stops and returns a failure status if the goal is not observed
 within eight seconds.
