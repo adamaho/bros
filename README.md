@@ -99,11 +99,17 @@ Typed codecs include `Time`, `Header`, `Image`, `LaserScan`, `Imu`,
 apply `/clock` samples to a ROS clock and its timers. The one-shot user
 message probe exchanges `String`.
 
-The [standard message bindings](std_msgs/) include `Bool`, `Byte`, `Char`,
-`Empty`, `Float32`, `Float64`, and signed `Int` and unsigned `UInt` messages
-at 8, 16, 32 and 64 bits. Their DDS discovery hashes match the corresponding
-Lyrical `std_msgs` 5.9.4 definitions. The [scalar tests](std_msgs/scalar_tests.blood)
-exercise their CDR encodings.
+Typed bindings and DDS discovery hashes cover the 30 [standard](std_msgs/),
+32 [geometry](geometry_msgs/) and 8 [navigation](nav_msgs/) messages in the
+Lyrical 5.9.4 image. See the [scalar](std_msgs/scalar_tests.blood),
+[array](std_msgs/multi_array_tests.blood) and
+[geometry](geometry_msgs/lyrical_tests.blood) tests for CDR examples.
+
+For a robot with a known occupancy grid and an approximate sensor pose,
+[`bros.localization.refine`](localization/README.md) compares a laser scan
+with the map within ±0.40 m on each grid axis and ±0.24 rad of yaw.
+It can reject ambiguous fits. A bad starting pose can still lead to an
+incorrect match inside the search window.
 
 [Subscription topic statistics](topic_statistics/README.md) collect message
 age and period and return typed `statistics_msgs/msg/MetricsMessage` reports
