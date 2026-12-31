@@ -152,10 +152,27 @@ priv fn expire_reliable_history(mut inbox: ReliableInbox, now: Option<i64>) {
     }
 }
 
-priv fn request_inbox_full(mut inbox: ReliableInbox, now: i64) -> bool {
+priv fn request_inbox_full(mut inbox: ReliableInbox, now: i64, source: Option<[u8; 12]> = .None) -> bool {
     if !inbox.request_backpressure || inbox.samples.len() < inbox.depth { return false }
     expire_reliable_history(mut inbox, .Some(now))
-    inbox.samples.len() >= inbox.depth
+    let .Some(prefix) = source else { return inbox.samples.len() >= inbox.depth }
+    // Give each configured client its own request budget. As with a split
+    // reader, the last admitted datagram may release a whole reordered batch.
+    let count: u64 = 0
+    for i in 0..inbox.samples.len() {
+        let .Some(entry) = inbox.samples.get(i) else { break }
+        if !std.bytes.eq(entry.sample.identity.writer_guid[..12], prefix) { continue }
+        count += 1
+        if count == inbox.depth { return true }
+    }
+    false
+}
+
+priv fn discard_retired_requests(mut inbox: ReliableInbox, prefix: [u8; 12]) {
+    for _ in 0..inbox.samples.len() {
+        let .Some(entry) = move inbox.samples.pop_front() else { break }
+        if !std.bytes.eq(entry.sample.identity.writer_guid[..12], prefix) { inbox.samples.push_back(move entry) }
+    }
 }
 
 /// Ingest one user datagram and return at most one directed reply per matched writer.

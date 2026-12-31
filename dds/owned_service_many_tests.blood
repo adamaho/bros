@@ -81,3 +81,86 @@ test "owned serialized service correlates concurrent clients with the same reque
         assert server.take_request()?.is_none()
     }
 }
+
+test "owned service holds requests across reply reader disposal without blocking another client" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let slot: u64 = 137
+        let config = bros.EndpointConfig { topic: "/partial", type_name: "nav_msgs/srv/GetPlan", qos: bros.QoS.keep_last(1) }
+        let owner = bros.EndpointOwner { name: "partial", node_namespace: "/" }
+        let server = bros.services.SerializedServer.open_owned_many(domain, slot, [138, 139],
+            config.topic, config.type_name, 1, owner)?
+        defer server.close()
+        let (first, first_sockets) = move owned_service_test_client(domain, 138, slot, [3; 12], config)?
+        defer close_loopback_sockets(move first_sockets)
+        let (second, second_sockets) = move owned_service_test_client(domain, 139, slot, [4; 12], config)?
+        defer close_loopback_sockets(move second_sockets)
+
+        for _ in 0..20 {
+            poll_multi_participant(mut first, first_sockets)?
+            poll_multi_participant(mut second, second_sockets)?
+            let _ = server.poll()?
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        assert owned_test_client_ready(first) && owned_test_client_ready(second)
+        let related = bros.services.request_related_identity(second.endpoints[1].session.endpoint_guid())
+        let _ = send_session_sample(mut second.endpoints[0].session, second_sockets.user, [0, 1, 0, 0, 22], .Some(related))?
+        assert server.poll()?
+        let .Some(reader) = move second.endpoints.try_remove(1) else { fail std.Malformed { at: 0 } }
+        assert reader.advertised == 1
+        let disposal = second.sedp.dispose(reader.session.entity)?
+        second.disposals.push(MultiDisposal { sample: move disposal, pending: reader.advertised })
+        replay_multi_sedp(mut second.peers)
+        for _ in 0..16 {
+            poll_multi_participant(mut second, second_sockets)?
+            assert server.poll()?
+            if second.disposals.is_empty() { break }
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        assert second.disposals.is_empty()
+
+        assert server.take_request()?.is_none()
+        let fallback = bros.services.request_related_identity(first.endpoints[0].session.endpoint_guid())
+        let _ = send_session_sample(mut first.endpoints[0].session, first_sockets.user, [0, 1, 0, 0, 11], .Some(fallback))?
+        let first_call = server.take_request()?.get()?
+        assert first_call.payload[4] == 11 && first_call.id.sequence == 1
+        assert server.take_request()?.is_none()
+        assert server.discard_request(first_call.id)
+        assert server.take_request()?.is_none()
+
+        // A different response reader on the same participant cannot
+        // receive this request's exact reply either.
+        let _ = add_multi_endpoint(mut second, config, false, .None, .Some(.Response))?
+        for _ in 0..12 {
+            poll_multi_participant(mut second, second_sockets)?
+            assert server.take_request()?.is_none()
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        assert second.endpoints[1].advertised == 1
+
+        // Reannounce the same reader GUID so the request queued before
+        // disposal can now be dispatched.
+        reader.announcement = second.sedp.announce_named(reader.session.entity, config.qos,
+            reader.session.peer.topic.clone(), reader.session.peer.type_name.clone())?
+        second.endpoints.push(move reader)
+        replay_multi_sedp(mut second.peers)
+        for _ in 0..20 {
+            poll_multi_participant(mut first, first_sockets)?
+            poll_multi_participant(mut second, second_sockets)?
+            if server.take_request()? is .Some(call) {
+                assert call.payload[4] == 22 && call.id.sequence == 1
+                assert call.id.client != first_call.id.client
+                server.send_response(call.id, call.payload)?
+                assert server.take_request()?.is_none()
+                poll_multi_participant(mut second, second_sockets)?
+                let reply = second.endpoints[2].session.reliable_inbox.take_sample().get()?
+                assert reply.payload[4] == 22
+                assert reply.related is .Some(identity) && identity.writer_guid == related.writer_guid
+                assert second.endpoints[1].session.reliable_inbox.take_sample().is_none()
+                return
+            }
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        fail bros.services.Error.Unavailable
+    }
+}

@@ -173,8 +173,9 @@ pub fn SerializedServer.open_owned(domain: u32, slot: u64, peer_request_slot: u6
 
 /// Advertise the service under one ROS node on `slot` and match one to eight
 /// distinct configured peer slots. Each client uses one DDS participant for
-/// both its request writer and its response reader. `max_pending` is shared
-/// across all clients. `poll` reports readiness once any client matches.
+/// both its request writer and its response reader. `max_pending` limits the
+/// total dispatched requests; receive backpressure is applied per client.
+/// `poll` reports readiness once any client matches.
 pub fn SerializedServer.open_owned_many(domain: u32, slot: u64, peer_slots: [u64],
     name: str, type_name: str, max_pending: u64, owner: bros.EndpointOwner,
 ) -> SerializedServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
@@ -229,6 +230,8 @@ pub fn SerializedServer.poll(mut server: SerializedServer) -> bool needs { std.s
 }
 
 /// Takes one request when replies can be sent and there is pending capacity.
+/// With `open_owned_many`, requests awaiting a response reader stay queued
+/// while requests with a matched reply route can proceed.
 /// The caller must respond or discard the request to release that capacity.
 pub fn SerializedServer.take_request(mut server: SerializedServer) -> Option<SerializedRequest>
     needs { std.sys.Net, std.sys.Clock } fails { Error, std.Malformed } {
@@ -240,8 +243,8 @@ pub fn SerializedServer.take_request(mut server: SerializedServer) -> Option<Ser
         },
         .Owned(wire) => {
             defer restore_server_transport(mut server.transport, .Owned(move wire))
-            let matched = wire.poll() catch { _ => fail .Unavailable }
-            if matched && server.calls.requests.len() < server.calls.max_pending { wire.take_request() } else { .None }
+            let _ = wire.poll() catch { _ => fail .Unavailable }
+            if server.calls.requests.len() < server.calls.max_pending { wire.take_request() } else { .None }
         },
     }
     let .Some(sample) = move incoming else { return .None }
@@ -262,7 +265,7 @@ pub fn SerializedServer.send_response(mut server: SerializedServer, id: RequestI
         .Owned(wire) => {
             defer restore_server_transport(mut server.transport, .Owned(move wire))
             let related = server.calls.response_identity(server.server, id)?
-            if !(wire.poll() catch { _ => fail .Unavailable }) { fail .Unavailable }
+            let _ = wire.poll() catch { _ => fail .Unavailable }
             wire.send_response(payload, related) catch { _ => fail .Unavailable }
             let _ = server.calls.remove_request(server.server, id)
         },

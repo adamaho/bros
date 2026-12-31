@@ -79,7 +79,8 @@ pub fn OwnedService.poll(mut service: OwnedService) -> bool
 
 priv fn owned_service_matched(state: MultiParticipant) -> bool {
     let reader: view MultiEndpoint = state.endpoints[0]
-    let .Some(writer) = state.endpoints[1].session.writer else { return false }
+    let reply: view Session = state.endpoints[1].session
+    let .Some(writer) = reply.writer else { return false }
     if reader.service_peer is .Some(index) {
         let peer = reader.matches[index]
         return peer.acked() && !peer.endpoints().is_empty() && !writer.readers.is_empty()
@@ -93,22 +94,60 @@ priv fn owned_service_matched(state: MultiParticipant) -> bool {
 }
 
 pub fn OwnedService.take_request(mut service: OwnedService) -> Option<ReceivedSample> needs { std.sys.Clock } {
-    let .Some(sample) = move service.state.endpoints[0].session.reliable_inbox.take_sample_at(std.time.wall_ns()) else {
-        return .None
+    let now = std.time.wall_ns()
+    if service.state.endpoints[0].service_peer.is_some() {
+        if !owned_service_matched(service) { return .None }
+        return service.state.endpoints[0].session.reliable_inbox.take_sample_at(now)
     }
+    let .Some(writer) = move std.mem.take(mut service.state.endpoints[1].session.writer) else { return .None }
+    defer { service.state.endpoints[1].session.writer = .Some(move writer) }
+    take_ready_owned_request(mut service.state.endpoints[0].session.reliable_inbox, writer.readers, now)
+}
+
+priv fn take_ready_owned_request(mut inbox: ReliableInbox, readers: [SessionReaderRoute], now: i64) -> Option<ReceivedSample> {
+    if readers.is_empty() { return .None }
+    expire_reliable_history(mut inbox, .Some(now))
+    let .Some(index) = ready_owned_request(inbox, readers) else { return .None }
+    // Remove only the ready request and preserve the order of the others.
+    for _ in 0..index {
+        let .Some(entry) = move inbox.samples.pop_front() else { return .None }
+        inbox.samples.push_back(move entry)
+    }
+    let .Some(TimedSample { sample, .. }) = move pop_reliable_sample(mut inbox) else { return .None }
+    for _ in 0..index {
+        let .Some(skipped) = move inbox.samples.pop_back() else { break }
+        inbox.samples.push_front(move skipped)
+    }
+    sample.related = owned_request_related(sample)
+    .Some(move sample)
+}
+
+priv fn ready_owned_request(inbox: ReliableInbox, readers: [SessionReaderRoute]) -> Option<u64> from {} {
+    for i in 0..inbox.samples.len() {
+        let .Some(entry) = inbox.samples.get(i) else { break }
+        let identity = owned_request_related(entry.sample) ?? entry.sample.identity
+        let .Some(target) = service_response_destination(identity.writer_guid, true) else { continue }
+        if (readers.any { reader => writer_destination_includes(target, reader.guid) }) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn owned_request_related(sample: ReceivedSample) -> Option<bros.rtps.SampleIdentity> {
     // Single-participant clients cannot identify a reader in another
     // participant. Fall back to the source writer's identity in that case.
-    if service.state.endpoints[0].service_peer.is_none() && sample.related is .Some(related)
-        && !std.bytes.eq(related.writer_guid[..12], sample.identity.writer_guid[..12]) {
-        sample.related = .None
+    if sample.related is .Some(related) && std.bytes.eq(related.writer_guid[..12], sample.identity.writer_guid[..12]) {
+        return .Some(related)
     }
-    .Some(move sample)
+    .None
 }
 
 pub fn OwnedService.send_response(mut service: OwnedService, payload: [u8], related: bros.rtps.SampleIdentity)
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     validate_session_sample(service.state.endpoints[1].session, payload.len(), true)?
     let same_participant = service.state.endpoints[1].service_peer.is_none()
+    if !same_participant && !owned_service_matched(service) {
+        fail .Backend { message: "DDS loopback service response requires both split legs to be matched" }
+    }
     let _ = send_session_sample(mut service.state.endpoints[1].session, service.sockets.user, payload, .Some(related),
         .None, .None, same_participant)?
 }
