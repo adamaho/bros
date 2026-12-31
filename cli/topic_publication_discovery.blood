@@ -1,0 +1,51 @@
+namespace bros_cli
+
+priv fn open_publication_listener(domain: u32, slot: u64) -> std.sync.Shared<std.sync.Mutex<bros.rtps.LoopbackSpdpListener>>
+    from {} needs { bros.rtps.SpdpSocket, std.sys.Net } fails { std.sys.IoError, std.Overflow } {
+    let listener = bros.rtps.LoopbackSpdpListener.open(domain, slot)?
+    std.sync.Shared.new_mutex(move listener)
+}
+
+priv fn close_publication_listener(move state: std.sync.Shared<std.sync.Mutex<bros.rtps.LoopbackSpdpListener>>)
+    needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move state, |move listener: bros.rtps.LoopbackSpdpListener| {
+        bros.rtps.LoopbackSpdpListener.close(move listener)
+    })
+}
+
+priv fn poll_publication_peers(state: std.sync.Shared<std.sync.Mutex<bros.rtps.LoopbackSpdpListener>>)
+    needs { bros.dds.MultiDiscovery } fails { bros.TransportError } {
+    std.sync.Shared.with_mutex(state, |mut listener: bros.rtps.LoopbackSpdpListener| {
+        try bros.dds.MultiDiscovery.poll_peers(mut listener)
+    })?
+}
+
+priv layer DiscoverPublicationPeers(domain: u32, slot: u64): bros.Transport
+    needs { bros.Transport, bros.dds.MultiDiscovery, bros.rtps.SpdpSocket, std.sys.Net }
+    fails { std.sys.IoError, std.Overflow } {
+    let state: std.sync.Shared<std.sync.Mutex<bros.rtps.LoopbackSpdpListener>> =
+        open_publication_listener(domain, slot)?
+    defer close_publication_listener(move state)
+
+    fn poll() fails { bros.TransportError } {
+        poll_publication_peers(state)?
+    }
+
+    fn publish(id: bros.PublisherId, payload: [u8]) fails { bros.TransportError } {
+        poll_publication_peers(state)?
+        bros.Transport.publish(id, payload)?
+    }
+
+    ..
+}
+
+priv fn publish_with_discovery(domain: u32, slot: u64, topic: str, publication: Publication, qos: bros.QoS)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
+    provide { bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(domain, slot, []) } {
+        bros.dds.enable_shared_spdp_multicast()?
+        provide { DiscoverPublicationPeers(domain, slot) } {
+            publish(bros.Node.new("bros_topic_pub", "/")?, topic, publication, qos)?
+        }
+    }
+}

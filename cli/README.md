@@ -121,6 +121,19 @@ start while echo is running. This mode defaults to local slot `9`, accepts
 .blood/bros topic echo /chatter std_msgs/msg/String --discover-peers --timeout 15
 ```
 
+`topic pub --discover-peers` and explicit-type `topic echo --discover-peers`
+both announce and listen on Linux loopback multicast. Use different local
+slots for processes on the same host (default 9). Neither needs a peer
+slot. The publisher keeps discovering while waiting and between writes.
+For example, start the echo above, then run:
+
+```sh
+.blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --discover-peers --local-slot 3 --once
+```
+
+The dynamic publisher accepts waits for up to 32 send-ready subscriptions
+across up to eight peers. A successful wait does not confirm delivery.
+
 Full JointState output quotes joint names.
 
 `pub --once` (`-1`) writes one sample and exits. Use `--times N` for multiple
