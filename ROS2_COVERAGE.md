@@ -31,6 +31,11 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   received `data: checking` from `bros topic pub` without QoS overrides.
   Stock verbose inspection of a default Lyrical publisher reported reliable,
   volatile KeepLast(10), now the Blood CLI publisher default.
+- **Stock wire:** The [retained publication demo](README.md#offer-a-retained-sample-to-two-late-readers)
+  used `MultiLoopback(0, 9, [])` to discover two late stock Lyrical readers.
+  Each native recorder received the retained reliable, transient-local
+  String before the live write. The publisher reported two matches, and each
+  bag contained one retained sample and one live sample.
 - **Local behavior:** The [liveliness example](examples/liveliness_loopback/README.md)
   checked a one-second manual-by-topic lease with one and two readers.
   Each reader observed an assertion without data, expiry, and recovery

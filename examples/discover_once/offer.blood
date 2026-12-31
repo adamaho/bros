@@ -1,0 +1,67 @@
+namespace discover_once
+
+priv const OFFER_TOPIC: str = "/late_chatter"
+priv const OFFER_READY_FILE: str = "offer-ready"
+
+priv fn offer_chatter(mut listener: bros.rtps.LoopbackSpdpListener)
+    needs { bros.Transport, bros.MatchedEvents, bros.dds.MultiDiscovery, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let node = bros.Node.new("blood_offer", "/")?
+    let qos = bros.QoS { reliability: .Reliable, durability: .TransientLocal, ..bros.QoS.default() }
+    let publisher = node.create_publisher<bros.std_msgs.msg.String>(OFFER_TOPIC, qos)?
+    defer publisher.destroy()?
+    publisher.publish(bros.std_msgs.msg.String { data: "offer-retained" })?
+    std.sys.Stdio.write_out("Published retained sample on $OFFER_TOPIC\n")?
+
+    let timer = std.time.Timer.start()
+    let matched: u64 = 0
+    while timer.elapsed_ms() < 15_000 {
+        bros.dds.MultiDiscovery.poll_peers(mut listener)?
+        if publisher.take_publication_matched()? is .Some(status) {
+            matched = status.current_count
+            std.sys.Stdio.write_out("Publisher matched count: $matched\n")?
+        }
+        // A match can precede the reader's SEDP ACK. The driver signals once
+        // both readers have received the retained sample, proving both routes.
+        if matched == 2 && std.sys.Fs.exists(OFFER_READY_FILE)? {
+            publisher.publish(bros.std_msgs.msg.String { data: "offer-live" })?
+            std.sys.Stdio.write_out("Published live sample on $OFFER_TOPIC\n")?
+            let delivery = std.time.Timer.start()
+            while delivery.elapsed_ms() < 1_000 {
+                bros.dds.MultiDiscovery.poll_peers(mut listener)?
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "waiting for two matches and $OFFER_READY_FILE" }
+}
+
+priv fn offer_samples() -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, bros.rtps.SpdpSocket } {
+    try {
+        if std.sys.Fs.exists(OFFER_READY_FILE)? {
+            fail std.sys.IoError { kind: .Exists, path: OFFER_READY_FILE }
+        }
+        let listener = bros.rtps.LoopbackSpdpListener.open(0, 9)?
+        defer bros.rtps.LoopbackSpdpListener.close(move listener)
+        provide { bros.dds.MultiLoopback(0, 9, []) } {
+            offer_chatter(mut listener)?
+        }
+        0
+    } catch {
+        bros.TransportError.Backend { message } => {
+            std.sys.Stdio.eprintln("offer: $message")
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("offer: ${kind.message()} ($path)")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("offer: invalid endpoint or sample")
+            1
+        },
+    }
+}

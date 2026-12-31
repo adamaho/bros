@@ -1224,6 +1224,67 @@ to enable address reuse before binding and restrict reception to its own
 multicast membership. Two concurrent listeners each observed slots 0 and 1
 with two stock Lyrical publishers in an isolated container.
 
+#### Offer a retained sample to two late readers
+
+[`discover_once --offer`](examples/discover_once/offer.blood) starts at domain
+0, slot 9 with no configured peers. It publishes a reliable, transient-local
+`std_msgs/msg/String` on `/late_chatter` before polling for peers. It waits up
+to 15 seconds for two matched readers and an `offer-ready` file in the working
+directory, then publishes one live sample and polls for another second to
+service repairs. Use a fresh working directory. The marker lets the driver
+confirm both readers received the retained sample: a publisher match alone
+does not establish that the reliable route is ready to send.
+
+The two stock Lyrical recorders below start after the first write, with the
+second starting only after the first recorder has stored `offer-retained`.
+They use the native recorder executable and adopt the offered QoS.
+
+```sh
+mkdir -p .blood
+blood build discover_once.main -o .blood/discover-once
+docker run --init --rm --network none --entrypoint bash \
+  -v "$PWD/.blood/discover-once:/discover:ro" ros:lyrical-ros-base -ec '
+    cd /tmp
+    ros=/opt/ros/lyrical
+    export AMENT_PREFIX_PATH=$ros LD_LIBRARY_PATH=$ros/lib/x86_64-linux-gnu:$ros/lib
+    export ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+    record() {
+      exec "$ros/lib/rosbag2_transport/recorder" --ros-args \
+        -r "__node:=offer_reader_$1" -p "storage.uri:=$1" \
+        -p storage.storage_id:=sqlite3 -p storage.max_cache_size:=0 \
+        -p "record.topics:=[/late_chatter]"
+    }
+    wait_for() {
+      for ((i=0; i<100; i++)); do
+        if "$@"; then return 0; fi
+        sleep .05
+      done
+      return 1
+    }
+    has_retained() { grep -asqF offer-retained "$1"/*.db3; }
+    /discover --offer >offer.log & publisher=$!
+    wait_for grep -qF "Published retained sample" offer.log
+    record a >a.log 2>&1 & a=$!
+    wait_for has_retained a
+    record b >b.log 2>&1 & b=$!
+    wait_for has_retained b
+    touch offer-ready
+    wait "$publisher"
+    kill -TERM "$a" "$b"
+    wait "$a" "$b"
+    cat offer.log
+    for bag in a b; do
+      grep "^  message_count:" "$bag/metadata.yaml"
+      grep -aoE "offer-(retained|live)" "$bag"/*.db3
+    done'
+```
+
+Expect `Publisher matched count: 2` before `Published live sample`. Each bag
+reports `message_count: 2` and contains one `offer-retained` and one
+`offer-live`. The raw SQLite byte matches do not show delivery order.
+
+#### Probe discovery on a fixed slot
+
 The [one-shot probe](examples/discover_once/main.blood) listens on
 `127.0.0.1:7412` (DDS domain 0, participant slot 1). It is passive by default.
 With `--active`, it creates a fresh GUID and sends PL_CDR_LE SPDP announcements
