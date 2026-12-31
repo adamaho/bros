@@ -146,6 +146,17 @@ transform, `LOOKUP_ERROR` for an unknown frame and terminal cancellation
 of a queued lookup. The [stock server probe](README.md#read-transforms-from-stock-ros)
 still has a separate cancellation limitation.
 
+### Log retention
+
+Stock Lyrical reported the same `Log` hash, reliable transient-local
+KeepLast(1000) and 10,000,000,000 ns lifespan for its own `/rosout`
+publisher and the [Blood logger](examples/rosout/main.blood). A stock
+subscriber received the single retained INFO message. In a fresh container
+a subscriber started 10.5 seconds after launch printed nothing during
+its two-second timeout while the publisher remained alive. The
+[timed memory test](logging/logger_tests.blood) checks the exact expiry
+boundary for both unread and replayed records.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
