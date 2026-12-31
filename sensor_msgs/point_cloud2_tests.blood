@@ -1,0 +1,83 @@
+namespace bros.sensor_msgs.msg
+
+// Stock ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization.
+priv fn lyrical_point_field() -> [u8; 28] {
+    [
+        0, 1, 0, 0, 7, 0, 0, 0, 0x69, 0x64, 0x5f, 0xe6, 0xb8, 0xac, 0, 0,
+        4, 0, 0, 0, 4, 0x5f, 0x3a, 0x3a, 1, 0, 0, 0,
+    ]
+}
+
+// Two rows with one big-endian point and a separate padding byte each.
+priv fn lyrical_point_cloud() -> [u8; 115] {
+    [
+        0, 1, 0, 0, 0x85, 0xff, 0xff, 0xff, 0xb1, 0x68, 0xde, 0x3a, 10, 0, 0, 0,
+        0x6c, 0x69, 0x64, 0x61, 0x72, 0x5f, 0xe6, 0xb8, 0xac, 0, 0, 0, 2, 0, 0, 0,
+        1, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0x78, 0, 0, 0,
+        0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0,
+        0x69, 0x64, 0x5f, 0xe6, 0xb8, 0xac, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0,
+        1, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0,
+        14, 0, 0, 0, 0x3f, 0x80, 0, 0, 0x12, 0x34, 0x55, 0xc0, 0, 0, 0, 0xfe,
+        0xdc, 0x5a, 0,
+    ]
+}
+
+test "PointField reads stock Lyrical CDR1 including nonzero alignment padding" {
+    let stock = lyrical_point_field()
+    let field: PointField = bros.Message.decode(stock)?
+    assert field.name == "id_測" && field.offset == 4
+    assert field.datatype == POINT_FIELD_UINT16 && field.count == 1
+    let encoded = field.encode()?
+    assert encoded.view_of()[..21] == stock[..21]
+    assert encoded.view_of()[21..24] == [0, 0, 0]
+    assert encoded.view_of()[24..] == stock[24..]
+    for length in 0..stock.len() {
+        let result: Result<PointField, std.Malformed> = try bros.Message.decode(stock[..length])
+        assert result.is_err()
+    }
+}
+
+test "PointCloud2 matches stock Lyrical CDR1 with nested fields and padded big-endian rows" {
+    let stock = lyrical_point_cloud()
+    let cloud: PointCloud2 = bros.Message.decode(stock)?
+    assert cloud.header.frame_id == "lidar_測"
+    assert cloud.header.stamp.sec == -123 && cloud.header.stamp.nanosec == 987654321
+    assert cloud.height == 2 && cloud.width == 1
+    assert cloud.fields.len() == 2
+    assert cloud.fields[0].name == "x" && cloud.fields[0].offset == 0
+    assert cloud.fields[0].datatype == POINT_FIELD_FLOAT32 && cloud.fields[0].count == 1
+    assert cloud.fields[1].name == "id_測" && cloud.fields[1].offset == 4
+    assert cloud.fields[1].datatype == POINT_FIELD_UINT16 && cloud.fields[1].count == 1
+    assert cloud.is_bigendian && !cloud.is_dense
+    assert cloud.point_step == 6 && cloud.row_step == 7
+    assert cloud.data.view_of() == stock[100..114]
+    assert cloud.encode()?.view_of() == stock[..]
+}
+
+test "PointCloud2 rejects truncated messages, forged lengths, invalid bools and trailing bytes" {
+    let stock = lyrical_point_cloud()
+    for length in 0..stock.len() {
+        let truncated: Result<PointCloud2, std.Malformed> = try bros.Message.decode(stock[..length])
+        assert truncated.is_err()
+    }
+    let forged_counts: [u64; 3] = [36, 60, 96]
+    for at in forged_counts {
+        let invalid = std.bytes.Bytes.new()
+        invalid.push_bytes(stock[..at])
+        invalid.push_u32_le(std.u32.MAX)
+        invalid.push_bytes(stock[(at + 4)..])
+        let oversized: Result<PointCloud2, std.Malformed> = try bros.Message.decode(invalid)
+        assert oversized is .Err(std.Malformed { at: offset }) && offset == at + 4
+    }
+    let bool_offsets: [u64; 2] = [84, 114]
+    for at in bool_offsets {
+        let invalid = stock[..].to_vec()
+        invalid[at] = 2
+        let malformed: Result<PointCloud2, std.Malformed> = try bros.Message.decode(invalid)
+        assert malformed is .Err(std.Malformed { at: offset }) && offset == at
+    }
+    let extra = stock[..].to_vec()
+    extra.push(0)
+    let trailing: Result<PointCloud2, std.Malformed> = try bros.Message.decode(extra)
+    assert trailing is .Err(std.Malformed { at: 115 })
+}

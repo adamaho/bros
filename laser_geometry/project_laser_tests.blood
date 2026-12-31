@@ -1,0 +1,66 @@
+namespace bros.laser_geometry
+
+test "project_laser preserves the scan header and matches stock XYZ PointCloud2 CDR1" {
+    let scan = bros.sensor_msgs.msg.LaserScan {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 9 },
+            frame_id: "laser",
+        },
+        angle_min: 0.0, angle_max: 0.0, angle_increment: 0.0,
+        time_increment: 0.0, scan_time: 0.0, range_min: 1.0, range_max: 3.0,
+        ranges: [0.5, 1.0, std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY, 3.0, 3.5, 2.0],
+        intensities: [5.0],
+    }
+    // Stock ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization;
+    // CDR alignment bytes normalized to zero.
+    let stock: [u8; 137] = [
+        0, 1, 0, 0, 42, 0, 0, 0, 9, 0, 0, 0, 6, 0, 0, 0,
+        0x6c, 0x61, 0x73, 0x65, 0x72, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+        3, 0, 0, 0, 2, 0, 0, 0, 0x78, 0, 0, 0, 0, 0, 0, 0,
+        7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0x79, 0, 0, 0,
+        4, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+        0x7a, 0, 0, 0, 8, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 12, 0, 0, 0, 24, 0, 0, 0, 24, 0, 0, 0,
+        0, 0, 0x80, 0x3f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40,
+        0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]
+    let cloud = project_laser(scan)?
+    assert cloud.encode()?.view_of() == stock[..]
+}
+
+test "project_laser keeps simulated room hits in scan coordinates and skips missing beams" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: -2, nanosec: 123456789 }
+    let scan = bros.sim.room_scan(3.0, 0.0, std.f64.PI, stamp)
+    let cloud = project_laser(scan)?
+    assert cloud.header.frame_id == "base_scan"
+    assert cloud.header.stamp.sec == -2 && cloud.header.stamp.nanosec == 123456789
+    assert cloud.width > 0 && cloud.width.to_u64() < scan.ranges.len()
+    let data = cloud.data.view_of()
+    let point: u64 = 0
+    for i in 0..scan.ranges.len() {
+        let range = scan.ranges[i]
+        if !range.is_finite() { continue }
+        let x = std.f32.from_bits(std.bytes.load_u32_le(data, point * 12))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(data, point * 12 + 4))
+        let z = std.bytes.load_u32_le(data, point * 12 + 8)
+        // All hits enter through the room's x=2 wall, one meter ahead.
+        assert (x - 1.0).abs() < 0.000_01 && y.abs() <= 2.000_01 && z == 0
+        let angle = scan.angle_increment.to_f64() * i.to_f64()
+        assert (y - (range.to_f64() * std.f64.sin(angle)).to_f32()).abs() < 0.000_01
+        point += 1
+    }
+    assert point == cloud.width.to_u64()
+    assert data.len() == point * 12
+}
+
+test "project_laser returns an empty XYZ cloud when the scan contains no valid beams" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 3, nanosec: 0 }
+    let scan = bros.sim.room_scan(0.0, 0.0, 0.0, stamp)
+    scan.angle_increment = std.f32.INFINITY
+    let cloud = project_laser(scan)?
+    assert cloud.height == 1 && cloud.width == 0
+    assert cloud.fields.len() == 3 && cloud.point_step == 12 && cloud.row_step == 0
+    assert cloud.data.is_empty() && cloud.is_dense && !cloud.is_bigendian
+    let decoded: bros.sensor_msgs.msg.PointCloud2 = bros.Message.decode(cloud.encode()?)?
+    assert decoded.fields.len() == 3 && decoded.data.is_empty()
+}
