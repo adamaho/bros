@@ -185,29 +185,30 @@ priv fn discard_retired_requests(mut inbox: ReliableInbox, prefix: [u8; 12]) {
 /// Each writer's control reply reflects all applicable submessages in the datagram.
 pub fn ReliableInbox.receive(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) -> Vec<ReaderReply> fails { std.Malformed } {
-    receive_reliable_samples(mut inbox, raw, local, remote, writers, .None, .None) {}?
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .None, .None) { _guid, _activity => }?
 }
 
 /// Receive using wall-clock nanoseconds and the matched writer's lifespan.
 pub fn ReliableInbox.receive_at(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint], now: i64) -> Vec<ReaderReply> fails { std.Malformed } {
-    receive_reliable_samples(mut inbox, raw, local, remote, writers, .None, .Some(now)) {}?
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .None, .Some(now)) { _guid, _activity => }?
 }
 
 /// Ingest a datagram with the source peer's match list, preserving other peers' protocol state.
 /// Admit up to 32 writers across all peers. Replies are directed to the source peer.
 pub fn ReliableInbox.receive_peer(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) -> Vec<ReaderReply> fails { std.Malformed } {
-    receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote), .None) {}?
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote), .None) { _guid, _activity => }?
 }
 
 pub fn ReliableInbox.receive_peer_at(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint], now: i64) -> Vec<ReaderReply> fails { std.Malformed } {
-    receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote), .Some(now)) {}?
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote), .Some(now)) { _guid, _activity => }?
 }
 
 priv fn receive_reliable_samples(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
-    writers: [bros.rtps.SedpEndpoint], scope: Option<[u8; 12]>, now: Option<i64>, on_sample: () -> ())
+    writers: [bros.rtps.SedpEndpoint], scope: Option<[u8; 12]>, now: Option<i64>,
+    on_activity: ([u8; 16], WriterActivity) -> ())
     -> Vec<ReaderReply> fails { std.Malformed } {
     if raw.len() > SESSION_MAX_DATAGRAM { fail std.Malformed { at: SESSION_MAX_DATAGRAM } }
     let message = bros.rtps.parse_message(raw)?
@@ -229,7 +230,7 @@ priv fn receive_reliable_samples(mut inbox: ReliableInbox, raw: [u8], local: [u8
             addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
             continue
         }
-        if addressed_to_us { receive_reliable_change(mut inbox, sub, message.header, routes, scope.is_some(), time, on_sample)? }
+        if addressed_to_us { receive_reliable_change(mut inbox, sub, message.header, routes, scope.is_some(), time, on_activity)? }
     }
 
     let replies: Vec<ReaderReply> = []
@@ -283,7 +284,8 @@ priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange
 }
 
 priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submessage, source: bros.rtps.Header,
-    routes: [ReliableRoute], limit_writers: bool, time: SampleTime, on_sample: () -> ()) fails { std.Malformed } {
+    routes: [ReliableRoute], limit_writers: bool, time: SampleTime,
+    on_activity: ([u8; 16], WriterActivity) -> ()) fails { std.Malformed } {
     let .Some(change) = read_reliable_change(sub) ?? .None else { return }
     let (reader_id, writer_id) = match change {
         .Data { data, .. } => (data.reader_id, data.writer_id),
@@ -321,7 +323,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
             let accepted = !payload.is_empty() && inbox.writers[i].reader.awaits_fragment(data.writer_sn)
             let released = inbox.writers[i].reader.on_data_expiring(
                 data.writer_sn, payload, related, expires_at, first.source ?? 0)
-            if accepted { on_sample() }
+            if accepted { on_activity(guid, .Sample) }
             prune_reliable_fragments(mut inbox, i)
             released
         },
@@ -333,7 +335,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
                 return
             }
             let i = reliable_writer_slot(mut inbox, guid)
-            receive_reliable_fragment(mut inbox, i, frag, time, route.lifespan, on_sample)
+            receive_reliable_fragment(mut inbox, i, frag, time, route.lifespan, on_activity)
         },
         .Gap(gap) => {
             let i = reliable_writer_slot(mut inbox, guid)
@@ -344,6 +346,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
         .Heartbeat(beat) => {
             let i = reliable_writer_slot(mut inbox, guid)
             let released = inbox.writers[i].reader.observe_heartbeat(beat)?
+            if beat.liveliness { on_activity(guid, .Liveliness(beat.count.to_u32())) }
             prune_reliable_fragments(mut inbox, i)
             released
         },
@@ -467,7 +470,7 @@ priv fn reliable_large_bytes(size: u64) -> u64 {
 }
 
 priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.rtps.DataFrag, time: SampleTime,
-    lifespan: Option<u64>, on_sample: () -> ())
+    lifespan: Option<u64>, on_activity: ([u8; 16], WriterActivity) -> ())
     -> Vec<bros.rtps.ReliableSample> {
     if !inbox.writers[i].reader.awaits_fragment(frag.writer_sn) { return [] }
     let sequence = SampleSequence { guid: inbox.writers[i].guid, sn: frag.writer_sn }
@@ -495,7 +498,7 @@ priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.r
     let accepted = !payload.is_empty()
     let released = inbox.writers[i].reader.on_reassembled_data_expiring(
         frag.writer_sn, move payload, timing.expires_at, timing.time.source ?? 0)
-    if accepted { on_sample() }
+    if accepted { on_activity(sequence.guid, .Sample) }
     prune_reliable_fragments(mut inbox, i)
     released
 }

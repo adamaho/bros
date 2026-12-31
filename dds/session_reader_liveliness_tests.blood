@@ -1,0 +1,118 @@
+namespace bros.dds
+
+priv fn test_liveliness_heartbeat(remote: [u8; 12], local: [u8; 12], reader_id: [u8; 4], writer_id: [u8; 4],
+    count: i32, liveliness: bool = true) -> Vec<u8> fails { std.Malformed } {
+    let packet = directed_discovery_packet(remote, local)
+    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id, writer_id, first_sn: 1, last_sn: 0, count, final_flag: true, liveliness,
+    }, true)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+test "DDS session expires and restores finite manual-by-topic liveliness only on admitted writer activity" {
+    for reliability in [bros.Reliability.Reliable, bros.Reliability.BestEffort] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+            let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move meta)
+            let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move user)
+            let peer = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move peer)
+            let user_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(user)?)
+            let meta_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(meta)?)
+            let local: [u8; 12] = [1; 12]
+            let remote: [u8; 12] = [2; 12]
+            let config = session_config()
+            config.type_name = "std_msgs/msg/String"
+            config.qos.reliability = reliability
+            config.qos.liveliness = .ManualByTopic
+            config.qos.liveliness_lease_duration_ns = .Some(10)
+            let reader = Session.new(local, 0, 0, 1, config, false)?
+            let reader_guid = reader.endpoint_guid()
+            let writer_id = SAMPLE_WRITER_ID
+            let second_id: [u8; 4] = [0, 0, 2, 3]
+            let writer = session_test_endpoint(packet_guid(remote, writer_id), std.sys.Net.local_port(peer)?, reliability)
+            writer.type_name = "std_msgs::msg::dds_::String_"
+            writer.liveliness = .ManualByTopic
+            writer.liveliness_lease_duration_ns = .Some(4)
+            let second = writer.clone()
+            second.endpoint_guid = packet_guid(remote, second_id)
+            session_test_match(mut reader, remote, [writer.clone(), second.clone()])?
+            assert reader.matched()
+            assert reader.take_liveliness_changed()?.is_none()
+
+            let payload = bros.std_msgs.msg.String { data: "alive" }.encode()?
+            let sample = data_packet(remote, reader_guid, 1, payload)?
+            bros.udp.send(peer, user_addr, sample)?
+            reader.poll(meta, user)?
+            assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+            })
+            std.sim.ClockCtrl.advance(6)
+            let second_assertion = test_liveliness_heartbeat(remote, local, [0; 4], second_id, 1)?
+            bros.udp.send(peer, user_addr, second_assertion)?
+            reader.poll(meta, user)?
+            assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 2, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+            })
+
+            std.sim.ClockCtrl.advance(3)
+            for rejected in [
+                sample.clone(),
+                data_packet(remote, reader_guid, 2, [0, 1, 0, 0])?,
+                data_packet([3; 12], reader_guid, 2, payload)?,
+                writer_data_packet(remote, reader_guid, [0, 0, 3, 3], 2, payload)?,
+                data_packet(remote, packet_guid(local, [0, 0, 2, 4]), 2, payload)?,
+                test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, writer_id, 1, false)?,
+                test_liveliness_heartbeat(remote, [3; 12], SAMPLE_READER_ID, writer_id, 2)?,
+                test_liveliness_heartbeat(remote, local, [0, 0, 2, 4], writer_id, 2)?,
+            ] {
+                bros.udp.send(peer, user_addr, rejected)?
+            }
+            reader.poll(meta, user)?
+            assert reader.take_liveliness_changed()?.is_none()
+            std.sim.ClockCtrl.advance(1)
+            assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 1, not_alive_count: 1, alive_count_change: -1, not_alive_count_change: 1,
+            })
+            assert reader.matched()
+            assert reader.take_liveliness_changed()?.is_none()
+
+            let recovery = test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, writer_id, 2)?
+            bros.udp.send(peer, user_addr, recovery)?
+            reader.poll(meta, user)?
+            assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 2, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: -1,
+            })
+            std.sim.ClockCtrl.advance(5)
+            bros.udp.send(peer, user_addr, second_assertion)?
+            reader.poll(meta, user)?
+            std.sim.ClockCtrl.advance(1)
+            assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 1, not_alive_count: 1, alive_count_change: -1, not_alive_count_change: 1,
+            })
+
+            // Receipt at the boundary records both expiry and recovery, with zero net change.
+            std.sim.ClockCtrl.advance(4)
+            bros.udp.send(peer, user_addr, data_packet(remote, reader_guid, 2, payload)?)?
+            reader.poll(meta, user)?
+            assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 1, not_alive_count: 1, alive_count_change: 0, not_alive_count_change: 0,
+            })
+
+            let retirement = directed_discovery_packet(remote, local)
+            retirement.push_bytes(match_retirement(3, 3, .Some(second.endpoint_guid), []))
+            retirement.push_bytes(match_retirement(3, 4, .Some(writer.endpoint_guid), []))
+            bros.udp.send(peer, meta_addr, retirement)?
+            reader.poll(meta, user)?
+            assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+                alive_count: 0, not_alive_count: 0, alive_count_change: -1, not_alive_count_change: -1,
+            })
+            assert !reader.matched()
+            assert reader.take_liveliness_changed()?.is_none()
+            assert reader.take(meta, user)? == .Some(payload.clone())
+            assert reader.take(meta, user)? == .Some(payload)
+            assert reader.take(meta, user)?.is_none()
+        }
+    }
+}

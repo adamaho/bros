@@ -329,14 +329,14 @@ test "matched counter clamps the net signed change on take and resets it" {
 }
 
 @derive(Copy)
-priv enum MemoryLiveliness {
+pub enum WriterLiveliness {
     Unasserted,
     Automatic,
     Alive { asserted_at: u64 },
     NotAlive { asserted_at: u64 },
 }
 
-priv fn MemoryLiveliness.counts(state: MemoryLiveliness) -> (i64, i64) {
+priv fn WriterLiveliness.counts(state: WriterLiveliness) -> (i64, i64) {
     match state {
         .Unasserted => (0, 0),
         .Automatic | .Alive { .. } => (1, 0),
@@ -344,32 +344,34 @@ priv fn MemoryLiveliness.counts(state: MemoryLiveliness) -> (i64, i64) {
     }
 }
 
-priv fn MemoryLiveliness.expire(state: MemoryLiveliness, lease: u64, now: u64) -> Option<MemoryLiveliness> {
+pub fn WriterLiveliness.expire(state: WriterLiveliness, lease: u64, now: u64) -> Option<WriterLiveliness> {
     let .Alive { asserted_at } = state else { return .None }
     // Compare elapsed time rather than adding a lease that may exceed the clock's range.
     if now >= asserted_at && now - asserted_at >= lease { .Some(.NotAlive { asserted_at }) } else { .None }
 }
 
-priv fn MemoryLiveliness.for_reader(state: MemoryLiveliness, lease: u64, now: u64) -> MemoryLiveliness {
+priv fn WriterLiveliness.for_reader(state: WriterLiveliness, lease: u64, now: u64) -> WriterLiveliness {
     let asserted_at = match state {
         .Alive { asserted_at } | .NotAlive { asserted_at } => asserted_at,
         _ => return state,
     }
-    let alive = MemoryLiveliness.Alive { asserted_at }
+    let alive = WriterLiveliness.Alive { asserted_at }
     alive.expire(lease, now) ?? alive
 }
 
 @derive(Copy)
-priv struct LivelinessChangedCounter {
-    alive: i64 = 0
-    not_alive: i64 = 0
-    alive_change: i64 = 0
-    not_alive_change: i64 = 0
+pub struct LivelinessChangedCounter {
+    priv alive: i64 = 0
+    priv not_alive: i64 = 0
+    priv alive_change: i64 = 0
+    priv not_alive_change: i64 = 0
     // A loss and recovery between takes can cancel both deltas.
-    pending: bool = false
+    priv pending: bool = false
 }
 
-priv fn LivelinessChangedCounter.record(mut counter: LivelinessChangedCounter, before: MemoryLiveliness, after: MemoryLiveliness) {
+pub fn LivelinessChangedCounter.new() -> LivelinessChangedCounter { LivelinessChangedCounter {} }
+
+pub fn LivelinessChangedCounter.record(mut counter: LivelinessChangedCounter, before: WriterLiveliness, after: WriterLiveliness) {
     let (old_alive, old_not_alive) = before.counts()
     let (new_alive, new_not_alive) = after.counts()
     let alive_change = new_alive - old_alive
@@ -382,7 +384,7 @@ priv fn LivelinessChangedCounter.record(mut counter: LivelinessChangedCounter, b
     counter.pending = true
 }
 
-priv fn LivelinessChangedCounter.take(mut counter: LivelinessChangedCounter) -> Option<LivelinessChangedStatus> {
+pub fn LivelinessChangedCounter.take(mut counter: LivelinessChangedCounter) -> Option<LivelinessChangedStatus> {
     if !counter.pending { return .None }
     let low = std.i32.MIN.to_i64()
     let high = std.i32.MAX.to_i64()
@@ -403,7 +405,7 @@ priv struct MemoryPublisher {
     deadline: DeadlineCounter
     incompatible_qos: IncompatibleQoSCounter = IncompatibleQoSCounter {}
     matched: MatchedCounter = MatchedCounter {}
-    liveliness: MemoryLiveliness = .Unasserted
+    liveliness: WriterLiveliness = .Unasserted
     liveliness_lost: LivelinessLostStatus = LivelinessLostStatus { total_count: 0, total_count_change: 0 }
 }
 
@@ -414,7 +416,7 @@ priv struct MemorySubscription {
     incompatible_qos: IncompatibleQoSCounter = IncompatibleQoSCounter {}
     matched: MatchedCounter = MatchedCounter {}
     // Readers can have different lease lengths from their matched writers.
-    writer_liveliness: Map<u64, MemoryLiveliness>
+    writer_liveliness: Map<u64, WriterLiveliness>
     liveliness_changed: LivelinessChangedCounter = LivelinessChangedCounter {}
 }
 
@@ -462,7 +464,7 @@ priv fn MemoryTransport.assert_writer_liveliness(
     let qos = publishers[index].config.qos
     if qos.liveliness != .ManualByTopic || qos.liveliness_lease_duration_ns.is_none() { return }
     publishers[index].expire_liveliness(now)
-    let alive = MemoryLiveliness.Alive { asserted_at: now }
+    let alive = WriterLiveliness.Alive { asserted_at: now }
     publishers[index].liveliness = alive
     let subscriptions = memory.subscriptions.values_view_mut()
     for sub in mut subscriptions {
@@ -977,8 +979,8 @@ test "liveliness counters saturate RMW fields and preserve changes after a take"
     let reader = LivelinessChangedCounter {
         alive: 2, not_alive: max.to_i64(), alive_change: min.to_i64(), not_alive_change: max.to_i64(),
     }
-    let alive = MemoryLiveliness.Alive { asserted_at: 0 }
-    let expired = MemoryLiveliness.NotAlive { asserted_at: 0 }
+    let alive = WriterLiveliness.Alive { asserted_at: 0 }
+    let expired = WriterLiveliness.NotAlive { asserted_at: 0 }
     reader.record(alive, expired)
     assert reader.take() == .Some(LivelinessChangedStatus {
         alive_count: 1, not_alive_count: max, alive_count_change: min, not_alive_count_change: max,

@@ -38,6 +38,7 @@ pub struct Session {
     priv publisher: bool
     priv service_direction: Option<ServiceDirection>
     priv deadline: bros.DeadlineCounter
+    priv reader_liveliness: ReaderLiveliness
     priv topic_events: TopicEvents
     priv peer: Peer
     priv inbox: Inbox
@@ -143,6 +144,9 @@ priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, con
         local, entity, domain, slot, user_port: ports.user, peer_meta: std.sys.SocketAddr.localhost(peer_ports.discovery),
         config: config.clone(), publisher, service_direction, peer,
         deadline: bros.DeadlineCounter.new(if service_direction.is_none() { config.qos.deadline_ns } else { .None }),
+        reader_liveliness: ReaderLiveliness {
+            lease: if !publisher && service_direction.is_none() { config.qos.liveliness_lease_duration_ns } else { .None },
+        },
         topic_events: TopicEvents {},
         inbox: move inbox,
         reliable_inbox: move reliable_inbox, writer: move writer, graph: .None,
@@ -372,6 +376,15 @@ pub fn Session.take_with_info(mut session: Session, meta: std.os.Fd, user: std.o
     take_session_queued(mut session, std.time.wall_ns())
 }
 
+/// Take pending subscription liveliness changes, updating finite leases against the local clock.
+pub fn Session.take_liveliness_changed(mut session: Session) -> Option<bros.LivelinessChangedStatus>
+    needs { std.sys.Clock } fails { bros.TransportError } {
+    if session.publisher { fail .UnknownSubscription }
+    if session.reader_liveliness.lease.is_none() { return .None }
+    expire_reader_liveliness(mut session.reader_liveliness, std.sys.Clock.now())
+    session.reader_liveliness.changes.take()
+}
+
 priv fn take_session_queued(mut session: Session, now: i64) -> Option<bros.SerializedSample> {
     if session.config.qos.reliability is .BestEffort {
         return take_best_effort_sample(mut session.inbox, .Some(now))
@@ -502,9 +515,11 @@ priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12
     }
 
     if previous is .Some(prefix) && remote != previous {
+        reconcile_reader_liveliness(mut session.reader_liveliness, prefix, [], [])
         reconcile_multi_writer_peer(mut session, prefix, [], [])
     }
     if remote is .Some(prefix) {
+        reconcile_reader_liveliness(mut session.reader_liveliness, prefix, session.peer.endpoints(), retired)
         let .Some(writer) = move std.mem.take(mut session.writer) else { return }
         defer { session.writer = .Some(move writer) }
         let endpoints = if session.peer.acked() { session.peer.endpoints() } else { [] }
@@ -628,25 +643,32 @@ priv fn receive_session_samples(mut session: Session, user: std.os.Fd, raw: [u8]
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let deadline = session.deadline
     defer { session.deadline = deadline }
+    let liveliness = std.mem.replace(mut session.reader_liveliness, ReaderLiveliness {})
+    defer { session.reader_liveliness = move liveliness }
     let writers = peer_writers ?? session.peer.endpoints()
     let scoped = peer_writers.is_some()
     if session.config.qos.reliability is .Reliable {
         let scope: Option<[u8; 12]> = if scoped { .Some(remote) } else { .None }
         let replies = receive_reliable_samples(mut session.reliable_inbox, raw, session.local, remote, writers, scope, .Some(now)) {
-            record_session_activity(mut deadline)
+            guid, activity =>
+            if activity is .Sample { record_session_activity(mut deadline) }
+            observe_reader_liveliness(mut liveliness, writers, guid, activity)
         }?
         for reply in replies {
             let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reply.port), reply.packet)?
         }
     } else {
         receive_samples(mut session.inbox, raw, session.local, remote, writers, scoped, .Some(now)) {
-            record_session_activity(mut deadline)
+            guid, activity =>
+            if activity is .Sample { record_session_activity(mut deadline) }
+            observe_reader_liveliness(mut liveliness, writers, guid, activity)
         }?
     }
 }
 
 priv fn Session.progress_user(mut session: Session, user: std.os.Fd, now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    expire_reader_liveliness(mut session.reader_liveliness, now)
     let .Some(writer) = move std.mem.take(mut session.writer) else { return }
     defer { session.writer = .Some(move writer) }
     progress_session_writer(mut writer, user, now)?

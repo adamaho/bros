@@ -85,25 +85,25 @@ pub fn Inbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) 
 
 pub fn Inbox.receive(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
-    receive_samples(mut inbox, raw, local, remote, writers, false, .None) {}?
+    receive_samples(mut inbox, raw, local, remote, writers, false, .None) { _guid, _activity => }?
 }
 
 /// Receive using wall-clock nanoseconds and the matched writer's lifespan.
 pub fn Inbox.receive_at(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint], now: i64) fails { std.Malformed } {
-    receive_samples(mut inbox, raw, local, remote, writers, false, .Some(now)) {}?
+    receive_samples(mut inbox, raw, local, remote, writers, false, .Some(now)) { _guid, _activity => }?
 }
 
 /// Ingest a datagram with the source peer's match list, preserving other peers' protocol state.
 /// Admit up to 32 writers with replay or fragment state across all peers.
 pub fn Inbox.receive_peer(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
-    receive_samples(mut inbox, raw, local, remote, writers, true, .None) {}?
+    receive_samples(mut inbox, raw, local, remote, writers, true, .None) { _guid, _activity => }?
 }
 
 pub fn Inbox.receive_peer_at(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint], now: i64) fails { std.Malformed } {
-    receive_samples(mut inbox, raw, local, remote, writers, true, .Some(now)) {}?
+    receive_samples(mut inbox, raw, local, remote, writers, true, .Some(now)) { _guid, _activity => }?
 }
 
 /// Retire unmatched writers for this prefix only. Pass an empty list when the peer expires.
@@ -114,7 +114,8 @@ pub fn Inbox.reconcile_peer(mut inbox: Inbox, remote: [u8; 12], writers: [bros.r
 }
 
 priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
-    writers: [bros.rtps.SedpEndpoint], limit_writers: bool, now: Option<i64>, on_sample: () -> ()) fails { std.Malformed } {
+    writers: [bros.rtps.SedpEndpoint], limit_writers: bool, now: Option<i64>,
+    on_activity: ([u8; 16], WriterActivity) -> ()) fails { std.Malformed } {
     if limit_writers {
         inbox.reconcile_peer(remote, writers)
     } else {
@@ -159,7 +160,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
                     info: bros.MessageInfo { source_timestamp_ns: first.source ?? 0 },
                 }
                 store_sample(mut inbox, TimedSample { sample: move sample, expires_at }, now)
-                on_sample()
+                on_activity(guid, .Sample)
             }
         } else if sub.id == bros.rtps.DATA_FRAG {
             let frag = bros.rtps.parse_data_frag(sub) catch { std.Malformed { .. } => continue }
@@ -173,7 +174,12 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             sample.sample.payload.truncate(size)
             record_sample_sequence(mut inbox, sequence)
             store_sample(mut inbox, move sample, now)
-            on_sample()
+            on_activity(guid, .Sample)
+        } else if sub.id == bros.rtps.HEARTBEAT && (sub.flags & 4) != 0 {
+            let beat = bros.rtps.parse_heartbeat(sub) catch { std.Malformed { .. } => continue }
+            if sample_route(writers, remote, inbox.reader_id, beat.reader_id, beat.writer_id) is .Some((guid, _)) {
+                on_activity(guid, .Liveliness(beat.count.to_u32()))
+            }
         }
     }
 }

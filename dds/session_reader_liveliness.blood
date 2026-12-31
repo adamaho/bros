@@ -1,0 +1,75 @@
+namespace bros.dds
+
+@derive(Copy)
+priv enum WriterActivity {
+    Sample,
+    Liveliness(u32),
+}
+
+@derive(Copy)
+priv struct ReaderWriterLiveliness {
+    guid: [u8; 16]
+    state: bros.WriterLiveliness
+    heartbeat_count: Option<u32> = .None
+}
+
+priv struct ReaderLiveliness {
+    lease: Option<u64> = .None
+    writers: Vec<ReaderWriterLiveliness> = []
+    changes: bros.LivelinessChangedCounter = bros.LivelinessChangedCounter.new()
+}
+
+priv fn tracked_liveliness_writer(writers: [bros.rtps.SedpEndpoint], guid: [u8; 16]) -> bool {
+    (writers.find_index { writer =>
+        writer.endpoint_guid == guid && writer.liveliness is .ManualByTopic
+            && writer.liveliness_lease_duration_ns.is_some()
+    }).is_some()
+}
+
+priv fn observe_reader_liveliness(mut liveliness: ReaderLiveliness, writers: [bros.rtps.SedpEndpoint],
+    guid: [u8; 16], activity: WriterActivity) needs { std.sys.Clock } {
+    let .Some(lease) = liveliness.lease else { return }
+    if !tracked_liveliness_writer(writers, guid) { return }
+    let i = liveliness.writers.find_index { writer => writer.guid == guid } ?? liveliness.writers.len()
+    let writer = if i < liveliness.writers.len() { liveliness.writers[i] }
+        else { ReaderWriterLiveliness { guid, state: .Unasserted } }
+    if activity is .Liveliness(count) {
+        if writer.heartbeat_count is .Some(previous) {
+            let distance = count.wrapping_sub(previous)
+            if distance == 0 || distance >= 0x8000_0000 { return }
+        }
+        writer.heartbeat_count = .Some(count)
+    }
+
+    let now = std.sys.Clock.now()
+    let previous = writer.state
+    let current = previous.expire(lease, now) ?? previous
+    let alive = bros.WriterLiveliness.Alive { asserted_at: now }
+    writer.state = alive
+    if i < liveliness.writers.len() { liveliness.writers[i] = writer }
+    else { liveliness.writers.push(writer) }
+    liveliness.changes.record(previous, current)
+    liveliness.changes.record(current, alive)
+}
+
+priv fn expire_reader_liveliness(mut liveliness: ReaderLiveliness, now: u64) {
+    let .Some(lease) = liveliness.lease else { return }
+    for writer in mut liveliness.writers {
+        let previous = writer.state
+        let .Some(expired) = previous.expire(lease, now) else { continue }
+        writer.state = expired
+        liveliness.changes.record(previous, expired)
+    }
+}
+
+priv fn reconcile_reader_liveliness(mut liveliness: ReaderLiveliness, prefix: [u8; 12],
+    endpoints: [bros.rtps.SedpEndpoint], retired: Vec<[u8; 16]>) {
+    let changes = liveliness.changes
+    liveliness.writers.retain { writer =>
+        if !std.bytes.eq(writer.guid[..12], prefix) { return true }
+        let retained = !retired.contains(writer.guid) && tracked_liveliness_writer(endpoints, writer.guid)
+        if !retained { changes.record(writer.state, .Unasserted) }
+        retained
+    }
+    liveliness.changes = changes
+}
