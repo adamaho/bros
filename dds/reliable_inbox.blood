@@ -21,6 +21,7 @@ priv struct ExpectedReply {
 priv struct ReliableRoute {
     guid: [u8; 16],
     port: u16,
+    topic_fragments: bool,
 }
 
 priv struct ReliableWriter {
@@ -28,7 +29,7 @@ priv struct ReliableWriter {
     reader: bros.rtps.ReliableReader,
 }
 
-/// Unfragmented reliable user data for one local subscription.
+/// Reliable user data for one local subscription.
 pub struct ReliableInbox {
     priv depth: u64,
     priv string_type: bool,
@@ -37,6 +38,8 @@ pub struct ReliableInbox {
     priv writers: Vec<ReliableWriter>,
     priv samples: std.VecDeque<ReceivedSample>,
     priv expected_replies: Option<Vec<ExpectedReply>>,
+    priv fragments: Vec<PendingSample>,
+    priv large_history_bytes: u64,
 }
 
 pub fn ReliableInbox.new(depth: u64, type_name: str) -> ReliableInbox {
@@ -53,6 +56,8 @@ pub fn ReliableInbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [
         writers: [],
         samples: std.VecDeque.new(),
         expected_replies: .None,
+        fragments: [],
+        large_history_bytes: 0,
     }
 }
 
@@ -65,6 +70,7 @@ pub fn ReliableInbox.reconcile(mut inbox: ReliableInbox, writers: [bros.rtps.Sed
 /// Reset a specific writer even if discovery rematches its GUID in the same packet.
 pub fn ReliableInbox.forget_writer(mut inbox: ReliableInbox, guid: [u8; 16]) {
     inbox.writers.retain { writer => writer.guid != guid }
+    inbox.fragments.retain { entry => entry.sequence.guid != guid }
 }
 
 pub fn ReliableInbox.take(mut inbox: ReliableInbox) -> Option<Vec<u8>> {
@@ -74,7 +80,9 @@ pub fn ReliableInbox.take(mut inbox: ReliableInbox) -> Option<Vec<u8>> {
 
 /// Consumes the same KeepLast history as `take`, including the RTPS identities.
 pub fn ReliableInbox.take_sample(mut inbox: ReliableInbox) -> Option<ReceivedSample> {
-    inbox.samples.pop_front()
+    let .Some(sample) = inbox.samples.pop_front() else { return .None }
+    inbox.large_history_bytes -= reliable_large_bytes(sample.payload.len())
+    .Some(move sample)
 }
 
 priv fn request_inbox_full(inbox: ReliableInbox) -> bool {
@@ -106,10 +114,10 @@ pub fn ReliableInbox.receive(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12
     for writer in mut inbox.writers {
         let guid = writer.guid
         if !std.bytes.eq(guid[..12], remote) { continue }
-        let .Some(port) = reliable_port(routes, guid) else { continue }
+        let .Some(route) = reliable_route(routes, guid) else { continue }
         let writer_id: [u8; 4] = [guid[12], guid[13], guid[14], guid[15]]
         if writer.reader.heartbeat_reply(inbox.reader_id, writer_id)? is .Some(ack) {
-            replies.push(ReaderReply { port, packet: ack_packet(local, remote, ack) })
+            replies.push(ReaderReply { port: route.port, packet: ack_packet(local, remote, ack) })
         }
     }
     replies
@@ -126,6 +134,7 @@ priv fn validate_reliable_framing(message: bros.rtps.Message) fails { std.Malfor
 @derive(Copy)
 priv enum ReliableChange {
     Data { data: bros.rtps.Data, retired: bool },
+    Fragment(bros.rtps.DataFrag),
     Gap(bros.rtps.Gap),
     Heartbeat(bros.rtps.Heartbeat),
 }
@@ -136,6 +145,7 @@ priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange
             let .Some((data, retired)) = bros.rtps.parse_reliable_user_data(sub)? else { return .None }
             .Some(.Data { data, retired })
         },
+        bros.rtps.DATA_FRAG => .Some(.Fragment(bros.rtps.parse_data_frag(sub)?)),
         bros.rtps.GAP => .Some(.Gap(bros.rtps.parse_gap(sub)?)),
         bros.rtps.HEARTBEAT => .Some(.Heartbeat(bros.rtps.parse_heartbeat(sub)?)),
         _ => .None,
@@ -147,12 +157,13 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
     let .Some(change) = read_reliable_change(sub) ?? .None else { return }
     let (reader_id, writer_id) = match change {
         .Data { data, .. } => (data.reader_id, data.writer_id),
+        .Fragment(frag) => (frag.reader_id, frag.writer_id),
         .Gap(gap) => (gap.reader_id, gap.writer_id),
         .Heartbeat(beat) => (beat.reader_id, beat.writer_id),
     }
     if reader_id != inbox.reader_id && reader_id != [0; 4] { return }
     let guid = packet_guid(source.guid_prefix, writer_id)
-    if reliable_port(routes, guid).is_none() { return }
+    let .Some(route) = reliable_route(routes, guid) else { return }
 
     let released = match change {
         .Data { data, retired } => {
@@ -170,15 +181,31 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
                 data.payload
             }
             let i = reliable_writer_slot(mut inbox, guid)
-            inbox.writers[i].reader.on_data_with_identity(data.writer_sn, payload, related)
+            let released = inbox.writers[i].reader.on_data_with_identity(data.writer_sn, payload, related)
+            prune_reliable_fragments(mut inbox, i)
+            released
+        },
+        .Fragment(frag) => {
+            if !route.topic_fragments || inbox.request_backpressure || inbox.expected_replies.is_some() { return }
+            let live = bros.rtps.reliable_fragment_is_live(frag, sub.flags) ?? false
+            if !live {
+                inbox.fragments.retain { entry => entry.sequence.guid != guid || entry.sequence.sn != frag.writer_sn }
+                return
+            }
+            let i = reliable_writer_slot(mut inbox, guid)
+            receive_reliable_fragment(mut inbox, i, frag)
         },
         .Gap(gap) => {
             let i = reliable_writer_slot(mut inbox, guid)
-            inbox.writers[i].reader.on_gap(gap)
+            let released = inbox.writers[i].reader.on_gap(gap)
+            prune_reliable_fragments(mut inbox, i)
+            released
         },
         .Heartbeat(beat) => {
             let i = reliable_writer_slot(mut inbox, guid)
-            inbox.writers[i].reader.observe_heartbeat(beat)?
+            let released = inbox.writers[i].reader.observe_heartbeat(beat)?
+            prune_reliable_fragments(mut inbox, i)
+            released
         },
     }
     if inbox.depth == 0 { return }
@@ -195,7 +222,14 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
 
 priv fn enqueue_reliable_sample(mut inbox: ReliableInbox, move sample: ReceivedSample) {
     if inbox.expected_replies.is_none() {
-        if !inbox.request_backpressure && inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
+        if !inbox.request_backpressure {
+            let bytes = reliable_large_bytes(sample.payload.len())
+            // Topic KeepLast also evicts oldest samples when the large-payload budget is full.
+            while inbox.samples.len() == inbox.depth || inbox.large_history_bytes + bytes > FRAGMENT_BUFFER_BYTES {
+                let _ = inbox.take_sample()
+            }
+            inbox.large_history_bytes += bytes
+        }
         // Request readers preserve the entire batch from the last admitted
         // datagram, including any changes it releases from the RTPS reorder
         // windows. Session won't read another datagram until there's room.
@@ -214,6 +248,71 @@ priv fn enqueue_reliable_sample(mut inbox: ReliableInbox, move sample: ReceivedS
     }
 }
 
+// Partial assemblies, out-of-order large payloads and released large payloads
+// each have a byte budget shared across all matched writers. Datagram-sized
+// payloads retain the existing reader window and KeepLast depth limits.
+priv fn reliable_large_bytes(size: u64) -> u64 {
+    if size > SESSION_MAX_DATAGRAM { size } else { 0 }
+}
+
+priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.rtps.DataFrag)
+    -> Vec<bros.rtps.ReliableSample> {
+    if !inbox.writers[i].reader.awaits_fragment(frag.writer_sn) { return [] }
+    let sequence = SampleSequence { guid: inbox.writers[i].guid, sn: frag.writer_sn }
+    let .Some(payload) = assemble_reliable_fragment(mut inbox, sequence, frag) else { return [] }
+    if inbox.string_type {
+        let normalized = string_sample(payload) catch { std.Malformed { .. } => return [] }
+        payload.truncate(normalized.len())
+    }
+    let bytes = reliable_large_bytes(payload.len())
+    if bytes != 0 && !inbox.writers[i].reader.fragment_is_next(frag.writer_sn) {
+        let used: u64 = 0
+        for writer in inbox.writers { used += writer.reader.large_pending_bytes() }
+        // Leave the SN missing for whole-sample repair. In-order repair can
+        // always enter, since it releases immediately rather than waiting.
+        if used + bytes > FRAGMENT_BUFFER_BYTES { return [] }
+    }
+    let released = inbox.writers[i].reader.on_reassembled_data(frag.writer_sn, move payload)
+    prune_reliable_fragments(mut inbox, i)
+    released
+}
+
+priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSequence, frag: bros.rtps.DataFrag)
+    -> Option<Vec<u8>> {
+    let index = inbox.fragments.find_index { entry =>
+        entry.sequence.guid == sequence.guid && entry.sequence.sn == sequence.sn
+    }
+    if index is .Some(at) {
+        let .Ok(result) = try inbox.fragments[at].assembly.insert(sequence.guid, frag) else { return .None }
+        if result.is_some() { let _ = inbox.fragments.try_remove(at) }
+        return result
+    }
+    // Charge the exact payload length and the rounded-up fragment receipt bitmap.
+    let size = frag.sample_size.to_u64()
+    let bits = (size + frag.fragment_size.to_u64() - 1) / frag.fragment_size.to_u64()
+    let bytes = size + (bits + 7) / 8
+    if bytes > FRAGMENT_BUFFER_BYTES { return .None }
+    let used: u64 = 0
+    for entry in inbox.fragments { used += entry.bytes }
+    // Evicted partial samples remain missing and can be repaired by ACKNACK.
+    while used + bytes > FRAGMENT_BUFFER_BYTES || inbox.fragments.len() == FRAGMENT_BUFFER_SAMPLES {
+        used -= inbox.fragments[0].bytes
+        inbox.fragments.drop_front(1)
+    }
+    let assembly = bros.rtps.Reassembly.new(frag.sample_size)
+    let .Ok(result) = try assembly.insert(sequence.guid, frag) else { return .None }
+    if result.is_none() { inbox.fragments.push(PendingSample { sequence, bytes, assembly: move assembly }) }
+    result
+}
+
+priv fn prune_reliable_fragments(mut inbox: ReliableInbox, i: u64) {
+    let guid = inbox.writers[i].guid
+    let reader: view bros.rtps.ReliableReader = inbox.writers[i].reader
+    inbox.fragments.retain { entry =>
+        entry.sequence.guid != guid || reader.awaits_fragment(entry.sequence.sn)
+    }
+}
+
 priv fn reliable_routes(writers: [bros.rtps.SedpEndpoint]) -> Vec<ReliableRoute> {
     // Discovery supplies at most PEER_MAX_ENDPOINTS; enforce the same global slot bound here.
     let routes: Vec<ReliableRoute> = []
@@ -221,7 +320,8 @@ priv fn reliable_routes(writers: [bros.rtps.SedpEndpoint]) -> Vec<ReliableRoute>
         if !(writer.reliability is .Reliable) { continue }
         for locator in writer.unicast {
             if locator.address == PACKET_LOOPBACK && locator.port != 0 {
-                routes.push(ReliableRoute { guid: writer.endpoint_guid, port: locator.port })
+                let topic_fragments = !writer.topic_name.starts_with("rq/") && !writer.topic_name.starts_with("rr/")
+                routes.push(ReliableRoute { guid: writer.endpoint_guid, port: locator.port, topic_fragments })
                 break
             }
         }
@@ -229,15 +329,24 @@ priv fn reliable_routes(writers: [bros.rtps.SedpEndpoint]) -> Vec<ReliableRoute>
     routes
 }
 
-priv fn reliable_port(routes: [ReliableRoute], guid: [u8; 16]) -> Option<u16> {
+priv fn reliable_route(routes: [ReliableRoute], guid: [u8; 16]) -> Option<ReliableRoute> {
     for route in routes {
-        if route.guid == guid { return .Some(route.port) }
+        if route.guid == guid { return .Some(route) }
     }
     .None
 }
 
+priv fn reliable_port(routes: [ReliableRoute], guid: [u8; 16]) -> Option<u16> {
+    let .Some(route) = reliable_route(routes, guid) else { return .None }
+    .Some(route.port)
+}
+
 priv fn retain_reliable_writers(mut inbox: ReliableInbox, routes: [ReliableRoute]) {
-    inbox.writers.retain { writer => reliable_port(routes, writer.guid).is_some() }
+    inbox.writers.retain { writer => reliable_route(routes, writer.guid).is_some() }
+    inbox.fragments.retain { entry =>
+        let .Some(route) = reliable_route(routes, entry.sequence.guid) else { return false }
+        route.topic_fragments
+    }
 }
 
 priv fn reliable_writer_slot(mut inbox: ReliableInbox, guid: [u8; 16]) -> u64 {

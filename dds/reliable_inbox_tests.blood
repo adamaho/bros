@@ -351,3 +351,174 @@ test "reliable DDS inbox can forget a writer that remains in the match list" {
     assert rematch.count == 1 && rematch.reader_sn_state.base() == 2
     assert inbox.take() == .Some(payload.to_vec()) && inbox.take().is_none()
 }
+
+test "reliable DDS inbox repairs a missing fragment by whole sequence and releases once in writer order" {
+    let inbox = ReliableInbox.new(3, "example/msg/Sample")
+    let writers = [rx_writer(1)]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let one: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+    let two: Vec<u8> = Vec.filled(2 * USER_FRAGMENT_BYTES + 8, 2)
+    two[0] = 0
+    two[1] = 1
+    two[2] = 0
+    two[3] = 0
+    two[USER_FRAGMENT_BYTES] = 9
+    let three: [u8; 8] = [0, 1, 0, 0, 3, 0, 0, 0]
+    let first = data_frag_packet(RX_REMOTE, reader, 2, two, 0)?
+    let middle = data_frag_packet(RX_REMOTE, reader, 2, two, USER_FRAGMENT_BYTES)?
+    let last = data_frag_packet(RX_REMOTE, reader, 2, two, 2 * USER_FRAGMENT_BYTES)?
+    assert inbox.receive(last, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.receive(first, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.receive(first, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(data_packet(RX_REMOTE, reader, 3, three)?)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 3, 1)?)
+    let missing = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert missing.reader_sn_state.requests(1) && missing.reader_sn_state.requests(2)
+    assert !missing.reader_sn_state.requests(3) && inbox.take().is_none()
+
+    // Repair SN 2 first. Its completed large payload must wait behind SN 1.
+    packet.clear()
+    packet.push_bytes(middle)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 3, 2)?)
+    let repaired = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert repaired.reader_sn_state.requests(1) && !repaired.reader_sn_state.requests(2)
+    assert inbox.take().is_none()
+
+    packet.clear()
+    packet.push_bytes(data_packet(RX_REMOTE, reader, 1, one)?)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 3, 3)?)
+    let complete = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert complete.final_flag && complete.reader_sn_state.base() == 4
+    assert_rx_sample(inbox.take_sample(), writers[0].endpoint_guid, 1, one, .None)
+    assert_rx_sample(inbox.take_sample(), writers[0].endpoint_guid, 2, two, .None)
+    assert_rx_sample(inbox.take_sample(), writers[0].endpoint_guid, 3, three, .None)
+    for duplicate in [first, middle, last] {
+        assert inbox.receive(duplicate, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    }
+    assert inbox.take().is_none() && inbox.fragments.is_empty()
+}
+
+priv fn rx_fragment(sn: i64, part: u32, payload: [u8], qos: Option<[u8]>)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let packet = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    packet.push_bytes(bros.rtps.encode_data_frag(bros.rtps.DataFrag {
+        reader_id: SAMPLE_READER_ID, writer_id: SAMPLE_WRITER_ID, writer_sn: sn,
+        fragment_starting_num: part, fragments_in_submessage: 1, fragment_size: 6, sample_size: 12,
+        inline_qos: qos, payload,
+    }, true)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+test "reliable DDS inbox resets partial fragments on GAP, history advance, retirement and rematch" {
+    let inbox = ReliableInbox.new(2, "std_msgs/msg/String")
+    let writers = [rx_writer(1)]
+    let text = bros.encode_string("hi")?
+    let tail: [u8; 6] = [0, 0, 104, 105, 0, 0x99]
+    let head = rx_fragment(1, 1, text[..6], .None)?
+    let end = rx_fragment(1, 2, tail, .None)?
+    assert inbox.receive(head, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    inbox.reconcile([])
+    assert inbox.receive(end, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take().is_none()
+    inbox.forget_writer(writers[0].endpoint_guid)
+    assert inbox.receive(head, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take().is_none()
+
+    let packet = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    let gap = bros.rtps.Gap.new(SAMPLE_READER_ID, SAMPLE_WRITER_ID, 1, bros.rtps.SequenceNumberSet.new(2, [])?)?
+    packet.push_bytes(bros.rtps.encode_gap(gap, true))
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 1, 1)?)
+    let skipped = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert skipped.final_flag && skipped.reader_sn_state.base() == 2
+    assert inbox.fragments.is_empty()
+    assert inbox.receive(end, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take().is_none()
+
+    assert inbox.receive(rx_fragment(2, 1, text[..6], .None)?, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.receive(rx_fragment(3, 2, tail, .None)?, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    packet.clear()
+    packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header { minor: 3, vendor_id: [0; 2], guid_prefix: RX_REMOTE }))
+    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: SAMPLE_READER_ID, writer_id: SAMPLE_WRITER_ID, first_sn: 3, last_sn: 3,
+        count: 2, final_flag: false, liveliness: false,
+    }, true)?)
+    let missing = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert missing.reader_sn_state.requests(3)
+    assert inbox.fragments.len() == 1 && inbox.fragments[0].sequence.sn == 3
+    assert inbox.receive(rx_fragment(3, 1, text[..6], .None)?, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take() == .Some(text) && inbox.take().is_none()
+}
+
+test "reliable DDS inbox does not accept fragmented service changes or discard their related identity" {
+    let inbox = ReliableInbox.new(2, "example/msg/Sample")
+    let writers = [rx_writer(1)]
+    let half: [u8; 6] = [0, 1, 0, 0, 3, 0]
+    let end = rx_fragment(1, 2, half, .None)?
+    let qos = bros.rtps.encode_related_sample_identity(
+        bros.rtps.SampleIdentity { writer_guid: [7; 16], sequence_number: 8 }, true, [1, 15],
+    )?
+    assert inbox.receive(end, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.receive(rx_fragment(1, 1, half, .Some(qos.view_of()))?, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.fragments.is_empty() && inbox.take_sample().is_none()
+    assert inbox.receive(end, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.receive(rx_fragment(1, 1, half, .Some(qos[28..]))?, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.fragments.is_empty() && inbox.take_sample().is_none()
+
+    let service = rx_writer(1)
+    service.topic_name = "rr/sampleReply"
+    let services = [service]
+    assert inbox.receive(rx_fragment(1, 1, half, .None)?, RX_LOCAL, RX_REMOTE, services)?.is_empty()
+    assert inbox.receive(end, RX_LOCAL, RX_REMOTE, services)?.is_empty()
+    assert inbox.fragments.is_empty() && inbox.take_sample().is_none()
+}
+
+test "reliable DDS inbox bounds partial, ordered and history fragment bytes across writers" {
+    let inbox = ReliableInbox.new(10, "example/msg/Sample")
+    let remote_b: [u8; 12] = [3; 12]
+    let guid_b = packet_guid(remote_b, SAMPLE_WRITER_ID)
+    let writer_b = rx_writer(1)
+    writer_b.endpoint_guid = guid_b
+    let writers = [rx_writer(1), writer_b]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let size: u64 = FRAGMENT_BUFFER_BYTES / 2 + 8
+    let payload: Vec<u8> = Vec.filled(size, 0)
+    payload[1] = 1
+    let a_first = data_frag_packet(RX_REMOTE, reader, 2, payload, 0)?
+    let b_first = data_frag_packet(remote_b, reader, 2, payload, 0)?
+    assert inbox.receive(a_first, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.receive(b_first, RX_LOCAL, remote_b, writers)?.is_empty()
+    assert inbox.fragments.len() == 1 && inbox.fragments[0].sequence.guid == guid_b
+
+    rx_large_repair(mut inbox, remote_b, reader, writers, payload, USER_FRAGMENT_BYTES)?
+    assert inbox.fragments.is_empty()
+    assert inbox.writers[1].reader.large_pending_bytes() == size
+    rx_large_repair(mut inbox, RX_REMOTE, reader, writers, payload, 0)?
+    assert inbox.fragments.is_empty()
+    let beat = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    beat.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 2, 1)?)
+    let missing = rx_ack(inbox.receive(beat, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert missing.reader_sn_state.requests(1) && missing.reader_sn_state.requests(2)
+
+    let small: [u8; 4] = [0, 1, 0, 0]
+    assert inbox.receive(data_packet(RX_REMOTE, reader, 1, small)?, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take() == .Some(small.to_vec())
+    rx_large_repair(mut inbox, RX_REMOTE, reader, writers, payload, 0)?
+    assert inbox.large_history_bytes == size
+    assert inbox.receive(data_packet(remote_b, reader, 1, small)?, RX_LOCAL, remote_b, writers)?.is_empty()
+    assert inbox.large_history_bytes == size
+    assert_rx_sample(inbox.take_sample(), guid_b, 1, small, .None)
+    assert_rx_sample(inbox.take_sample(), guid_b, 2, payload, .None)
+    assert inbox.large_history_bytes == 0 && inbox.take().is_none()
+}
+
+priv fn rx_large_repair(mut inbox: ReliableInbox, remote: [u8; 12], reader: [u8; 16],
+    writers: [bros.rtps.SedpEndpoint], payload: [u8], start: u64) fails { std.Malformed, std.Overflow } {
+    let offset = start
+    while offset < payload.len() {
+        let packet = data_frag_packet(remote, reader, 2, payload, offset)?
+        assert inbox.receive(packet, RX_LOCAL, remote, writers)?.is_empty()
+        offset += USER_FRAGMENT_BYTES
+    }
+}

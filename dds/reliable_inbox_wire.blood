@@ -16,10 +16,21 @@ pub fn parse_reliable_user_data(sub: Submessage) -> Option<(Data, bool)> fails {
 priv fn reliable_user_data_retired(sub: Submessage, data: Data) -> bool fails { std.Malformed } {
     let .Some(qos) = data.inline_qos else { return false }
     let start = sub.body.len() - data.payload.len() - qos.len()
-    let little = (sub.flags & 1) != 0
+    reliable_qos_excludes_data(qos, start, (sub.flags & 1) != 0, false)?
+}
+
+/// Only ordinary topic payloads can be reassembled. Neither flavor of related
+/// sample identity may be silently dropped when accepting the payload.
+pub fn reliable_fragment_is_live(frag: DataFrag, flags: u8) -> bool fails { std.Malformed } {
+    let .Some(qos) = frag.inline_qos else { return true }
+    !reliable_qos_excludes_data(qos, 0, (flags & 1) != 0, true)?
+}
+
+priv fn reliable_qos_excludes_data(qos: [u8], start: u64, little: bool, fragmented: bool) -> bool
+    fails { std.Malformed } {
     let at: u64 = 0
-    let retired = false
-    // parse_data_fields checked all parameter bounds, alignment, and the sentinel.
+    let excluded = false
+    // The DATA and DATA_FRAG parsers checked parameter bounds and the sentinel.
     while at < qos.len() {
         let pid = read_u16(qos, at, little)
         if pid == 1 { break }
@@ -27,11 +38,44 @@ priv fn reliable_user_data_retired(sub: Submessage, data: Data) -> bool fails { 
         let value = at + 4
         if pid == 0x0071 { // PID_STATUS_INFO: four octets independent of endianness.
             if size != 4 { fail std.Malformed { at: start + at + 2 } }
-            retired = retired || (qos[value + 3] & 3) != 0
+            excluded = excluded || (qos[value + 3] & 3) != 0
+        } else if fragmented && (pid == PID_RELATED_SAMPLE_IDENTITY || pid == PID_CUSTOM_RELATED_SAMPLE_IDENTITY) {
+            excluded = true
         } else if (pid & 0x4000) != 0 {
             fail std.Malformed { at: start + at }
         }
         at = value + size
     }
-    retired
+    excluded
+}
+
+/// Test eligibility without resolving the sequence or changing the ACKNACK.
+pub fn ReliableReader.awaits_fragment(reader: ReliableReader, sn: i64) -> bool {
+    if sn <= 0 { return false }
+    let sequence = sn.to_u64()
+    sequence >= reader.state.base && sequence - reader.state.base < READER_WINDOW && !is_resolved(reader.state, sequence)
+}
+
+pub fn ReliableReader.fragment_is_next(reader: ReliableReader, sn: i64) -> bool {
+    sn.to_u64() == reader.state.base
+}
+
+/// Only the reassembled path can put a payload larger than a datagram here.
+pub fn ReliableReader.large_pending_bytes(reader: ReliableReader) -> u64 {
+    let bytes: u64 = 0
+    for slot in reader.pending {
+        if slot is .Some(sample) && sample.payload.len() > MAX_RELIABLE_SAMPLE_BYTES {
+            bytes += sample.payload.len()
+        }
+    }
+    bytes
+}
+
+/// The inbox has already bounded and validated this allocation.
+pub fn ReliableReader.on_reassembled_data(mut reader: ReliableReader, sn: i64, move payload: Vec<u8>)
+    -> Vec<ReliableSample> {
+    let previous_base = reader.state.base
+    if !reader.state.deliver(sn) { return [] }
+    reader.pending[sn.to_u64() % READER_WINDOW] = .Some(ReliableSample { sn, related: .None, payload: move payload })
+    release_samples(mut reader, previous_base)
 }
