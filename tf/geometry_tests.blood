@@ -59,6 +59,25 @@ test "Stamped TF geometry uses exact zero and propagates lookup and timestamp er
         point: bros.geometry_msgs.msg.Point { x: 0.0, y: 0.0, z: 0.0 },
     }
     assert buffer.transform_point("map", point)?.point.x == 1.0
+    let pose = bros.geometry_msgs.msg.PoseStamped {
+        header: point.header.clone(),
+        pose: bros.geometry_msgs.msg.Pose {
+            position: point.point,
+            orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+    let exact_pose = buffer.transform_pose("map", pose)?
+    assert exact_pose.pose.position.x == 1.0
+    assert_geometry_header(exact_pose.header, "map", 0)?
+    pose.pose.orientation.w = 2.0
+    let invalid_rotation = try {
+        let _ = buffer.transform_pose("map", pose)?
+        false
+    } catch {
+        TransformError.InvalidRotation => true,
+        _ => ?,
+    }
+    assert invalid_rotation
     point.header.stamp = bros.builtin_interfaces.msg.Time.from_ns(-1)?
     let extrapolated = try {
         let _ = buffer.transform_point("map", point)?
@@ -79,18 +98,21 @@ test "Stamped TF geometry uses exact zero and propagates lookup and timestamp er
     assert invalid_stamp
 }
 
-test "Stamped TF vector and quaternion rotate, while polygon vertices also translate" {
+test "Stamped TF vector, quaternion and polygon resolve zero at the latest common time" {
     let buffer = Buffer.new()
     let h = (0.5f64).sqrt()
-    buffer.set_transform_dynamic("map", "sensor", 0, Transform.new([10.0, 20.0, 30.0], [0.0, 0.0, h, h])?)?
-    buffer.set_transform_dynamic("map", "sensor", 10, Transform.new([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0])?)?
+    let identity: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    buffer.set_transform_dynamic("map", "odom", 0, Transform.new([0.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("map", "odom", 20, Transform.new([20.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("odom", "sensor", 0, Transform.new([0.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("odom", "sensor", 10, Transform.new([0.0, 20.0, 30.0], [0.0, 0.0, h, h])?)?
     let header = bros.std_msgs.msg.Header {
         frame_id: "sensor", stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
     }
     let vector = buffer.transform_vector("map", bros.geometry_msgs.msg.Vector3Stamped {
         header: header.clone(), vector: bros.geometry_msgs.msg.Vector3 { x: 1.5, y: -2.25, z: 3.125 },
     })?
-    assert_geometry_header(vector.header, "map", 0)?
+    assert_geometry_header(vector.header, "map", 10)?
     assert_transform_point([vector.vector.x, vector.vector.y, vector.vector.z], [2.25, 1.5, 3.125])
 
     // A scaled X quarter turn distinguishes raw left multiplication from
@@ -99,12 +121,12 @@ test "Stamped TF vector and quaternion rotate, while polygon vertices also trans
         header: header.clone(),
         quaternion: bros.geometry_msgs.msg.Quaternion { x: 2.0 * h, y: 0.0, z: 0.0, w: 2.0 * h },
     })?
-    assert_geometry_header(quaternion.header, "map", 0)?
+    assert_geometry_header(quaternion.header, "map", 10)?
     let q = quaternion.quaternion
     assert_transform_point([q.x, q.y, q.z], [1.0, 1.0, 1.0])
     assert (q.w - 1.0).abs() < 1e-12
     let returned = buffer.transform_quaternion("sensor", quaternion)?
-    assert_geometry_header(returned.header, "sensor", 0)?
+    assert_geometry_header(returned.header, "sensor", 10)?
     let q = returned.quaternion
     assert_transform_point([q.x, q.y, q.z], [2.0 * h, 0.0, 0.0])
     assert (q.w - 2.0 * h).abs() < 1e-12
@@ -118,7 +140,7 @@ test "Stamped TF vector and quaternion rotate, while polygon vertices also trans
             ],
         },
     })?
-    assert_geometry_header(polygon.header, "map", 0)?
+    assert_geometry_header(polygon.header, "map", 10)?
     assert polygon.polygon.points.len() == 2
     let first = polygon.polygon.points[0]
     let second = polygon.polygon.points[1]
@@ -127,7 +149,7 @@ test "Stamped TF vector and quaternion rotate, while polygon vertices also trans
     let empty = buffer.transform_polygon("map", bros.geometry_msgs.msg.PolygonStamped {
         header: move header, polygon: bros.geometry_msgs.msg.Polygon { points: [] },
     })?
-    assert_geometry_header(empty.header, "map", 0)?
+    assert_geometry_header(empty.header, "map", 10)?
     assert empty.polygon.points.is_empty()
 }
 
@@ -157,6 +179,12 @@ test "Stamped TF wrench shifts torque to the target origin and inverts the shift
     let torque = returned.wrench.torque
     assert_transform_point([force.x, force.y, force.z], [1.5, -2.25, 3.125])
     assert_transform_point([torque.x, torque.y, torque.z], [4.0, 5.0, 6.0])
+
+    input.header.stamp = bros.builtin_interfaces.msg.Time.from_ns(0)?
+    let latest = buffer.transform_wrench("map", input)?
+    assert_geometry_header(latest.header, "map", 1_300_000_000)?
+    let torque = latest.wrench.torque
+    assert_transform_point([torque.x, torque.y, torque.z], [12.5, 34.0, -21.0])
 }
 
 test "Stamped TF pose covariance rotates all four blocks independently of translation" {
@@ -210,15 +238,53 @@ test "Stamped TF pose covariance rotates all four blocks independently of transl
         assert (returned.pose.covariance[i] - covariance[i]).abs() < 1e-12
         assert identity.pose.covariance[i] == covariance[i]
     }
-    input.pose.pose.orientation.w = 0.0
-    let invalid_rotation = try {
-        let _ = buffer.transform_pose_with_covariance("map", input)?
-        false
-    } catch {
-        TransformError.InvalidRotation => true,
-        _ => ?,
+    input.header.stamp = bros.builtin_interfaces.msg.Time.from_ns(0)?
+    let timeless = buffer.transform_pose_with_covariance("map", input)?
+    assert_geometry_header(timeless.header, "map", 0)?
+}
+
+test "Stamped TF pose covariance uses KDL matrix extraction for nonunit and zero quaternions" {
+    let buffer = Buffer.new()
+    let h = (0.5f64).sqrt()
+    buffer.set_transform_dynamic("map", "sensor", 0, Transform.new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?)?
+    buffer.set_transform_dynamic("map", "sensor", 12, Transform.new([10.0, 20.0, 30.0], [0.0, 0.0, h, h])?)?
+    let input = bros.geometry_msgs.msg.PoseWithCovarianceStamped {
+        header: bros.std_msgs.msg.Header { frame_id: "sensor", stamp: bros.builtin_interfaces.msg.Time.from_ns(0)? },
+        pose: bros.geometry_msgs.msg.PoseWithCovariance {
+            pose: bros.geometry_msgs.msg.Pose {
+                position: bros.geometry_msgs.msg.Point { x: 1.0, y: 2.0, z: 3.0 },
+                orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 2.0 },
+            },
+            covariance: [0.0; 36],
+        },
     }
-    assert invalid_rotation
+    // The scaled identity becomes 4I. Composing with Rz(pi/2) gives
+    // trace 4 and an antisymmetric XY difference of 8.
+    let scaled = buffer.transform_pose_with_covariance("map", input)?
+    assert_geometry_header(scaled.header, "map", 12)?
+    let p = scaled.pose.pose.position
+    let q = scaled.pose.pose.orientation
+    let root = (5.0f64).sqrt()
+    assert_transform_point([p.x, p.y, p.z], [8.0, 21.0, 33.0])
+    assert_transform_point([q.x, q.y, q.z], [0.0, 0.0, 4.0 / root])
+    assert (q.w - root / 2.0).abs() < 1e-12
+
+    // The scaled Y half-turn has diagonal (-4, 4, -4), exercising
+    // extraction through the largest diagonal rather than the trace.
+    input.pose.pose.orientation.y = 2.0
+    input.pose.pose.orientation.w = 0.0
+    let half_turn = buffer.transform_pose_with_covariance("sensor", input)?
+    assert_geometry_header(half_turn.header, "sensor", 12)?
+    let q = half_turn.pose.pose.orientation
+    assert_transform_point([q.x, q.y, q.z], [0.0, (13.0f64).sqrt() / 2.0, 0.0])
+    assert q.w == 0.0
+
+    // The zero matrix ties all three diagonals, so KDL selects Z.
+    input.pose.pose.orientation.y = 0.0
+    let zero = buffer.transform_pose_with_covariance("map", input)?
+    let q = zero.pose.pose.orientation
+    assert_transform_point([q.x, q.y, q.z], [0.0, 0.0, 0.5])
+    assert q.w == 0.0
 }
 
 test "Stamped TF polygon propagates frame and time errors even when empty" {
@@ -247,12 +313,15 @@ test "Stamped TF polygon propagates frame and time errors even when empty" {
         _ => ?,
     }
     assert unknown_frame
+    let identity = buffer.transform_polygon("missing", input)?
+    assert_geometry_header(identity.header, "missing", 0)?
     input.header.frame_id = "sensor"
+    input.header.stamp.nanosec = 1
     let extrapolated = try {
         let _ = buffer.transform_polygon("map", input)?
         false
     } catch {
-        BufferError.CacheError { cause: .PastExtrapolation { stamp_ns: 0, oldest_ns: 10 } } => true,
+        BufferError.CacheError { cause: .PastExtrapolation { stamp_ns: 1, oldest_ns: 10 } } => true,
         _ => ?,
     }
     assert extrapolated
