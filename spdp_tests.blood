@@ -1,0 +1,96 @@
+namespace bros.rtps
+
+priv fn spdp_test_packet() -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(encode_header(Header {
+        minor: 3,
+        vendor_id: [1, 15],
+        guid_prefix: [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    }))
+    // INFO_TS: little-endian, with an eight-byte timestamp.
+    packet.push_bytes(b"\x09\x01\x08\x00\x01\x00\x00\x00\x00\x00\x00\x80")
+    packet
+}
+
+priv fn spdp_test_payload(guid: [u8; 16]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(b"\x00\x03\x00\x00")
+    payload.push_bytes(b"\x50\x00\x10\x00")
+    payload.push_bytes(guid)
+    payload.push_bytes(b"\x58\x00\x04\x00\x3f\x0c\x00\x00")
+    payload.push_bytes(b"\x32\x00\x18\x00\x01\x00\x00\x00\xf2\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01")
+    payload.push_bytes(b"\x01\x00\x00\x00")
+    std.bytes.Bytes.into_vec(move payload)
+}
+
+test "SPDP datagram reads INFO_TS and DATA and skips other writers" {
+    let packet = spdp_test_packet()
+    let data = Data {
+        reader_id: [0; 4],
+        writer_id: [0, 0, 1, 2],
+        writer_sn: 1,
+        inline_qos: .None,
+        // A CDR payload from an unrelated writer, not an SPDP parameter list.
+        payload: b"\x00\x01\x00\x00",
+    }
+    packet.push_bytes(encode_data(data, true)?)
+    assert decode_spdp_packet(packet)?.is_empty()
+
+    let first_guid: [u8; 16] = b"\x01\x0f\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x01\xc1"
+    let first_payload = spdp_test_payload(first_guid)
+    data.writer_id = [0, 1, 0, 0xc2]
+    data.payload = first_payload.view_of()
+    data.inline_qos = .Some(b"\x01\x00\x00\x00")
+    packet.push_bytes(encode_data(data, true)?)
+
+    // Submessage order does not determine the encapsulation's byte order.
+    let second_guid: [u8; 16] = b"\x01\x0f\x01\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x01\xc1"
+    let second_payload = spdp_test_payload(second_guid)
+    data.payload = second_payload.view_of()
+    data.inline_qos = .None
+    packet.push_bytes(encode_data(data, false)?)
+    let participants = decode_spdp_packet(packet)?
+    assert participants.len() == 2
+    assert participants[0].participant_guid == first_guid
+    assert participants[1].participant_guid == second_guid
+    for participant in participants {
+        assert participant.builtin_endpoint_set == 0x00000c3f
+        assert participant.metatraffic_unicast.len() == 1
+        assert participant.metatraffic_unicast[0].address == [192, 0, 2, 1]
+        assert participant.metatraffic_unicast[0].port == 7410
+    }
+}
+
+test "SPDP datagram skips key-only DATA from the SPDP writer" {
+    let packet = spdp_test_packet()
+    // DATA with K and E set, D clear, and a serialized participant key.
+    packet.push_bytes(b"\x15\x09\x28\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x01\x00\xc2\x00\x00\x00\x00\x01\x00\x00\x00")
+    packet.push_bytes(b"\x00\x01\x00\x00\x01\x0f\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x01\xc1")
+    assert decode_spdp_packet(packet)?.is_empty()
+}
+
+test "SPDP datagram rejects malformed framing and malformed announcements" {
+    let packet = spdp_test_packet()
+    let start = packet.len()
+    // DATA with D set and body too short to read the writer.
+    packet.push_bytes(b"\x15\x05\x08\x00\x00\x00\x10\x00\x00\x00\x00\x00")
+    assert (try decode_spdp_packet(packet)).is_err()
+    for end in start + 1..packet.len() {
+        assert (try decode_spdp_packet(packet.view_range(0, end))).is_err()
+    }
+
+    let packet = spdp_test_packet()
+    // Ordinary SPDP writer, but no valid DATA payload.
+    packet.push_bytes(b"\x15\x05\x14\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x01\x00\xc2\x00\x00\x00\x00\x01\x00\x00\x00")
+    assert (try decode_spdp_packet(packet)).is_err()
+
+    let packet = spdp_test_packet()
+    packet.push_bytes(encode_data(Data {
+        reader_id: [0; 4],
+        writer_id: [0, 1, 0, 0xc2],
+        writer_sn: 1,
+        inline_qos: .None,
+        payload: b"\x00\x03\x00\x00\x01\x00\x00\x00",
+    }, true)?)
+    assert (try decode_spdp_packet(packet)).is_err()
+}
