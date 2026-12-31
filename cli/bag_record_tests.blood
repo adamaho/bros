@@ -139,7 +139,27 @@ test "bag record times out if a discovered topic delivers nothing and removes th
     }
 }
 
-test "bag record preserves startup samples for every topic in a short capture" {
+priv layer StaggeredRecordingTransport(chatter: bros.PublisherId, chatter_payload: Vec<u8>,
+    clock: bros.PublisherId, late_clock_payload: Vec<u8>): bros.Transport
+    needs { std.sys.Clock.TestControl, bros.Transport } {
+    let chatter_sent: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let late_clock_sent: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn take_with_info(id: bros.SubscriptionId) -> Option<bros.SerializedSample> fails { bros.TransportError } {
+        let now = std.sys.Clock.Test.reading()
+        if now >= 750_000_000 && !chatter_sent.swap(true, .Relaxed) {
+            bros.Transport.publish(chatter, chatter_payload)?
+        }
+        if now >= 1_600_000_000 && !late_clock_sent.swap(true, .Relaxed) {
+            bros.Transport.publish(clock, late_clock_payload)?
+        }
+        bros.Transport.take_with_info(id)?
+    }
+
+    ..
+}
+
+test "bag record preserves staggered startup samples and gives the full window after the last first sample" {
     provide { std.sys.MemFs, std.sys.Clock.Test, bros.Transport.Memory } {
         let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
         let configs = [
@@ -156,18 +176,29 @@ test "bag record preserves startup samples for every topic in a short capture" {
         let clock_payload = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
             clock: bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 10 },
         })?
+        let late_clock_payload = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+            clock: bros.builtin_interfaces.msg.Time { sec: 43, nanosec: 10 },
+        })?
         let chatter_payload = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "first" })?
         bros.Transport.publish(clock, clock_payload)?
-        bros.Transport.publish(chatter, chatter_payload)?
-        std.sys.Clock.Test.advance(std.time.millis(100))
-        write_recording_directory("/capture", configs, schemas, channels, 1_000_000_000)?
-        assert std.sys.Clock.Test.reading() == 1_100_000_000
+        provide { StaggeredRecordingTransport(chatter, chatter_payload, clock, late_clock_payload) } {
+            write_recording_directory("/capture", configs, schemas, channels, 1_000_000_000)?
+        }
+        assert std.sys.Clock.Test.reading() == 1_750_000_000
         let bag = read_bag("/capture/recording_0.mcap")?
-        assert bag.messages.len() == 2
+        assert bag.messages.len() == 3
         assert bag.messages[0].data == clock_payload
+        assert bag.messages[0].channel_id == 1
+        assert bag.messages[0].log_time_ns == 0
         assert bag.messages[1].data == chatter_payload
-        assert bag.messages[0].log_time_ns == 100_000_000
-        assert bag.messages[0].publish_time_ns == 100_000_000
-        assert std.sys.Fs.read_text("/capture/metadata.yaml")?.contains("message_count: 2")
+        assert bag.messages[1].channel_id == 2
+        assert bag.messages[1].log_time_ns == 750_000_000
+        assert bag.messages[1].publish_time_ns == 750_000_000
+        assert bag.messages[2].data == late_clock_payload
+        assert bag.messages[2].channel_id == 1
+        assert bag.messages[2].log_time_ns == 1_600_000_000
+        let metadata = std.sys.Fs.read_text("/capture/metadata.yaml")?
+        assert metadata.contains("  duration:\n    nanoseconds: 1600000000\n  starting_time:\n    nanoseconds_since_epoch: 0\n  message_count: 3\n")
+        assert metadata.contains("      duration:\n        nanoseconds: 1600000000\n      message_count: 3\n")
     }
 }
