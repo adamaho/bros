@@ -31,6 +31,7 @@ priv const HELD_OUT_OBSTACLES: [bros.sim.RoomObstacle; 2] = [
     bros.sim.RoomObstacle { left: -0.36, right: -0.33, bottom: 0.24, top: 0.28 },
 ]
 priv const HELD_OUT_STATIONARY_SEEDS: [u64; 3] = [101, 2027, 8191]
+priv const ADDITIONAL_STATIONARY_SEEDS: [u64; 6] = [1103, 4001, 7331, 16001, 32003, 65537]
 
 @derive(Copy)
 priv enum BenchmarkImu {
@@ -217,14 +218,17 @@ priv enum HeldOutMode {
     Replan
     WaypointDeadbands
     FinalWaypointDeadbands
+    RouteShortcuts
 }
 
-priv fn imu_calibration_held_out_benchmark(mode: HeldOutMode) -> u8 needs { std.sys.Stdio } {
+priv fn imu_calibration_held_out_benchmark(mode: HeldOutMode, additional_seeds: bool = false)
+    -> u8 needs { std.sys.Stdio } {
     try {
         let replan = !(mode is .Feedback)
+        let seeds = if additional_seeds { ADDITIONAL_STATIONARY_SEEDS[..] } else { HELD_OUT_STATIONARY_SEEDS[..] }
         let passed = true
         for obstacle in HELD_OUT_OBSTACLES {
-            for seed in HELD_OUT_STATIONARY_SEEDS {
+            for seed in seeds {
                 let fixture = ExploreFixture { obstacle, stationary_seed: seed }
                 std.sys.Stdio.write_out("Held out: obstacle x=[${obstacle.left}, ${obstacle.right}], y=[${obstacle.bottom}, ${obstacle.top}]; stationary seed $seed\n")?
                 for calibration in HELD_OUT_CALIBRATIONS {
@@ -245,11 +249,17 @@ priv fn imu_calibration_held_out_benchmark(mode: HeldOutMode) -> u8 needs { std.
                             fixture, true, .Replan)
                         passed = passed && refined_ok
                     }
-                    if mode is .FinalWaypointDeadbands {
+                    if mode is .FinalWaypointDeadbands || mode is .RouteShortcuts {
                         let recovered_ok = report_calibration(calibration, .Noisy, .WheelAssisted,
                             "wheel-assisted + final waypoint deadbands + replanning", GYRO_SEED, .FinalWaypointDeadbands,
-                            fixture, true, .Replan)
+                            fixture, mode is .FinalWaypointDeadbands, .Replan)
                         passed = passed && recovered_ok
+                    }
+                    if mode is .RouteShortcuts {
+                        let shortcut_ok = report_calibration(calibration, .Noisy, .WheelAssisted,
+                            "wheel-assisted + final waypoint deadbands + route shortcuts", GYRO_SEED, .FinalWaypointDeadbands,
+                            fixture, true, .ShortcutLongRoutes)
+                        passed = passed && shortcut_ok
                     }
                 }
             }
@@ -277,12 +287,13 @@ priv fn report_calibration(calibration: WheelCalibration, imu: BenchmarkImu, cor
             std.sys.Stdio.write_out("  Stationary IMU: $CALIBRATION_TICKS samples, bias ${gyro.bias} rad/s, noise band ±${gyro.noise_band} rad/s\n")?
         }
         std.sys.Stdio.write_out("  Coverage: free ${report.before.free} -> ${report.after.free} cells, occupied ${report.before.occupied} -> ${report.after.occupied} cells\n")?
-        if route_policy is .Replan {
+        if !(route_policy is .Follow) {
             for index in 0..report.routes.len() {
                 let route = report.routes[index]
                 let motion = route.motion
                 let counts = "turn ${motion.turning}, translate ${motion.translating}, realign ${motion.realigning}, face ${motion.facing}"
-                std.sys.Stdio.write_out("  Route ${index + 1}: ${route.reached}/${route.waypoints} waypoints, blocked after scan: ${route.blocked}; ticks: $counts\n")?
+                let skipped = if route.skipped > 0 { ", ${route.skipped} skipped" } else { "" }
+                std.sys.Stdio.write_out("  Route ${index + 1}: ${route.reached}/${route.waypoints} waypoints$skipped, blocked after scan: ${route.blocked}; ticks: $counts\n")?
                 if route.coverage is .Some(after) {
                     std.sys.Stdio.write_out("    At frontier: free ${after.free}, occupied ${after.occupied} cells\n")?
                 } else if !route.blocked {

@@ -74,6 +74,7 @@ priv enum WaypointControl {
 priv enum RoutePolicy {
     Follow
     Replan
+    ShortcutLongRoutes
 }
 
 @derive(Copy)
@@ -92,6 +93,7 @@ priv const NO_MOTION: MotionProgress = MotionProgress {
 
 priv struct RouteProgress {
     reached: u64,
+    skipped: u64,
     waypoints: u64,
     blocked: bool,
     motion: MotionProgress,
@@ -176,6 +178,23 @@ priv fn footprint_clear(grid: bros.nav_msgs.msg.OccupancyGrid, position: bros.ge
         let dx = position.x - std.f64.clamp(position.x, left, left + size)
         let dy = position.y - std.f64.clamp(position.y, bottom, bottom + size)
         if std.f64.hypot(dx, dy) <= radius { return false }
+    }
+    true
+}
+
+priv fn shortcut_clear(grid: bros.nav_msgs.msg.OccupancyGrid, start: bros.geometry_msgs.msg.Point,
+    target: bros.geometry_msgs.msg.Point) -> bool {
+    let dx = target.x - start.x
+    let dy = target.y - start.y
+    let length = std.f64.hypot(dx, dy)
+    let spacing = grid.info.resolution.to_f64() / 4.0
+    let intervals = std.num.max(1, (length / spacing).ceil().to_u64())
+    // The midpoint disks cover the entire sweep at the planner radius.
+    let radius = PLAN_RADIUS + length / (2.0 * intervals.to_f64()) + TOLERANCE
+    for i in 0..intervals {
+        let fraction = (i.to_f64() + 0.5) / intervals.to_f64()
+        let position = bros.geometry_msgs.msg.Point { x: start.x + dx * fraction, y: start.y + dy * fraction, z: start.z }
+        if !footprint_clear(grid, position, radius) { return false }
     }
     true
 }
@@ -339,15 +358,31 @@ priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [b
         let grid = planning_grid(explorer.mapper)
         let result = bros.navigation.plan_frontier(grid, explorer.odom, PLAN_RADIUS) catch { error => fail .Plan(error) }
         let .Route(path) = move result else { fail .NoFrontier }
+        // Keep the usual scan cadence on short routes. Only simplify when
+        // nominal grid travel would consume at least half the motion budget.
+        let shortcut = route_policy is .ShortcutLongRoutes &&
+            (path.poses.len() - 1).to_f64() * grid.info.resolution.to_f64() >= MAX_TICKS.to_f64() * DT * MAX_LINEAR / 2.0
         explorer.motion = NO_MOTION
         let progress = RouteProgress {
-            reached: 0, waypoints: path.poses.len(), blocked: false, motion: NO_MOTION, coverage: .None,
+            reached: 0, skipped: 0, waypoints: path.poses.len(), blocked: false, motion: NO_MOTION, coverage: .None,
         }
         defer {
             progress.motion = explorer.motion
             explorer.routes.push(move progress)
         }
-        for index in 0..path.poses.len() {
+        let index: u64 = 0
+        while index < path.poses.len() {
+            if shortcut {
+                let candidate = path.poses.len() - 1
+                while candidate > index {
+                    if shortcut_clear(grid, explorer.odom.pose.position, path.poses[candidate].pose.position) {
+                        progress.skipped += candidate - index
+                        index = candidate
+                        break
+                    }
+                    candidate -= 1
+                }
+            }
             let previous_tick = explorer.ticks
             let final_waypoint = index + 1 == path.poses.len()
             follow_waypoint(mut explorer, mut drive, obstacles, grid, path.poses[index].pose, final_waypoint, limit, control)?
@@ -355,7 +390,7 @@ priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [b
             if explorer.ticks != previous_tick {
                 scan_room(mut explorer, drive, obstacles)?
                 grid = planning_grid(explorer.mapper)
-                if route_policy is .Replan && !final_waypoint {
+                if !(route_policy is .Follow) && !final_waypoint {
                     // Recheck the current footprint and the remaining cardinal
                     // center-to-center legs. Each executed step also checks its
                     // sweep from the actual estimated pose.
@@ -367,6 +402,7 @@ priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [b
                     if progress.blocked { break }
                 }
             }
+            index += 1
         }
         if progress.blocked {
             // Replacing an invalidated route spends an existing route slot.
@@ -511,6 +547,13 @@ pub fn main() -> u8 {
                 if args.len() == 4 && args[3] == "--final-waypoint-deadbands" {
                     return imu_calibration_held_out_benchmark(.FinalWaypointDeadbands)
                 }
+                if args.len() == 5 && args[3] == "--final-waypoint-deadbands" && args[4] == "--route-shortcuts" {
+                    return imu_calibration_held_out_benchmark(.RouteShortcuts)
+                }
+                if args.len() == 6 && args[3] == "--final-waypoint-deadbands" &&
+                    args[4] == "--route-shortcuts" && args[5] == "--additional-seeds" {
+                    return imu_calibration_held_out_benchmark(.RouteShortcuts, true)
+                }
             }
         }
         let pose_source: PoseSource = if args.is_empty() {
@@ -518,7 +561,7 @@ pub fn main() -> u8 {
         } else if args.len() == 1 && args[0] == "--wheel-pose" {
             .Wheels
         } else {
-            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu | --imu-sensitivity | --imu-calibration | --imu-calibration-stress | --imu-calibration-stress-feedback | --imu-calibration-held-out [--replan [--waypoint-deadbands | --final-waypoint-deadbands]]]]")
+            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu | --imu-sensitivity | --imu-calibration | --imu-calibration-stress | --imu-calibration-stress-feedback | --imu-calibration-held-out [--replan [--waypoint-deadbands | --final-waypoint-deadbands [--route-shortcuts [--additional-seeds]]]]]]")
             return 1
         }
         try {

@@ -429,3 +429,51 @@ timed out at 1,200 ticks in the remaining 14 cases, all with the moved
 obstacle. The benchmark exited 1. All 192 runs including the two other
 controllers stopped at zero twist. Varying calibration alone gave little
 evidence of improvement for the moved obstacle.
+
+### Experimental shortcuts on long routes
+
+```sh
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-held-out --replan --final-waypoint-deadbands --route-shortcuts
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-held-out --replan --final-waypoint-deadbands --route-shortcuts --additional-seeds
+```
+
+Each command compares shortcuts with final-waypoint deadbands on the same
+cases. The shortcut controller follows short routes normally, so it still
+scans at each reached waypoint on the initial moved-obstacle route. It only
+tries to skip waypoints if the planned cardinal travel alone would take at
+least half of the 1,200-tick budget at maximum speed (2.64 m). It picks the
+furthest remaining waypoint whose 0.13 m swept disk fits in known free
+space from the current estimated odometry position. Overlapping, enlarged
+disks certify the whole straight segment, including between samples. If no
+shortcut passes, the controller takes the next planned waypoint.
+
+Scans at reached waypoints revalidate the remaining route before further
+motion. The per-tick swept blind-zone check, simulator collision guard,
+final heading requirement, map growth gate, and tick and route limits
+still apply. The simulator's true pose and obstacles are not inputs to
+the shortcut check.
+
+| Cases | Obstacle placement | Final-waypoint deadbands | With long-route shortcuts |
+| --- | --- | ---: | ---: |
+| Original three seeds | Original | 12/12 | 12/12 |
+| Original three seeds | Moved | 5/12 | 7/12 |
+| Additional six seeds | Original | 24/24 | 24/24 |
+| Additional six seeds | Moved | 10/24 | 13/24 |
+
+No completed case regressed. The five recoveries skipped 62–67 waypoints
+on the long replacement route, then reached a second frontier and passed
+the map growth gate in 982–1,178 ticks. Fewer stops left more time for that
+second frontier. Different scan locations also changed the map and the
+next route. Four other moved-obstacle timeouts became `UnsafeMotion`: a new
+scan invalidated their third and last route before further motion. All 360
+runs, including controls,
+ended at zero twist, and neither of the two compared controllers reported a
+collision veto or a drive error. Both commands still exit 1 because some
+trials remain incomplete.
+
+Applying the same shortcut check to every route instead dropped the
+moved-obstacle scan counts to 2–4 on the original three seeds. It traded four
+recoveries for four regressions there and eight recoveries for nine
+regressions on the additional seeds. Applying it only after a frontier had
+already failed the growth check saved some time but recovered no completions
+in either set. Neither variant was retained.
