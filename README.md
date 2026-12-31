@@ -438,8 +438,8 @@ bounds pending reassembly to 32 samples and 16 MiB.
 
 Reliable topic writers retain up to 1,000 samples and 16 MiB of payload per
 endpoint. Service writers are capped at 100 samples. Reliable topic writers accept
-serialized samples up to 1 MiB, using `DATA_FRAG`
-above 65,447 bytes. The reader requests missing sequence numbers
+serialized samples up to 1 MiB, using `DATA_FRAG` above 65,435 bytes
+with `INFO_TS` or 65,447 bytes without it. The reader requests missing sequence numbers
 and releases repaired messages in order. Once history evicts a requested
 sample, the writer sends a GAP so the reader can continue. Repair requires
 continued polling. Call `bros.Transport.poll()` to advance every endpoint
