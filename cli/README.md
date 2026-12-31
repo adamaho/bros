@@ -805,6 +805,7 @@ sequentially because they share the client slots.
 ```sh
 .blood/bros service call /empty std_srvs/srv/Empty
 .blood/bros service call /trigger std_srvs/srv/Trigger '{}'
+.blood/bros service call /trigger std_srvs/srv/Trigger --timeout 0.5
 .blood/bros service call /enabled std_srvs/srv/SetBool '{data: true}'
 printf 'data: true\n' | .blood/bros service call /enabled std_srvs/srv/SetBool --stdin
 .blood/bros service call /map nav_msgs/srv/GetMap
@@ -832,9 +833,13 @@ just before sending. `header: auto` leaves `frame_id` empty.
 used by `ros2 service call`, including the full occupancy grid for
 `GetMap` and all returned poses for `GetPlan`. A valid reply with
 `success=False` or an empty path is still a completed call.
-Input is validated before discovery. Discovery and the reply share a
-five-second deadline. Invalid arguments exit 2; an input I/O error,
-timeout, transport failure, or invalid reply exits 1.
+Input is validated before discovery. By default, discovery and the reply
+share a five-second deadline. Pass `--timeout SECONDS` or
+`--timeout=SECONDS` to set a separate response budget starting after the
+request is sent. Discovery and dispatch still have five seconds.
+The explicit timeout accepts finite values from one nanosecond to 60 seconds.
+Invalid arguments exit 2; an input I/O error, timeout, transport failure,
+or invalid reply exits 1.
 
 The client uses UDPv4 loopback in `ROS_DOMAIN_ID`. By default it uses
 slots 1 and 2 and expects a stock ROS peer on slot 0. With `--blood-peer`,

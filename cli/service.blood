@@ -23,6 +23,7 @@ priv struct ServiceTarget {
     name: str,
     type_name: str,
     peer_request_slot: u64,
+    response_timeout_ns: Option<u64> = .None,
 }
 
 priv struct ServiceCommand {
@@ -31,12 +32,22 @@ priv struct ServiceCommand {
 }
 
 priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
-    let usage = UsageError { message: "expected service call NAME TYPE [REQUEST | --stdin] [--blood-peer]" }
+    let usage = UsageError { message: "expected service call NAME TYPE [REQUEST | --stdin] [--timeout SECONDS] [--blood-peer]" }
     if args.len() < 4 || args[1] != "call" { fail usage }
     let blood_peer = false
     let stdin = false
+    let response_timeout_ns: Option<u64> = .None
     let operands: Vec<str> = []
-    for arg in args[2..] {
+    let at: u64 = 2
+    while at < args.len() {
+        let arg = args[at]
+        if is_timeout_option(arg) {
+            if response_timeout_ns.is_some() { fail UsageError { message: "--timeout may only be specified once" } }
+            let timeout_ns = parse_timeout(args, mut at)?
+            if timeout_ns == 0 { fail UsageError { message: "--timeout must be at least one nanosecond" } }
+            response_timeout_ns = .Some(timeout_ns)
+            continue
+        }
         match arg {
             "--blood-peer" if !blood_peer => blood_peer = true,
             "--stdin" if !stdin => stdin = true,
@@ -45,6 +56,7 @@ priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
                 operands.push(arg.clone())
             },
         }
+        at += 1
     }
     if operands.len() < 2 || (stdin && operands.len() == 3) { fail usage }
 
@@ -64,6 +76,7 @@ priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
         name,
         type_name: type_name.clone(),
         peer_request_slot: if blood_peer { peer_slot } else { 0 },
+        response_timeout_ns,
     }
     if stdin { return .ServiceStdin(move target) }
     let input = if operands.len() == 3 { operands[2] } else { "{}" }
@@ -233,7 +246,12 @@ priv fn query_service(domain: u32, command: ServiceCommand) -> str
     let (local, peer_reply) = if peer == 0 { (1u64, 0u64) } else { (13u64, peer + 1) }
     let client = bros.services.SerializedClient.open(domain, local, peer, peer_reply, target.name, target.type_name, 1)?
     defer client.close()
+    request_service(mut client, timer, command)?
+}
 
+priv fn request_service(mut client: bros.services.SerializedClient, timer: std.time.Timer, command: ServiceCommand)
+    -> str needs { std.sys.Net, std.sys.Clock } fails { ServiceCallError } {
+    let target = command.target
     let call_error = ServiceCallError { message: "service call failed (${target.name})" }
     let timeout = ServiceCallError { message: "timed out waiting for service (${target.name})" }
     let invalid = ServiceCallError { message: "invalid service request (${target.name})" }
@@ -241,8 +259,16 @@ priv fn query_service(domain: u32, command: ServiceCommand) -> str
     if !ready { fail timeout }
     let request = prepare_service_request(command.request) catch { _ => fail invalid }
     let bytes = service_request_payload(request) catch { _ => fail invalid }
-    let reply = dispatch_cli_service(mut client, timer, bytes) catch { _ => fail call_error }
-    let .Some(payload) = reply else { fail timeout }
+    let pending = client.send_request_before(bytes, timer, SERVICE_TIMEOUT_NS) catch { _ => fail call_error }
+    let .Some(id) = pending else { fail timeout }
+    let (reply_timer, reply_budget_ns) = if target.response_timeout_ns is .Some(budget_ns) {
+        (std.time.Timer.start(), budget_ns)
+    } else { (timer, SERVICE_TIMEOUT_NS) }
+    let reply = wait_service_reply(reply_timer, reply_budget_ns) { client.take_response(id)? } catch { _ => fail call_error }
+    let .Some(payload) = reply else {
+        if target.response_timeout_ns.is_none() { fail timeout }
+        fail ServiceCallError { message: "timed out waiting for response from service (${target.name})" }
+    }
     let response = service_response_repr(request, payload) catch {
         _ => fail ServiceCallError { message: "invalid service response (${target.name})" },
     }
