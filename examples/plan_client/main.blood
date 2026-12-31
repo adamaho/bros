@@ -30,18 +30,29 @@ priv fn call(mut client: bros.services.SerializedClient, request: bros.nav_msgs.
     fails { bros.services.Error, std.Malformed, std.Overflow, ProbeError } {
     let payload = request.encode()?
     let timer = std.time.Timer.start()
-    while timer.elapsed_ns() < WAIT_NS && !client.poll()? {
+    let ready = false
+    while timer.elapsed_ns() < WAIT_NS {
+        if client.poll()? {
+            ready = timer.elapsed_ns() < WAIT_NS
+            break
+        }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, WAIT_NS.saturating_sub(timer.elapsed_ns()))))
+    }
+    if !ready {
+        fail ProbeError { message: "$label: discovery timed out" }
     }
     let .Some(id) = client.send_request_before(payload, timer, WAIT_NS)? else {
         fail ProbeError { message: "$label: timed out sending request" }
     }
     errdefer { let _ = client.remove_pending_request(id) }
-    while timer.elapsed_ns() < WAIT_NS {
+    while true {
+        // Check for a reply once more after the final bounded sleep.
         if move client.take_response(id)? is .Some(reply) {
             return bros.nav_msgs.srv.GetPlanResponse.decode(reply)?
         }
-        std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, WAIT_NS.saturating_sub(timer.elapsed_ns()))))
+        let remaining = WAIT_NS.saturating_sub(timer.elapsed_ns())
+        if remaining == 0 { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, remaining)))
     }
     fail ProbeError { message: "$label: timed out waiting for reply" }
 }
