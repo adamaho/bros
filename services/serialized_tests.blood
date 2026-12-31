@@ -44,6 +44,16 @@ test "serialized server rolls back sockets when the request user port is occupie
     }
 }
 
+priv fn match_serialized_server(mut server: SerializedServer, client: Client)
+    needs { AddTwoIntsTransport, std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl } fails { Error } {
+    for _ in 0..8 {
+        let ready = server.poll()?
+        if client.server_is_ready()? && ready { return }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+    }
+    fail .Unavailable
+}
+
 test "serialized server releases a bounded pending entry on discard" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
         let domain: u32 = 182
@@ -54,11 +64,7 @@ test "serialized server releases a bounded pending entry on discard" {
         defer server.close()
         provide { AddTwoIntsTransport.Loopback(domain, peer, slot, slot + 1, .Client, 2) } {
             let client = AddTwoIntsTransport.create_client(name)
-            for _ in 0..8 {
-                let ready = server.poll()?
-                if client.server_is_ready()? && ready { break }
-                std.sys.Clock.Test.advance(std.time.millis(250))
-            }
+            match_serialized_server(mut server, client)?
             let first_id = client.send_request(bros.example_interfaces.srv.AddTwoIntsRequest { a: 1, b: 2 })?
             let second_id = client.send_request(bros.example_interfaces.srv.AddTwoIntsRequest { a: 3, b: 4 })?
             let .Some(first) = server.take_request()? else { fail Error.UnknownRequest }
@@ -76,6 +82,35 @@ test "serialized server releases a bounded pending entry on discard" {
             assert (try server.send_response(second.id, payload)) is .Err(.UnknownRequest)
             let .Some(response) = client.take_response(second_id)? else { fail Error.UnknownRequest }
             assert response.sum == 7
+        }
+    }
+}
+
+test "serialized server retains request correlation after an oversized response fails" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let slot: u64 = 116
+        let peer = slot + 2
+        let name = "/service_udp/serialized_retry"
+        let server = SerializedServer.open(domain, slot, peer, peer + 1, name, "example_interfaces/srv/AddTwoInts", 1)?
+        defer server.close()
+        provide { AddTwoIntsTransport.Loopback(domain, peer, slot, slot + 1, .Client, 1) } {
+            let client = AddTwoIntsTransport.create_client(name)
+            match_serialized_server(mut server, client)?
+            let client_id = client.send_request(bros.example_interfaces.srv.AddTwoIntsRequest { a: 20, b: 22 })?
+            let .Some(request) = server.take_request()? else { fail Error.UnknownRequest }
+
+            // Larger than the maximum IPv4 UDP payload, even without DDS framing.
+            let oversized = Vec.filled(65_508, 0u8)
+            assert (try server.send_response(request.id, oversized)) is .Err(.Unavailable)
+            assert client.take_response(client_id)?.is_none()
+
+            let message = bros.example_interfaces.srv.AddTwoIntsRequest.decode(request.payload)?
+            let payload = bros.example_interfaces.srv.AddTwoIntsResponse { sum: message.a + message.b }.encode()
+            server.send_response(request.id, payload)?
+            let .Some(response) = client.take_response(client_id)? else { fail Error.UnknownRequest }
+            assert response.sum == 42
+            assert (try server.send_response(request.id, payload)) is .Err(.UnknownRequest)
         }
     }
 }
