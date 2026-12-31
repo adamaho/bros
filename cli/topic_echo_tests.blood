@@ -69,20 +69,65 @@ test "topic echo infers scalar fields and reports scalar field errors without us
     }
 }
 
-test "topic echo validates deferred options against the discovered type" {
+test "String topic echo selects data with an explicit or inferred type" {
+    let explicit = parse_topic_command(["topic", "echo", "/chatter", "std_msgs/msg/String", "--once", "--field", ".data.."])?
+    assert explicit.action is .EchoString(true)
     let writer = query_endpoint("rt/chatter", "std_msgs::msg::dds_::String_", 1, 0x03)
     let command = parse_topic_command(["topic", "echo", "/chatter", "--once", "--field", "data"])?
-    let rejected = try {
-        let _ = resolve_topic_echo(command, [writer])?
-        false
-    } catch {
-        UsageError { message } => message.contains("--field"),
-        _ => ?,
+    assert resolve_topic_echo(command, [writer])?.action is .EchoString(true)
+}
+
+test "String topic echo rejects malformed fields without usage" {
+    let writer = query_endpoint("rt/chatter", "std_msgs::msg::dds_::String_", 1, 0x03)
+    for (field, expected) in [
+        ("...", "Invalid field value '...'"),
+        ("other", "Invalid field 'other': 'String' object has no attribute 'other'"),
+        ("data.extra", "Invalid field 'data.extra': 'str' object has no attribute 'extra'"),
+    ] {
+        let explicit = try parse_topic_command(["topic", "echo", "/chatter", "std_msgs/msg/String", "--once", "--field", field.clone()])
+        let .Err(UsageError { message, show_usage: false }) = explicit else { assert false; return }
+        assert message == expected
+        let inferred = parse_topic_command(["topic", "echo", "/chatter", "--once", "--field", field.clone()])?
+        let message = try {
+            let _ = resolve_topic_echo(inferred, [writer.clone()])?
+            ""
+        } catch {
+            TopicFieldError { message } => message,
+            _ => ?,
+        }
+        assert message == expected
     }
-    assert rejected
     assert (try parse_topic_command(["topic", "echo", "/chatter", "--field", "data"])).is_err()
     assert (try parse_topic_command(["topic", "echo", "/chatter", "--once", "--field"])).is_err()
+    assert (try parse_topic_command(["topic", "echo", "/chatter", "--once", "--field", "data", "--field", "data"])).is_err()
     assert (try parse_topic_command(["topic", "echo", "/chatter", "--once", "--no-arr", "--no-arr"])).is_err()
+}
+
+test "String topic echo prints padded samples, unquoted fields and long strings" {
+    let long = std.text.repeat("é", 129)
+    let padded: [u8] = b"\x00\x01\x00\x02\x02\x00\x00\x00a\x00\x00\x00"
+    let samples = [
+        (padded.to_vec(), "a", "\"a\""),
+        (bros.encode_string("héllo 🤖")?, "héllo 🤖", "\"héllo 🤖\""),
+        (bros.encode_string("")?, "", "\"\""),
+        (bros.encode_string("first\nsecond\n")?, "first\nsecond\n", "\"first\\nsecond\\n\""),
+        (bros.encode_string(long)?, long.clone(), "\"$long\""),
+    ]
+    let full = parse_topic_command(["topic", "echo", "/chatter", "std_msgs/msg/String",
+        "--once", "--qos-durability", "transient_local"])?
+    let selected = TopicCommand { action: .EchoString(true), ..full.clone() }
+    for (payload, field, quoted) in samples {
+        provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let pub_id = bros.Transport.advertise(bros.EndpointConfig {
+                topic: "/chatter", type_name: "std_msgs/msg/String", qos: full.qos,
+            })?
+            bros.Transport.publish(pub_id, payload)?
+            let wait = EchoWait { timer: std.time.Timer.start() }
+            run_echo(selected, wait, fixed_echo_peers)?
+            run_echo(full, wait, fixed_echo_peers)?
+            assert std.sys.Stdio.Capture.stdout_text()? == "$field\n---\ndata: $quoted\n---\n"
+        }
+    }
 }
 
 test "topic echo only waits for a sample within the remaining overall budget" {
