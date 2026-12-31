@@ -16,20 +16,22 @@ priv enum TelemetryError {
 }
 
 priv struct Telemetry {
+    first: [i64; 6],
     last: [i64; 6],
     stamp_topics: Map<i64, u64>,
     shared_stamp: i64,
-    clock_advanced: bool,
+    clock_stamps: Vec<i64>,
     saw_motion: bool,
     stopped_since: i64,
 }
 
 priv fn new_telemetry() -> Telemetry {
     Telemetry {
+        first: [0; 6],
         last: [0; 6],
         stamp_topics: Map.new(),
         shared_stamp: 0,
-        clock_advanced: false,
+        clock_stamps: [],
         saw_motion: false,
         stopped_since: 0,
     }
@@ -46,8 +48,9 @@ priv fn record_stamp(mut state: Telemetry, topic: u64, stamp: bros.builtin_inter
     if ns <= state.last[topic] || ns % period != 0 {
         fail .Invalid { topic: TOPICS[topic].clone(), detail: "unexpected stamp $ns after ${state.last[topic]} ns" }
     }
-    if topic == CLOCK && state.last[CLOCK] > 0 { state.clock_advanced = true }
+    if state.first[topic] == 0 { state.first[topic] = ns }
     state.last[topic] = ns
+    if topic == CLOCK { state.clock_stamps.push(ns) }
 
     // A scan can only match stamps at its cadence. Join by payload time, not receipt order.
     if state.shared_stamp == 0 && ns % SCAN_NS == 0 {
@@ -77,8 +80,20 @@ priv fn record_odom(mut state: Telemetry, odom: bros.nav_msgs.msg.Odometry) fail
 }
 
 priv fn complete(state: Telemetry) -> bool {
-    state.shared_stamp > 0 && state.clock_advanced &&
-        state.stopped_since > 0 && std.num.min(state.last[ODOM], state.last[CLOCK]) - state.stopped_since >= STOP_NS
+    if state.shared_stamp == 0 || state.stopped_since == 0 { return false }
+    for topic in 0..TOPICS.len() {
+        if state.first[topic] == state.last[topic] { return false }
+    }
+
+    // Only count clock samples inside the current zero-odometry interval.
+    let first_clock: i64 = 0
+    for ns in state.clock_stamps {
+        if ns < state.stopped_since { continue }
+        if ns > state.last[ODOM] { break }
+        if first_clock == 0 { first_clock = ns }
+        if ns - first_clock >= STOP_NS { return true }
+    }
+    false
 }
 
 priv fn valid_scan(scan: bros.sensor_msgs.msg.LaserScan) -> bool {

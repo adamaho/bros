@@ -7,14 +7,14 @@ on slot 1 and `burger_drive` on slot 0. The observer does not advertise
 `/cmd_vel` or send velocity commands.
 
 The observer polls `/clock`, `/odom`, `/scan`, `/tf`, `/imu`, and
-`/joint_states` together. It checks that stamps advance on each stream
-at the expected simulation cadence and that all six streams share at
-least one payload stamp. Streams may start at different times or miss
-samples. It also checks the 360-beam `base_scan` geometry and range
-values. To succeed, it must see nonzero odometry twist, followed by
-zero-twist samples spanning at least 200 ms of advancing odometry and
-simulation clock time. Invalid telemetry or a 12-second timeout exits
-with status 1; a launcher dry run does not produce the required motion.
+`/joint_states` together. It requires at least two distinct, advancing
+stamps on each stream at the expected simulation cadence and at least
+one payload stamp shared by all six. Streams may start at different
+times or miss samples. It also checks the 360-beam `base_scan` geometry
+and range values. To succeed, it must see nonzero odometry twist,
+followed by a zero-twist interval containing two `/clock` samples at
+least 200 ms apart. Invalid telemetry or a 12-second timeout exits with
+status 1; a launcher dry run does not produce the required motion.
 
 From the workspace root on Linux:
 
