@@ -146,14 +146,21 @@ priv fn send_discovery(mut state: SendDiscovery, raw: [u8], local: [u8; 12], rem
         subscriptions: state.subscriptions, reader: state.reader, publication: state.publication,
     }
     let addressed_to_us = true
-    let ack: Option<bros.rtps.AckNack> = .None
+    let from_peer = true
+    let reply_allowed = false
+    let reply_required = false
     while message.next()? is .Some(sub) {
+        if sub.id == INFO_SRC {
+            if sub.body.len() < 20 { fail std.Malformed { at: sub.body.len() } }
+            from_peer = std.bytes.eq(sub.body[8..20], remote)
+            continue
+        }
         if sub.id == INFO_DST {
             if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
             addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
             continue
         }
-        if !addressed_to_us { continue }
+        if !addressed_to_us || !from_peer { continue }
         if sub.id == bros.rtps.ACKNACK {
             if updated.publication is .Sent {
                 let reply = bros.rtps.parse_acknack(sub)?
@@ -165,18 +172,30 @@ priv fn send_discovery(mut state: SendDiscovery, raw: [u8], local: [u8; 12], rem
             }
             continue
         }
+        if sub.id == bros.rtps.GAP {
+            let gap = bros.rtps.parse_gap(sub)?
+            if gap.writer_id != SUBSCRIPTIONS_WRITER { continue }
+            if gap.reader_id != SUBSCRIPTIONS_READER && gap.reader_id != [0; 4] { continue }
+            updated.subscriptions.on_gap(gap)
+            continue
+        }
         if sub.id == bros.rtps.HEARTBEAT {
             let beat = bros.rtps.parse_heartbeat(sub)?
             if beat.writer_id != SUBSCRIPTIONS_WRITER { continue }
             if beat.reader_id != SUBSCRIPTIONS_READER && beat.reader_id != [0; 4] { continue }
-            let response = updated.subscriptions.on_heartbeat(beat, SUBSCRIPTIONS_READER)?
-            if !beat.final_flag || !response.final_flag { ack = .Some(response) }
+            updated.subscriptions.observe_heartbeat(beat)?
+            // A final liveliness-only HEARTBEAT does not trigger a reply.
+            reply_allowed = reply_allowed || !beat.final_flag || !beat.liveliness
+            reply_required = reply_required || !beat.final_flag
             continue
         }
         let .Some(sample) = bros.rtps.decode_sedp_data(sub, remote)? else { continue }
         if !(sample.kind is .Subscription) || !updated.subscriptions.deliver(sample.writer_sn) { continue }
         if send_reader(sample.endpoint) is .Some(reader) { updated.reader = .Some(reader) }
     }
+    let ack = if reply_allowed {
+        updated.subscriptions.heartbeat_reply(SUBSCRIPTIONS_READER, SUBSCRIPTIONS_WRITER, reply_required)?
+    } else { .None }
     state = move updated
     ack
 }

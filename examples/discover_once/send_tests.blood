@@ -22,3 +22,47 @@ test "send probe ignores a publication ACK until its announcement has been sent"
     let _ = send_discovery(mut state, packet, local, remote)?
     assert state.publication is .Acked
 }
+
+test "send probe accepts a subscription after a full-window GAP and ACKs the completed packet" {
+    let local: [u8; 12] = [1; 12]
+    let remote: [u8; 12] = [2; 12]
+    let guid: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 7, 4]
+    let packet = send_packet(remote, local)
+    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: SUBSCRIPTIONS_READER,
+        writer_id: SUBSCRIPTIONS_WRITER,
+        first_sn: 1,
+        last_sn: 257,
+        count: 1,
+        final_flag: false,
+        liveliness: false,
+    }, true)?)
+    packet.push_bytes([bros.rtps.GAP, 1, 28, 0])
+    packet.push_bytes(SUBSCRIPTIONS_READER)
+    packet.push_bytes(SUBSCRIPTIONS_WRITER)
+    // gapStart = 1, bitmapBase = 257, no additional bits.
+    packet.push_bytes(b"\0\0\0\0\x01\0\0\0\0\0\0\0\x01\x01\0\0\0\0\0\0")
+    let payload = bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
+        endpoint_guid: guid,
+        topic_name: CHATTER_TOPIC,
+        type_name: CHATTER_TYPE,
+        reliability: .BestEffort,
+        durability: .Volatile,
+        unicast: [bros.rtps.Udpv4Locator { address: LOOPBACK, port: 7411 }],
+    }, .Subscription)?
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: SUBSCRIPTIONS_READER,
+        writer_id: SUBSCRIPTIONS_WRITER,
+        writer_sn: 257,
+        inline_qos: .None,
+        payload,
+    }, true)?)
+    let state = SendDiscovery {
+        subscriptions: bros.rtps.ReaderState.new(), reader: .None, publication: .Pending,
+    }
+
+    let .Some(ack) = send_discovery(mut state, packet, local, remote)? else { fail std.Malformed { at: 0 } }
+    assert state.reader is .Some(reader) && reader.guid == guid && reader.port == 7411
+    assert ack.reader_id == SUBSCRIPTIONS_READER && ack.writer_id == SUBSCRIPTIONS_WRITER
+    assert ack.final_flag && ack.reader_sn_state.base() == 258 && ack.reader_sn_state.num_bits() == 0
+}
