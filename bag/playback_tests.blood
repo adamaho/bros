@@ -530,6 +530,35 @@ test "MCAP playback freezes the remaining delay through repeated pauses" {
     }
 }
 
+test "MCAP startup delay is bounded and leaves offset and rate deadlines in bag time" {
+    let bag = clock_bag()
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    for timestamp in [100u64, 120, 130] {
+        bag.messages.push(sample(1, timestamp, data))
+    }
+    let plan = Plan.with_options(move bag, ["/clock"], Options {
+        start_offset_ns: .Some(10), rate: 2.0, playback_duration_ns: .Some(10),
+    })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let cursor = plan.open_recorded_after(bros.QoS.default(), 10_000_000)?
+        cursor.pause()
+        assert cursor.wait_step(std.time.millis(10))? is .Pending { wait_ns: 10_000_000 }
+        assert std.sys.Clock.Test.reading() == 0
+        assert !cursor.play_next()?
+        std.sys.Clock.Test.advance(std.time.millis(2))
+        cursor.resume()
+        cursor.poll()?
+        assert cursor.wait_step(std.time.millis(10))? is .Pending { wait_ns: 7_000_000 }
+        assert std.sys.Clock.Test.reading() == 3_000_000
+        std.sys.Clock.Test.advance(std.time.millis(7))
+        assert cursor.step()? is .Pending { wait_ns: 5 }
+        std.sys.Clock.Test.advance(std.time.nanos(5))
+        assert cursor.step()? is .Published
+        assert cursor.step()? is .Finished
+        let _ = cursor.close()?
+    }
+}
+
 test "MCAP playback steps one message at a time and resumes from its scheduled time" {
     let bag = clock_bag()
     let first = b"\0\x01\0\0\x01\0\0\0\0\0\0\0"

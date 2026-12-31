@@ -1,8 +1,8 @@
 namespace bros_cli
 
-priv const PLAY_WARMUP_MS: u64 = 2_000
-priv const PLAY_DRAIN_MS: u64 = 500
-priv const PLAY_POLL_MS: u64 = 10
+priv const PLAY_WARMUP_NS: u64 = 2_000_000_000
+priv const PLAY_DRAIN_NS: u64 = 500_000_000
+priv const PLAY_POLL_NS: u64 = 10_000_000
 priv const PLAYER_CONTROL_SLOTS: u64 = 7
 
 priv fn player_control_slot(local_slot: u64, peer_slot: u64) -> u64 {
@@ -43,41 +43,42 @@ priv fn plan_bag_playback(playback: BagPlayback) -> bros.bag.playback.Plan
     }
 }
 
-priv fn poll_playback(mut cursor: bros.bag.playback.Cursor, duration_ms: u64)
+priv fn poll_playback(mut cursor: bros.bag.playback.Cursor, duration_ns: u64)
     needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
     let timer = std.time.Timer.start()
-    while timer.elapsed_ms() < duration_ms {
+    while timer.elapsed_ns() < duration_ns {
         cursor.poll()?
-        let remaining = duration_ms.saturating_sub(timer.elapsed_ms())
-        std.sys.Clock.sleep(std.time.millis(std.num.min(PLAY_POLL_MS, remaining).to_i64()))
+        let remaining = duration_ns.saturating_sub(timer.elapsed_ns())
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(PLAY_POLL_NS, remaining)))
     }
 }
 
-priv fn play_bag(move plan: bros.bag.playback.Plan)
+priv fn play_bag(move plan: bros.bag.playback.Plan, delay_ns: u64)
     needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
     let cursor = plan.open_recorded(bros.QoS.default())?
     defer {
         let _ = cursor.close()?
     }
-    poll_playback(mut cursor, PLAY_WARMUP_MS)?
+    // The explicit delay doubles as discovery time, with the usual warmup as a minimum.
+    poll_playback(mut cursor, std.num.max(PLAY_WARMUP_NS, delay_ns))?
     while true {
         cursor.poll()?
         if cursor.wait_step(std.time.millis(1))? is .Finished { break }
     }
-    poll_playback(mut cursor, PLAY_DRAIN_MS)?
+    poll_playback(mut cursor, PLAY_DRAIN_NS)?
 }
 
-priv fn play_bag_paused(move plan: bros.bag.playback.Plan, domain: u32, local_slot: u64, peer_slot: u64)
+priv fn play_bag_paused(move plan: bros.bag.playback.Plan, domain: u32, playback: BagPlayback)
     needs { bros.Transport, std.sys.Clock, std.sys.Net, std.sys.Random }
     fails { bros.TransportError, bros.services.Error } {
-    let cursor = plan.open_recorded(bros.QoS.default())?
+    let cursor = plan.open_recorded_after(bros.QoS.default(), playback.delay_ns)?
     defer {
         let _ = cursor.close()?
     }
     cursor.pause()
     let owner = bros.EndpointOwner { name: "rosbag2_player", node_namespace: "/" }
-    let controls = bros.bag.playback.PlayerControls.open_with_rate(owner, domain, player_control_slot(local_slot, peer_slot),
-        peer_slot, 10)?
+    let slot = player_control_slot(playback.local_slot, playback.peer_slot)
+    let controls = bros.bag.playback.PlayerControls.open_with_rate(owner, domain, slot, playback.peer_slot, 10)?
     defer controls.close()
     let drain: Option<std.time.Timer> = .None
     while true {
@@ -85,13 +86,13 @@ priv fn play_bag_paused(move plan: bros.bag.playback.Plan, domain: u32, local_sl
         let _ = controls.poll(mut cursor)?
         if cursor.wait_step(std.time.millis(1))? is .Finished {
             if drain is .Some(timer) {
-                if timer.elapsed_ms() >= PLAY_DRAIN_MS { break }
+                if timer.elapsed_ns() >= PLAY_DRAIN_NS { break }
             } else {
                 drain = .Some(std.time.Timer.start())
             }
         }
         if cursor.is_paused() || drain.is_some() {
-            std.sys.Clock.sleep(std.time.millis(PLAY_POLL_MS.to_i64()))
+            std.sys.Clock.sleep(std.time.nanos(PLAY_POLL_NS))
         }
     }
 }
