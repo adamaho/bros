@@ -7,6 +7,11 @@ test "topic info and type accept graph discovery options and require an absolute
     }
     assert info.kind is .Info
     assert info.operand == "/odom" && info.options.peer_slots == [0] && info.options.local_slot == 1
+    assert !info.options.verbose
+    let verbose = parse_topic_query(["topic", "info", "/odom", "-v", "--peer-slot", "2"])?
+    assert verbose.options.verbose && verbose.options.peer_slots == [2]
+    let long_verbose = parse_topic_query(["topic", "info", "--verbose", "/odom"])?
+    assert long_verbose.options.verbose && long_verbose.operand == "/odom"
     let .TopicQuery(query) = parse_command(["topic", "type", "/cmd_vel", "--spin-time", "0.5",
         "--peer-slot", "1", "--peer-slot", "0", "--local-slot", "3"])? else {
         assert false
@@ -16,12 +21,52 @@ test "topic info and type accept graph discovery options and require an absolute
     assert query.operand == "/cmd_vel" && query.options.spin_ns == 500_000_000
     assert query.options.peer_slots == [1, 0] && query.options.local_slot == 3
     assert (try parse_command(["topic", "info"])).is_err()
+    assert (try parse_command(["topic", "info", "--verbose"])).is_err()
+    assert (try parse_command(["topic", "info", "/odom", "--spin-time", "-v", "1"])).is_err()
     assert (try parse_command(["topic", "type", "odom"])).is_err()
+    assert (try parse_command(["topic", "type", "/odom", "-v"])).is_err()
+    assert (try parse_command(["topic", "find", "std_msgs/msg/String", "--verbose"])).is_err()
     assert (try parse_command(["topic", "info", "/odom", "-t"])).is_err()
     assert (try parse_command(["topic", "info", "/odom", "-c"])).is_err()
     assert (try parse_command(["topic", "type", "/odom", "--count-topics"])).is_err()
     assert (try parse_command(["topic", "type", "/odom", "--include-hidden-topics"])).is_err()
     assert (try parse_command(["topic", "type", "/odom", "--local-slot", "0"])).is_err()
+}
+
+test "verbose topic info joins the owner by participant and endpoint GID and prints advertised QoS" {
+    let writer = query_endpoint("rt/target", "std_msgs::msg::dds_::String_", 1, 0x03)
+    writer.endpoint_guid[0] = 0x0a
+    writer.reliability = .Reliable
+    writer.history = .KeepLast { depth: 10 }
+    writer.durability = .TransientLocal
+    writer.lifespan_ns = .Some(15)
+    writer.deadline_ns = .Some(23)
+    writer.liveliness = .ManualByTopic
+    writer.liveliness_lease_duration_ns = .Some(45)
+    writer.type_description_hash = .Some("RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18")
+    let reader = query_endpoint("rt/target", "std_msgs::msg::dds_::String_", 2, 0x04)
+    let unrelated = query_endpoint("rt/other", "std_msgs::msg::dds_::String_", 3, 0x03)
+    let gid = bros.rmw_dds_common.msg.Gid { data: writer.endpoint_guid }
+    let cache = bros.graph.Cache.new()
+    let node = bros.rmw_dds_common.msg.NodeEntitiesInfo {
+        node_name: "talker", node_namespace: "/robot", reader_gid_seq: [],
+        writer_gid_seq: [gid, bros.rmw_dds_common.msg.Gid { data: reader.endpoint_guid }],
+    }
+    let wrong_participant = bros.rmw_dds_common.msg.Gid { data: [0; 16] }
+    cache.update_participant(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: wrong_participant, node_entities_info_seq: [node.clone()],
+    })?
+    assert cache.endpoint_owner(writer.endpoint_guid, .Publication).is_none()
+    let participant = bros.rmw_dds_common.msg.Gid { data: [0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xc1] }
+    cache.update_participant(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: participant, node_entities_info_seq: [node],
+    })?
+    let query = parse_topic_query(["topic", "info", "/target", "--verbose"])?
+    let endpoints = [reader, writer, unrelated]
+    let .Some(output) = format_topic_query(endpoints, query, cache) else { assert false; return }
+    assert output == "Type: std_msgs/msg/String\n\nPublisher count: 1\n\nNode name: talker\nNode namespace: /robot\nTopic type: std_msgs/msg/String\nTopic type hash: RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18\nEndpoint type: PUBLISHER\nGID: 0a.00.00.00.00.00.00.00.00.00.00.00.00.00.01.03\nQoS profile:\n  Reliability: RELIABLE\n  History (Depth): KEEP_LAST (10)\n  Durability: TRANSIENT_LOCAL\n  Lifespan: 15 nanoseconds\n  Deadline: 23 nanoseconds\n  Liveliness: MANUAL_BY_TOPIC\n  Liveliness lease duration: 45 nanoseconds\n\nSubscription count: 1\n\nNode name: _NODE_NAME_UNKNOWN_\nNode namespace: _NODE_NAMESPACE_UNKNOWN_\nTopic type: std_msgs/msg/String\nTopic type hash: INVALID\nEndpoint type: SUBSCRIPTION\nGID: 00.00.00.00.00.00.00.00.00.00.00.00.00.00.02.04\nQoS profile:\n  Reliability: BEST_EFFORT\n  History (Depth): UNKNOWN\n  Durability: VOLATILE\n  Lifespan: Infinite\n  Deadline: Infinite\n  Liveliness: AUTOMATIC\n  Liveliness lease duration: Infinite\n\n"
+    let missing = parse_topic_query(["topic", "info", "/missing", "--verbose"])?
+    assert format_topic_query(endpoints, missing, cache).is_none()
 }
 
 priv fn query_endpoint(topic_name: str, type_name: str, key: u8, kind: u8) -> bros.rtps.SedpEndpoint {

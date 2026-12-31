@@ -17,16 +17,22 @@ priv fn parse_topic_query(args: [str], verb_at: u64 = 1) -> TopicQuery fails { U
         let .Some(operand) = operand else { fail UsageError { message: "topic find requires TYPE" } }
         return TopicQuery { operand, kind: .Find, options }
     }
+    if verb == "info" {
+        let (options, operand) = parse_graph_args(args[(verb_at + 1)..args.len()], .TopicInfo)?
+        let .Some(name) = operand else { fail UsageError { message: "topic info requires TOPIC" } }
+        validate_topic_argument(name)?
+        return TopicQuery { operand: name, kind: .Info, options }
+    }
     if args.len() < 3 || args[2].starts_with("-") {
         fail UsageError { message: "topic $verb requires TOPIC" }
     }
     let name = args[2]
     validate_topic_argument(name)?
-    let kind = if verb == "info" { TopicQueryKind.Info } else { TopicQueryKind.Type }
-    TopicQuery { operand: name.clone(), kind, options: parse_graph_list(args[3..args.len()], .TopicQuery)? }
+    TopicQuery { operand: name.clone(), kind: .Type, options: parse_graph_list(args[3..args.len()], .TopicQuery)? }
 }
 
-priv fn format_topic_query(endpoints: [bros.rtps.SedpEndpoint], query: TopicQuery) -> Option<str> {
+priv fn format_topic_query(endpoints: [bros.rtps.SedpEndpoint], query: TopicQuery,
+    cache: bros.graph.Cache = bros.graph.Cache.new()) -> Option<str> {
     if query.kind is .Find {
         return .Some(format_topic_list(endpoints, query.options, .Some(query.operand.clone())))
     }
@@ -34,6 +40,8 @@ priv fn format_topic_query(endpoints: [bros.rtps.SedpEndpoint], query: TopicQuer
     let types: Vec<str> = []
     let publishers: u64 = 0
     let subscriptions: u64 = 0
+    let publisher_details = ""
+    let subscription_details = ""
     for endpoint in endpoints {
         let topic = bros.dds.topic_from_dds(endpoint.topic_name) catch {
             std.Malformed { .. } | std.Overflow { .. } => continue,
@@ -41,12 +49,22 @@ priv fn format_topic_query(endpoints: [bros.rtps.SedpEndpoint], query: TopicQuer
         if topic != query.operand { continue }
         if !valid_discovered_type(endpoint.type_name) { continue }
         // SEDP distinguishes keyed and unkeyed user writers and readers.
-        match endpoint.endpoint_guid[15] {
-            0x02 | 0x03 => publishers += 1,
-            0x04 | 0x07 => subscriptions += 1,
+        let kind: bros.rtps.SedpKind = match endpoint.endpoint_guid[15] {
+            0x02 | 0x03 => .Publication,
+            0x04 | 0x07 => .Subscription,
             _ => continue,
         }
         let message_type = topic_list_type(endpoint.type_name)
+        if kind is .Publication {
+            publishers += 1
+        } else {
+            subscriptions += 1
+        }
+        if query.options.verbose {
+            let details = format_topic_endpoint(endpoint, kind, message_type, cache)
+            if kind is .Publication { publisher_details.push(details) }
+            else { subscription_details.push(details) }
+        }
         if !types.contains(message_type) { types.push(move message_type) }
     }
     if types.is_empty() { return .None }
@@ -62,15 +80,30 @@ priv fn format_topic_query(endpoints: [bros.rtps.SedpEndpoint], query: TopicQuer
         }
         display_type = "[${std.text.join(quoted, ", ")}]"
     }
-    .Some("Type: $display_type\nPublisher count: $publishers\nSubscription count: $subscriptions\n")
+    let end = if query.options.verbose { "\n\n" } else { "\n" }
+    .Some("Type: $display_type${end}Publisher count: $publishers$end${publisher_details}Subscription count: $subscriptions$end$subscription_details")
+}
+
+priv fn discover_verbose_topic(domain: u32, query: TopicQuery) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    let cache = bros.graph.Cache.new()
+    let reader = bros.dds.GraphReader.open_node_topics(domain, query.options.local_slot, query.options.peer_slots)?
+    defer reader.close(mut cache)
+    poll_graph_list(mut reader, mut cache, query.options.spin_ns)?
+    let endpoints = reader.topic_endpoints()
+    format_topic_query(endpoints, query, cache)
 }
 
 priv fn topic_query(query: TopicQuery) -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { UsageError, bros.TransportError, std.sys.IoError } {
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), query.options)?
-    let endpoints = discover_graph_endpoints(domain, query.options)?
-    if format_topic_query(endpoints, query) is .Some(output) {
+    let result = if query.options.verbose {
+        discover_verbose_topic(domain, query)?
+    } else {
+        format_topic_query(discover_graph_endpoints(domain, query.options)?, query)
+    }
+    if move result is .Some(output) {
         if !output.is_empty() { std.sys.Stdio.write_out(output)? }
         return 0
     }
