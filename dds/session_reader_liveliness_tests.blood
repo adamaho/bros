@@ -57,13 +57,15 @@ test "DDS session expires and restores finite manual-by-topic liveliness only on
             })
 
             std.sim.ClockCtrl.advance(3)
+            // Best-effort readers ignore ordinary HEARTBEAT counts as well as their lease activity.
+            let ordinary_count: i32 = if reliability is .BestEffort { 10 } else { 1 }
             for rejected in [
                 sample.clone(),
                 data_packet(remote, reader_guid, 2, [0, 1, 0, 0])?,
                 data_packet([3; 12], reader_guid, 2, payload)?,
                 writer_data_packet(remote, reader_guid, [0, 0, 3, 3], 2, payload)?,
                 data_packet(remote, packet_guid(local, [0, 0, 2, 4]), 2, payload)?,
-                test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, writer_id, 1, false)?,
+                test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, writer_id, ordinary_count, false)?,
                 test_liveliness_heartbeat(remote, [3; 12], SAMPLE_READER_ID, writer_id, 2)?,
                 test_liveliness_heartbeat(remote, local, [0, 0, 2, 4], writer_id, 2)?,
             ] {
@@ -114,5 +116,62 @@ test "DDS session expires and restores finite manual-by-topic liveliness only on
             assert reader.take(meta, user)? == .Some(payload)
             assert reader.take(meta, user)?.is_none()
         }
+    }
+}
+
+test "DDS reliable liveliness follows the accepted heartbeat count across rollover" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let local: [u8; 12] = [1; 12]
+        let remote: [u8; 12] = [2; 12]
+        let config = session_config()
+        config.qos.reliability = .Reliable
+        config.qos.liveliness = .ManualByTopic
+        config.qos.liveliness_lease_duration_ns = .Some(10)
+        let reader = Session.new(local, 0, 0, 1, config, false)?
+        let writer = session_test_endpoint(packet_guid(remote, SAMPLE_WRITER_ID), 7413, .Reliable)
+        writer.liveliness = .ManualByTopic
+        writer.liveliness_lease_duration_ns = .Some(10)
+        session_test_match(mut reader, remote, [writer.clone()])?
+
+        let initial_counts: [(i32, bool); 3] = [(10, false), (9, true), (10, true)]
+        for (count, liveliness) in initial_counts {
+            let packet = test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, SAMPLE_WRITER_ID, count, liveliness)?
+            observe_session_user(mut reader, user, packet)?
+        }
+        assert reader.take_liveliness_changed()?.is_none()
+        let initial = test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, SAMPLE_WRITER_ID, 11)?
+        observe_session_user(mut reader, user, initial)?
+        assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+        })
+
+        std.sim.ClockCtrl.advance(9)
+        // Advance through the count space with ordinary heartbeats. The last
+        // liveliness count alone would incorrectly reject the next wrapped one.
+        let rollover_counts: [(i32, bool); 4] = [(std.i32.MAX, false), (-2, false), (-1, false), (-2, true)]
+        for (count, liveliness) in rollover_counts {
+            let packet = test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, SAMPLE_WRITER_ID, count, liveliness)?
+            observe_session_user(mut reader, user, packet)?
+        }
+        std.sim.ClockCtrl.advance(1)
+        assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 1, alive_count_change: -1, not_alive_count_change: 1,
+        })
+        let wrapped = test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, SAMPLE_WRITER_ID, 0)?
+        observe_session_user(mut reader, user, wrapped)?
+        assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: -1,
+        })
+
+        std.sim.ClockCtrl.advance(9)
+        observe_session_user(mut reader, user, wrapped)?
+        let pre_wrap = test_liveliness_heartbeat(remote, local, SAMPLE_READER_ID, SAMPLE_WRITER_ID, -1)?
+        observe_session_user(mut reader, user, pre_wrap)?
+        std.sim.ClockCtrl.advance(1)
+        assert reader.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 1, alive_count_change: -1, not_alive_count_change: 1,
+        })
     }
 }
