@@ -87,18 +87,35 @@ after 10 seconds without a sample, including any time spent discovering the type
 
 Full JointState output quotes joint names.
 
-`pub` requires a positive `--times` and accepts an integer
-`--rate` from 1 to 1000 Hz (default 1). The publication schedule may span
-at most 60 seconds. Best-effort publication starts immediately. Reliable
-publication polls for discovery for two seconds before the first write and
-polls for acknowledgments and repairs for half a second after the last write.
-Both modes poll between writes. Samples written before matching can be
-missed by volatile readers. A reliable transient-local publisher can replay
-retained samples to a matching late reader while the publisher is alive;
-the best-effort publisher only sends live samples. `pub` exits silently
-after the requested writes and any final polling. It does not require a
-match or confirmation of delivery. Start the reader first for a one-shot
-exchange. Usage errors exit 2; transport, message, and I/O errors exit 1.
+`pub --once` (`-1`) writes one sample and exits. Use `--times N` for multiple
+writes; it requires a positive count and cannot be combined with `--once`.
+Put publish options after the topic, message type, and optional YAML payload.
+`--rate` accepts integer rates from 1 to 1000 Hz (default 1), and a publication
+schedule may span at most 60 seconds. The default publisher QoS matches Lyrical:
+reliable, volatile, keep-last depth 10, with automatic liveliness and an
+infinite lease.
+
+By default `--once` waits for one compatible DDS subscription before writing.
+Use `-w N` (`--wait-matching-subscriptions N`) to set the minimum for either
+mode, or `-w 0` to start without waiting. Counts are for matching endpoints of
+the configured loopback peer participant once it acknowledges the publisher's
+DDS announcement. The wait defaults to 10 seconds;
+`--max-wait-time-secs SECONDS` accepts positive decimal seconds from 1 ns to
+60 seconds. A deadline alone implies a minimum of one match and cannot be
+combined with `-w 0`. A match timeout exits 1 and writes no samples. Matching
+does not confirm delivery.
+
+Stock Lyrical waits indefinitely unless given a deadline and defaults to one
+match for `--times` as well as `--once`. For compatibility with existing
+`bros` usage, `--times` with neither wait option starts immediately for
+best effort and polls for discovery for two seconds for reliable QoS,
+without requiring a match. Both QoS modes poll between writes. After the
+last write, reliable publishers poll for acknowledgments and repairs for half a
+second; best-effort publishers exit directly. Stock defaults to a 0.1 second
+keep-alive and prints reports; `bros` is silent on success. A reliable
+transient-local publisher can replay retained samples to a matching late
+reader while it is alive; best effort only sends live samples. Usage errors
+exit 2; transport, message, and I/O errors exit 1.
 
 To exchange a sample between two `bros` processes, run both in the same
 loopback environment and give them reciprocal slots:
@@ -108,7 +125,7 @@ loopback environment and give them reciprocal slots:
   --qos-reliability reliable --qos-durability transient_local \
   --local-slot 2 --peer-slot 3 &
 reader=$!
-.blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --times 1 \
+.blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --once \
   --qos-reliability reliable --qos-durability transient_local \
   --local-slot 3 --peer-slot 2
 wait "$reader"
@@ -1139,6 +1156,22 @@ wait "$peer"
 ```
 
 Expect `data: hello` followed by `---` from the stock subscriber.
+
+For a one-shot exchange, start a fresh container with the same options:
+
+```sh
+timeout 15s ros2 topic echo /probe/once std_msgs/msg/String --once --no-daemon \
+  --timeout 12 --qos-reliability reliable &
+peer=$!
+/bros topic pub /probe/once std_msgs/msg/String '{data: hello once}' -1 \
+  --wait-matching-subscriptions 1 --max-wait-time-secs 8
+wait "$peer"
+```
+
+Expect one `data: hello once` from the stock subscriber. With no reader,
+`/bros topic pub /probe/once std_msgs/msg/Empty --once --max-wait-time-secs 0.25`
+times out with status 1. Use `--once -w 0` for an intentional write without
+a reader.
 
 To measure the receiving rate, start a fresh container and run:
 

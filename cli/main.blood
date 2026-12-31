@@ -36,17 +36,38 @@ priv fn poll_until(timer: std.time.Timer, deadline_ns: u64)
     }
 }
 
-priv fn publish_samples<M: bros.Message>(node: bros.Node, topic: str, qos: bros.QoS, rate: u64, times: u64,
+priv fn wait_for_publish_matches<M: bros.Message>(publisher: bros.Publisher<M>, required: u64, timeout_ns: u64)
+    needs { bros.Transport, bros.PublicationMatches, std.sys.Clock } fails { bros.TransportError } {
+    let timer = std.time.Timer.start()
+    let matched: u64 = 0
+    while timer.elapsed_ns() < timeout_ns {
+        bros.Transport.poll()?
+        matched = publisher.subscription_count()?
+        let remaining = timeout_ns.saturating_sub(timer.elapsed_ns())
+        if remaining == 0 { break }
+        if matched >= required { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(PUB_POLL_NS, remaining)))
+    }
+    fail bros.TransportError.Backend {
+        message: "Timed out waiting for matching subscriptions: expected $required, matched $matched",
+    }
+}
+
+priv fn publish_samples<M: bros.Message>(node: bros.Node, topic: str, qos: bros.QoS, publication: Publication,
     message: M, stamp: Option<fn(M, bros.builtin_interfaces.msg.Time) -> M> = .None)
-    needs { bros.Transport, std.sys.Clock }
+    needs { bros.Transport, bros.PublicationMatches, std.sys.Clock }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
     let publisher = node.create_publisher<M>(topic, qos)?
     defer publisher.destroy()?
 
-    if qos.reliability is .Reliable { poll_until(std.time.Timer.start(), PUB_WARMUP_NS)? }
+    if publication.wait_matches is .Some(required) {
+        if required > 0 { wait_for_publish_matches(publisher, required, publication.match_timeout_ns)? }
+    } else if qos.reliability is .Reliable {
+        poll_until(std.time.Timer.start(), PUB_WARMUP_NS)?
+    }
     let timer = std.time.Timer.start()
-    for index in 0..times {
-        let scheduled = index * 1_000_000_000 / rate
+    for index in 0..publication.times {
+        let scheduled = index * 1_000_000_000 / publication.rate
         poll_until(timer, scheduled)?
         if stamp is .Some(with_stamp) {
             let now = bros.builtin_interfaces.msg.Time.from_ns(std.sys.Clock.wall().ns)?
@@ -66,31 +87,29 @@ priv fn with_twist_stamp(message: bros.geometry_msgs.msg.TwistStamped, stamp: br
 }
 
 priv fn publish(node: bros.Node, topic: str, publication: Publication, qos: bros.QoS)
-    needs { bros.Transport, std.sys.Clock }
+    needs { bros.Transport, bros.PublicationMatches, std.sys.Clock }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
-    let rate = publication.rate
-    let times = publication.times
     match publication.message {
-        .String(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Bool(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Byte(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Char(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Empty(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Float32(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Float64(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Int8(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Int16(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Int32(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Int64(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .UInt8(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .UInt16(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .UInt32(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .UInt64(message) => publish_samples(node, topic, qos, rate, times, message)?,
-        .Twist(message) => publish_samples(node, topic, qos, rate, times, message)?,
+        .String(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Bool(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Byte(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Char(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Empty(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Float32(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Float64(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Int8(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Int16(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Int32(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Int64(message) => publish_samples(node, topic, qos, publication, message)?,
+        .UInt8(message) => publish_samples(node, topic, qos, publication, message)?,
+        .UInt16(message) => publish_samples(node, topic, qos, publication, message)?,
+        .UInt32(message) => publish_samples(node, topic, qos, publication, message)?,
+        .UInt64(message) => publish_samples(node, topic, qos, publication, message)?,
+        .Twist(message) => publish_samples(node, topic, qos, publication, message)?,
         .TwistStamped(message, stamp_now) => {
             let stamp: Option<fn(bros.geometry_msgs.msg.TwistStamped, bros.builtin_interfaces.msg.Time) -> bros.geometry_msgs.msg.TwistStamped> =
                 if stamp_now { .Some(with_twist_stamp) } else { .None }
-            publish_samples(node, topic, qos, rate, times, message, stamp)?
+            publish_samples(node, topic, qos, publication, message, stamp)?
         },
     }
 }

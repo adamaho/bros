@@ -60,7 +60,76 @@ test "topic pub supports Bool, Byte, Empty and default scalar payloads" {
     let .UInt64(defaults) = publication.message else { assert false; return }
     assert defaults.data == 0
     assert publication.times == 4 && publication.rate == 2
+    assert publication.wait_matches.is_none()
     assert command.qos.reliability is .Reliable && command.qos.depth == 16
+}
+
+test "topic pub parses one-shot aliases with and without a payload" {
+    let command = parse_topic_command(["topic", "pub", "/probe", "std_msgs/Bool", "-1"])?
+    let .Publish(short) = command.action else { assert false; return }
+    assert short.times == 1 && short.wait_matches == .Some(1)
+    assert short.match_timeout_ns == 10_000_000_000
+    assert command.qos.reliability is .Reliable && command.qos.durability is .Volatile && command.qos.depth == 10
+
+    let command = parse_topic_command(["topic", "pub", "/probe", "std_msgs/msg/String", "{data: ready}",
+        "--once", "--wait-matching-subscriptions", "0"])?
+    let .Publish(long) = command.action else { assert false; return }
+    assert long.message is .String(sample) && sample.data == "ready"
+    assert long.times == 1 && long.wait_matches == .Some(0)
+
+    let command = parse_topic_command(["topic", "pub", "/probe", "std_msgs/Empty",
+        "--times", "2", "--max-wait-time-secs", "0.125"])?
+    let .Publish(finite) = command.action else { assert false; return }
+    assert finite.times == 2 && finite.wait_matches == .Some(1) && finite.match_timeout_ns == 125_000_000
+}
+
+test "topic pub rejects conflicting modes and invalid waits" {
+    let invalid: Vec<Vec<str>> = [
+        ["-1", "--once"], ["--once", "--times", "1"], ["--times", "2", "-1"],
+        ["-1", "-w"], ["-1", "-w", "-1"], ["-1", "-w", "1.5"],
+        ["-1", "-w", "1", "--wait-matching-subscriptions", "1"],
+        ["-1", "--max-wait-time-secs"], ["-1", "--max-wait-time-secs", "0"],
+        ["-1", "--max-wait-time-secs", "NaN"], ["-1", "--max-wait-time-secs", "60.1"],
+        ["-1", "-w", "0", "--max-wait-time-secs", "1"],
+    ]
+    for flags in invalid {
+        let args: Vec<str> = ["topic", "pub", "/probe", "std_msgs/Empty"]
+        for flag in flags { args.push(flag.clone()) }
+        assert (try parse_topic_command(args)).is_err()
+    }
+    assert (try parse_topic_command(["topic", "echo", "/probe", "std_msgs/Empty", "--once", "-w", "1"])).is_err()
+}
+
+test "topic pub waits for compatible subscriptions and writes once or times out without writing" {
+    provide { std.sys.Clock.Test, bros.Transport.TimedMemory } {
+        let command = parse_topic_command(["topic", "pub", "/probe", "std_msgs/Bool", "{data: true}",
+            "-w", "2", "-1", "--qos-reliability", "best_effort", "--max-wait-time-secs", "0.025"])?
+        let .Publish(publication) = command.action else { assert false; return }
+        let node = bros.Node.new("pub_wait_test", "/")?
+        let compatible = node.create_subscription<bros.std_msgs.msg.Bool>(command.topic, command.qos)?
+        let incompatible = node.create_subscription<bros.std_msgs.msg.Bool>(command.topic, bros.QoS.default())?
+        let wrong_type = node.create_subscription<bros.std_msgs.msg.String>(command.topic, command.qos)?
+        let wrong_topic = node.create_subscription<bros.std_msgs.msg.Bool>("/probe_other", command.qos)?
+
+        let report = try {
+            publish(node, command.topic, publication, command.qos)?
+            ""
+        } catch {
+            bros.TransportError.Backend { message } => message,
+            _ => ?,
+        }
+        assert report.contains("expected 2, matched 1")
+        assert std.sys.Clock.Test.reading() == 25_000_000
+        assert compatible.take()?.is_none()
+
+        let second = node.create_subscription<bros.std_msgs.msg.Bool>(command.topic, command.qos)?
+        publish(node, command.topic, publication, command.qos)?
+        assert std.sys.Clock.Test.reading() == 25_000_000
+        assert compatible.take()? is .Some(sample) && sample.data
+        assert second.take()? is .Some(sample) && sample.data
+        assert compatible.take()?.is_none() && second.take()?.is_none()
+        assert incompatible.take()?.is_none() && wrong_type.take()?.is_none() && wrong_topic.take()?.is_none()
+    }
 }
 
 test "topic pub checks float bounds before narrowing and accepts explicit IEEE specials" {
