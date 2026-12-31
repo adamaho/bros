@@ -1,7 +1,7 @@
 namespace bros_cli
 
 test "pkg list sorts and deduplicates markers and pkg prefix uses the first overlay" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.os.Libc } {
         let markers = "share/ament_index/resource_index/packages"
         std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay:/missing:/underlay:/overlay")
         std.sys.Fs.make_dir_all("/overlay/$markers")?
@@ -21,7 +21,7 @@ test "pkg list sorts and deduplicates markers and pkg prefix uses the first over
 }
 
 test "pkg prefix reports a missing package and pkg list can be empty" {
-    provide { std.sys.MemFs, std.sys.Env.Test } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.os.Libc } {
         std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay")
         std.sys.Fs.make_dir_all("/overlay")?
         assert package_output(parse_pkg_command(["pkg", "list"])?)? == ""
@@ -34,14 +34,15 @@ test "pkg prefix reports a missing package and pkg list can be empty" {
     }
 }
 
-priv fn create_pkg_executable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+priv fn create_pkg_executable(path: str, mode: u32 = 0o700) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
     std.sys.Fs.close(move fd)?
 }
 
 test "pkg executables orders paths and only lists runnable files from the first overlay" {
     if std.path.host_flavor() != .Posix { return }
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let nonowner_prefix = std.sys.Env.var("BROS_PKG_EXECUTABLES_NONOWNER_PREFIX")
         let temp = std.r#test.TempDir.with_prefix("pkg-executables")?
         defer { std.r#test.TempDir.close_quiet(move temp) }
         let overlay = temp.join("overlay")?
@@ -64,6 +65,10 @@ test "pkg executables orders paths and only lists runnable files from the first 
         create_pkg_executable("$lib/group-z")?
         create_pkg_executable("$lib/.dotfile")?
         create_pkg_executable("$lib/.hidden/skipped")?
+        if std.os.current_euid() is .Some(uid) && uid != 0 {
+            // The owner cannot execute a file whose only execute bit is for other users.
+            create_pkg_executable("$lib/other-only", 0o001)?
+        }
         std.sys.write_text("$lib/plain", "")?
         std.sys.Fs.symlink("group/child", "$lib/alias")?
         std.sys.Fs.symlink("group", "$lib/linked_dir")?
@@ -80,6 +85,22 @@ test "pkg executables orders paths and only lists runnable files from the first 
             assert package_output(parse_pkg_command(["pkg", "executables", "empty_pkg"])?)? == ""
             std.sys.Env.Test.set("AMENT_PREFIX_PATH", "$underlay:$overlay")
             assert package_output(parse_pkg_command(["pkg", "executables", "common"])?)? == "common shadowed\n"
+
+            // This fixture requires a second OS user. The prefix must have a demo_pkg marker
+            // and two files in its libexec directory owned by someone other than the test user.
+            if nonowner_prefix is .Some(prefix) {
+                let uid = std.os.current_euid() ?? 0
+                assert uid != 0
+                let owner_only = std.os.stat_bytes("$prefix/lib/demo_pkg/owner_only")?
+                let public_tool = std.os.stat_bytes("$prefix/lib/demo_pkg/public_tool")?
+                assert std.sys.stat_uid(owner_only) != uid
+                assert std.sys.stat_uid(public_tool) != uid
+                assert (std.sys.stat_mode(owner_only) & 0o777) == 0o700
+                assert (std.sys.stat_mode(public_tool) & 0o777) == 0o755
+                std.sys.Env.Test.set("AMENT_PREFIX_PATH", prefix)
+                assert package_output(parse_pkg_command(["pkg", "executables", "demo_pkg"])?)? ==
+                    "demo_pkg public_tool\n"
+            }
         }
     }
 }

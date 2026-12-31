@@ -61,7 +61,7 @@ priv fn sorted_package_names() -> Vec<str>
 }
 
 priv fn package_executable_paths(prefix: str, name: str) -> Vec<str>
-    needs { std.sys.Env, std.sys.Fs }
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
 {
     let flavor = std.path.host_flavor()
     let lib = std.path.join_in(flavor, prefix, "lib")
@@ -75,8 +75,8 @@ priv fn package_executable_paths(prefix: str, name: str) -> Vec<str>
             let path = std.path.join_in(flavor, directory, entry.name)
             if entry.kind == .Dir {
                 if !entry.name.starts_with(".") { pending.push(move path) }
-            } else if std.sys.which(path, .AllowScripts) is .Some(executable) && executable == path {
-                paths.push(move executable)
+            } else if is_package_executable(path, entry.kind) {
+                paths.push(move path)
             }
         }
     }
@@ -84,8 +84,27 @@ priv fn package_executable_paths(prefix: str, name: str) -> Vec<str>
     paths
 }
 
+priv fn is_package_executable(path: str, kind: std.sys.FileKind) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+{
+    if !(std.os.target() is .Linux | .MacOs) {
+        return std.sys.which(path, .AllowScripts) == .Some(path.clone())
+    }
+    if kind == .Symlink {
+        let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        if target.kind == .Dir { return false }
+    }
+    // AT_FDCWD is a sentinel, so release the wrapper without closing it.
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let allowed = cwd.access_bytes(path, std.os.X_OK)
+    let _ = std.os.DirFd.into_raw(move cwd)
+    allowed
+}
+
 priv fn package_output(command: PkgCommand) -> str
-    needs { std.sys.Env, std.sys.Fs }
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
     fails { PkgError, std.sys.IoError }
 {
     try {
