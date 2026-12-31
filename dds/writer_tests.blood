@@ -416,7 +416,7 @@ test "reliable writer replays a missing sequence as reassemblable DATA_FRAG data
             writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
             let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
             assert repair.samples().len() == 1 && repair.samples()[0] == 2
-            assert send_reliable_repair(mut writer, tx, addr, guid, repair)?
+            assert send_reliable_repair(mut writer, tx, addr, repair)?
             writer.complete_repair(repair)
 
             let packet = session_test_datagram(rx)?
@@ -469,4 +469,41 @@ test "reliable writer evicts oldest samples at the byte limit and gaps pending r
     let .Some(beat_packet) = writer.heartbeat(guid)? else { fail std.Malformed { at: 0 } }
     let beat = bros.rtps.parse_heartbeat(writer_test_sub(beat_packet, guid)?)?
     assert beat.first_sn == 3 && beat.last_sn == 18
+}
+
+test "reliable writer resumes multi-sample repairs across repeated send backpressure" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 3)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
+    assert writer.record(WRITER_TEST_SAMPLE)? == 1
+    assert writer.record(payload)? == 2
+    assert writer.record(WRITER_TEST_SAMPLE)? == 3
+    assert writer.record(payload)? == 4
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1, 2, 3, 4], 1, false)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+
+    let expected = [bros.rtps.GAP, bros.rtps.DATA_FRAG, bros.rtps.DATA_FRAG, bros.rtps.DATA,
+        bros.rtps.DATA_FRAG, bros.rtps.DATA_FRAG, bros.rtps.HEARTBEAT]
+    for i in 0..expected.len() {
+        let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+        let accepted = false
+        let complete = send_reliable_repair_packets(mut writer, repair) { packet =>
+            if accepted { return false }
+            let sub = writer_test_sub(packet, guid)?
+            assert sub.id == expected[i]
+            if sub.id == bros.rtps.DATA_FRAG {
+                let frag = bros.rtps.parse_data_frag(sub)?
+                assert frag.writer_sn == (if i < 3 { 2 } else { 4 })
+                assert frag.fragment_starting_num == (if i == 1 || i == 4 { 1 } else { 2 })
+            } else if sub.id == bros.rtps.DATA {
+                assert bros.rtps.parse_data(sub)?.writer_sn == 3
+            }
+            accepted = true
+            true
+        }?
+        assert accepted && complete == (i + 1 == expected.len())
+        if complete { writer.complete_repair(repair) }
+    }
+    assert writer.repair(guid)?.is_none()
 }
