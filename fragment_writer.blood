@@ -1,0 +1,74 @@
+namespace bros.rtps
+
+/// Encodes an ordinary DATA_FRAG submessage with an explicit, four-byte-aligned body length.
+/// The payload is the exact range of sample bytes described by the fragment fields.
+pub fn encode_data_frag(frag: DataFrag, little_endian: bool) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if frag.writer_sn <= 0 { fail std.Malformed { at: 12 } }
+    if frag.fragment_starting_num == 0 { fail std.Malformed { at: 20 } }
+    if frag.fragments_in_submessage == 0 { fail std.Malformed { at: 24 } }
+    let sample_size = frag.sample_size.to_u64()
+    let size = frag.fragment_size.to_u64()
+    if sample_size < ENCAPSULATION_SIZE { fail std.Malformed { at: 28 } }
+    if size == 0 || size > sample_size { fail std.Malformed { at: 26 } }
+    let total = (sample_size + size - 1) / size
+    let first = frag.fragment_starting_num.to_u64()
+    let count = frag.fragments_in_submessage.to_u64()
+    if first > total { fail std.Malformed { at: 20 } }
+    if count > total - first + 1 { fail std.Malformed { at: 24 } }
+    let payload_size = std.num.min(count * size, sample_size - (first - 1) * size)
+    if frag.payload.len() != payload_size { fail std.Malformed { at: DATA_FRAG_FIELDS_SIZE } }
+
+    let max_body = std.u16.MAX.to_u64()
+    let length = DATA_FRAG_FIELDS_SIZE + payload_size
+    if length > max_body { fail std.Overflow {} }
+    let flags: u8 = if little_endian { 1 } else { 0 }
+    if frag.inline_qos is .Some(qos) {
+        if qos.len() > max_body - length { fail std.Overflow {} }
+        let end = qos_end(qos, 0, little_endian) catch {
+            std.Malformed { at } => fail std.Malformed { at: DATA_FRAG_FIELDS_SIZE + at },
+        }
+        if end != qos.len() { fail std.Malformed { at: DATA_FRAG_FIELDS_SIZE + end } }
+        length += qos.len()
+        flags = flags | 2
+    }
+    let padding = (4 - length % 4) % 4
+    length += padding
+    if length > max_body { fail std.Overflow {} }
+
+    let out = std.bytes.Bytes.with_capacity(4 + length)
+    out.push_byte(DATA_FRAG)
+    out.push_byte(flags)
+    let sn = frag.writer_sn.to_u64()
+    let high = (sn >> 32).to_u32()
+    let low = (sn & 0xffffffff).to_u32()
+    if little_endian {
+        out.push_u16_le(length.to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(28)
+    } else {
+        out.push_u16_be(length.to_u16())
+        out.push_u16_be(0)
+        out.push_u16_be(28)
+    }
+    out.push_bytes(frag.reader_id)
+    out.push_bytes(frag.writer_id)
+    if little_endian {
+        out.push_u32_le(high)
+        out.push_u32_le(low)
+        out.push_u32_le(frag.fragment_starting_num)
+        out.push_u16_le(frag.fragments_in_submessage)
+        out.push_u16_le(frag.fragment_size)
+        out.push_u32_le(frag.sample_size)
+    } else {
+        out.push_u32_be(high)
+        out.push_u32_be(low)
+        out.push_u32_be(frag.fragment_starting_num)
+        out.push_u16_be(frag.fragments_in_submessage)
+        out.push_u16_be(frag.fragment_size)
+        out.push_u32_be(frag.sample_size)
+    }
+    if frag.inline_qos is .Some(qos) { out.push_bytes(qos) }
+    out.push_bytes(frag.payload)
+    for _ in 0..padding { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
