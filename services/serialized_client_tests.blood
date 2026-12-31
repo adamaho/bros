@@ -96,6 +96,54 @@ priv fn open_and_close_serialized_client(domain: u32, slot: u64, depth: u64)
     client.close()
 }
 
+priv layer TickOnClockRead: std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 {
+        let now = std.sys.Clock.Test.reading()
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        now
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) { std.sys.Clock.Test.advance(duration) }
+}
+
+test "serialized client deadline during the DDS pump consumes no request sequence or pending entry" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let client_slot: u64 = 124
+        let server_slot = client_slot + 2
+        let name = SERIALIZED_CLIENT_TEST_SERVICE
+        let type_name = SERIALIZED_CLIENT_TEST_TYPE
+        let client = SerializedClient.open(domain, client_slot, server_slot, server_slot + 1, name, type_name, 1)?
+        defer client.close()
+        let server = SerializedServer.open(domain, server_slot, client_slot, client_slot + 1, name, type_name, 1)?
+        defer server.close()
+        for _ in 0..8 {
+            let ready = server.poll()?
+            if client.poll()? && ready { break }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+        assert client.poll()?
+        assert server.poll()?
+
+        let payload = bros.rcl_interfaces.srv.GetParametersRequest { names: ["enabled"] }.encode()?
+        let timer = std.time.Timer.start()
+        let expired = provide { TickOnClockRead } {
+            // Two client polls and the client deadline check leave one tick
+            // for the writer pump, reaching the exact deadline before recording.
+            client.send_request_before(payload, timer, 4)?
+        }
+        assert expired.is_none()
+        assert server.take_request()?.is_none()
+
+        let next_timer = std.time.Timer.start()
+        let .Some(id) = client.send_request_before(payload, next_timer, 1)? else { fail Error.Unavailable }
+        assert id.sequence == 1
+        let .Some(request) = server.take_request()? else { fail Error.UnknownRequest }
+        assert request.id.sequence == id.sequence
+    }
+}
+
 test "serialized client rejects invalid capacity and rolls back a partially bound reply leg" {
     provide { std.sys.Net.Live, std.sys.Random.Live } {
         let domain: u32 = 182

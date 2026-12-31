@@ -46,13 +46,36 @@ pub fn SerializedClient.poll(mut client: SerializedClient) -> bool needs { std.s
 /// entry until its reply is taken or the call is cancelled.
 pub fn SerializedClient.send_request(mut client: SerializedClient, payload: [u8]) -> RequestId
     needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    send_serialized_request(mut client, payload, .None)? ?? fail .Unavailable
+}
+
+/// Send a CDR request only if it can be recorded before `timeout_ns` has
+/// elapsed on `timer`. Returns None on expiry without allocating a request ID.
+pub fn SerializedClient.send_request_before(mut client: SerializedClient, payload: [u8],
+    timer: std.time.Timer, timeout_ns: u64) -> Option<RequestId>
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    send_serialized_request(mut client, payload, .Some((timer, timeout_ns)))?
+}
+
+priv fn send_serialized_request(mut client: SerializedClient, payload: [u8],
+    deadline: Option<(std.time.Timer, u64)>) -> Option<RequestId>
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
     if client.calls.requests.len() == client.calls.max_pending { fail .PendingLimit }
     if client.last_request_sequence == std.i64.MAX - 1 { fail .SequenceExhausted }
-    if !client.poll()? { fail .Unavailable }
+    let matched = client.poll()?
+    if deadline is .Some((timer, timeout_ns)) && timer.elapsed_ns() >= timeout_ns { return .None }
+    if !matched { fail .Unavailable }
     let related = request_related_identity(client.sessions.reader.endpoint_guid())
-    let identity = client.sessions.writer.publish_related(client.writer.meta, client.writer.user, payload, related) catch {
+    let published: Option<bros.rtps.SampleIdentity> = try {
+        if deadline is .Some((timer, timeout_ns)) {
+            client.sessions.writer.publish_related_before(client.writer.meta, client.writer.user, payload, related, timer, timeout_ns)?
+        } else {
+            .Some(client.sessions.writer.publish_related(client.writer.meta, client.writer.user, payload, related)?)
+        }
+    } catch {
         _ => fail .Unavailable,
     }
+    let .Some(identity) = published else { return .None }
     client.last_request_sequence = identity.sequence_number
     let tracked = client.calls.track_request(client.client, identity, related.writer_guid) catch {
         std.Malformed { .. } => fail .Unavailable,
@@ -63,7 +86,7 @@ pub fn SerializedClient.send_request(mut client: SerializedClient, payload: [u8]
         let _ = client.calls.remove_request(client.client, id)
         fail .Unavailable
     }
-    id
+    .Some(id)
 }
 
 /// Take the reply for one pending request, as CDR bytes including encapsulation.

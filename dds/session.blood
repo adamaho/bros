@@ -184,16 +184,34 @@ pub fn Session.publish(mut session: Session, meta: std.os.Fd, user: std.os.Fd, p
 pub fn Session.publish_related(mut session: Session, meta: std.os.Fd, user: std.os.Fd, payload: [u8],
     related: bros.rtps.SampleIdentity) -> bros.rtps.SampleIdentity
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    let .Some(identity) = publish_related_sample(mut session, meta, user, payload, related, .None)? else {
+        fail .Backend { message: "DDS loopback publish did not record a sample" }
+    }
+    identity
+}
+
+/// Publish correlated service DATA only if the deadline allows recording it.
+pub fn Session.publish_related_before(mut session: Session, meta: std.os.Fd, user: std.os.Fd, payload: [u8],
+    related: bros.rtps.SampleIdentity, timer: std.time.Timer, timeout_ns: u64) -> Option<bros.rtps.SampleIdentity>
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    publish_related_sample(mut session, meta, user, payload, related, .Some((timer, timeout_ns)))?
+}
+
+priv fn publish_related_sample(mut session: Session, meta: std.os.Fd, user: std.os.Fd, payload: [u8],
+    related: bros.rtps.SampleIdentity, deadline: Option<(std.time.Timer, u64)>) -> Option<bros.rtps.SampleIdentity>
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     if !session.publisher { fail .UnknownPublisher }
     if session.service_direction.is_none() {
         fail .Backend { message: "DDS loopback related sample identities require a service writer" }
     }
-    let sequence_number = publish_session_sample(mut session, meta, user, payload, .Some(related))?
-    bros.rtps.SampleIdentity { writer_guid: session.endpoint_guid(), sequence_number }
+    let .Some(sequence_number) = publish_session_sample(mut session, meta, user, payload, .Some(related), deadline)? else {
+        return .None
+    }
+    .Some(bros.rtps.SampleIdentity { writer_guid: session.endpoint_guid(), sequence_number })
 }
 
 priv fn publish_session_sample(mut session: Session, meta: std.os.Fd, user: std.os.Fd, payload: [u8],
-    related: Option<bros.rtps.SampleIdentity>) -> i64
+    related: Option<bros.rtps.SampleIdentity>, deadline: Option<(std.time.Timer, u64)> = .None) -> Option<i64>
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     validate_session_sample(session, payload.len(), related.is_some())?
     pump(mut session, meta, user) catch {
@@ -201,7 +219,7 @@ priv fn publish_session_sample(mut session: Session, meta: std.os.Fd, user: std.
         std.Malformed { at } => fail .Backend { message: "DDS loopback publish: invalid packet at byte $at" },
         std.Overflow { .. } => fail .Backend { message: "DDS loopback publish: packet or sequence out of range" },
     }
-    send_session_sample(mut session, user, payload, related)?
+    send_session_sample(mut session, user, payload, related, .None, deadline)?
 }
 
 priv fn publish_session_user(mut session: Session, user: std.os.Fd, payload: [u8], peers: Option<[Peer]> = .None)
@@ -227,8 +245,8 @@ priv fn validate_session_sample(session: Session, size: u64, related: bool) fail
 }
 
 priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
-    peers: Option<[Peer]> = .None)
-    -> i64 needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    peers: Option<[Peer]> = .None, deadline: Option<(std.time.Timer, u64)> = .None)
+    -> Option<i64> needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     try {
         if related.is_some() && !session.matched() {
             fail bros.TransportError.Backend { message: "DDS loopback service publish requires a matched reader" }
@@ -256,12 +274,14 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
                     destination = .Some(guid)
                 }
             }
+            let retention_time = if lifespan.is_some() { std.sys.Clock.now() } else { 0 }
+            if deadline is .Some((timer, timeout_ns)) && timer.elapsed_ns() >= timeout_ns { return .None }
             let sn = if lifespan is .Some(lifespan_ns) {
-                writer_record_at(mut writer.history, payload, related, destination, std.sys.Clock.now(), lifespan_ns, info_timestamp)?
+                writer_record_at(mut writer.history, payload, related, destination, retention_time, lifespan_ns, info_timestamp)?
             } else {
                 writer_record(mut writer.history, payload, related, destination)?
             }
-            if lifespan == .Some(0) { return sn }
+            if lifespan == .Some(0) { return .Some(sn) }
             for reader in writer.readers {
                 if peers is .Some(active) && !multi_writer_has_peer(active, reader.guid) { continue }
                 let addr = std.sys.SocketAddr.localhost(reader.port)
@@ -278,7 +298,7 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
             session.user_sn += 1
             session.user_sn
         }
-        if related.is_some() || lifespan == .Some(0) { return sn }
+        if related.is_some() || lifespan == .Some(0) { return .Some(sn) }
         if peers is .Some(active) {
             if remaining > 0 && !active.is_empty() {
                 session.next_best_effort = send_multi_best_effort(session, active, user, sn, payload, remaining, info_timestamp)?
@@ -287,7 +307,7 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
             let budget = WRITER_MAX_READERS
             let _ = send_session_best_effort(session, session.peer.endpoints(), user, sn, payload, mut budget, info_timestamp)?
         }
-        sn
+        .Some(sn)
     } catch {
         std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback publish: ${kind.message()} ($path)" },
         std.Malformed { at } => fail .Backend { message: "DDS loopback publish: invalid packet at byte $at" },
