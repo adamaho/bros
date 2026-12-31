@@ -209,6 +209,13 @@ run with `--prior 0.26 -0.17 0.16`, position error fell from 310.6 mm to
 no commands. With the map omitted it timed out despite receiving scans and
 odometry.
 
+The [moving Burger example](examples/burger_tracking/README.md) compares
+two estimates from the same biased wheel measurements over ten simulated
+seconds. One uses wheel odometry alone. The other refines each prediction
+against a known grid at 5 Hz. Across all 50 scans, including three scripted
+dropouts, RMS position error fell from 293.4 mm to 6.7 mm. Both estimates
+start near the true pose. This experiment uses ideal simulated ranges.
+
 ### Drive the simulator over DDS without ROS
 
 For a live detour, the [route follower](examples/burger_follow/README.md)
