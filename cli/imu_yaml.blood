@@ -1,0 +1,222 @@
+namespace bros_cli
+
+@derive(Copy)
+priv struct ImuEcho {
+    field: Option<ImuField>,
+    no_arr: bool,
+}
+
+@derive(Copy)
+priv enum ImuField {
+    Header, Stamp, Sec, Nanosec, FrameId,
+    Orientation, OrientationX, OrientationY, OrientationZ, OrientationW,
+    AngularVelocity, AngularX, AngularY, AngularZ,
+    LinearAcceleration, AccelerationX, AccelerationY, AccelerationZ,
+    OrientationCovariance(Option<u64>),
+    AngularCovariance(Option<u64>),
+    AccelerationCovariance(Option<u64>),
+}
+
+priv fn parse_imu_field(path: str) -> ImuField fails { UsageError } {
+    match path {
+        "header" => .Header,
+        "header.stamp" => .Stamp,
+        "header.stamp.sec" => .Sec,
+        "header.stamp.nanosec" => .Nanosec,
+        "header.frame_id" => .FrameId,
+        "orientation" => .Orientation,
+        "orientation.x" => .OrientationX,
+        "orientation.y" => .OrientationY,
+        "orientation.z" => .OrientationZ,
+        "orientation.w" => .OrientationW,
+        "angular_velocity" => .AngularVelocity,
+        "angular_velocity.x" => .AngularX,
+        "angular_velocity.y" => .AngularY,
+        "angular_velocity.z" => .AngularZ,
+        "linear_acceleration" => .LinearAcceleration,
+        "linear_acceleration.x" => .AccelerationX,
+        "linear_acceleration.y" => .AccelerationY,
+        "linear_acceleration.z" => .AccelerationZ,
+        "orientation_covariance" => .OrientationCovariance(.None),
+        "angular_velocity_covariance" => .AngularCovariance(.None),
+        "linear_acceleration_covariance" => .AccelerationCovariance(.None),
+        _ => {
+            let invalid = UsageError { message: "invalid Imu field: ${std.json.encode(path)}" }
+            let (name, index) = parse_indexed_field(path, invalid)?
+            match name {
+                "orientation_covariance" => .OrientationCovariance(.Some(index)),
+                "angular_velocity_covariance" => .AngularCovariance(.Some(index)),
+                "linear_acceleration_covariance" => .AccelerationCovariance(.Some(index)),
+                _ => fail invalid,
+            }
+        },
+    }
+}
+
+priv fn push_imu_covariance_yaml(mut output: str, name: str, values: [f64; 9], no_arr: bool) {
+    if no_arr {
+        output.push("$name: '<array type: double[9]>'\n")
+        return
+    }
+    output.push("$name:\n")
+    for value in values[..] {
+        output.push("- ${yaml_float(value)}\n")
+    }
+}
+
+priv fn imu_yaml(message: bros.sensor_msgs.msg.Imu, no_arr: bool) -> str {
+    let gyro = message.angular_velocity
+    let acceleration = message.linear_acceleration
+    let output = "header:\n${stock_header_yaml(message.header, "  ")}orientation:\n"
+    push_quaternion_yaml(mut output, "  ", message.orientation)
+    push_imu_covariance_yaml(mut output, "orientation_covariance", message.orientation_covariance, no_arr)
+    output.push("angular_velocity:\n")
+    push_xyz_yaml(mut output, "  ", gyro.x, gyro.y, gyro.z)
+    push_imu_covariance_yaml(mut output, "angular_velocity_covariance", message.angular_velocity_covariance, no_arr)
+    output.push("linear_acceleration:\n")
+    push_xyz_yaml(mut output, "  ", acceleration.x, acceleration.y, acceleration.z)
+    push_imu_covariance_yaml(mut output, "linear_acceleration_covariance", message.linear_acceleration_covariance, no_arr)
+    output.push("---\n")
+    output
+}
+
+priv fn imu_field_yaml(message: bros.sensor_msgs.msg.Imu, field: ImuField) -> str fails { TopicFieldError } {
+    let orientation = message.orientation
+    let gyro = message.angular_velocity
+    let acceleration = message.linear_acceleration
+    let output = ""
+    match field {
+        .Header => output.push(stock_header_yaml(message.header, "")),
+        .Stamp => output.push(time_yaml(message.header.stamp, "")),
+        .Sec => output.push("${message.header.stamp.sec}\n"),
+        .Nanosec => output.push("${message.header.stamp.nanosec}\n"),
+        .FrameId => output.push("${message.header.frame_id}\n"),
+        .Orientation => push_quaternion_yaml(mut output, "", orientation),
+        .OrientationX => return float_field_yaml(orientation.x),
+        .OrientationY => return float_field_yaml(orientation.y),
+        .OrientationZ => return float_field_yaml(orientation.z),
+        .OrientationW => return float_field_yaml(orientation.w),
+        .AngularVelocity => push_xyz_yaml(mut output, "", gyro.x, gyro.y, gyro.z),
+        .AngularX => return float_field_yaml(gyro.x),
+        .AngularY => return float_field_yaml(gyro.y),
+        .AngularZ => return float_field_yaml(gyro.z),
+        .LinearAcceleration => push_xyz_yaml(mut output, "", acceleration.x, acceleration.y, acceleration.z),
+        .AccelerationX => return float_field_yaml(acceleration.x),
+        .AccelerationY => return float_field_yaml(acceleration.y),
+        .AccelerationZ => return float_field_yaml(acceleration.z),
+        .OrientationCovariance(index) => return imu_covariance_field("orientation_covariance", message.orientation_covariance, index)?,
+        .AngularCovariance(index) => return imu_covariance_field("angular_velocity_covariance", message.angular_velocity_covariance, index)?,
+        .AccelerationCovariance(index) => return imu_covariance_field("linear_acceleration_covariance", message.linear_acceleration_covariance, index)?,
+    }
+    output.push("---\n")
+    output
+}
+
+priv fn imu_covariance_field(name: str, values: [f64; 9], index: Option<u64>) -> str fails { TopicFieldError } {
+    if index is .Some(at) {
+        if at >= values.len() {
+            fail TopicFieldError { message: "Invalid field '$name.[$at]': index $at is out of bounds for axis 0 with size ${values.len()}" }
+        }
+        return float_field_yaml(values[at])
+    }
+    "${imu_covariance_array(values)}\n---\n"
+}
+
+// Lyrical prints a selected fixed numeric array as a NumPy vector, rather than YAML.
+priv fn imu_covariance_array(values: [f64; 9]) -> str {
+    let minimum = std.f64.INFINITY
+    let maximum = 0.0
+    for value in values[..] {
+        if value.is_finite() && value != 0.0 {
+            minimum = std.f64.min(minimum, value.abs())
+            maximum = std.f64.max(maximum, value.abs())
+        }
+    }
+    let scientific = maximum >= 1e8 || minimum < 1e-4 || maximum / minimum > 1e3
+    let parts = Vec.with_capacity<(str, str, str)>(values.len())
+    let left: u64 = 0
+    let fraction: u64 = 0
+    let exponent: u64 = 0
+    let special: u64 = 0
+    for value in values[..] {
+        if value.is_finite() {
+            let (whole, digits, power) = imu_array_number(value, scientific)
+            left = std.num.max(left, whole.len())
+            fraction = std.num.max(fraction, digits.len())
+            exponent = std.num.max(exponent, power.len())
+            parts.push((move whole, move digits, move power))
+        } else {
+            special = std.num.max(special, if value < 0.0 { 4 } else { 3 })
+        }
+    }
+    let suffix = if scientific { fraction + exponent + 1 } else { fraction }
+    let width = std.num.max(left + 1 + suffix, special)
+    let output = ""
+    let line = "["
+    let finite_index: u64 = 0
+    for value in values[..] {
+        if line.len() > 1 {
+            if line.len() + 1 + width > 74 {
+                output.push("${line.trim_end()}\n")
+                line = " "
+            } else {
+                line.push(" ")
+            }
+        }
+        if value.is_finite() {
+            let (whole, digits, power) = parts[finite_index]
+            line.push("${std.text.repeat(" ", width - suffix - 1 - whole.len())}$whole.$digits")
+            if scientific {
+                line.push(std.text.repeat("0", fraction - digits.len()))
+                line.push("e${power[..1]}${std.text.repeat("0", exponent - power.len())}${power[1..]}")
+            } else {
+                line.push(std.text.repeat(" ", fraction - digits.len()))
+            }
+            finite_index += 1
+        } else {
+            let text = format_parameter_double(value)
+            line.push("${std.text.repeat(" ", width - text.len())}$text")
+        }
+    }
+    output.push("$line]")
+    output
+}
+
+priv fn imu_array_number(value: f64, scientific: bool) -> (str, str, str) {
+    let text = if scientific { imu_array_scientific(value) } else { format_parameter_double(value) }
+    let point = text.find(".") ?? text.len()
+    let power_at = text.find("e") ?? text.len()
+    if !scientific && text.len() - point > 9 {
+        text = std.text.fmt_f64_fixed_ties_even(value, 8)
+        point = text.find(".") ?? text.len()
+        power_at = text.len()
+    }
+    let end = power_at
+    while end > point + 1 && text.byte(end - 1) == '0' { end -= 1 }
+    let power = if scientific { text[(power_at + 1)..].clone() } else { "" }
+    (text[..point].clone(), text[(point + 1)..end].clone(), move power)
+}
+
+priv fn imu_array_scientific(value: f64) -> str {
+    let text = std.text.fmt_f64_sci(value, 8)
+    let exponent_at = text.find("e") ?? text.len()
+    let last = text.byte(exponent_at - 1)
+    if last % 2 == 0 { return text }
+
+    // The std scientific formatter rounds ties away from zero; NumPy rounds to even.
+    // At a tie the value is an odd multiple of half a unit in the final decimal place.
+    let place = (std.num.parse_i64(text[(exponent_at + 1)..]) ?? 0) - 8
+    let bits = value.to_bits()
+    let binary_exponent = ((bits >> 52) & 0x7ff).to_i64()
+    if binary_exponent == 0 || place > 22 { return text }
+    let significand = (bits & ((1u64 << 52) - 1)) | (1u64 << 52)
+    let zeros = significand.trailing_zeros()
+    if binary_exponent - 1075 + zeros.to_i64() != place - 1 { return text }
+    let odd = significand >> zeros
+    for _ in 0..std.num.max(place, 0).to_u64() {
+        if odd % 5 != 0 { return text }
+        odd /= 5
+    }
+    let even = std.text.from_utf8_slice([last - 1]) ?? ""
+    "${text[..(exponent_at - 1)]}$even${text[exponent_at..]}"
+}
