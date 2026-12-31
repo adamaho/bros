@@ -1,0 +1,184 @@
+namespace bros.rtps
+
+// OMG DDSI-RTPS 2.5, §§9.4.1, 9.4.4 and 9.4.5.
+pub const DATA: u8 = 0x15
+priv const HEADER_SIZE: u64 = 20
+priv const DATA_FIELDS_SIZE: u64 = 20
+priv const ENCAPSULATION_SIZE: u64 = 4
+
+@derive(Copy)
+pub struct Header {
+    pub minor: u8,
+    pub vendor_id: [u8; 2],
+    pub guid_prefix: [u8; 12],
+}
+
+@derive(Copy)
+pub struct Message {
+    pub header: Header,
+    priv raw: [u8],
+    priv at: u64,
+}
+
+@derive(Copy)
+pub struct Submessage {
+    pub id: u8,
+    pub flags: u8,
+    pub body: [u8],
+}
+
+@derive(Copy)
+pub struct Data {
+    pub reader_id: [u8; 4],
+    pub writer_id: [u8; 4],
+    pub writer_sn: i64,
+    /// Opaque wire parameters including PID_SENTINEL, in submessage byte order.
+    pub inline_qos: Option<[u8]>,
+    /// Opaque bytes including the four-byte encapsulation and any payload padding.
+    pub payload: [u8],
+}
+
+pub fn parse_message(raw: [u8]) -> Message fails { std.Malformed } {
+    if raw.len() < HEADER_SIZE { fail std.Malformed { at: raw.len() } }
+    if std.bytes.load_u32_be(raw, 0) != 0x52545053 { fail std.Malformed { at: 0 } }
+    if raw[4] != 2 { fail std.Malformed { at: 4 } }
+    let guid_prefix: [u8; 12] = [
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13],
+        raw[14], raw[15], raw[16], raw[17], raw[18], raw[19],
+    ]
+    let header = Header { minor: raw[5], vendor_id: [raw[6], raw[7]], guid_prefix }
+    Message { header, raw, at: HEADER_SIZE }
+}
+
+pub fn encode_header(header: Header) -> [u8; 20] {
+    let guid = header.guid_prefix
+    [
+        'R', 'T', 'P', 'S', 2, header.minor, header.vendor_id[0], header.vendor_id[1],
+        guid[0], guid[1], guid[2], guid[3], guid[4], guid[5],
+        guid[6], guid[7], guid[8], guid[9], guid[10], guid[11],
+    ]
+}
+
+/// Reads one bounded submessage, including unknown IDs. Failure leaves the cursor in place.
+pub fn Message.next(mut message: Message) -> Option<Submessage> fails { std.Malformed } {
+    let at = message.at
+    let raw = message.raw
+    if at == raw.len() { return .None }
+    if raw.len() - at < 4 { fail std.Malformed { at } }
+    let id = raw[at]
+    let flags = raw[at + 1]
+    let length = read_u16(raw, at + 2, (flags & 1) != 0).to_u64()
+    let start = at + 4
+    let remaining = raw.len() - start
+    if length > remaining { fail std.Malformed { at: at + 2 } }
+    let end = if length == 0 && id != 0x01 && id != 0x09 {
+        // Only PAD and INFO_TS interpret zero as an empty body.
+        raw.len()
+    } else {
+        start + length
+    }
+    if end < raw.len() && end % 4 != 0 { fail std.Malformed { at: at + 2 } }
+    message.at = end
+    .Some(Submessage { id, flags, body: raw[start..end] })
+}
+
+/// Parses ordinary DATA with D set and K/N clear. Error offsets are relative to the body.
+pub fn parse_data(sub: Submessage) -> Data fails { std.Malformed } {
+    if sub.id != DATA || (sub.flags & 0x1c) != 0x04 {
+        fail std.Malformed { at: 0 }
+    }
+    let body = sub.body
+    if body.len() < DATA_FIELDS_SIZE { fail std.Malformed { at: body.len() } }
+    let little = (sub.flags & 1) != 0
+    let fields_end = 4 + read_u16(body, 2, little).to_u64()
+    if fields_end < DATA_FIELDS_SIZE || fields_end > body.len() { fail std.Malformed { at: 2 } }
+    let high = read_u32(body, 12, little)
+    let low = read_u32(body, 16, little)
+    if high > std.i32.MAX.to_u32() || (high == 0 && low == 0) {
+        fail std.Malformed { at: 12 }
+    }
+    let writer_sn = (high.to_i64() << 32) | low.to_i64()
+    let payload_start = fields_end
+    let inline_qos: Option<[u8]> = .None
+    if (sub.flags & 2) != 0 {
+        payload_start = qos_end(body, fields_end, little)?
+        inline_qos = .Some(body[fields_end..payload_start])
+    }
+    if body.len() - payload_start < ENCAPSULATION_SIZE { fail std.Malformed { at: payload_start } }
+    Data {
+        reader_id: [body[4], body[5], body[6], body[7]],
+        writer_id: [body[8], body[9], body[10], body[11]],
+        writer_sn,
+        inline_qos,
+        payload: body[payload_start..],
+    }
+}
+
+/// Encodes a DATA submessage with an explicit 16-bit body length.
+/// If another submessage follows, the supplied payload length must be a multiple of four bytes.
+pub fn encode_data(data: Data, little_endian: bool) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if data.writer_sn <= 0 { fail std.Malformed { at: 12 } }
+    if data.payload.len() < ENCAPSULATION_SIZE { fail std.Malformed { at: DATA_FIELDS_SIZE } }
+    let max_body = std.u16.MAX.to_u64()
+    if data.payload.len() > max_body - DATA_FIELDS_SIZE { fail std.Overflow {} }
+    let length = DATA_FIELDS_SIZE + data.payload.len()
+    let flags: u8 = if little_endian { 5 } else { 4 }
+    if data.inline_qos is .Some(qos) {
+        if qos.len() > max_body - length { fail std.Overflow {} }
+        let end = qos_end(qos, 0, little_endian) catch {
+            std.Malformed { at } => fail std.Malformed { at: DATA_FIELDS_SIZE + at }
+        }
+        if end != qos.len() { fail std.Malformed { at: DATA_FIELDS_SIZE + end } }
+        length += qos.len()
+        flags = flags | 2
+    }
+    let out = std.bytes.Bytes.with_capacity(4 + length)
+    out.push_byte(DATA)
+    out.push_byte(flags)
+    let sn = data.writer_sn.to_u64()
+    let high = (sn >> 32).to_u32()
+    let low = (sn & 0xffffffff).to_u32()
+    if little_endian {
+        out.push_u16_le(length.to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(16)
+    } else {
+        out.push_u16_be(length.to_u16())
+        out.push_u16_be(0)
+        out.push_u16_be(16)
+    }
+    out.push_bytes(data.reader_id)
+    out.push_bytes(data.writer_id)
+    if little_endian {
+        out.push_u32_le(high)
+        out.push_u32_le(low)
+    } else {
+        out.push_u32_be(high)
+        out.push_u32_be(low)
+    }
+    if data.inline_qos is .Some(qos) { out.push_bytes(qos) }
+    out.push_bytes(data.payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_u16(raw: [u8], at: u64, little: bool) -> u16 {
+    if little { std.bytes.load_u16_le(raw, at) } else { std.bytes.load_u16_be(raw, at) }
+}
+
+priv fn read_u32(raw: [u8], at: u64, little: bool) -> u32 {
+    if little { std.bytes.load_u32_le(raw, at) } else { std.bytes.load_u32_be(raw, at) }
+}
+
+// DDSI-RTPS §9.4.2.11: the sentinel is mandatory for inline QoS; its length is ignored.
+priv fn qos_end(raw: [u8], start: u64, little: bool) -> u64 fails { std.Malformed } {
+    let at = start
+    while raw.len() - at >= 4 {
+        if read_u16(raw, at, little) == 1 { return at + 4 }
+        let length = read_u16(raw, at + 2, little).to_u64()
+        if length % 4 != 0 || length > raw.len() - at - 4 {
+            fail std.Malformed { at: at + 2 }
+        }
+        at += 4 + length
+    }
+    fail std.Malformed { at }
+}
