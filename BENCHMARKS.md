@@ -382,6 +382,25 @@ for mode in poll events reuse events reuse poll reuse poll events \
 done
 ```
 
+### Follow-up after task-scope cancellation handling
+
+At `0f27e92`, all 54,000 samples arrived in order in a second six-block
+comparison. The same three modes ran as separate processes in one isolated
+Ubuntu 26.04 container pinned to CPU 3, using all six permutations in this
+order: `reuse events poll`, `events poll reuse`, `poll reuse events`,
+`poll events reuse`, `reuse poll events`, `events reuse poll`.
+
+| Wait mode | Median trial p99 (µs) | Trial p99 range (µs) | Median process CPU (ms) |
+| --- | ---: | ---: | ---: |
+| 1 ms sleep polling | 1,118.4 | 1,092.5–1,199.9 | 465.5 |
+| UDP poller opened per wait | 193.7 | 162.4–295.0 | 640.5 |
+| UDP poller and events reused | 165.4 | 121.2–352.3 | 595.0 |
+
+Reuse again reduced median p99 latency relative to sleep polling, but
+consumed 28% more median CPU time. It used less CPU than opening a poller
+per wait in three of six blocks. The CPU advantage varied across runs;
+these measurements do not isolate the cost of the cancellation fix.
+
 ## Streaming MCAP Zstd on a Burger recording
 
 Use the [stock Burger recording procedure](README.md#check-a-stock-recording-of-the-simulated-room)
