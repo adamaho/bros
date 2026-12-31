@@ -55,7 +55,7 @@ pub struct Message {
     priv fields: Vec<Field>,
     priv kind: InterfaceKind,
     priv constants: Vec<Constant>,
-    priv defaults: Map<str, ScalarDefault>,
+    priv defaults: Map<str, FieldDefault>,
     priv omitted_defaults: bool,
     // Only synthesized action envelopes can reference a type in `.action`.
     priv action_payload_field: Option<str>,
@@ -88,14 +88,16 @@ pub fn Message.constants(message: Message) -> [Constant] {
 
 /// Look up an explicit scalar default by field name.
 pub fn Message.field_default(message: Message, field_name: str) -> Option<ScalarDefault> {
-    message.defaults.lookup(field_name)
+    if message.defaults.lookup(field_name) is .Some(FieldDefault.Scalar { value }) { .Some(value) }
+    else { .None }
 }
 
 /// Parse a single ROS 2 `.msg` body. Syntax errors carry a 1-based source line.
 /// Supports primitives, `string<=N`, nested `Type` or `package/Type`, fixed arrays,
 /// bounded and unbounded sequences, integer constants, and scalar bool, integer,
-/// finite decimal float, and narrow string defaults. Other defaults and constants,
-/// wide string bounds, and IDL are unsupported.
+/// finite decimal float, and narrow string defaults. Arrays and sequences
+/// support bool, integer, and finite decimal float defaults. Other defaults
+/// and constants, wide string bounds, and IDL are unsupported.
 /// Nested names are resolved to package/name pairs; their definitions are
 /// supplied separately by the caller.
 pub fn parse_message(package_name: str, message_name: str, source: str) -> Message
@@ -121,7 +123,7 @@ priv fn parse_message_body(package_name: str, message_name: str, source: str,
     let name = MessageName { package_name: package_name.clone(), name: message_name.clone() }
     let fields: Vec<Field> = []
     let constants: Vec<Constant> = []
-    let defaults: Map<str, ScalarDefault> = Map.new()
+    let defaults: Map<str, FieldDefault> = Map.new()
     let seen_fields: Set<str> = Set.new()
     let seen_constants: Set<str> = Set.new()
     let omitted_defaults = false
@@ -149,16 +151,7 @@ priv fn parse_message_body(package_name: str, message_name: str, source: str,
         } else {
             let field = parse_field(name, kind, type_text, move declaration_name, line_number)?
             if !suffix.is_empty() {
-                if !(field.cardinality is .Scalar) {
-                    fail .InvalidField { line: line_number, detail: "field defaults and extra tokens are unsupported" }
-                }
-                let value = match field.element {
-                    .Primitive { kind: .String } => parse_string_default(suffix, std.u32.MAX, line_number)?,
-                    .BoundedString { maximum } => parse_string_default(suffix, maximum, line_number)?,
-                    .Primitive { kind: primitive } => parse_scalar_default(primitive, type_text, suffix, line_number)?,
-                    .Nested { .. } =>
-                        fail .InvalidField { line: line_number, detail: "field defaults and extra tokens are unsupported" },
-                }
+                let value = parse_field_default(field, type_text, suffix, line_number)?
                 if default_mode is .Keep {
                     defaults.insert(field.name.clone(), move value)
                 } else {

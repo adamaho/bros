@@ -10,6 +10,72 @@ pub enum ScalarDefault {
     String { value: str },
 }
 
+priv enum FieldDefault {
+    Scalar { value: ScalarDefault },
+    Collection { values: Vec<ScalarDefault> },
+}
+
+priv fn parse_field_default(field: Field, type_text: str, text: str, line: u64) -> FieldDefault fails { MsgError } {
+    if field.cardinality is .Scalar {
+        let value = match field.element {
+            .Primitive { kind: .String } => parse_string_default(text, std.u32.MAX, line)?,
+            .BoundedString { maximum } => parse_string_default(text, maximum, line)?,
+            .Primitive { kind } => parse_scalar_default(kind, type_text, text, line)?,
+            .Nested { .. } => fail .InvalidField { line, detail: "field defaults and extra tokens are unsupported" },
+        }
+        return .Scalar { value: move value }
+    }
+    let .Primitive { kind } = field.element else {
+        fail .InvalidField { line, detail: "field defaults and extra tokens are unsupported" }
+    }
+    if kind is .String | .WString {
+        fail .InvalidField { line, detail: "field defaults and extra tokens are unsupported" }
+    }
+    if !text.starts_with("[") || !text.ends_with("]") {
+        fail .InvalidField { line, detail: "array default must start with '[' and end with ']'" }
+    }
+    let contents = text[1..text.len() - 1].clone()
+    let elements = if contents.is_empty() { [] } else { contents.split(",") }
+    let count = elements.len()
+    match field.cardinality {
+        .Array { length } if count != length.to_u64() =>
+            fail .InvalidField { line, detail: "fixed array default must have exactly $length elements, found $count" },
+        .BoundedSequence { maximum } if count > maximum.to_u64() =>
+            fail .InvalidField { line, detail: "bounded sequence default must have at most $maximum elements, found $count" },
+        _ => {},
+    }
+    let values: Vec<ScalarDefault> = Vec.with_capacity(count)
+    let base_type = type_text[..type_text.find("[") ?? type_text.len()]
+    for element in elements {
+        values.push(parse_scalar_default(kind, base_type, element.trim(), line)?)
+    }
+    .Collection { values: move values }
+}
+
+priv fn blood_field_default(default_value: FieldDefault) -> str {
+    match default_value {
+        .Scalar { value } => blood_default(value),
+        .Collection { values } => {
+            let items: Vec<str> = Vec.with_capacity(values.len())
+            for item in values { items.push(blood_default(item)) }
+            "[${std.text.join(items, ", ")}]"
+        },
+    }
+}
+
+priv fn description_field_default(default_value: FieldDefault) -> str {
+    match default_value {
+        .Scalar { value } => description_default(value),
+        .Collection { values } => {
+            // rosidl_adapter stores collection defaults as Python tuple reprs.
+            let items: Vec<str> = Vec.with_capacity(values.len())
+            for item in values { items.push(description_default(item)) }
+            let trailing = if items.len() == 1 { "," } else { "" }
+            "(${std.text.join(items, ", ")}$trailing)"
+        },
+    }
+}
+
 priv fn parse_string_default(text: str, maximum: u32, line: u64) -> ScalarDefault fails { MsgError } {
     let first = text.byte(0)
     if (first == '"' || first == '\'') && string_quote_end(text, 0, text.len()) != text.len() - 1 {
