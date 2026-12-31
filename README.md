@@ -1494,6 +1494,14 @@ contributes up to 256 publications and 256 subscriptions. The reader
 acknowledges excess topic announcements so graph writer discovery can
 progress on the same SEDP stream.
 
+Use `cache.count_publishers("/scan")` or `cache.count_subscribers("/scan")`
+for a fully qualified topic. These count cached endpoints across message
+types, including endpoints whose node snapshot has yet to arrive. They
+exclude service endpoints. `node.count_publishers(cache, "scan")?` and
+`node.count_subscribers(cache, "~/scan")?` also expand relative and private
+names without applying remaps. None of these calls polls DDS. To count
+compatible writers for one subscription, use `subscription.publisher_count()`.
+
 For service ownership, use `GraphReader.open_node_endpoints` with the
 same arguments. `Cache.service_servers(name, namespace)` matches request
 readers and `Cache.service_clients(name, namespace)` matches response

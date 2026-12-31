@@ -101,3 +101,10 @@ type IDs `[1, 2, 3, 4]`, and a read-only descriptor for `camera.model`. The
 atomic call succeeds, updating both rate and gain. The ordinary set succeeds
 for `camera.enabled` and rejects `camera.model`. The final get returns
 `false`, `60`, `2.5`, and `"demo"`, in that order.
+
+To check batch query ordering, pass `{names: [camera.rate, camera.model,
+camera.rate]}` to `GetParameters`, `GetParameterTypes` and
+`DescribeParameters` before the writes. Stock Lyrical received values
+`[30, "demo", 30]`, type IDs `[2, 4, 2]` and three descriptors in request
+order. With `{names: [camera.rate, absent]}`, each service returned an
+empty sequence. The equivalent local `Node` queries report `NotDeclared`.
