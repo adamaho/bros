@@ -80,10 +80,19 @@ y = 0 m, yaw = 1.00 rad**.
 The [example](examples/burger_sim/main.blood) exits with an error if the
 received odometry, transforms, wheel positions, IMU, clock or lidar readings
 fail its checks. It also checks late delivery of `/tf_static` and
-`/robot_description`. The [model](sim/) uses 33 mm wheels, 160 mm wheel
+`/robot_description`. The [model](sim/) uses a 33 mm wheel radius, 160 mm wheel
 separation, and a centered scanner in a 4 m square room. The motion is
 ideal and the sensors are noiseless. This run uses no network, Gazebo,
 stock ROS installation or physical robot.
+
+### Updating a custom transport
+
+Custom `bros.Transport` layers must implement `poll()` to advance pending
+work without taking a sample. A synchronous provider can return immediately.
+Also add a second argument, `owner: Option<bros.EndpointOwner>`, to both
+`advertise` and `subscribe`. Node-created endpoints supply a name and
+namespace; direct callers can omit the argument. See the
+[memory provider](transport.blood) for the complete signatures.
 
 ### Command-line tools
 
