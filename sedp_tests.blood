@@ -1,0 +1,101 @@
+namespace bros.rtps
+
+priv const SEDP_PEER_PREFIX: [u8; 12] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+priv fn sedp_data_payload(entity_kind: u8) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(b"\x00\x03\x00\x00")
+    payload.push_bytes(b"\x5a\x00\x10\x00")
+    payload.push_bytes(SEDP_PEER_PREFIX)
+    payload.push_bytes([0, 0, 0x12, entity_kind])
+    payload.push_bytes(b"\x05\x00\x10\x00\x0b\x00\x00\x00rt/chatter\0\0")
+    payload.push_bytes(b"\x07\x00\x24\x00\x1d\x00\x00\x00std_msgs::msg::dds_::String_\0\0\0\0")
+    payload.push_bytes(b"\x01\x00\x00\x00")
+    payload
+}
+
+test "SEDP DATA decodes directed little-endian and undirected big-endian announcements" {
+    // The big-endian envelope still wraps a PL_CDR_LE endpoint payload.
+    let publication = std.bytes.Bytes.new()
+    publication.push_bytes(b"\0\0\x10\0\0\0\x03\xc7\0\0\x03\xc2\x04\x03\x02\x01\xef\xcd\xab\x89")
+    publication.push_bytes(sedp_data_payload(0x03).view_of())
+    let writer = decode_sedp_data(Submessage { id: DATA, flags: 5, body: publication }, SEDP_PEER_PREFIX)?
+    let .Some(writer) = writer else { fail std.Malformed { at: 0 } }
+    assert writer.kind is .Publication
+    assert writer.writer_sn == 0x0102030489abcdef
+    assert writer.endpoint.topic_name == "rt/chatter"
+    assert writer.endpoint.type_name == "std_msgs::msg::dds_::String_"
+    assert writer.endpoint.endpoint_guid[15] == 0x03
+    let publication_reader_id = publication.slice_mut(6, 8)
+    publication_reader_id[0] = 0
+    publication_reader_id[1] = 0
+    assert decode_sedp_data(Submessage { id: DATA, flags: 5, body: publication }, SEDP_PEER_PREFIX)?.is_some()
+
+    let subscription = std.bytes.Bytes.new()
+    subscription.push_bytes(b"\0\0\0\x10\0\0\0\0\0\0\x04\xc2\x01\x02\x03\x04\x89\xab\xcd\xef")
+    subscription.push_bytes(b"\x00\x71\x00\x04\0\0\0\0\x00\x01\0\0")
+    subscription.push_bytes(sedp_data_payload(0x04).view_of())
+    let reader = decode_sedp_data(Submessage { id: DATA, flags: 6, body: subscription }, SEDP_PEER_PREFIX)?
+    let .Some(reader) = reader else { fail std.Malformed { at: 0 } }
+    assert reader.kind is .Subscription
+    assert reader.writer_sn == 0x0102030489abcdef
+    assert reader.endpoint.endpoint_guid[15] == 0x04
+    let subscription_reader_id = subscription.slice_mut(6, 8)
+    subscription_reader_id[0] = 4
+    subscription_reader_id[1] = 0xc7
+    assert decode_sedp_data(Submessage { id: DATA, flags: 6, body: subscription }, SEDP_PEER_PREFIX)?.is_some()
+}
+
+test "SEDP DATA ignores unrelated submessages and endpoint IDs before parsing" {
+    assert decode_sedp_data(Submessage { id: 0x07, flags: 5, body: [] }, SEDP_PEER_PREFIX)?.is_none()
+    assert decode_sedp_data(Submessage { id: DATA, flags: 9, body: [] }, SEDP_PEER_PREFIX)?.is_none()
+
+    // Only enough bytes to read IDs: interpreting these as DATA would fail.
+    let unrelated = [
+        b"\0\0\x10\0\0\0\0\0\0\x01\0\xc2", // SPDP writer
+        b"\0\0\x10\0\0\0\0\0\0\0\x03\x02", // User writer sharing the entity key
+        b"\0\0\x10\0\0\0\x04\xc7\0\0\x03\xc2", // Subscriptions reader, publications writer
+        b"\0\0\x10\0\0\0\x04\x07\0\0\x04\xc2", // User reader sharing the entity key
+    ]
+    for body in unrelated {
+        assert decode_sedp_data(Submessage { id: DATA, flags: 5, body }, SEDP_PEER_PREFIX)?.is_none()
+    }
+}
+
+test "SEDP DATA ignores inline disposals and unregisters without decoding their payload" {
+    let disposal = b"\0\0\x10\0\0\0\x03\xc7\0\0\x03\xc2\x01\0\0\0\x02\0\0\0\x71\0\x04\0\0\0\0\x01\x01\0\0\0\0\0\0\0"
+    assert decode_sedp_data(Submessage { id: DATA, flags: 7, body: disposal }, SEDP_PEER_PREFIX)?.is_none()
+    let unregister = b"\0\0\0\x10\0\0\x04\xc7\0\0\x04\xc2\0\0\0\x01\0\0\0\x02\0\x71\0\x04\0\0\0\x02\0\x01\0\0\0\0\0\0"
+    assert decode_sedp_data(Submessage { id: DATA, flags: 6, body: unregister }, SEDP_PEER_PREFIX)?.is_none()
+}
+
+test "SEDP DATA skips optional inline QoS and rejects incompatible unknown parameters" {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"\0\0\x10\0\0\0\x03\xc7\0\0\x03\xc2\0\0\0\0\x01\0\0\0")
+    body.push_bytes(b"\x71\0\x04\0\0\0\0\0\xfe\x80\x04\0\xde\xad\xbe\xef\x01\0\0\0")
+    body.push_bytes(sedp_data_payload(0x03).view_of())
+    assert decode_sedp_data(Submessage { id: DATA, flags: 7, body }, SEDP_PEER_PREFIX)?.is_some()
+
+    let pid_high_octet = body.slice_mut(29, 30)
+    pid_high_octet[0] = 0xc0 // Set the incompatible bit on the same unknown PID.
+    let sub = Submessage { id: DATA, flags: 7, body }
+    assert (try decode_sedp_data(sub, SEDP_PEER_PREFIX)).err() is .Some(std.Malformed { at: 28 })
+}
+
+test "SEDP DATA rejects malformed envelopes, endpoint payloads, and foreign GUID prefixes" {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(b"\0\0\x10\0\0\0\x03\xc7\0\0\x03\xc2\0\0\0\0\x01\0\0\0")
+    body.push_bytes(sedp_data_payload(0x03).view_of())
+    let raw = body.view_of()
+    for end in 0..raw.len() {
+        let truncated = Submessage { id: DATA, flags: 5, body: raw[..end] }
+        assert (try decode_sedp_data(truncated, SEDP_PEER_PREFIX)).is_err()
+    }
+    let sub = Submessage { id: DATA, flags: 5, body: raw }
+    let foreign_prefix: [u8; 12] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]
+    assert (try decode_sedp_data(sub, foreign_prefix)).is_err()
+
+    let invalid_status = b"\0\0\x10\0\0\0\x03\xc7\0\0\x03\xc2\0\0\0\0\x01\0\0\0\x71\0\0\0\x01\0\0\0\0\0\0\0"
+    let sub = Submessage { id: DATA, flags: 7, body: invalid_status }
+    assert (try decode_sedp_data(sub, SEDP_PEER_PREFIX)).err() is .Some(std.Malformed { at: 22 })
+}

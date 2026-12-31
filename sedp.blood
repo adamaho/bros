@@ -1,0 +1,66 @@
+namespace bros.rtps
+
+// DDSI-RTPS builtin endpoint IDs, read as fixed wire octets.
+priv const SEDP_PUBLICATIONS_WRITER: u32 = 0x000003c2
+priv const SEDP_PUBLICATIONS_READER: u32 = 0x000003c7
+priv const SEDP_SUBSCRIPTIONS_WRITER: u32 = 0x000004c2
+priv const SEDP_SUBSCRIPTIONS_READER: u32 = 0x000004c7
+priv const SEDP_UNKNOWN_READER: u32 = 0
+
+pub struct SedpAnnouncement {
+    pub kind: SedpKind
+    pub writer_sn: i64
+    pub endpoint: SedpEndpoint
+}
+
+/// Decode live SEDP DATA from a direct peer, using the RTPS source GUID prefix.
+/// Non-DATA, DATA without a data payload, other endpoint pairs, and disposals
+/// or unregisters are ignored. Errors follow DATA body or payload offsets;
+/// a source prefix mismatch is a payload error at zero.
+pub fn decode_sedp_data(sub: Submessage, source_guid_prefix: [u8; 12])
+    -> Option<SedpAnnouncement> fails { std.Malformed } {
+    if sub.id != DATA || (sub.flags & 0x04) == 0 { return .None }
+    if sub.body.len() < 12 { fail std.Malformed { at: sub.body.len() } }
+    let reader_id = std.bytes.load_u32_be(sub.body, 4)
+    let writer_id = std.bytes.load_u32_be(sub.body, 8)
+    let kind = if writer_id == SEDP_PUBLICATIONS_WRITER
+        && (reader_id == SEDP_UNKNOWN_READER || reader_id == SEDP_PUBLICATIONS_READER) {
+        SedpKind.Publication
+    } else if writer_id == SEDP_SUBSCRIPTIONS_WRITER
+        && (reader_id == SEDP_UNKNOWN_READER || reader_id == SEDP_SUBSCRIPTIONS_READER) {
+        SedpKind.Subscription
+    } else {
+        return .None
+    }
+
+    let data = parse_data(sub)?
+    if data.inline_qos is .Some(qos) {
+        let qos_start = sub.body.len() - data.payload.len() - qos.len()
+        if !sedp_is_alive(qos, (sub.flags & 1) != 0, qos_start)? { return .None }
+    }
+    let endpoint = decode_sedp(data.payload, kind)?
+    for i in 0..12 {
+        if endpoint.endpoint_guid[i] != source_guid_prefix[i] { fail std.Malformed { at: 0 } }
+    }
+    .Some(SedpAnnouncement { kind, writer_sn: data.writer_sn, endpoint: move endpoint })
+}
+
+// parse_data has already checked parameter bounds, alignment, and the sentinel.
+priv fn sedp_is_alive(qos: [u8], little: bool, start: u64) -> bool fails { std.Malformed } {
+    let at: u64 = 0
+    while at < qos.len() {
+        let pid = if little { std.bytes.load_u16_le(qos, at) } else { std.bytes.load_u16_be(qos, at) }
+        if pid == 1 { break }
+        let size = if little { std.bytes.load_u16_le(qos, at + 2) } else { std.bytes.load_u16_be(qos, at + 2) }
+        let value = at + 4
+        if pid == 0x0071 { // PID_STATUS_INFO
+            if size != 4 { fail std.Malformed { at: start + at + 2 } }
+            // Status is four octets; disposed and unregistered are in the last octet.
+            if (qos[value + 3] & 3) != 0 { return false }
+        } else if (pid & 0x4000) != 0 {
+            fail std.Malformed { at: start + at }
+        }
+        at = value + size.to_u64()
+    }
+    true
+}
