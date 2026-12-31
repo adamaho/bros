@@ -330,39 +330,55 @@ subscription in the primary slot of `dds.Loopback`. It uses Blood's
 normal readiness scan. Other slots and unavailable pollers use the
 regular sleep path.
 
-The prototype keeps the 1 ms backstop. `Poll.wait` can be interrupted by
+For repeated waits on the same reader, install `LoopbackWait.Reuse(set, id)`
+inside the corresponding `dds.Loopback` scope and call `LoopbackWait.wait`.
+The layer registers lazily on a nonzero wait and closes any cached poller
+at scope exit. Each wait still checks the subscription ID and computes
+its own deadline.
+
+Both socket paths keep the 1 ms backstop. `Poll.wait` can be interrupted by
 its ambient Blood task scope, but the ROS context owns a separately
 cancellable `CancelSource` and `Poll.wait` has no argument for that
 source. Guard triggers also use a separate readiness flag. DDS needs
 progress without incoming traffic for discovery retransmissions and
 peer expiry; socket readiness alone cannot drive those operations.
 
-Three runs per mode on the same CPU (Intel i7-7700K, logical CPU 3),
-alternating mode order, received all 18,000 samples in order. Each run
-used one process with the same two tasks and best-effort UDP endpoints
-and sent 3,000 measured messages with a requested 2 ms interval.
-Latency runs from immediately before publish to WaitSet readiness.
-CPU time is process-wide user plus system time (both tasks, including
-warmup); elapsed time was 6.44–6.50 seconds per run.
+The comparison used a fresh Ubuntu 26.04 container per trial, pinned to
+logical CPU 3 of an Intel i7-7700K. Each block ran all three modes and
+rotated their order. Each trial used the same two tasks and best-effort
+UDP endpoints; the writer sent 3,000 measured messages with a requested
+2 ms interval, and the reader verified their order. Latency runs from
+immediately before publish to wait readiness. CPU time is process-wide
+user plus system time, including setup, warmup, and teardown.
 
-| Wait mode | p50 | p99 | CPU time per run |
+All 54,000 samples in the final six blocks arrived in order. Values below
+are medians across trials, with the trial range in parentheses.
+
+| Wait mode | p50 (µs) | p99 (µs) | CPU time (s) |
 | --- | ---: | ---: | ---: |
-| 1 ms sleep polling | 559–575 µs | 1116–1265 µs | 0.612–0.653 s |
-| UDP readiness with 1 ms backstop | 130–152 µs | 232–258 µs | 0.748–0.875 s |
+| 1 ms sleep polling | 546 (535–550) | 1113 (1103–1201) | 0.456 (0.429–0.559) |
+| UDP poller opened per wait | 87 (58–121) | 167 (119–198) | 0.524 (0.399–0.691) |
+| UDP poller and events reused | 71 (56–114) | 154 (127–282) | 0.446 (0.401–0.660) |
 
-Early socket wakeups lowered latency but increased CPU time in this
-workload. The prototype opens and registers a poller per wait and still
-does periodic transport scans.
+Reuse cut median CPU time by 15% compared with per-wait polling and took
+less CPU time in five of six blocks. An initial six-block comparison
+against the original per-wait implementation also favored reuse in five
+blocks. Both socket modes reduced latency compared with sleep polling;
+reuse had the highest socket-mode p99 in one final trial.
 
 ```sh
 export TMPDIR="$PWD/.blood/tmp" BLOOD_JOBS=1
 mkdir -p "$TMPDIR"
 blood build udp_latency.main -o "$TMPDIR/udp-latency-wait"
-docker run --pull never --network none --cpuset-cpus 3 --rm \
-  -v "$TMPDIR/udp-latency-wait:/wake:ro" ubuntu:26.04 bash -ec '
-    TIMEFORMAT="real=%R user=%U sys=%S"
-    for mode in poll events events poll poll events; do time /wake --wait-$mode; done
-  '
+for mode in poll events reuse events reuse poll reuse poll events \
+    reuse events poll poll reuse events events poll reuse; do
+  printf '%s\n' "$mode"
+  docker run --init --pull never --network none --cpuset-cpus 3 --rm \
+    -v "$TMPDIR/udp-latency-wait:/wake:ro" ubuntu:26.04 bash -ec '
+      TIMEFORMAT="real=%R user=%U sys=%S"
+      time timeout -k 2s 25s /wake --wait-"$1"
+    ' trial "$mode" || break
+done
 ```
 
 ## Streaming MCAP Zstd on a Burger recording
