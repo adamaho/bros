@@ -497,7 +497,9 @@ example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes
 Blood source to stdout and reports input errors on stderr.
 
 Use `.blood/rosidl_gen --service-events my_interfaces Sample.srv` to also
-generate `Sample_Event` for service introspection. Its `request` and
+generate `Sample_Event` for service introspection. For `.action` files the
+same flag adds `SendGoal_Event` and `GetResult_Event` bindings prefixed by
+the action name. Each event's `request` and
 `response` sequences hold at most one element each. Include bindings for
 `service_msgs/msg/ServiceEventInfo` and `builtin_interfaces/msg/Time` in
 the consuming package. This option generates codecs only; it does not

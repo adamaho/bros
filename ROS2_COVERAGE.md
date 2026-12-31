@@ -53,12 +53,12 @@ message type name. The executable decodes and re-encodes one canonical
 little-endian CDR1 sample byte for byte per message, per service request,
 response and introspection event, per action payload (goal,
 result and empty feedback), and per generated action envelope (feedback message
-and both SendGoal and GetResult requests and responses). An independent Blood
-test helper builds all 318 samples from stock JSON type descriptions.
+and both SendGoal and GetResult requests, responses and introspection events).
+An independent Blood test helper builds all 320 samples from stock JSON type descriptions.
 
 This verifies generated codec round trips and nested dependencies. Samples
 are schema-derived, not captures from a live peer. The action check does not
-cover reserved Fast DDS tail padding, service introspection events, cancellation,
+cover reserved Fast DDS tail padding, live event publication, cancellation,
 status routing or live action behavior.
 
 The [stock CDR test](rosidl/stock_cdr_tests.blood) checks generated
