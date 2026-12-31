@@ -77,6 +77,94 @@ done
 )
 ```
 
+## Split and owned Blood GetParameters clients against stock C++
+
+The default `parameter_loopback --client blood_parameters --benchmark`
+uses separate request and reply DDS sessions at local slots 1 and 2.
+Adding `--owned-client` uses `SerializedClient.open_owned` with both
+endpoints and a ROS graph writer on one participant at local slot 1.
+Both connect to the stock C++ participant at slot 0, with reliable DDS
+history depth 10. `--owned-client` is a benchmark option for the stock
+peer; `--blood-peer` and `--owned-peer` continue to select server routing
+for the default split client.
+
+Both modes finish discovery, make 10 warmup calls, then time 1,000 calls
+with one request outstanding. Timing starts before request encoding and
+ends after correlated reply decoding and boolean type validation. Each
+mode requests a 100 µs sleep after an empty reply poll. `--expect-true`
+also checks that every warmup and measured reply contains
+`use_sim_time=true`, outside the timing window.
+
+All eight trials passed validation on all 10 warmup and 1,000 measured
+calls (8,080 replies total). The table shows per-trial nearest-rank
+percentiles in execution order.
+
+| Pair | Client | Completed | p50 (µs) | p95 (µs) | p99 (µs) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Split | 1,000 | 174.896 | 198.945 | 210.552 |
+| 1 | Owned | 1,000 | 177.412 | 210.275 | 223.367 |
+| 2 | Owned | 1,000 | 176.742 | 209.838 | 247.075 |
+| 2 | Split | 1,000 | 175.786 | 207.465 | 235.992 |
+| 3 | Split | 1,000 | 175.341 | 206.145 | 229.199 |
+| 3 | Owned | 1,000 | 176.455 | 178.863 | 209.733 |
+| 4 | Owned | 1,000 | 176.453 | 177.908 | 208.929 |
+| 4 | Split | 1,000 | 175.050 | 185.891 | 210.056 |
+
+Split p50 was 0.956–2.516 µs lower in these four pairs. Owned p95 and p99
+were higher in pairs 1–2 and lower in pairs 3–4. These loopback timings
+include client polling and scheduling and compare two complete client
+paths. They cannot isolate the cost of participant count or graph
+publication, and they do not measure concurrent calls or a physical
+network.
+
+The runs took place on 2026-12-31 on a shared Intel Core i7-7700K running
+Linux 7.0.0-48-generic (x86-64). Each fresh `--network none` container was
+pinned to logical CPU 3 without reserving it; CPU 7 shares its physical
+core. The batch held the shared native-build lock, but a Blood process
+appeared in every trial-start snapshot, including one runnable on CPU 3.
+One-minute host load ranged from 2.61 to 2.67 at trial starts. The release
+executable was built with `BLOOD_JOBS=1`, Blood 0.0.28 (`de7e0ab5`, store
+`b6a0044a`), and had SHA-256
+`7d5f7d7154a309b73c9e95e086afb76cb19d2a90b214027c47382fa4d0e7cfd8`.
+The pinned Lyrical image uses tf2_ros 0.45.12, rclcpp 32.0.7,
+rmw_fastrtps_cpp 9.4.12, Fast DDS 3.6.3, and Fast CDR 2.3.8.
+
+### Reproduce the client comparison
+
+From the workspace root, build `parameter_loopback.main` with Blood 0.0.28:
+
+```sh
+export BLOOD_JOBS=1
+mkdir -p .blood
+blood build parameter_loopback.main -o .blood/parameters
+```
+
+Use a fresh container per trial, keeping the stock node, DDS domain, and
+CPU affinity fixed. Alternate which client runs first within each pair:
+
+```sh
+(
+set -e
+image=ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5
+for client in split owned owned split split owned owned split; do
+  docker run --init --rm --pull=never --network none --cpuset-cpus=3 \
+    -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    -v "$PWD/.blood/parameters:/parameters:ro" \
+    "$image" bash -ec '
+      /opt/ros/lyrical/lib/tf2_ros/static_transform_publisher \
+        --frame-id map --child-frame-id odom --ros-args \
+        -r __node:=blood_parameters -p use_sim_time:=true &
+      pid=$!
+      trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+      client_args=(--client blood_parameters --benchmark)
+      if [[ $1 == owned ]]; then client_args+=(--owned-client); fi
+      /parameters "${client_args[@]}" --expect-true
+      kill -0 "$pid"
+    ' benchmark "$client"
+done
+)
+```
+
 ## Single-service Blood GetParameters servers and stock C++
 
 The same `parameter_loopback` executable serves one `GetParameters` service

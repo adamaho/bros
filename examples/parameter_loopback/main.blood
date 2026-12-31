@@ -98,11 +98,21 @@ priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str, benchmar
         let start = std.time.Timer.start()
         let value = call_parameter(mut tx, mut rx, mut correlation, request, service, true)?
         let elapsed_ns = start.elapsed_ns()
-        if expect_true && !value {
-            fail bros.TransportError.Backend { message: "$service: expected $PARAMETER=true" }
-        }
-        if i >= WARMUP_CALLS { latencies.push(elapsed_ns) }
+        record_latency(mut latencies, i, elapsed_ns, value, expect_true, service)?
     }
+    report_latencies(mut latencies, service)?
+}
+
+priv fn record_latency(mut latencies: Vec<u64>, call_index: u64, elapsed_ns: u64, value: bool, expect_true: bool,
+    service: str) fails { bros.TransportError } {
+    if expect_true && !value {
+        fail bros.TransportError.Backend { message: "$service: expected $PARAMETER=true" }
+    }
+    if call_index >= WARMUP_CALLS { latencies.push(elapsed_ns) }
+}
+
+priv fn report_latencies(mut latencies: Vec<u64>, service: str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
     latencies.sort()
     // Nearest rank is ceil(percent * count / 100), with one-based ranks.
     let p50 = latencies[(50 * MEASURED_CALLS + 99) / 100 - 1]
@@ -130,11 +140,7 @@ priv fn call_parameter(mut tx: Endpoint, mut rx: Endpoint, mut correlation: bros
         if rx.session.take_sample(rx.meta, rx.user)? is .Some(sample) {
             if correlation.match_response(client, sample.related) == .Some(id) {
                 let _ = correlation.remove_request(client, id)
-                let response = bros.rcl_interfaces.srv.GetParametersResponse.decode(sample.payload)?
-                if response.values.len() != 1 || response.values[0].r#type != bros.rcl_interfaces.msg.PARAMETER_BOOL {
-                    fail bros.TransportError.Backend { message: "$service: expected one boolean value for $PARAMETER" }
-                }
-                return response.values[0].bool_value
+                return decode_parameter(sample.payload, service)?
             }
             if benchmark { continue }
         }
@@ -142,6 +148,53 @@ priv fn call_parameter(mut tx: Endpoint, mut rx: Endpoint, mut correlation: bros
         std.sys.Clock.sleep(delay)
     }
     fail bros.TransportError.Backend { message: "timed out waiting for a correlated reply from $service" }
+}
+
+priv fn decode_parameter(payload: [u8], service: str) -> bool fails { bros.TransportError, std.Malformed } {
+    let response = bros.rcl_interfaces.srv.GetParametersResponse.decode(payload)?
+    if response.values.len() != 1 || response.values[0].r#type != bros.rcl_interfaces.msg.PARAMETER_BOOL {
+        fail bros.TransportError.Backend { message: "$service: expected one boolean value for $PARAMETER" }
+    }
+    response.values[0].bool_value
+}
+
+priv fn call_owned_parameter(mut client: bros.services.SerializedClient,
+    request: bros.rcl_interfaces.srv.GetParametersRequest, service: str,
+) -> bool needs { std.sys.Net, std.sys.Clock }
+    fails { bros.TransportError, bros.services.Error, std.Malformed, std.Overflow } {
+    let id = client.send_request(request.encode()?)?
+    let reply = std.time.Timer.start()
+    while reply.elapsed_ms() < WAIT_MS {
+        if client.take_response(id)? is .Some(payload) { return decode_parameter(payload, service)? }
+        std.sys.Clock.sleep(std.time.nanos(BENCHMARK_POLL_NS))
+    }
+    fail bros.TransportError.Backend { message: "timed out waiting for a correlated reply from $service" }
+}
+
+priv fn benchmark_owned_client(node_name: str, expect_true: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let _ = bros.Node.new(node_name, "/")?
+    let service = "/$node_name/get_parameters"
+    let client = bros.services.SerializedClient.open_owned(DOMAIN, 1, 0, 0, service, SERVICE_TYPE, BENCHMARK_DEPTH,
+        bros.EndpointOwner { name: "blood_parameter_client", node_namespace: "/" })?
+    defer client.close()
+    let discovery = std.time.Timer.start()
+    while !client.poll()? {
+        if discovery.elapsed_ms() >= WAIT_MS {
+            fail bros.TransportError.Backend { message: "timed out matching $service" }
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    let request = bros.rcl_interfaces.srv.GetParametersRequest { names: [PARAMETER] }
+    let latencies = Vec.with_capacity<u64>(MEASURED_CALLS)
+    for i in 0..(WARMUP_CALLS + MEASURED_CALLS) {
+        let start = std.time.Timer.start()
+        let value = call_owned_parameter(mut client, request, service)?
+        let elapsed_ns = start.elapsed_ns()
+        record_latency(mut latencies, i, elapsed_ns, value, expect_true, service)?
+    }
+    report_latencies(mut latencies, service)?
 }
 
 priv fn serve_parameter(mut rx: Endpoint, mut tx: Endpoint, node: bros.Node, service: str)
@@ -225,19 +278,23 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let expect_true = args.len() >= 4 && args[args.len() - 1] == "--expect-true"
         let count = if expect_true { args.len() - 1 } else { args.len() }
+        let owned_client = count == 4 && args[3] == "--owned-client"
         let peer = if count == 4 && args[3] == "--blood-peer" { Peer.Split }
             else if count == 4 && args[3] == "--owned-peer" { Peer.Owned }
             else { Peer.Stock }
-        let benchmark = (count == 3 || !(peer is .Stock)) && args[0] == "--client" && args[2] == "--benchmark"
+        let benchmark = (count == 3 || owned_client || !(peer is .Stock))
+            && args[0] == "--client" && args[2] == "--benchmark"
         let benchmark_server = args.len() == 4 && args[0] == "--server" && args[2] == "--benchmark"
             && (args[3] == "--split" || args[3] == "--owned")
         if !benchmark && !benchmark_server && (args.len() != 2 || (args[0] != "--client" && args[0] != "--server")) {
-            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark [--blood-peer | --owned-peer] [--expect-true]] | --server NODE [--benchmark (--split | --owned)]")
+            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark [--blood-peer | --owned-peer | --owned-client] [--expect-true]] | --server NODE [--benchmark (--split | --owned)]")
             return 2
         }
         try {
             if benchmark_server {
                 serve_benchmark(args[1], args[3] == "--owned")?
+            } else if owned_client {
+                benchmark_owned_client(args[1], expect_true)?
             } else {
                 run(args[1], args[0] == "--client", benchmark, peer, expect_true)?
             }
