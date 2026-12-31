@@ -374,6 +374,36 @@ clock progression. It matches odometry to dynamic transforms, IMU and
 joint states, and scans to XYZ clouds by simulation timestamp. Discovery
 time and best-effort packet loss can change the sample counts.
 
+### Check transformed clouds during a turn
+
+Run the simulator, recorder and controller on separate loopback slots in
+one isolated container. The recorder listens on slot 2. Only the controller
+on slot 0 publishes velocity commands.
+
+```sh
+mkdir -p .blood/turn-demo
+for entry in burger_udp burger_drive bros_cli; do
+  blood build "$entry.main" -o ".blood/turn-demo/$entry"
+done
+capture=$(mktemp -d)
+docker run --init --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$PWD/.blood/turn-demo:/demo:ro" -v "$capture:/captures" ubuntu:26.04 bash -ec '
+    /demo/burger_udp --multi-peer --points --map & sim=$!
+    /demo/bros_cli bag record -o /captures/turn --topics /tf /tf_static /odom /points /scan /clock \
+      --spin-time 1 --duration 6 --local-slot 2 --peer-slot 1 & recorder=$!
+    /demo/burger_drive --simulate --turn-left
+    wait "$recorder"
+    wait "$sim"'
+BROS_REQUIRE_TURN=1 BROS_BURGER_MCAP="$capture/turn/recording_0.mcap" \
+  blood test --engine native tf/point_cloud_burger_tests.blood
+```
+
+The [cloud test](tf/point_cloud_burger_tests.blood) transforms every cloud
+with matching `/tf` and `/odom` timestamps from `base_scan` into `odom`.
+It compares each point against the odometry pose and the scanner height
+of 0.143 m. `BROS_REQUIRE_TURN=1` requires at least ten distinct matched
+timestamps and a yaw change of more than 0.45 rad from the first match.
+
 ### Updating a custom transport
 
 Custom `bros.Transport` layers must implement `poll()` to advance pending
