@@ -172,6 +172,13 @@ over loopback. Configuration and activation produced transition IDs
 In the other direction, the Blood CLI changed a stock node by label and
 by ID. Both lifecycle list modes matched the stock CLI output byte for byte.
 
+The [Blood server and CLI](examples/lifecycle_server/README.md) also ran
+in an isolated Ubuntu 26.04 container without ROS. The CLI observed
+`unconfigured`, `inactive` and `active`, counted all 25 graph edges, then
+deactivated, cleaned up and shut down the node. A final query returned
+`finalized [4]`. A separate stock subscriber observed the four expected
+edges during configuration and activation.
+
 One [graph reader](dds/graph_reader.blood) received distinct snapshots
 from two stock Lyrical participants. After one process was killed, its
 graph expired and the surviving participant remained visible. This check
