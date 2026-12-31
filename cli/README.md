@@ -935,13 +935,14 @@ The lists can differ when the two sets of credentials differ.
 ```sh
 .blood/bros interface list
 .blood/bros interface list --only-srvs --only-actions
+.blood/bros interface packages --only-actions
 .blood/bros interface package std_msgs -m
 .blood/bros interface show geometry_msgs/msg/PoseStamped
 .blood/bros interface show diagnostic_msgs/srv/SelfTest
 .blood/bros interface show tf2_msgs/action/LookupTransform
 ```
 
-`list` and `package` read installed `rosidl_interfaces` markers in
+`list`, `package` and `packages` read installed `rosidl_interfaces` markers in
 `AMENT_PREFIX_PATH`, with the first marker for each package taking precedence.
 `list` prints sorted `Messages:`, `Services:`, and `Actions:` sections.
 `package` prints `PACKAGE/KIND/TYPE` names without headings. Use
@@ -949,6 +950,9 @@ The lists can differ when the two sets of credentials differ.
 alone or together to select interface kinds. `package` sorts names within
 each selected kind, or sorts all names when no filters are given. An installed
 package without matching interfaces prints nothing; an unknown package exits 1.
+
+`packages` prints sorted package names, one per line. As in Lyrical, when
+multiple filters are given, `-m` takes precedence over `-s`, then `-a`.
 
 `show` reads the installed `.msg`, `.srv`, or `.action` definition. It preserves
 the top-level comments and section separators, and expands each nested message
