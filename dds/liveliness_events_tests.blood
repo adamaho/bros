@@ -1,0 +1,58 @@
+namespace bros.dds
+
+priv fn check_local_dds_liveliness()
+    needs { bros.Transport, bros.LivelinessEvents, std.sys.Clock.TestControl }
+    fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow } {
+    let node = bros.Node.new("lease_test", "/")?
+    let qos = bros.QoS {
+        liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(100_000_000),
+        ..bros.QoS.default()
+    }
+    // Keep the primary slot occupied to exercise the additional socket path.
+    let reader = node.create_subscription<bros.std_msgs.msg.String>("/remote", qos)?
+    let writer = node.create_publisher<bros.std_msgs.msg.String>("/local", qos)?
+    std.sys.Clock.Test.advance(std.time.millis(200))
+    assert writer.take_liveliness_lost()?.is_none()
+    writer.assert_liveliness()?
+    std.sys.Clock.Test.advance(std.time.millis(99))
+    assert writer.take_liveliness_lost()?.is_none()
+    writer.publish(bros.std_msgs.msg.String { data: "renew" })?
+    std.sys.Clock.Test.advance(std.time.millis(99))
+    assert writer.take_liveliness_lost()?.is_none()
+    std.sys.Clock.Test.advance(std.time.millis(1))
+    assert writer.take_liveliness_lost()? == .Some(bros.LivelinessLostStatus {
+        total_count: 1, total_count_change: 1,
+    })
+    std.sys.Clock.Test.advance(std.time.millis(200))
+    assert writer.take_liveliness_lost()?.is_none()
+    writer.assert_liveliness()?
+    std.sys.Clock.Test.advance(std.time.millis(100))
+    bros.Transport.poll()?
+    assert writer.take_liveliness_lost()? == .Some(bros.LivelinessLostStatus {
+        total_count: 2, total_count_change: 1,
+    })
+    assert reader.take_liveliness_changed()?.is_none()
+    writer.destroy()?
+    reader.destroy()?
+    assert (try writer.assert_liveliness()) is .Err(.UnknownPublisher)
+    assert (try writer.take_liveliness_lost()) is .Err(.UnknownPublisher)
+    assert (try reader.take_liveliness_changed()) is .Err(.UnknownSubscription)
+}
+
+test "DDS Loopback manual lease renews without remote readers" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, Loopback(193, 0, 3) } {
+        check_local_dds_liveliness()?
+    }
+}
+
+test "DDS SharedLoopback manual lease renews without remote readers" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, SharedLoopback(194, 0, 3) } {
+        check_local_dds_liveliness()?
+    }
+}
+
+test "DDS MultiLoopback counts one loss per local publisher lease" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, MultiLoopback(195, 0, [3, 4]) } {
+        check_local_dds_liveliness()?
+    }
+}

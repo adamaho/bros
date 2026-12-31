@@ -255,7 +255,8 @@ priv fn take_loopback_matched(state: std.sync.Shared<std.sync.Mutex<Vec<Option<L
 /// Publish and take also poll other live endpoints opportunistically. An
 /// explicit poll attempts every live endpoint and returns the first error.
 pub layer Loopback(domain: u32, slot: u64, peer_slot: u64):
-    bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents
+    bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
+    bros.LivelinessEvents
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
     let primary: LoopbackSockets = bind_loopback_primary(ports)?
@@ -332,6 +333,45 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64):
                 let .Some(offset) = find_loopback_endpoint(active, id.value, false) else { fail bros.TransportError.UnknownSubscription }
                 let .Some(endpoint) = active[offset] else { fail bros.TransportError.UnknownSubscription }
                 session_ready(endpoint.session, std.time.wall_ns())
+            }
+        })?
+    }
+
+    fn assert_liveliness(id: bros.PublisherId) fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+            try {
+                let .Some(offset) = find_loopback_endpoint(active, id.value, true) else { fail bros.TransportError.UnknownPublisher }
+                let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownPublisher }
+                defer put_loopback_slot(mut active[offset], move endpoint)
+                if endpoint.extra is .Some(sockets) {
+                    endpoint.session.poll(sockets.meta, sockets.user)?
+                    assert_session_liveliness(mut endpoint.session, sockets.user)?
+                } else {
+                    endpoint.session.poll(primary.meta, primary.user)?
+                    assert_session_liveliness(mut endpoint.session, primary.user)?
+                }
+            }
+        })?
+    }
+
+    fn take_liveliness_lost(id: bros.PublisherId) -> Option<bros.LivelinessLostStatus> fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+            try {
+                let .Some(offset) = find_loopback_endpoint(active, id.value, true) else { fail bros.TransportError.UnknownPublisher }
+                let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownPublisher }
+                defer put_loopback_slot(mut active[offset], move endpoint)
+                take_session_liveliness_lost(mut endpoint.session)?
+            }
+        })?
+    }
+
+    fn take_liveliness_changed(id: bros.SubscriptionId) -> Option<bros.LivelinessChangedStatus> fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+            try {
+                let .Some(offset) = find_loopback_endpoint(active, id.value, false) else { fail bros.TransportError.UnknownSubscription }
+                let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownSubscription }
+                defer put_loopback_slot(mut active[offset], move endpoint)
+                endpoint.session.take_liveliness_changed()?
             }
         })?
     }
