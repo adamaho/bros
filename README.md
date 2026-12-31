@@ -708,15 +708,16 @@ Taking a status checks elapsed time without reading sockets. A subscription
 with a finite lease tracks each matched `.ManualByTopic` writer from its
 first accepted sample or liveliness HEARTBEAT.
 
-A configured `dds.Loopback` subscription with finite `.Automatic` QoS also
-tracks compatible finite automatic writers from their first accepted
-participant-message assertion. A fresh assertion from the configured peer's
-advertised built-in writer restarts the subscription's lease timer for each
-such writer. HEARTBEAT and GAP control messages do not renew leases. This
-automatic support is specific to the configured `Loopback` subscription;
-it does not add automatic DDS publisher assertions or `.ManualByParticipant`
-events. The receive path accepts loopback datagrams from ephemeral UDP
-source ports and checks the RTPS prefix against the discovered participant.
+A configured `dds.Loopback` subscription with a finite `.Automatic` or
+`.ManualByParticipant` lease also tracks compatible finite writers through
+fresh assertions from the peer's advertised built-in participant-message
+writer. An `.Automatic` subscription accepts both automatic and manual
+participant assertions; a `.ManualByParticipant` subscription requires a
+manual participant assertion. Neither kind renews a `.ManualByTopic` writer.
+Built-in HEARTBEAT and GAP control messages do not renew leases. This receive
+support is specific to configured `Loopback` subscriptions. The receive path
+accepts loopback datagrams from ephemeral UDP source ports and checks the RTPS
+prefix against the discovered participant.
 That prefix check does not authenticate the sender.
 
 The [DDS liveliness loopback example](examples/liveliness_loopback/README.md)
