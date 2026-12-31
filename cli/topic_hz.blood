@@ -4,10 +4,21 @@ priv const MEASUREMENT_REPORT_NS: u64 = 1_000_000_000
 priv const MEASUREMENT_POLL_NS: u64 = 5_000_000
 
 @derive(Copy)
-priv enum TopicMeasure { Hz, Bw }
+priv enum TopicMeasure { Hz, Bw, Delay }
+
+priv fn measurement_verb(measure: TopicMeasure) -> str {
+    match measure { .Hz => "hz", .Bw => "bw", .Delay => "delay" }
+}
 
 priv fn measurement_node(measure: TopicMeasure) -> str {
-    match measure { .Hz => "bros_topic_hz", .Bw => "bros_topic_bw" }
+    "bros_topic_${measurement_verb(measure)}"
+}
+
+priv fn measurement_report_due(mut last_report_ns: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now.saturating_sub(last_report_ns) < MEASUREMENT_REPORT_NS { return false }
+    last_report_ns = now
+    true
 }
 
 priv struct TopicMeasurement {
@@ -35,7 +46,7 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
             // The CLI has no use_sim_time override, so its default ROS time is
             // already system time. Accept the stock flag as an explicit choice.
             "--wall-time" if measure is .Hz && !wall_time => wall_time = true,
-            "--qos-reliability" | "--qos-durability" | "--qos-depth" if measure is .Bw => {
+            "--qos-reliability" | "--qos-durability" | "--qos-depth" if !(measure is .Hz) => {
                 parse_topic_qos_option(mut qos, args, at, flag)?
                 at += 1
             },
@@ -50,8 +61,7 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
         }
     }
     let .Some(name) = name else {
-        let verb = if measure is .Hz { "hz" } else { "bw" }
-        fail UsageError { message: "topic $verb requires NAME" }
+        fail UsageError { message: "topic ${measurement_verb(measure)} requires NAME" }
     }
     let topic = bros.expand_topic_name(name, measurement_node(measure), "/") catch {
         _ => fail UsageError { message: "invalid topic name" },
@@ -61,13 +71,13 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
     if (qos.depth ?? 0) > max_depth {
         fail UsageError { message: "--qos-depth must be at most $max_depth for this endpoint" }
     }
-    let default_window: u64 = if measure is .Hz { 10_000 } else { 100 }
+    let default_window: u64 = if measure is .Bw { 100 } else { 10_000 }
     TopicMeasurement { topic, window: window ?? default_window, options: parse_graph_list(graph_args, .TopicQuery)?, qos }
 }
 
 priv struct HzMeasurements {
     window: u64,
-    intervals: std.VecDeque<u64>,
+    intervals: std.VecDeque<i64>,
     last_arrival: Option<i64> = .None,
     last_printed_arrival: Option<i64> = .None,
     last_report_ns: u64,
@@ -90,42 +100,55 @@ priv fn record_hz_arrival(mut measurements: HzMeasurements) needs { std.sys.Cloc
     if measurements.intervals.len() == measurements.window {
         let _ = measurements.intervals.pop_front()
     }
-    measurements.intervals.push_back((now - previous).to_u64())
+    measurements.intervals.push_back(now - previous)
 }
 
 priv fn report_hz(mut measurements: HzMeasurements) -> Option<str> needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    if now.saturating_sub(measurements.last_report_ns) < MEASUREMENT_REPORT_NS { return .None }
-    measurements.last_report_ns = now
-    let count = measurements.intervals.len()
-    if count == 0 || measurements.last_arrival == measurements.last_printed_arrival { return .None }
+    if !measurement_report_due(mut measurements.last_report_ns) { return .None }
+    if measurements.intervals.is_empty() || measurements.last_arrival == measurements.last_printed_arrival { return .None }
     measurements.last_printed_arrival = measurements.last_arrival
+    let stats = duration_statistics(measurements.intervals)
+    let rate = if stats.mean_ns > 0.0 { 1_000_000_000.0 / stats.mean_ns } else { 0.0 }
+    .Some(format_duration_report("rate", rate, stats, measurements.intervals.len()))
+}
 
-    let min_ns: u64 = std.u64.MAX
-    let max_ns: u64 = 0
+@derive(Copy)
+priv struct DurationStatistics {
+    min_ns: i64,
+    max_ns: i64,
+    mean_ns: f64,
+    deviation_ns: f64,
+}
+
+// Both callers check that their windows contain samples.
+priv fn duration_statistics(durations: std.VecDeque<i64>) -> DurationStatistics {
+    let count = durations.len()
+    let min_ns = std.i64.MAX
+    let max_ns = std.i64.MIN
     let mean: f64 = 0.0
     let squared_deviations: f64 = 0.0
     for i in 0..count {
-        let .Some(interval) = measurements.intervals.get(i) else { break }
-        let ns: u64 = interval
+        let .Some(ns) = durations.get(i) else { break }
         min_ns = std.num.min(min_ns, ns)
         max_ns = std.num.max(max_ns, ns)
         let delta = ns.to_f64() - mean
         mean += delta / (i + 1).to_f64()
         squared_deviations += delta * (ns.to_f64() - mean)
     }
-    let rate = if mean > 0.0 { 1_000_000_000.0 / mean } else { 0.0 }
-    let deviation = std.f64.sqrt(squared_deviations / count.to_f64())
-    let output = "average rate: "
-    std.text.push_f64_ties_even(mut output, rate, 3)
+    DurationStatistics { min_ns, max_ns, mean_ns: mean, deviation_ns: std.f64.sqrt(squared_deviations / count.to_f64()) }
+}
+
+priv fn format_duration_report(label: str, average: f64, stats: DurationStatistics, count: u64) -> str {
+    let output = "average $label: "
+    std.text.push_f64_ties_even(mut output, average, 3)
     output.push("\n\tmin: ")
-    std.text.push_f64_ties_even(mut output, min_ns.to_f64() / 1_000_000_000.0, 3)
+    std.text.push_f64_ties_even(mut output, stats.min_ns.to_f64() / 1_000_000_000.0, 3)
     output.push("s max: ")
-    std.text.push_f64_ties_even(mut output, max_ns.to_f64() / 1_000_000_000.0, 3)
+    std.text.push_f64_ties_even(mut output, stats.max_ns.to_f64() / 1_000_000_000.0, 3)
     output.push("s std dev: ")
-    std.text.push_f64_ties_even(mut output, deviation / 1_000_000_000.0, 5)
+    std.text.push_f64_ties_even(mut output, stats.deviation_ns / 1_000_000_000.0, 5)
     output.push("s window: $count\n")
-    .Some(output)
+    output
 }
 
 priv fn monitor_topic_hz(id: bros.SubscriptionId, window: u64)
@@ -143,8 +166,10 @@ priv fn topic_measure(command: TopicMeasurement, measure: TopicMeasure)
     needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { UsageError, bros.TransportError, std.sys.IoError } {
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), command.options)?
-    let config = discovered_topic_subscription(command.topic, discover_graph_endpoints(domain, command.options)?, "measure")?
-    config.raw_payload = measure is .Bw
+    let verb = if measure is .Delay { "measure delay for" } else { "measure" }
+    let config = discovered_topic_subscription(command.topic, discover_graph_endpoints(domain, command.options)?, verb)?
+    config.raw_payload = !(measure is .Hz)
+    if measure is .Delay { validate_delay_type(command.topic, config.type_name)? }
     if has_topic_qos_overrides(command.qos) {
         config.qos = topic_qos_with(bros.QoS.sensor_data(), command.qos)
     }
@@ -158,6 +183,7 @@ priv fn topic_measure(command: TopicMeasurement, measure: TopicMeasure)
                 std.sys.Stdio.write_out("Subscribed to [${command.topic}]\n")?
                 monitor_topic_bw(id, command.window)?
             },
+            .Delay => monitor_topic_delay(id, command.window)?,
         }
     }
 }

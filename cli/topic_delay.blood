@@ -1,0 +1,96 @@
+namespace bros_cli
+
+priv fn validate_delay_type(topic: str, type_name: str) fails { bros.TransportError } {
+    // These ROS message layouts start with a top-level std_msgs/msg/Header.
+    // Do not guess the layout of custom types from their name or payload.
+    match type_name {
+        "diagnostic_msgs/msg/DiagnosticArray" | "geometry_msgs/msg/AccelStamped" |
+        "geometry_msgs/msg/AccelWithCovarianceStamped" | "geometry_msgs/msg/InertiaStamped" |
+        "geometry_msgs/msg/PointStamped" | "geometry_msgs/msg/PolygonInstanceStamped" |
+        "geometry_msgs/msg/PolygonStamped" | "geometry_msgs/msg/PoseArray" |
+        "geometry_msgs/msg/PoseStamped" | "geometry_msgs/msg/PoseWithCovarianceStamped" |
+        "geometry_msgs/msg/QuaternionStamped" | "geometry_msgs/msg/TransformStamped" |
+        "geometry_msgs/msg/TwistStamped" | "geometry_msgs/msg/TwistWithCovarianceStamped" |
+        "geometry_msgs/msg/Vector3Stamped" | "geometry_msgs/msg/VelocityStamped" |
+        "geometry_msgs/msg/VelocityWithCovarianceStamped" | "geometry_msgs/msg/WrenchStamped" |
+        "nav_msgs/msg/Goals" | "nav_msgs/msg/GridCells" | "nav_msgs/msg/OccupancyGrid" |
+        "nav_msgs/msg/Odometry" | "nav_msgs/msg/Path" | "nav_msgs/msg/Trajectory" |
+        "nav_msgs/msg/TrajectoryPoint" | "sensor_msgs/msg/BatteryState" | "sensor_msgs/msg/CameraInfo" |
+        "sensor_msgs/msg/FluidPressure" | "sensor_msgs/msg/Illuminance" | "sensor_msgs/msg/Image" |
+        "sensor_msgs/msg/Imu" | "sensor_msgs/msg/JointState" | "sensor_msgs/msg/LaserScan" |
+        "sensor_msgs/msg/MagneticField" | "sensor_msgs/msg/NavSatFix" | "sensor_msgs/msg/PointCloud2" |
+        "sensor_msgs/msg/Range" | "sensor_msgs/msg/RelativeHumidity" | "sensor_msgs/msg/Temperature" => {},
+        _ => {
+            let reason = if type_name.starts_with("std_msgs/msg/") || type_name == "geometry_msgs/msg/Twist" ||
+                type_name == "rosgraph_msgs/msg/Clock" || type_name == "tf2_msgs/msg/TFMessage" {
+                "msg does not have header"
+            } else {
+                "unsupported message type; expected a supported top-level header.stamp"
+            }
+            fail .Backend { message: "Cannot measure delay for topic '$topic' ($type_name): $reason" }
+        },
+    }
+}
+
+priv fn delay_header_stamp(payload: [u8]) -> i64 fails { bros.TransportError } {
+    try {
+        let reader = bros.cdr.Reader.new(payload)?
+        let header = bros.std_msgs.msg.Header.read_cdr(mut reader)?
+        if header.stamp.sec < 0 { fail std.Malformed { at: 4 } }
+        header.stamp.to_ns()?
+    } catch {
+        _ => fail .Backend { message: "Cannot measure delay: invalid header.stamp or malformed CDR header" },
+    }
+}
+
+priv struct DelayMeasurements {
+    window: u64,
+    delays: std.VecDeque<i64>,
+    baseline_ns: Option<i64> = .None,
+    last_arrival_ns: i64 = 0,
+    last_printed_arrival_ns: i64 = 0,
+    last_report_ns: u64,
+}
+
+priv fn record_topic_delay(mut measurements: DelayMeasurements, arrival_ns: i64, stamp_ns: i64) -> bool {
+    if arrival_ns <= 0 {
+        let reset = !measurements.delays.is_empty()
+        measurements.delays.clear()
+        return reset
+    }
+    if measurements.baseline_ns.is_none() || arrival_ns < (measurements.baseline_ns ?? 0) {
+        measurements.baseline_ns = .Some(arrival_ns)
+        measurements.last_arrival_ns = arrival_ns
+        measurements.delays.clear()
+        return false
+    }
+    if measurements.delays.len() == measurements.window { let _ = measurements.delays.pop_front() }
+    measurements.delays.push_back(arrival_ns - stamp_ns)
+    measurements.last_arrival_ns = arrival_ns
+    false
+}
+
+priv fn report_topic_delay(mut measurements: DelayMeasurements) -> Option<str> needs { std.sys.Clock } {
+    if !measurement_report_due(mut measurements.last_report_ns) || measurements.delays.is_empty() { return .None }
+    if measurements.last_arrival_ns == measurements.last_printed_arrival_ns { return .Some("no new messages\n") }
+    measurements.last_printed_arrival_ns = measurements.last_arrival_ns
+    let stats = duration_statistics(measurements.delays)
+    .Some(format_duration_report("delay", stats.mean_ns * 1.0e-9, stats, measurements.delays.len()))
+}
+
+priv fn monitor_topic_delay(id: bros.SubscriptionId, window: u64)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio } fails { bros.TransportError, std.sys.IoError } {
+    let measurements = DelayMeasurements { window, delays: std.VecDeque.new(), last_report_ns: std.sys.Clock.now() }
+    loop {
+        let received = bros.Transport.take(id)?
+        if received is .Some(payload) {
+            let arrival_ns = std.sys.Clock.wall().ns
+            let stamp_ns = delay_header_stamp(payload)?
+            if record_topic_delay(mut measurements, arrival_ns, stamp_ns) {
+                std.sys.Stdio.write_out("time has reset, resetting counters\n")?
+            }
+        }
+        if report_topic_delay(mut measurements) is .Some(output) { std.sys.Stdio.write_out(output)? }
+        if received.is_none() { std.sys.Clock.sleep(std.time.nanos(MEASUREMENT_POLL_NS)) }
+    }
+}

@@ -414,6 +414,8 @@ topic's type and report its receiving rate over a rolling window:
 `.blood/bros topic hz /chatter --window 100 --wall-time`.
 Use [topic bw](cli/README.md#measure-a-topics-receiving-bandwidth) to
 measure serialized message sizes and receiving bandwidth.
+Use [topic delay](cli/README.md#measure-a-topics-header-timestamp-delay) to
+measure how far a supported message's `header.stamp` is behind receive wall time.
 
 To generate bindings, pass a package name and the interface files. For
 example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes

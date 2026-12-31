@@ -324,6 +324,39 @@ last report. If the report time is at or before the oldest arrival, it warns
 and clears the window. The output reflects samples received by this subscriber;
 it can differ from the publisher's sending bandwidth.
 
+## Measure a topic's header timestamp delay
+
+```sh
+.blood/bros topic delay /scan --window 20
+```
+
+`topic delay` discovers a single message type and measures receive wall time
+minus the message's `header.stamp`. It uses the same discovery, domain, and
+peer-slot settings as [`topic hz`](#measure-a-topics-receiving-rate) and the same
+publisher-based defaults and `--qos-reliability`, `--qos-durability`, and
+`--qos-depth` overrides as [`topic bw`](#measure-a-topics-receiving-bandwidth).
+
+Supported types have a known leading `std_msgs/msg/Header`, including
+`diagnostic_msgs/msg/DiagnosticArray`, the supported stamped geometry
+messages, `nav_msgs/msg/Odometry`, `nav_msgs/msg/Path`, and sensor messages
+such as `LaserScan`, `Imu`, `Image`, `PointCloud2`, and `JointState`. See
+[`topic_delay.blood`](topic_delay.blood) for the full list. Headerless
+messages such as `std_msgs/msg/String`, nested headers such as those in
+`tf2_msgs/msg/TFMessage`, and unknown message layouts are rejected.
+
+The first sample establishes the time baseline. Then, about once a second,
+the command prints `average delay`, minimum, maximum, population standard
+deviation (all in seconds), and `window` (the number of delays retained).
+`-w` or `--window` sets the maximum number of recent delays (a positive
+integer, default 10,000). If a window contains delays but its latest arrival
+timestamp has already been reported, the command prints `no new messages`.
+
+The command uses system wall time and does not support `-s`/`--use-sim-time`
+or `/clock`. To interpret the results as latency, the publisher's header
+must use the same wall-time epoch and a synchronized clock. Simulated time,
+old bag stamps, or clock skew can yield large or negative delays. The DDS
+source timestamp is not used.
+
 ## Discover services
 
 ```sh
@@ -1006,6 +1039,31 @@ kill "$peer"
 ```
 
 Expect `average rate:` near `10.000` and, once full, `window: 20`.
+
+For header delay, run both subscribers in a fresh container. Publish a
+stamp 30 seconds in the past so it is visibly different from the DDS send
+time:
+
+```sh
+stamp=$(($(date +%s) - 30))
+ros2 topic pub /stamped geometry_msgs/msg/TwistStamped \
+  "{header: {stamp: {sec: $stamp, nanosec: 0}, frame_id: base_link}}" \
+  --rate 10 --times 75 --wait-matching-subscriptions 0 --qos-reliability best_effort >/dev/null &
+peer=$!
+sleep 1
+timeout 13s ros2 topic delay /stamped --window 3 --qos-reliability best_effort &
+stock=$!
+timeout 13s /bros topic delay /stamped --window 3 --qos-reliability best_effort --local-slot 2 \
+  || test "$?" = 124
+wait "$stock" || test "$?" = 124
+wait "$peer"
+```
+
+Both subscribers report `average delay:` above 30 seconds and `window: 3`
+once full, then `no new messages` after the publisher exits.
+With a `std_msgs/msg/String` publisher, both diagnose
+`msg does not have header`; `bros` reports it as soon as type discovery
+finishes, while stock reports it when the first sample arrives.
 
 For topic discovery, start a fresh container with the same options. In it,
 start the stock publisher before the stock subscriber so they occupy slots
