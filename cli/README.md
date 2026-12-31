@@ -147,7 +147,7 @@ transition's label, ID, start state and goal state. `--all` (`-a`) lists
 the full transition graph. A reply with no transitions prints nothing.
 
 Discovery and the reply share a five-second timeout. Invalid arguments
-exit 2; a timeout or invalid response exits 1. Both commands use UDPv4
+exit 2; a timeout or invalid response exits 1. All three commands use UDPv4
 loopback in `ROS_DOMAIN_ID`. By default, `bros` uses DDS slots 1 and 2
 and talks to a stock ROS peer on slot 0. With `--blood-peer`, `bros`
 uses slots 13 and 14 and talks to the Blood peer on slots 1 and 2 for
