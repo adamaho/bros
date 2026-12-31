@@ -34,6 +34,71 @@ test "node parameter batches roll back when a later parameter is read-only" {
     assert enabled is .Bool(true)
 }
 
+test "node sets one parameter and fails on empty or undeclared names" {
+    let node = Node.new("camera", "/")?
+    let _ = node.declare_parameter("rate", .Integer(20), parameters.Descriptor {})?
+    let result = node.set_parameter(parameters.Parameter { name: "rate", value: .Integer(25) })?
+    assert result.successful && result.reason.is_empty()
+    assert node.get_parameter("rate")? is .Integer(25)
+
+    assert (try node.set_parameter(parameters.Parameter { name: "", value: .Integer(1) })) is .Err(.EmptyName)
+    let missing = try node.set_parameter(parameters.Parameter { name: "missing", value: .Integer(1) })
+    assert missing is .Err(.NotDeclared { name: "missing" })
+    assert !node.has_parameter("missing")
+}
+
+test "non-atomic node updates return results in order and continue after rejections" {
+    let node = Node.new("camera", "/")?
+    let _ = node.declare_parameter("rate", .Integer(20), parameters.Descriptor {})?
+    let _ = node.declare_parameter("locked", .Bool(true), parameters.Descriptor { read_only: true, dynamic_typing: true })?
+    let _ = node.declare_parameter("dynamic", .Integer(1), parameters.Descriptor { dynamic_typing: true })?
+
+    let results = node.set_parameters([
+        parameters.Parameter { name: "rate", value: .Integer(25) },
+        parameters.Parameter { name: "locked", value: .NotSet },
+        parameters.Parameter { name: "rate", value: .Bool(false) },
+        parameters.Parameter { name: "dynamic", value: .String("changed") },
+        parameters.Parameter { name: "rate", value: .NotSet },
+        parameters.Parameter { name: "rate", value: .Integer(30) },
+    ])?
+    assert results.len() == 6
+    assert results[0].successful && results[0].reason.is_empty()
+    assert !results[1].successful && results[1].reason == "parameter 'locked' cannot be set because it is read-only"
+    assert !results[2].successful
+    assert results[2].reason == "Wrong parameter type, parameter {rate} is of type {integer}, setting it to {bool} is not allowed."
+    assert results[3].successful && results[3].reason.is_empty()
+    assert !results[4].successful && results[4].reason == "cannot undeclare a statically typed parameter"
+    assert results[5].successful && results[5].reason.is_empty()
+    assert node.get_parameter("locked")? is .Bool(true)
+    assert node.get_parameter("dynamic")? is .String("changed")
+    assert node.get_parameter("rate")? is .Integer(30)
+    assert node.set_parameters([])?.is_empty()
+}
+
+test "non-atomic node updates keep earlier writes and deletions when a later name fails" {
+    let node = Node.new("camera", "/")?
+    let _ = node.declare_parameter("rate", .Integer(20), parameters.Descriptor {})?
+    let _ = node.declare_parameter("dynamic", .Integer(1), parameters.Descriptor { dynamic_typing: true })?
+
+    let missing = try node.set_parameters([
+        parameters.Parameter { name: "rate", value: .Integer(25) },
+        parameters.Parameter { name: "dynamic", value: .NotSet },
+        parameters.Parameter { name: "dynamic", value: .Integer(2) },
+        parameters.Parameter { name: "rate", value: .Integer(30) },
+    ])
+    assert missing is .Err(.NotDeclared { name: "dynamic" })
+    assert !node.has_parameter("dynamic")
+    assert node.get_parameter("rate")? is .Integer(25)
+
+    let invalid = try node.set_parameters([
+        parameters.Parameter { name: "rate", value: .Integer(30) },
+        parameters.Parameter { name: "", value: .NotSet },
+        parameters.Parameter { name: "rate", value: .Integer(40) },
+    ])
+    assert invalid is .Err(.EmptyName)
+    assert node.get_parameter("rate")? is .Integer(30)
+}
+
 test "node parameter queries preserve request order and duplicates" {
     let node = Node.new("camera", "/")?
     let _ = node.declare_parameter("rate", .Integer(20), parameters.Descriptor { dynamic_typing: true })?

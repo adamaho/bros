@@ -19,7 +19,7 @@ The [RViz project](RVIZ.md) is paused and optional.
 Run `blood test --engine native` with Blood 0.0.28. Blood nodes can exchange
 typed messages including `std_msgs/msg/String` and `geometry_msgs/msg/Twist`
 offline using `Transport.Memory`. Nodes support exact topic remapping and
-local parameter declarations, reads and atomic updates. `--ros-args -p`
+local parameter declarations, reads and updates. `--ros-args -p`
 and `--param` can override declaration defaults for the remapped node.
 Use `Context.init_with_files` with an injected `std.sys.Fs` to load
 `--params-file` at initialization. YAML node selectors match the remapped
@@ -48,6 +48,14 @@ preserve input order and duplicate names. Those methods and
 `Node.describe_parameter` return `NotDeclared` for an absent name. The
 corresponding parameter services return an empty response sequence if any
 requested name is absent.
+
+`Node.set_parameter` returns a `SetParametersResult`. Read-only updates,
+static type mismatches, and `NOT_SET` on statically typed parameters return an
+unsuccessful result. `Node.set_parameters` applies entries in order, including
+repeated names, and continues after unsuccessful results. An empty or undeclared
+name fails with `EmptyName` or `NotDeclared` and stops the call; earlier writes
+stay applied. An empty batch returns an empty result list.
+`Node.set_parameters_atomically` applies the whole batch or leaves it unchanged.
 
 The local API supports strict declarations only. Unlike Lyrical `rclcpp`,
 Blood cannot retain an uninitialized declaration: a `NOT_SET` declaration
