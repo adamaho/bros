@@ -142,7 +142,51 @@ test "MCAP playback rejects invalid selections and selected streams during plann
 
     let malformed = clock_bag()
     malformed.messages.push(sample(1, 100, b"\0\x01\0"))
-    assert (try Plan.new(move malformed, ["/clock"])) is .Err(Error.InvalidCdr { .. })
+    assert (try Plan.with_start_offset(move malformed, ["/clock"], .Some(1))) is .Err(Error.InvalidCdr { .. })
+}
+
+test "MCAP playback seeks from the whole bag and preserves the gap from the cutoff" {
+    let bag = clock_bag()
+    bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/other_clock", message_encoding: "cdr" })
+    let clock = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 },
+    })?
+    let skipped = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+    })?
+    bag.messages.push(sample(1, 1_030, clock))
+    bag.messages.push(sample(1, 1_009, skipped))
+    bag.messages.push(sample(2, 1_000, skipped))
+    bag.messages.push(sample(1, 1_010, clock))
+    let boundary = Plan.with_start_offset(bag.clone(), ["/clock"], .Some(10))?
+    let gap = Plan.with_start_offset(bag.clone(), ["/clock"], .Some(20))?
+    let after_end = Plan.with_start_offset(bag.clone(), ["/clock"], .Some(31))?
+    assert (try Plan.with_start_offset(move bag, ["/clock"], .Some(std.u64.MAX))) is .Err(Error.StartOffsetOutOfRange)
+
+    let qos = bros.QoS.default()
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let selected = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?
+        let unselected = subscribe<bros.rosgraph_msgs.msg.Clock>("/other_clock", qos)?
+        let cursor = boundary.open(qos)?
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(selected)? == .Some(clock.clone())
+        assert cursor.step()? is .Pending { wait_ns: 20 }
+        assert bros.Transport.take(unselected)?.is_none()
+        let _ = cursor.close()?
+
+        let cursor = gap.open(qos)?
+        assert cursor.step()? is .Pending { wait_ns: 10 }
+        assert bros.Transport.take(selected)?.is_none()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(selected)? == .Some(clock)
+        assert cursor.step()? is .Finished
+        let _ = cursor.close()?
+
+        let cursor = after_end.open(qos)?
+        assert cursor.step()? is .Finished
+        let _ = cursor.close()?
+    }
 }
 
 test "MCAP playback bounds fixed-clock waits and cleans endpoints on publish failure" {

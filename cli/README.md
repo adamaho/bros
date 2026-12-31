@@ -489,6 +489,7 @@ used by their messages. Files without these optional indexes are supported.
 
 ```sh
 .blood/bros bag play recording.mcap --topics /clock /odom /scan
+.blood/bros bag play recording.mcap --topics /clock /odom /scan --start-offset 12.5
 ```
 
 `bag play` uses the same bounded MCAP reader as `bag info`. It requires
@@ -501,6 +502,16 @@ It uses the same loopback and `ROS_DOMAIN_ID` settings as `topic pub`,
 polling for discovery for two seconds before playback and for repairs
 for half a second afterward. Start the subscriber before playback;
 success does not confirm delivery.
+
+`--start-offset` takes nonnegative decimal seconds, with one to nine digits
+after the decimal point if present. The value is converted exactly to
+nanoseconds. As in ROS 2 Lyrical, an explicit offset (including `0`) is
+relative to the earliest log timestamp in the bag, even on a topic outside
+the allowlist. Playback includes selected samples at the cutoff and preserves
+the wait from the cutoff to the first selected sample after it. If no selected
+samples remain, playback succeeds without publishing any messages. An offset
+or cutoff outside the unsigned 64-bit nanosecond range is an error. Without the
+option, playback starts immediately at the first selected sample.
 
 ## Message argument
 

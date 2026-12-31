@@ -15,7 +15,7 @@ Usage:
   bros service [--include-hidden-services] find TYPE [-c | --count-services] [--include-hidden-services] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros action list [-t | --show-types] [-c | --count-actions] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros bag info FILE.mcap
-  bros bag play PATH --topics TOPIC [TOPIC ...]
+  bros bag play PATH --topics TOPIC [TOPIC ...] [--start-offset SECONDS]
   bros param get NODE NAME [--blood-peer]
   bros param list NODE [--blood-peer]
   bros param set NODE NAME VALUE [--blood-peer]
@@ -67,6 +67,7 @@ priv struct TopicCommand {
 priv struct BagPlayback {
     path: str,
     topics: Vec<str>,
+    start_offset_ns: Option<u64>,
 }
 
 priv enum Command {
@@ -89,6 +90,61 @@ priv fn decimal(text: str) -> u64 fails { std.Malformed, std.Overflow } {
         if !std.text.is_ascii_digit(text.byte(at)) { fail std.Malformed { at } }
     }
     std.num.parse_u64(text)?
+}
+
+priv fn parse_start_offset(text: str) -> u64 fails { UsageError } {
+    let invalid = UsageError { message: "--start-offset requires nonnegative decimal seconds with up to nine fractional digits" }
+    let range = UsageError { message: "--start-offset is out of range for unsigned 64-bit nanoseconds" }
+    let dot = text.find(".") catch { NotFound => text.len() }
+    let seconds = decimal(text[0..dot]) catch {
+        std.Malformed { .. } => fail invalid,
+        std.Overflow { .. } => fail range,
+    }
+    let ns = std.u64.checked_mul(seconds, 1_000_000_000) catch { std.Overflow { .. } => fail range }
+    if dot == text.len() { return ns }
+    let fraction = text[(dot + 1)..text.len()]
+    if fraction.is_empty() || fraction.len() > 9 { fail invalid }
+    let nanos = decimal(fraction) catch { _ => fail invalid }
+    for _ in fraction.len()..9 {
+        nanos *= 10
+    }
+    std.u64.checked_add(ns, nanos) catch { std.Overflow { .. } => fail range }
+}
+
+priv fn parse_bag_play(args: [str]) -> BagPlayback fails { UsageError } {
+    let usage = UsageError { message: "expected bag play PATH --topics TOPIC [TOPIC ...] [--start-offset SECONDS]" }
+    if args.len() < 3 || args[2].is_empty() { fail usage }
+    let topics: Vec<str> = []
+    let start_offset_ns: Option<u64> = .None
+    let at: u64 = 3
+    while at < args.len() {
+        match args[at] {
+            "--topics" => {
+                if !topics.is_empty() { fail usage }
+                at += 1
+                while at < args.len() && !args[at].starts_with("--") {
+                    let topic = args[at]
+                    bros.validate_full_topic_name(topic) catch {
+                        _ => fail UsageError { message: "invalid absolute playback topic: ${std.json.encode(topic)}" },
+                    }
+                    topics.push(topic.clone())
+                    at += 1
+                }
+                if topics.is_empty() { fail usage }
+            },
+            "--start-offset" => {
+                if start_offset_ns.is_some() {
+                    fail UsageError { message: "--start-offset may only be specified once" }
+                }
+                if at + 1 == args.len() { fail UsageError { message: "--start-offset requires SECONDS" } }
+                start_offset_ns = .Some(parse_start_offset(args[at + 1])?)
+                at += 2
+            },
+            _ => fail usage,
+        }
+    }
+    if topics.is_empty() { fail usage }
+    BagPlayback { path: args[2].clone(), topics: move topics, start_offset_ns }
 }
 
 priv fn parse_command(args: [str]) -> Command fails { UsageError } {
@@ -126,21 +182,12 @@ priv fn parse_command(args: [str]) -> Command fails { UsageError } {
     }
     if args.len() > 0 && args[0] == "bag" {
         if args.len() > 1 && args[1] == "play" {
-            if args.len() < 5 || args[2].is_empty() || args[3] != "--topics" {
-                fail UsageError { message: "expected bag play PATH --topics TOPIC [TOPIC ...]" }
-            }
-            let topics = args[4..args.len()]
-            for topic in topics {
-                bros.validate_full_topic_name(topic) catch {
-                    _ => fail UsageError { message: "invalid absolute playback topic: ${std.json.encode(topic)}" },
-                }
-            }
-            return .BagPlay(BagPlayback { path: args[2].clone(), topics: topics.to_vec() })
+            return .BagPlay(parse_bag_play(args)?)
         }
         if args.len() == 3 && args[1] == "info" && !args[2].is_empty() {
             return .BagInfo(args[2].clone())
         }
-        fail UsageError { message: "expected bag info FILE.mcap or bag play PATH --topics TOPIC [TOPIC ...]" }
+        fail UsageError { message: "expected bag info FILE.mcap or bag play PATH --topics TOPIC [TOPIC ...] [--start-offset SECONDS]" }
     }
     .Topic(parse_topic_command(args)?)
 }

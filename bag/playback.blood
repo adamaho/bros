@@ -13,6 +13,7 @@ pub enum Error {
     ConflictingTypes { topic: str, first: str, second: str },
     UnknownChannel { message_index: u64, channel_id: u16 },
     InvalidCdr { message_index: u64, at: u64 },
+    StartOffsetOutOfRange,
 }
 
 priv struct Sample {
@@ -29,6 +30,8 @@ priv struct Topic {
 pub struct Plan {
     priv topics: Vec<Topic>,
     priv samples: Vec<Sample>,
+    priv first_sample: u64,
+    priv start_log_time_ns: u64,
 }
 
 /// Validate an explicit set of fully qualified topic names before any transport
@@ -37,6 +40,15 @@ pub struct Plan {
 /// message types need no local codec; only the CDR1 LE encapsulation is checked.
 /// Unselected topics have no effect on scheduling or endpoint creation.
 pub fn Plan.new(move bag: bros.bag.mcap.Bag, topics: [str]) -> Plan fails { Error } {
+    Plan.with_start_offset(move bag, topics, .None)?
+}
+
+/// When given an offset, start at the earliest log timestamp of the entire
+/// bag plus that offset. Samples earlier than this time are still validated
+/// for selected topics, but are not scheduled. Without an offset, start at
+/// the first selected sample.
+pub fn Plan.with_start_offset(move bag: bros.bag.mcap.Bag, topics: [str], offset_ns: Option<u64>)
+    -> Plan fails { Error } {
     if topics.is_empty() { fail .EmptySelection }
     if bag.header.profile != "ros2" { fail .UnsupportedProfile { profile: bag.header.profile.clone() } }
 
@@ -78,19 +90,34 @@ pub fn Plan.new(move bag: bros.bag.mcap.Bag, topics: [str]) -> Plan fails { Erro
     }
 
     let samples: Vec<Sample> = []
+    let bag_start_ns: u64 = std.u64.MAX
     for index in 0..bag.messages.len() {
         let channel_id = bag.messages[index].channel_id
         if !bag.channels.contains(channel_id) { fail .UnknownChannel { message_index: index, channel_id } }
+        let log_time_ns = bag.messages[index].log_time_ns
+        bag_start_ns = std.num.min(bag_start_ns, log_time_ns)
         let .Some(topic_index) = channels.lookup(channel_id) else { continue }
         let data = std.mem.take(mut bag.messages[index].data)
         let _ = bros.cdr.Reader.new(data) catch {
             std.Malformed { at } => fail .InvalidCdr { message_index: index, at },
         }
-        samples.push(Sample { topic_index, log_time_ns: bag.messages[index].log_time_ns, data: move data })
+        samples.push(Sample { topic_index, log_time_ns, data: move data })
     }
     // Stable sort preserves file order for equal log timestamps.
     samples.sort_by_key { sample => sample.log_time_ns }
-    Plan { topics: move endpoints, samples: move samples }
+    let start_log_time_ns: u64 = 0
+    let first_sample: u64 = 0
+    if offset_ns is .Some(offset) && !bag.messages.is_empty() {
+        start_log_time_ns = std.u64.checked_add(bag_start_ns, offset) catch {
+            std.Overflow { .. } => fail .StartOffsetOutOfRange,
+        }
+        while first_sample < samples.len() && samples[first_sample].log_time_ns < start_log_time_ns {
+            first_sample += 1
+        }
+    } else if !samples.is_empty() {
+        start_log_time_ns = samples[0].log_time_ns
+    }
+    Plan { topics: move endpoints, samples: move samples, first_sample, start_log_time_ns }
 }
 
 @derive(Copy)
@@ -113,7 +140,8 @@ pub struct Cursor {
 /// Advertise once per selected topic using the caller's QoS. No polling, clock
 /// reads or publishing occur here, so discovery can progress before playback.
 pub fn Plan.open(move plan: Plan, qos: bros.QoS) -> Cursor needs { bros.Transport } fails { bros.TransportError } {
-    let cursor = Cursor { plan: move plan, publishers: [], closed: false, next: 0, start_ns: .None }
+    let next = plan.first_sample
+    let cursor = Cursor { plan: move plan, publishers: [], closed: false, next, start_ns: .None }
     errdefer {
         let _ = try cursor.release()
     }
@@ -139,7 +167,7 @@ pub fn Cursor.poll(mut cursor: Cursor) needs { bros.Transport } fails { bros.Tra
 }
 
 /// Publish at most one due sample, without sleeping or polling. The first
-/// call starts the monotonic timeline at the first selected log timestamp.
+/// call starts the monotonic timeline at the plan's starting log timestamp.
 /// `Finished` means no samples remain (or the cursor stopped after an error);
 /// publishers stay open on normal completion until `close`.
 pub fn Cursor.step(mut cursor: Cursor) -> Progress needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
@@ -148,7 +176,7 @@ pub fn Cursor.step(mut cursor: Cursor) -> Progress needs { bros.Transport, std.s
     let start = cursor.start_ns ?? now
     cursor.start_ns = .Some(start)
     let sample = cursor.plan.samples[cursor.next]
-    let due = sample.log_time_ns - cursor.plan.samples[0].log_time_ns
+    let due = sample.log_time_ns - cursor.plan.start_log_time_ns
     let elapsed = now.saturating_sub(start)
     if elapsed < due { return .Pending { wait_ns: due - elapsed } }
     errdefer {
