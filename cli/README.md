@@ -176,18 +176,20 @@ Missing operands and invalid options exit 2; transport and output errors exit 1.
 
 ```sh
 .blood/bros action list
-.blood/bros action list -t --include-hidden-actions
+.blood/bros action list -t
+.blood/bros action list -c
 ```
 
-`action list` prints fully qualified action names in lexical order. It
-discovers action feedback publishers and subscribers, so an action client
-can appear without a server. `-t` (`--show-types`) appends sorted distinct
-action types. Use `--include-hidden-actions` to include action names with
-a component starting with `_`. Stock Lyrical's `ros2 action list` includes
-hidden actions by default.
+`action list` prints fully qualified action names in lexical order,
+including hidden actions. It discovers action feedback publishers and
+subscribers, so an action client can appear without a server.
+`-t` (`--show-types`) appends sorted distinct action types.
+`-c` (`--count-actions`) prints only the number of distinct action names,
+even when combined with `-t`.
 
 The command uses the same loopback discovery and settings as
-[node list](#list-nodes). An empty result prints nothing and exits 0.
+[node list](#list-nodes). An empty result prints nothing in list mode or
+`0` in count mode and exits 0.
 Invalid arguments exit 2; transport and output errors exit 1.
 
 To check discovery against stock ROS 2 Lyrical in an isolated container:
@@ -204,9 +206,12 @@ Inside the container:
 ros2 run tf2_ros buffer_server &
 /bros action list -t
 ros2 action list -t
+/bros action list -t -c
+ros2 action list -t -c
 ```
 
-Both list `/tf2_buffer_server [tf2_msgs/action/LookupTransform]`.
+Both list `/tf2_buffer_server [tf2_msgs/action/LookupTransform]` in list
+mode and print `1` in count mode.
 
 ## List nodes
 
