@@ -19,9 +19,9 @@ to see `/map: nav_msgs/srv/GetMap` under Service Servers. This mode accepts
 
 With `--discover-peers`, the server uses a single participant on slot 1
 and discovers up to eight loopback peers in domain 0. Each client's request
-writer and reply reader must share a participant. Start `map-server
---discover-peers` in an isolated Linux container and run `bros service call
-/map nav_msgs/srv/GetMap --discover-peers` in the same container. Leave
+writer and reply reader must share a participant. Start `map-server --discover-peers`
+in an isolated Linux container and run
+`bros service call /map nav_msgs/srv/GetMap --discover-peers` in the same container. Leave
 multicast discovery enabled. Choose only one of `--owned`, `--blood-peer`
 and `--discover-peers`.
 
@@ -30,6 +30,30 @@ Build from the repository root:
 ```sh
 mkdir -p .blood
 blood build map_server.main -o .blood/map-server
+```
+
+To compare concurrent clients, also build `blood build bros_cli.main -o .blood/bros`.
+In the Lyrical test below both clients returned the same 21,293-byte response
+line. Both grids contained 6,724 cells with value `100` at index 3407.
+
+```sh
+docker run --init --rm --network none -i \
+  -v "$PWD/.blood/map-server:/map-server:ro" -v "$PWD/.blood/bros:/bros:ro" \
+  ros:lyrical-ros-base timeout 20 bash -se <<'SH'
+/map-server --discover-peers --obstacle &
+server=$!
+trap 'kill "$server" 2>/dev/null || true' EXIT
+ros2 service call --timeout 10 /map nav_msgs/srv/GetMap '{}' >/tmp/stock &
+client=$!
+/bros service call /map nav_msgs/srv/GetMap --discover-peers >/tmp/blood
+wait "$client"
+for file in /tmp/stock /tmp/blood; do
+  grep GetMap_Response "$file" >"$file.response"
+  sed -E 's/.*data=\[//;s/\].*//' "$file.response" |
+    awk -F', ' 'NF != 6724 || $3408 != 100 { exit 1 }'
+done
+cmp /tmp/stock.response /tmp/blood.response
+SH
 ```
 
 Run the server and a stock ROS 2 Lyrical client in the same isolated container:
