@@ -682,3 +682,58 @@ test "combined executor counts the time before the first wait scan against its o
         assert std.sys.Clock.Test.reading() == 500_000
     }
 }
+
+priv layer AdvanceOnEmptyTake(delay: std.time.Duration): Transport needs { Transport, std.sys.Clock.TestControl } {
+    let first_empty: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let final_empty: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn take(id: SubscriptionId) -> Option<Vec<u8>> fails { TransportError } {
+        let sample = Transport.take(id)?
+        if sample.is_none() {
+            if first_empty.swap(true, .Relaxed) {
+                assert !final_empty.swap(true, .Relaxed)
+            } else {
+                std.sys.Clock.Test.advance(delay)
+            }
+        }
+        sample
+    }
+
+    ..
+}
+
+test "combined executor rescans only once when an empty take reaches the deadline" {
+    for due_at_deadline in [true, false] {
+        provide { Transport.Memory, std.sys.Clock.Test } {
+            let context = Context.init([])?
+            defer context.close()
+            let guard = context.create_guard_condition()?
+            defer guard.close()
+            let node = context.create_node("node", "/")?
+            let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+            defer subscription.destroy()?
+            let clock = bros.time.Clock.new(.Steady)
+            let timeout = std.time.nanos(250_000)
+            let period = if due_at_deadline { timeout.ns } else { 2 * timeout.ns }
+            let timer = bros.time.Timer.new(clock.now_ns()?, period, true)?
+            let order = SpinOrder.new()
+
+            let result = provide { AdvanceOnEmptyTake(timeout), StaleSubscriptionReadiness } {
+                spin_once_with_guard_and_timer(
+                    subscription, guard, mut timer, clock, mut order, timeout,
+                    { _ => assert false }, { => assert false },
+                    { call =>
+                        assert due_at_deadline
+                        assert call.expected_call_ns == timeout.ns && call.actual_call_ns == timeout.ns
+                    },
+                )?
+            }
+            if due_at_deadline {
+                assert result is .Dispatched
+            } else {
+                assert result is .TimedOut
+            }
+            assert std.sys.Clock.Test.reading() == 250_000
+        }
+    }
+}

@@ -189,9 +189,11 @@ pub fn spin_once_with_guard_and_timer<M: Message>(
     defer set.close()
 
     let deadline = spin_deadline(timeout)
+    let final_scan = false
     loop {
+        let wait_deadline: Option<u64> = if final_scan { .None } else { deadline }
         let waited = wait_for_subscriptions(
-            set, [subscription.wait_id()], [timer], clock, .Deadline(deadline),
+            set, [subscription.wait_id()], [timer], clock, .Deadline(wait_deadline),
         ) catch {
             TransportError.UnknownSubscription => return .Destroyed,
             _ => ?,
@@ -226,12 +228,15 @@ pub fn spin_once_with_guard_and_timer<M: Message>(
         }
         // A readiness report can be stale by dispatch time.
         if guard.cancellation.is_cancelled() { return .Cancelled }
+        if final_scan { return .TimedOut }
         let pause_ns = SPIN_POLL_NS
         if deadline.is_some() && !clock.ros_time_override_enabled() && timer.next_call_ns() is .Some(next_ns) {
             pause_ns = std.num.min(pause_ns, until_timer_ns(next_ns, clock.now_ns()?))
         }
         if pause_before_poll(deadline, pause_ns, guard.cancellation) is .Some(result) {
-            return result
+            if !(result is .TimedOut) { return result }
+            // An empty take can cross the deadline after the timer was sampled.
+            final_scan = true
         }
     }
 }
