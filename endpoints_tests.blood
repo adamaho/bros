@@ -1,0 +1,147 @@
+namespace bros.rtps
+
+// Hand-packed DDSI-RTPS XCDR1 parameters for the ROS 2 String wire names.
+priv fn sedp_chatter_fixture(entity_kind: u8) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(b"\x00\x03\x00\x00")
+    payload.push_bytes(b"\x07\x00\x24\x00\x1d\x00\x00\x00std_msgs::msg::dds_::String_\0\xaa\xbb\xcc")
+    payload.push_bytes(b"\x5a\x00\x10\x00\x01\x0f\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x12")
+    payload.push_byte(entity_kind)
+    payload.push_bytes(b"\x05\x00\x10\x00\x0b\x00\x00\x00rt/chatter\0\0")
+    payload
+}
+
+test "SEDP chatter publication decodes explicit QoS and multiple UDPv4 locators" {
+    let payload = sedp_chatter_fixture(0x03)
+    payload.push_bytes(b"\x1a\x00\x0c\x00\x02\x00\x00\x00\x00\x00\x00\x00\x9a\x99\x99\x19")
+    payload.push_bytes(b"\x1d\x00\x04\x00\x01\x00\x00\x00")
+    // Compatible vendor parameter, UDPv4, UDPv6, then a second UDPv4.
+    payload.push_bytes(b"\xfe\x80\x04\x00\xde\xad\xbe\xef")
+    payload.push_bytes(b"\x2f\x00\x18\x00\x01\x00\x00\x00\xf3\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01")
+    payload.push_bytes(b"\x2f\x00\x18\x00\x02\x00\x00\x00\xf3\x1c\x00\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")
+    payload.push_bytes(b"\x2f\x00\x18\x00\x01\x00\x00\x00\xf5\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc6\x33\x64\x04")
+    payload.push_bytes(b"\x01\x00\xfe\xff") // The sentinel length is immaterial.
+    let endpoint = decode_sedp(payload, .Publication)?
+    assert endpoint.endpoint_guid == b"\x01\x0f\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x12\x03"
+    assert endpoint.topic_name == "rt/chatter"
+    assert endpoint.type_name == "std_msgs::msg::dds_::String_"
+    assert endpoint.reliability is .Reliable
+    assert endpoint.durability is .TransientLocal
+    assert endpoint.unicast.len() == 2
+    assert endpoint.unicast[0].address == [192, 0, 2, 1]
+    assert endpoint.unicast[0].port == 7411
+    assert endpoint.unicast[1].address == [198, 51, 100, 4]
+    assert endpoint.unicast[1].port == 7413
+    assert (try decode_sedp(payload, .Subscription)).is_err()
+}
+
+test "SEDP QoS defaults can be overridden and locators may be absent" {
+    let subscription = sedp_chatter_fixture(0x04)
+    subscription.push_bytes(b"\x01\x00\x00\x00")
+    let reader = decode_sedp(subscription, .Subscription)?
+    assert reader.topic_name == "rt/chatter"
+    assert reader.type_name == "std_msgs::msg::dds_::String_"
+    assert reader.reliability is .BestEffort
+    assert reader.durability is .Volatile
+    assert reader.unicast.is_empty()
+    assert (try decode_sedp(subscription, .Publication)).is_err()
+
+    let publication = sedp_chatter_fixture(0x03)
+    publication.push_bytes(b"\x01\x00\x00\x00")
+    let writer = decode_sedp(publication, .Publication)?
+    assert writer.reliability is .Reliable
+    assert writer.durability is .Volatile
+    assert writer.unicast.is_empty()
+
+    // A reader advertising ROS's reliable default must override the DDS reader default.
+    let reliable_subscription = sedp_chatter_fixture(0x04)
+    reliable_subscription.push_bytes(b"\x1a\x00\x0c\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    reliable_subscription.push_bytes(b"\x01\x00\x00\x00")
+    assert decode_sedp(reliable_subscription, .Subscription)?.reliability is .Reliable
+
+    let best_effort_publication = sedp_chatter_fixture(0x03)
+    best_effort_publication.push_bytes(b"\x1a\x00\x0c\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    best_effort_publication.push_bytes(b"\x01\x00\x00\x00")
+    assert decode_sedp(best_effort_publication, .Publication)?.reliability is .BestEffort
+}
+
+test "SEDP accepts keyed user endpoints and rejects non-user entity sources" {
+    let keyed_writer = sedp_chatter_fixture(0x02)
+    keyed_writer.push_bytes(b"\x01\x00\x00\x00")
+    assert decode_sedp(keyed_writer, .Publication)?.endpoint_guid[15] == 0x02
+    let keyed_reader = sedp_chatter_fixture(0x07)
+    keyed_reader.push_bytes(b"\x01\x00\x00\x00")
+    assert decode_sedp(keyed_reader, .Subscription)?.endpoint_guid[15] == 0x07
+
+    let non_user_writers: [u8; 3] = [0x43, 0x83, 0xc2]
+    for entity_kind in non_user_writers {
+        let payload = sedp_chatter_fixture(entity_kind)
+        payload.push_bytes(b"\x01\x00\x00\x00")
+        assert (try decode_sedp(payload, .Publication)).err() is .Some(std.Malformed { at: 63 })
+    }
+    let non_user_readers: [u8; 3] = [0x44, 0x84, 0xc7]
+    for entity_kind in non_user_readers {
+        let payload = sedp_chatter_fixture(entity_kind)
+        payload.push_bytes(b"\x01\x00\x00\x00")
+        assert (try decode_sedp(payload, .Subscription)).err() is .Some(std.Malformed { at: 63 })
+    }
+}
+
+test "SEDP rejects truncation, extra data, and invalid parameter framing" {
+    let sample = sedp_chatter_fixture(0x04)
+    sample.push_bytes(b"\x01\x00\x00\x00")
+    for end in 0..sample.len() {
+        assert (try decode_sedp(sample.view_range(0, end), .Subscription)).is_err()
+    }
+    let wrong_encoding = std.bytes.Bytes.new()
+    wrong_encoding.push_bytes(b"\x00\x02\x00\x00")
+    wrong_encoding.push_bytes(sample.view_range(4, sample.len()))
+    assert (try decode_sedp(wrong_encoding, .Subscription)).err() is .Some(std.Malformed { at: 0 })
+
+    sample.push_bytes(b"\x00\x00\x00\x00")
+    assert (try decode_sedp(sample, .Subscription)).is_err()
+
+    assert (try decode_sedp(b"\x00\x03\x00\x00\x01\x00\x00\x00", .Subscription)).is_err()
+    let sample = sedp_chatter_fixture(0x04)
+    sample.push_bytes(b"\xfe\x80\x03\x00\x00\x00\x00\x00\x01\x00\x00\x00")
+    assert (try decode_sedp(sample, .Subscription)).is_err()
+}
+
+test "SEDP rejects malformed known parameters and incompatible unknown parameters" {
+    let sample = sedp_chatter_fixture(0x03)
+    let malformed_parameters: Vec<[u8]> = [
+        b"\x01\x40\x00\x00", // Unknown incompatible PID.
+        b"\x05\x00\x08\x00\x02\x00\x00\x00a\0\0\0", // Duplicate topic.
+        b"\x1a\x00\x04\x00\x02\x00\x00\x00", // Truncated reliability value.
+        b"\x1a\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", // Unknown reliability.
+        b"\x1d\x00\x04\x00\xff\xff\xff\xff", // Unknown durability.
+        b"\x1d\x00\x04\x00\x02\x00\x00\x00", // DDS transient is outside ROS durability.
+        b"\x2f\x00\x18\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01",
+    ]
+    for parameter in malformed_parameters {
+        let packet = std.bytes.Bytes.new()
+        packet.push_bytes(sample)
+        packet.push_bytes(parameter)
+        packet.push_bytes(b"\x01\x00\x00\x00")
+        assert (try decode_sedp(packet, .Publication)).is_err()
+    }
+}
+
+test "SEDP validates CDR name lengths, terminators and UTF-8" {
+    let malformed_names: Vec<[u8]> = [
+        b"\x08\x00\x00\x00abcd", // Claimed string overruns the parameter.
+        b"\x04\x00\x00\x00abcd", // Missing terminator.
+        b"\x04\x00\x00\x00a\0b\0", // Embedded NUL.
+        b"\x02\x00\x00\x00\xff\0\0\0", // Invalid UTF-8.
+    ]
+    for name in malformed_names {
+        let payload = std.bytes.Bytes.new()
+        payload.push_bytes(b"\x00\x03\x00\x00\x05\x00\x08\x00")
+        payload.push_bytes(name)
+        // Keep every other required parameter valid so a bad name is observable.
+        let source = sedp_chatter_fixture(0x04)
+        payload.push_bytes(source.view_range(4, 64))
+        payload.push_bytes(b"\x01\x00\x00\x00")
+        assert (try decode_sedp(payload, .Subscription)).is_err()
+    }
+}

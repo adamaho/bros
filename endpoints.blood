@@ -1,0 +1,148 @@
+namespace bros.rtps
+
+@derive(Copy)
+pub enum SedpKind {
+    Publication,
+    Subscription,
+}
+
+pub struct SedpEndpoint {
+    pub endpoint_guid: [u8; 16]
+    pub topic_name: str
+    pub type_name: str
+    pub reliability: bros.Reliability
+    pub durability: bros.Durability
+    /// Advertised endpoint UDPv4 unicast locators in wire order. May be empty.
+    pub unicast: Vec<Udpv4Locator>
+}
+
+/// Decode an alive user-endpoint SEDP publication or subscription PL_CDR_LE payload, including
+/// its encapsulation. The calling DATA reader supplies the kind from its writer ID.
+/// Names are DDS wire names. Absent policies take DDS defaults: reliable for
+/// publications, best effort for subscriptions, and volatile for both.
+/// Unsupported durability is rejected; non-UDPv4 locators are skipped.
+/// Malformed offsets are relative to the payload.
+pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malformed } {
+    if raw.len() < 4 { fail std.Malformed { at: raw.len() } }
+    // DDSI-RTPS §10.3: receivers ignore the two representation options bytes.
+    if std.bytes.load_u16_be(raw, 0) != 0x0003 { fail std.Malformed { at: 0 } }
+
+    let guid: Option<[u8; 16]> = .None
+    let topic_name: Option<str> = .None
+    let type_name: Option<str> = .None
+    let reliability: Option<bros.Reliability> = .None
+    let durability: Option<bros.Durability> = .None
+    let unicast: Vec<Udpv4Locator> = []
+    let at: u64 = 4
+    while raw.len() - at >= 4 {
+        let pid = std.bytes.load_u16_le(raw, at)
+        if pid == 0x0001 { // PID_SENTINEL: the length field is ignored.
+            if raw.len() - at != 4 { fail std.Malformed { at: at + 4 } }
+            let .Some(endpoint_guid) = guid else { fail std.Malformed { at } }
+            let .Some(topic) = topic_name else { fail std.Malformed { at } }
+            let .Some(type_name_dds) = type_name else { fail std.Malformed { at } }
+            let default_reliability: bros.Reliability = if kind is .Publication { .Reliable } else { .BestEffort }
+            return SedpEndpoint {
+                endpoint_guid,
+                topic_name: move topic,
+                type_name: move type_name_dds,
+                reliability: reliability ?? default_reliability,
+                durability: durability ?? .Volatile,
+                unicast: move unicast,
+            }
+        }
+
+        let size = std.bytes.load_u16_le(raw, at + 2).to_u64()
+        let value = at + 4
+        if size % 4 != 0 || size > raw.len() - value {
+            fail std.Malformed { at: at + 2 }
+        }
+        match pid {
+            0x005a => { // PID_ENDPOINT_GUID
+                if size != 16 || guid.is_some() { fail std.Malformed { at } }
+                // The full kind octet includes the source; user endpoints have source 00.
+                let entity_kind = raw[value + 15]
+                let matches = match kind {
+                    .Publication => entity_kind == 0x02 || entity_kind == 0x03,
+                    .Subscription => entity_kind == 0x04 || entity_kind == 0x07,
+                }
+                if !matches { fail std.Malformed { at: value + 15 } }
+                let bytes: [u8; 16] = [0; 16]
+                for i in 0..16 {
+                    bytes[i] = raw[value + i]
+                }
+                guid = .Some(bytes)
+            },
+            0x0005 => { // PID_TOPIC_NAME
+                if topic_name.is_some() { fail std.Malformed { at } }
+                topic_name = .Some(sedp_name(raw, value, size)?)
+            },
+            0x0007 => { // PID_TYPE_NAME
+                if type_name.is_some() { fail std.Malformed { at } }
+                type_name = .Some(sedp_name(raw, value, size)?)
+            },
+            0x001a => { // PID_RELIABILITY
+                if size != 12 || reliability.is_some() { fail std.Malformed { at } }
+                // The duration is not needed for matching; its seconds are signed.
+                if std.bytes.load_u32_le(raw, value + 4) > std.i32.MAX.to_u32() {
+                    fail std.Malformed { at: value + 4 }
+                }
+                reliability = match std.bytes.load_u32_le(raw, value) {
+                    1 => .Some(.BestEffort),
+                    2 => .Some(.Reliable),
+                    _ => fail std.Malformed { at: value },
+                }
+            },
+            0x001d => { // PID_DURABILITY
+                if size != 4 || durability.is_some() { fail std.Malformed { at } }
+                durability = match std.bytes.load_u32_le(raw, value) {
+                    0 => .Some(.Volatile),
+                    1 => .Some(.TransientLocal),
+                    _ => fail std.Malformed { at: value },
+                }
+            },
+            0x002f => { // PID_UNICAST_LOCATOR
+                if size != 24 { fail std.Malformed { at } }
+                if std.bytes.load_u32_le(raw, value) == 1 { // LOCATOR_KIND_UDPv4
+                    unicast.push(sedp_udp_v4_locator(raw, value)?)
+                }
+            },
+            _ => {
+                if (pid & 0x4000) != 0 { fail std.Malformed { at } }
+            },
+        }
+        at = value + size
+    }
+    fail std.Malformed { at }
+}
+
+priv fn sedp_name(raw: [u8], value: u64, size: u64) -> str fails { std.Malformed } {
+    if size < 4 { fail std.Malformed { at: value } }
+    let length = std.bytes.load_u32_le(raw, value).to_u64()
+    // The count includes the NUL; the enclosing parameter adds up to three alignment bytes.
+    if length <= 1 || length > size - 4 || size - 4 - length > 3 {
+        fail std.Malformed { at: value }
+    }
+    let start = value + 4
+    let end = start + length - 1
+    if raw[end] != 0 { fail std.Malformed { at: end } }
+    let nul = std.bytes.find_byte(raw, start, end, 0)
+    if nul != end { fail std.Malformed { at: nul } }
+    std.text.from_utf8_slice(raw[start..end]) catch {
+        std.Malformed { at } => fail std.Malformed { at: start + at }
+    }
+}
+
+priv fn sedp_udp_v4_locator(raw: [u8], value: u64) -> Udpv4Locator fails { std.Malformed } {
+    let port = std.bytes.load_u32_le(raw, value + 4)
+    if port == 0 || port > std.u16.MAX.to_u32() {
+        fail std.Malformed { at: value + 4 }
+    }
+    for i in 8..20 {
+        if raw[value + i] != 0 { fail std.Malformed { at: value + i } }
+    }
+    Udpv4Locator {
+        address: [raw[value + 20], raw[value + 21], raw[value + 22], raw[value + 23]],
+        port: port.to_u16(),
+    }
+}
