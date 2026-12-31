@@ -1,0 +1,129 @@
+namespace bros_cli
+
+test "lifecycle commands target the canonical services and select the requested peer slots" {
+    let .Lifecycle(stock_get) = parse_command(["lifecycle", "get", "robot/camera"])? else {
+        assert false
+        return
+    }
+    assert stock_get.service == "/robot/camera/get_state"
+    assert stock_get.action is .Get
+    let stock_set = parse_lifecycle_command(["lifecycle", "set", "/robot/camera", "shutdown"])?
+    assert stock_set.service == "/robot/camera/change_state"
+    for slots in [stock_get.slots, stock_set.slots] {
+        assert slots.local == 1
+        assert slots.peer_request == 0
+        assert slots.peer_reply == 0
+    }
+
+    let blood_get = parse_lifecycle_command(["lifecycle", "get", "--blood-peer", "/robot/camera"])?
+    assert blood_get.slots.local == 13
+    assert blood_get.slots.peer_request == 1
+    assert blood_get.slots.peer_reply == 2
+    let blood_set = parse_lifecycle_command(["lifecycle", "set", "robot/camera", "1", "--blood-peer"])?
+    assert blood_set.slots.local == 13
+    assert blood_set.slots.peer_request == 3
+    assert blood_set.slots.peer_reply == 4
+}
+
+test "lifecycle rejects invalid nodes, arguments, and out-of-range transition IDs" {
+    for node in ["", "/", "robot/", "/robot//camera", "/robot/2camera", "~/camera", "/bad-name"] {
+        assert (try parse_command(["lifecycle", "get", node.clone()])).is_err()
+    }
+    assert (try parse_command(["lifecycle"])).is_err()
+    assert (try parse_command(["lifecycle", "get", "--blood-peer"])).is_err()
+    assert (try parse_command(["lifecycle", "get", "node", "extra"])).is_err()
+    assert (try parse_command(["lifecycle", "set", "node"])).is_err()
+    assert (try parse_command(["lifecycle", "set", "node", "1", "extra"])).is_err()
+    assert (try parse_command(["lifecycle", "get", "node", "--timeout"])).is_err()
+    assert (try parse_command(["lifecycle", "get", "node", "--blood-peer", "--blood-peer"])).is_err()
+    for transition in ["", "bad\0label", "-1", "01", "256", "18446744073709551616"] {
+        assert (try parse_command(["lifecycle", "set", "node", transition.clone()])).is_err()
+    }
+    assert parse_lifecycle_transition("0")?.id == 0
+    assert parse_lifecycle_transition("255")?.id == 255
+}
+
+test "lifecycle requests encode stock CDR for GetState and ChangeState by ID or label" {
+    let get = parse_lifecycle_command(["lifecycle", "get", "node"])?
+    let (get_type, get_request) = lifecycle_request(get.action)?
+    assert get_type == "lifecycle_msgs/srv/GetState"
+    assert get_request == [0, 1, 0, 0, 0]
+
+    let set_id = parse_lifecycle_command(["lifecycle", "set", "node", "1"])?
+    let (set_type, id_request) = lifecycle_request(set_id.action)?
+    assert set_type == "lifecycle_msgs/srv/ChangeState"
+    assert id_request == [0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]
+
+    let set_label = parse_lifecycle_command(["lifecycle", "set", "node", "configure"])?
+    let (_, label_request) = lifecycle_request(set_label.action)?
+    assert label_request == [0, 1, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0,
+        'c', 'o', 'n', 'f', 'i', 'g', 'u', 'r', 'e', 0]
+}
+
+test "lifecycle renders Lyrical state and transition output from stock CDR responses" {
+    // Lyrical Fast DDS CDR1, including DATA alignment and the reserved boolean tail.
+    let get = parse_lifecycle_command(["lifecycle", "get", "camera"])?
+    let active: [u8; 19] = [0, 1, 0, 0, 3, 0, 0, 0, 7, 0, 0, 0, 'a', 'c', 't', 'i', 'v', 'e', 0]
+    assert lifecycle_response(get, active)? == "active [3]\n"
+    let wire: [u8; 28] = [
+        0, 1, 0, 0, 1, 0, 0, 0, 13, 0, 0, 0,
+        'u', 'n', 'c', 'o', 'n', 'f', 'i', 'g', 'u', 'r', 'e', 'd', 0, 0, 0, 0,
+    ]
+    assert lifecycle_response(get, wire)? == "unconfigured [1]\n"
+    assert (try lifecycle_response(get, wire[..26])).is_err()
+    let bad_padding = wire
+    bad_padding[27] = 1
+    assert (try lifecycle_response(get, bad_padding)).is_err()
+    let invalid = lifecycle_response(get, active[..18]) catch {
+        LifecycleError.Service { message } => message,
+        _ => ?,
+    }
+    assert invalid == "invalid lifecycle service response (/camera/get_state)"
+
+    let set = parse_lifecycle_command(["lifecycle", "set", "camera", "activate"])?
+    assert lifecycle_response(set, [0, 1, 0, 0, 1, 0, 0, 0])? == "Transitioning successful\n"
+    assert (try lifecycle_response(set, [0, 1, 0, 0, 0, 0, 0, 0])) is .Err(.Rejected)
+    let invalid = lifecycle_response(set, [0, 1, 0, 0, 2, 0, 0, 0]) catch {
+        LifecycleError.Service { message } => message,
+        _ => ?,
+    }
+    assert invalid == "invalid lifecycle service response (/camera/change_state)"
+}
+
+test "lifecycle rejects an oversized transition label before waiting for discovery" {
+    let label = std.text.repeat("a", bros.dds.SERVICE_MAX_PAYLOAD_BYTES)
+    let command = parse_lifecycle_command(["lifecycle", "set", "camera", move label])?
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let result = query_lifecycle(217, command) catch {
+            LifecycleError.Service { message } => message,
+            _ => ?,
+        }
+        assert result == "lifecycle service request is too large (/camera/change_state)"
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+test "lifecycle times out without a peer at the shared deadline and releases the local slots" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let get = parse_lifecycle_command(["lifecycle", "get", "absent"])?
+        let result = query_lifecycle(217, get) catch {
+            LifecycleError.Service { message } => message,
+            _ => ?,
+        }
+        assert result == "timed out waiting for lifecycle service (/absent/get_state)"
+        assert std.sys.Clock.Test.reading() == SERVICE_TIMEOUT_NS
+        let stock = bros.services.SerializedClient.open(217, 1, 0, 0, get.service, "lifecycle_msgs/srv/GetState", 1)?
+        stock.close()
+
+        let set = parse_lifecycle_command(["lifecycle", "set", "absent", "1", "--blood-peer"])?
+        let result = query_lifecycle(217, set) catch {
+            LifecycleError.Service { message } => message,
+            _ => ?,
+        }
+        assert result == "timed out waiting for lifecycle service (/absent/change_state)"
+        assert std.sys.Clock.Test.reading() == 2 * SERVICE_TIMEOUT_NS
+        let blood = bros.services.SerializedClient.open(
+            217, 13, 3, 4, set.service, "lifecycle_msgs/srv/ChangeState", 1)?
+        blood.close()
+    }
+}

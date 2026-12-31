@@ -124,6 +124,29 @@ target the matching service pair of the
 Start that server with `--blood-peer` as well, and run the commands
 sequentially because they share the client slots.
 
+## Read and change a node's lifecycle state
+
+```sh
+.blood/bros lifecycle get /robot/camera
+.blood/bros lifecycle set /robot/camera configure
+.blood/bros lifecycle set /robot/camera 3
+```
+
+`NODE` can be absolute or relative to the root namespace. `get` prints the
+state label and ID, for example `unconfigured [1]`. `set` accepts a
+case-sensitive transition label or a decimal ID from 0 to 255 without
+leading zeros. It sends the transition directly to the node, which decides
+whether it is available from the current state. An accepted change prints
+`Transitioning successful`. A rejected change prints `Transitioning failed`
+to stderr and exits 1.
+
+Discovery and the reply share a five-second timeout. Invalid arguments
+exit 2; a timeout or invalid response exits 1. Both commands use UDPv4
+loopback in `ROS_DOMAIN_ID`. By default, `bros` uses DDS slots 1 and 2
+and talks to a stock ROS peer on slot 0. With `--blood-peer`, `bros`
+uses slots 13 and 14 and talks to the Blood peer on slots 1 and 2 for
+`get` or 3 and 4 for `set`.
+
 ## Run an installed executable
 
 ```sh

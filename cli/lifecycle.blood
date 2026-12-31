@@ -1,0 +1,118 @@
+namespace bros_cli
+
+priv enum LifecycleError { Rejected, Service { message: str } }
+
+priv enum LifecycleAction { Get, Set(bros.lifecycle_msgs.msg.Transition) }
+
+@derive(Copy)
+priv struct LifecycleSlots {
+    local: u64 = 1,
+    peer_request: u64 = 0,
+    peer_reply: u64 = 0,
+}
+
+priv struct LifecycleCommand {
+    action: LifecycleAction,
+    service: str,
+    slots: LifecycleSlots,
+}
+
+priv fn parse_lifecycle_command(args: [str]) -> LifecycleCommand fails { UsageError } {
+    let usage = UsageError { message: "expected lifecycle get NODE or lifecycle set NODE TRANSITION [--blood-peer]" }
+    if args.len() < 3 { fail usage }
+    let blood_peer = false
+    let operands: Vec<str> = []
+    for arg in args[2..args.len()] {
+        if arg == "--blood-peer" && !blood_peer {
+            blood_peer = true
+        } else if arg.starts_with("-") {
+            fail UsageError { message: "unexpected or repeated option: $arg" }
+        } else {
+            operands.push(arg.clone())
+        }
+    }
+    let (action, suffix, peer_request) = match args[1] {
+        "get" if operands.len() == 1 => (LifecycleAction.Get, "get_state", 1u64),
+        "set" if operands.len() == 2 =>
+            (LifecycleAction.Set(parse_lifecycle_transition(operands[1])?), "change_state", 3u64),
+        _ => fail usage,
+    }
+    let node = operands[0]
+    let absolute = if node.starts_with("/") { node.clone() } else { "/$node" }
+    let service = "$absolute/$suffix"
+    bros.validate_full_topic_name(service) catch {
+        _ => fail UsageError { message: "invalid node name for lifecycle service: ${std.json.encode(node)}" },
+    }
+    let slots = if blood_peer {
+        LifecycleSlots { local: 13, peer_request, peer_reply: peer_request + 1 }
+    } else {
+        LifecycleSlots {}
+    }
+    LifecycleCommand { action, service, slots }
+}
+
+priv fn parse_lifecycle_transition(text: str) -> bros.lifecycle_msgs.msg.Transition fails { UsageError } {
+    if text.is_empty() || text.contains("\0") {
+        fail UsageError { message: "expected a nonempty lifecycle transition label or a decimal ID" }
+    }
+    let invalid_id = UsageError { message: "lifecycle transition ID must be a decimal integer from 0 to 255 without leading zeros" }
+    let id = decimal(text) catch {
+        std.Malformed { .. } => return bros.lifecycle_msgs.msg.Transition { label: text.clone() },
+        std.Overflow { .. } => fail invalid_id,
+    }
+    // Lyrical compares the operand against the decimal spelling of each ID.
+    if id > std.u8.MAX.to_u64() || (text.len() > 1 && text.byte(0) == '0') { fail invalid_id }
+    bros.lifecycle_msgs.msg.Transition { id: id.to_u8() }
+}
+
+priv fn lifecycle_request(action: LifecycleAction) -> (str, Vec<u8>) fails { std.Overflow, std.Malformed } {
+    match action {
+        .Get => ("lifecycle_msgs/srv/GetState", bros.lifecycle_msgs.srv.GetStateRequest {}.encode()),
+        .Set(transition) => ("lifecycle_msgs/srv/ChangeState",
+            bros.lifecycle_msgs.srv.ChangeStateRequest { transition: transition.clone() }.encode()?),
+    }
+}
+
+priv fn lifecycle_response(command: LifecycleCommand, payload: [u8]) -> str fails { LifecycleError } {
+    try {
+        match command.action {
+            .Get => {
+                let response = bros.lifecycle_msgs.srv.GetStateResponse.decode(payload)?
+                "${response.current_state.label} [${response.current_state.id}]\n"
+            },
+            .Set(_) => {
+                let response = bros.lifecycle_msgs.srv.ChangeStateResponse.decode(payload)?
+                if !response.success { fail LifecycleError.Rejected }
+                "Transitioning successful\n"
+            },
+        }
+    } catch {
+        std.Malformed { .. } => fail LifecycleError.Service {
+            message: "invalid lifecycle service response (${command.service})",
+        },
+        _ => ?,
+    }
+}
+
+priv fn query_lifecycle(domain: u32, command: LifecycleCommand) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.TransportError, LifecycleError } {
+    let (type_name, request) = lifecycle_request(command.action) catch {
+        _ => fail LifecycleError.Service { message: "invalid lifecycle service request (${command.service})" },
+    }
+    if request.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES {
+        fail LifecycleError.Service { message: "lifecycle service request is too large (${command.service})" }
+    }
+    let slots = command.slots
+    let client = bros.services.SerializedClient.open(
+        domain, slots.local, slots.peer_request, slots.peer_reply, command.service, type_name, 1)?
+    defer client.close()
+
+    let reply = call_cli_service(mut client, request) catch {
+        _ => fail LifecycleError.Service { message: "lifecycle service call failed (${command.service})" },
+    }
+    let .Some(payload) = reply else {
+        fail LifecycleError.Service { message: "timed out waiting for lifecycle service (${command.service})" }
+    }
+    lifecycle_response(command, payload)?
+}
