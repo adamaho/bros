@@ -54,6 +54,7 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
                 parse_topic_qos_option(mut qos, args, at, flag)?
                 at += 1
             },
+            "--discover-peers" => graph_args.push(flag.clone()),
             "--spin-time" | "--peer-slot" | "--local-slot" => {
                 if at == args.len() { fail UsageError { message: "$flag requires a value" } }
                 graph_args.push(flag.clone())
@@ -76,7 +77,7 @@ priv fn parse_topic_measurement(args: [str], measure: TopicMeasure) -> TopicMeas
         fail UsageError { message: "--qos-depth must be at most $max_depth for this endpoint" }
     }
     let default_window: u64 = if measure is .Bw { 100 } else { 10_000 }
-    TopicMeasurement { topic, window: window ?? default_window, options: parse_graph_list(graph_args, .SlotOnly)?, qos }
+    TopicMeasurement { topic, window: window ?? default_window, options: parse_graph_list(graph_args, .TopicMeasurement)?, qos }
 }
 
 priv struct HzMeasurements {
@@ -167,11 +168,12 @@ priv fn monitor_topic_hz(id: bros.SubscriptionId, window: u64)
 }
 
 priv fn topic_measure(command: TopicMeasurement, measure: TopicMeasure)
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
-    fails { UsageError, bros.TransportError, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { UsageError, bros.TransportError, std.sys.IoError, std.Overflow } {
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), command.options)?
+    let options = prepare_graph_list(domain, command.options.clone())?
     let verb = if measure is .Delay { "measure delay for" } else { "measure" }
-    let config = discovered_topic_subscription(command.topic, discover_graph_endpoints(domain, command.options)?, verb) catch {
+    let config = discovered_topic_subscription(command.topic, discover_graph_endpoints(domain, options)?, verb) catch {
         MissingTopicType { topic } => fail bros.TransportError.Backend { message: "Could not discover the type of topic '$topic'" },
         _ => ?,
     }
@@ -180,7 +182,7 @@ priv fn topic_measure(command: TopicMeasurement, measure: TopicMeasure)
     if has_topic_qos_overrides(command.qos) {
         config.qos = topic_qos_with(bros.QoS.sensor_data(), command.qos)
     }
-    provide { bros.dds.MultiLoopback(domain, command.options.local_slot, command.options.peer_slots) } {
+    provide { bros.dds.MultiLoopback(domain, options.local_slot, options.peer_slots) } {
         let owner = bros.EndpointOwner { name: measurement_node(measure), node_namespace: "/" }
         let id = bros.Transport.subscribe(config, .Some(owner))?
         defer bros.Transport.unsubscribe(id)?
