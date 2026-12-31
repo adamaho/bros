@@ -58,7 +58,7 @@ test "TransitionObserver publishes configure and activate edges in order with fr
     }
 }
 
-test "TransitionObserver publishes configure error and recovery edges using ROS simulated time" {
+test "TransitionObserver publishes recovery edges and uses updated ROS time in a new scope" {
     provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let node = bros.Node.new("source", "/robot")?
         let publisher = node.create_transition_event_publisher()?
@@ -79,19 +79,55 @@ test "TransitionObserver publishes configure error and recovery edges using ROS 
         }
         assert machine.state() == .Unconfigured
 
-        let expected: [(u8, State, State); 3] = [
-            (1, .Unconfigured, .Configuring),
-            (12, .Configuring, .ErrorProcessing),
-            (60, .ErrorProcessing, .Unconfigured),
+        clock.set_ros_time_override(43_000_000_456)?
+        provide { TransitionObserver.Publishing(publisher, clock), TransitionCallbacks.Noop } {
+            assert machine.handle_change_state_observed(configure).success
+        }
+        assert machine.state() == .Inactive
+
+        let expected: [(u8, State, State, i32, u32); 5] = [
+            (1, .Unconfigured, .Configuring, 42, 123),
+            (12, .Configuring, .ErrorProcessing, 42, 123),
+            (60, .ErrorProcessing, .Unconfigured, 42, 123),
+            (1, .Unconfigured, .Configuring, 43, 456),
+            (10, .Configuring, .Inactive, 43, 456),
         ]
-        for (id, start, goal) in expected {
+        for (id, start, goal, sec, nanosec) in expected {
             let .Some(event) = reader.take()? else { assert false; return }
             assert event.transition.id == id
             assert event.start_state.id == start.to_u8() && event.goal_state.id == goal.to_u8()
-            assert event.stamp.sec == 42 && event.stamp.nanosec == 123
+            assert event.stamp.sec == sec && event.stamp.nanosec == nanosec
         }
         assert reader.take()?.is_none()
         assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "TransitionObserver reports ROS timestamp overflow without publishing or interrupting callbacks" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let node = bros.Node.new("source", "/robot")?
+        let publisher = node.create_transition_event_publisher()?
+        defer publisher.destroy()?
+        let reader = node.create_subscription<bros.lifecycle_msgs.msg.TransitionEvent>(
+            "~/transition_event", bros.QoS.transition_events())?
+        defer reader.destroy()?
+
+        let clock = bros.time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        clock.set_ros_time_override(std.i64.MAX)?
+        let machine = StateMachine.new()
+        let configure = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 1 },
+        }
+        provide { TransitionObserver.Publishing(publisher, clock), TransitionCallbacks.Noop } {
+            assert machine.handle_change_state_observed(configure).success
+        }
+        assert machine.state() == .Inactive
+        assert reader.take()?.is_none()
+        assert std.sys.Stdio.Capture.stderr_text()?.trim() == """
+            lifecycle: timestamp out of range for transition 1 (configure)
+            lifecycle: timestamp out of range for transition 10 (transition_success)
+            """
     }
 }
 
