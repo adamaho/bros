@@ -23,17 +23,35 @@ priv fn file_header() -> std.bytes.Bytes {
 
 priv fn finish_file(mut bytes: std.bytes.Bytes) {
     append_record(mut bytes, 0x0f, [0; 4])
+    append_footer(mut bytes)
+}
+
+priv fn append_footer(mut bytes: std.bytes.Bytes) {
     append_record(mut bytes, 0x02, [0; 20])
     bytes.push_bytes(b"\x89MCAP0\r\n")
 }
 
+priv fn append_schema(mut bytes: std.bytes.Bytes, definition: str) {
+    let schema = std.bytes.Bytes.new()
+    schema.push_u16_le(2)
+    append_string(mut schema, "std_msgs/msg/String")
+    append_string(mut schema, "ros2msg")
+    append_string(mut schema, definition)
+    append_record(mut bytes, 0x03, schema)
+}
+
 priv fn append_channel(mut bytes: std.bytes.Bytes, schema_id: u16) {
+    append_channel_with_metadata(mut bytes, schema_id, [])
+}
+
+priv fn append_channel_with_metadata(mut bytes: std.bytes.Bytes, schema_id: u16, metadata: [u8]) {
     let channel = std.bytes.Bytes.new()
     channel.push_u16_le(7)
     channel.push_u16_le(schema_id)
     append_string(mut channel, "/example")
     append_string(mut channel, "cdr")
-    channel.push_u32_le(0)
+    channel.push_u32_le(metadata.len().to_u32())
+    channel.push_bytes(metadata)
     append_record(mut bytes, 0x04, channel)
 }
 
@@ -61,12 +79,7 @@ priv fn append_chunk(mut bytes: std.bytes.Bytes, compression: str, uncompressed_
 
 test "MCAP reads direct and uncompressed chunk messages in file order" {
     let bytes = file_header()
-    let schema = std.bytes.Bytes.new()
-    schema.push_u16_le(2)
-    append_string(mut schema, "std_msgs/msg/String")
-    append_string(mut schema, "ros2msg")
-    append_string(mut schema, "string data\n")
-    append_record(mut bytes, 0x03, schema)
+    append_schema(mut bytes, "string data\n")
     append_channel(mut bytes, 2)
 
     let first = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "direct" })?
@@ -173,4 +186,90 @@ test "MCAP rejects compressed, nested, and malformed chunks" {
     append_chunk(mut truncated, "", 9, [0x80, 1, 0, 0, 0, 0, 0, 0, 0])
     finish_file(mut truncated)
     assert (try read(truncated)).is_err()
+}
+
+test "MCAP rejects known opcodes outside their sections and skips future and private opcodes" {
+    let invalid_in_chunk: [u8; 12] = [0x01, 0x02, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f]
+    for opcode in invalid_in_chunk {
+        let bytes = file_header()
+        let chunk = std.bytes.Bytes.new()
+        append_record(mut chunk, opcode, [])
+        append_chunk(mut bytes, "", chunk.len(), chunk)
+        finish_file(mut bytes)
+        assert (try read(bytes)).is_err()
+    }
+
+    let bytes = file_header()
+    append_record(mut bytes, 0x08, [])
+    finish_file(mut bytes)
+    assert (try read(bytes)).is_err()
+
+    let bytes = file_header()
+    append_record(mut bytes, 0x0f, [0; 4])
+    append_record(mut bytes, 0x09, [])
+    append_footer(mut bytes)
+    assert (try read(bytes)).is_err()
+
+    let bytes = file_header()
+    append_record(mut bytes, 0x0f, [0; 4])
+    append_record(mut bytes, 0x0e, [0; 17])
+    append_record(mut bytes, 0x0b, [])
+    append_footer(mut bytes)
+    assert (try read(bytes)).is_err()
+
+    let bytes = file_header()
+    let chunk = std.bytes.Bytes.new()
+    append_record(mut chunk, 0x10, [1])
+    append_record(mut chunk, 0x80, [2])
+    append_chunk(mut bytes, "", chunk.len(), chunk)
+    append_record(mut bytes, 0x80, [3])
+    append_record(mut bytes, 0x0f, [0; 4])
+    append_record(mut bytes, 0x10, [4])
+    append_footer(mut bytes)
+    assert read(bytes)?.messages.is_empty()
+}
+
+test "MCAP checks repeated schemas and channels including their opaque fields" {
+    let metadata = std.bytes.Bytes.new()
+    append_string(mut metadata, "key")
+    append_string(mut metadata, "value")
+    let conflicting_metadata = std.bytes.Bytes.new()
+    append_string(mut conflicting_metadata, "key")
+    append_string(mut conflicting_metadata, "other")
+
+    let bytes = file_header()
+    append_schema(mut bytes, "string data\n")
+    append_channel_with_metadata(mut bytes, 2, metadata)
+    let chunk = std.bytes.Bytes.new()
+    append_schema(mut chunk, "string data\n")
+    append_channel_with_metadata(mut chunk, 2, metadata)
+    append_chunk(mut bytes, "", chunk.len(), chunk)
+    append_record(mut bytes, 0x0f, [0; 4])
+    append_schema(mut bytes, "string data\n")
+    append_channel_with_metadata(mut bytes, 2, metadata)
+    append_footer(mut bytes)
+    let bag = read(bytes)?
+    assert bag.schemas.len() == 1
+    assert bag.channels.len() == 1
+
+    let bytes = file_header()
+    append_schema(mut bytes, "string data\n")
+    let chunk = std.bytes.Bytes.new()
+    append_schema(mut chunk, "string text\n")
+    append_chunk(mut bytes, "", chunk.len(), chunk)
+    finish_file(mut bytes)
+    assert (try read(bytes)).is_err()
+
+    let bytes = file_header()
+    append_channel_with_metadata(mut bytes, 0, metadata)
+    append_channel_with_metadata(mut bytes, 0, conflicting_metadata)
+    finish_file(mut bytes)
+    assert (try read(bytes)).is_err()
+
+    let bytes = file_header()
+    append_channel_with_metadata(mut bytes, 0, metadata)
+    append_record(mut bytes, 0x0f, [0; 4])
+    append_channel_with_metadata(mut bytes, 0, conflicting_metadata)
+    append_footer(mut bytes)
+    assert (try read(bytes)).is_err()
 }

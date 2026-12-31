@@ -44,8 +44,9 @@ pub enum Error {
 }
 
 /// Read a complete MCAP file with no chunk compression. The bag owns its
-/// message bytes. Schema definitions, metadata, summary contents and CRCs
-/// are skipped. Malformed offsets are relative to the start of the file.
+/// message bytes. Schema definitions and channel metadata are used only to
+/// check repeated IDs. Indexes and CRCs are skipped. Malformed offsets are
+/// relative to the start of the file.
 pub fn read(bytes: [u8]) -> Bag fails { Error } {
     if bytes.len() < 16 || bytes[..8] != MAGIC {
         fail .Malformed { at: 0 }
@@ -56,11 +57,16 @@ pub fn read(bytes: [u8]) -> Bag fails { Error } {
     let header = cursor.record()?
     if header.opcode != 0x01 { fail .Malformed { at: 8 } }
     let body = header.body
-    let bag = Bag {
-        header: Header { profile: body.string()?, library: body.string()? },
-        schemas: Map.new(),
-        channels: Map.new(),
-        messages: [],
+    let state = ReadState {
+        bag: Bag {
+            header: Header { profile: body.string()?, library: body.string()? },
+            schemas: Map.new(),
+            channels: Map.new(),
+            messages: [],
+        },
+        bytes,
+        schema_records: Map.new(),
+        channel_records: Map.new(),
     }
     loop {
         let record = cursor.record()?
@@ -68,12 +74,13 @@ pub fn read(bytes: [u8]) -> Bag fails { Error } {
             if record.body.bytes.remaining() != 4 { fail .Malformed { at: record.body.offset } }
             break
         }
-        if record.opcode == 0x06 {
-            read_chunk(mut bag, record.body)?
-        } else {
-            read_data_record(mut bag, record)?
+        match record.opcode {
+            0x06 => read_chunk(mut state, record.body)?,
+            0x01 | 0x02 | 0x08 | 0x0a | 0x0b | 0x0d | 0x0e => fail .Malformed { at: record.body.offset - 9 },
+            _ => read_data_record(mut state, record, false)?,
         }
     }
+    let in_summary_offsets = false
     loop {
         let record = cursor.record()?
         match record.opcode {
@@ -81,15 +88,20 @@ pub fn read(bytes: [u8]) -> Bag fails { Error } {
                 if record.body.bytes.remaining() != 20 || !cursor.bytes.is_empty() {
                     fail .Malformed { at: record.body.offset }
                 }
-                return bag
+                return state.bag
             },
-            0x01 | 0x05 | 0x06 | 0x0f => fail .Malformed { at: record.body.offset - 9 },
+            0x03 | 0x04 | 0x08 | 0x0a | 0x0b | 0x0d => {
+                if in_summary_offsets { fail .Malformed { at: record.body.offset - 9 } }
+                read_data_record(mut state, record, true)?
+            },
+            0x0e => in_summary_offsets = true,
+            0x01 | 0x05 | 0x06 | 0x07 | 0x09 | 0x0c | 0x0f => fail .Malformed { at: record.body.offset - 9 },
             _ => (),
         }
     }
 }
 
-priv fn read_chunk(mut bag: Bag, body: Cursor) fails { Error } {
+priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
     let cursor = body
     let _times = cursor.take(16)?
     let uncompressed_size = cursor.u64_le()?
@@ -101,11 +113,44 @@ priv fn read_chunk(mut bag: Bag, body: Cursor) fails { Error } {
     if size != uncompressed_size { fail .Malformed { at: offset - 8 } }
     let chunk = Cursor.new(cursor.take(size)?, offset)
     while !chunk.bytes.is_empty() {
-        read_data_record(mut bag, chunk.record()?)?
+        let record = chunk.record()?
+        // Only Schema, Channel and Message are allowed among known opcodes.
+        if record.opcode <= 0x0f && (record.opcode < 0x03 || record.opcode > 0x05) {
+            fail .Malformed { at: record.body.offset - 9 }
+        }
+        read_data_record(mut state, record, false)?
     }
 }
 
-priv fn read_data_record(mut bag: Bag, record: Record) fails { Error } {
+priv struct ReadState {
+    bag: Bag,
+    bytes: [u8],
+    schema_records: Map<u16, RecordSpan>,
+    channel_records: Map<u16, RecordSpan>,
+}
+
+@derive(Copy)
+priv struct RecordSpan {
+    start: u64,
+    end: u64,
+}
+
+/// Compare the serialized fields we know, including the last opaque field,
+/// without retaining copies or comparing fields added by later MCAP versions.
+priv fn new_definition(mut definitions: Map<u16, RecordSpan>, bytes: [u8], id: u16, body: Cursor, in_summary: bool)
+    -> bool fails { Error } {
+    let start = body.offset
+    let end = body.pos()
+    if definitions.lookup(id) is .Some(previous) {
+        if bytes[previous.start..previous.end] != bytes[start..end] { fail .Malformed { at: start } }
+        return false
+    }
+    if in_summary { fail .Malformed { at: start } }
+    definitions.insert(id, RecordSpan { start, end })
+    true
+}
+
+priv fn read_data_record(mut state: ReadState, record: Record, in_summary: bool) fails { Error } {
     let body = record.body
     match record.opcode {
         0x03 => {
@@ -113,30 +158,26 @@ priv fn read_data_record(mut bag: Bag, record: Record) fails { Error } {
             let schema = Schema { name: body.string()?, encoding: body.string()? }
             body.skip_field()?
             if id == 0 { return }
-            if bag.schemas.get_view(id) is .Some(previous) {
-                if previous != schema { fail .Malformed { at: body.offset } }
-            } else {
-                bag.schemas.insert(id, move schema)
+            if new_definition(mut state.schema_records, state.bytes, id, body, in_summary)? {
+                state.bag.schemas.insert(id, move schema)
             }
         },
         0x04 => {
             let id = body.u16_le()?
             let schema_id = body.u16_le()?
-            if schema_id != 0 && !bag.schemas.contains(schema_id) {
+            if schema_id != 0 && !state.bag.schemas.contains(schema_id) {
                 fail .Malformed { at: body.offset + 2 }
             }
             let channel = Channel { schema_id, topic: body.string()?, message_encoding: body.string()? }
             body.skip_field()?
-            if bag.channels.get_view(id) is .Some(previous) {
-                if previous != channel { fail .Malformed { at: body.offset } }
-            } else {
-                bag.channels.insert(id, move channel)
+            if new_definition(mut state.channel_records, state.bytes, id, body, in_summary)? {
+                state.bag.channels.insert(id, move channel)
             }
         },
         0x05 => {
             let channel_id = body.u16_le()?
-            if !bag.channels.contains(channel_id) { fail .Malformed { at: body.offset } }
-            bag.messages.push(Message {
+            if !state.bag.channels.contains(channel_id) { fail .Malformed { at: body.offset } }
+            state.bag.messages.push(Message {
                 channel_id,
                 sequence: body.u32_le()?,
                 log_time_ns: body.u64_le()?,
@@ -144,7 +185,6 @@ priv fn read_data_record(mut bag: Bag, record: Record) fails { Error } {
                 data: body.take(body.bytes.remaining())?.to_vec(),
             })
         },
-        0x01 | 0x02 | 0x06 | 0x0f => fail .Malformed { at: body.offset - 9 },
         _ => (),
     }
 }
