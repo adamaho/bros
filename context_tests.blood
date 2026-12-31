@@ -1,0 +1,108 @@
+namespace bros
+
+test "context initialization reports the parser's original argument index" {
+    let rejected = try {
+        let context = Context.init(["app", "--ros-args", "-r"])?
+        context.close()
+        false
+    } catch {
+        RosArgumentError.MissingRemapRule { index } => index == 2,
+        _ => ?,
+    }
+    assert rejected
+}
+
+test "contexts apply independent remaps and shutdown cancels only their own executor" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let first = Context.init([
+            "app", "--ros-args", "-r", "original:__node:=renamed",
+            "-r", "renamed:__ns:=/remapped", "-r", "renamed:~/input:=output", "--", "extra",
+        ])?
+        defer first.close()
+        let second = Context.init([])?
+        defer second.close()
+        assert first.non_ros_arguments() == ["app", "extra"]
+        assert first.ok() && second.ok()
+
+        let remapped = first.create_node("original", "/original")?
+        let plain = second.create_node("original", "/original")?
+        let first_sub = remapped.create_subscription<bros.std_msgs.msg.String>("~/input", QoS.default())?
+        defer first_sub.destroy()?
+        let second_sub = plain.create_subscription<bros.std_msgs.msg.String>("~/input", QoS.default())?
+        defer second_sub.destroy()?
+        let first_pub = plain.create_publisher<bros.std_msgs.msg.String>("/remapped/output", QoS.default())?
+        defer first_pub.destroy()?
+        let second_pub = plain.create_publisher<bros.std_msgs.msg.String>("/original/original/input", QoS.default())?
+        defer second_pub.destroy()?
+        let first_source = first.cancellation()
+        defer first_source.close()
+        let second_source = second.cancellation()
+        defer second_source.close()
+
+        first_pub.publish(bros.std_msgs.msg.String { data: "remapped" })?
+        let dispatched = spin_once(first_sub, std.time.millis(0), first_source) { message =>
+            assert message.data == "remapped"
+        }?
+        assert dispatched is .Dispatched
+        assert second_sub.take()?.is_none()
+
+        first_pub.publish(bros.std_msgs.msg.String { data: "queued" })?
+        second_pub.publish(bros.std_msgs.msg.String { data: "plain" })?
+        first.shutdown()
+        first.shutdown()
+        assert !first.ok() && second.ok()
+        let rejected = try {
+            let _ = first.create_node("another", "/")?
+            false
+        } catch {
+            ContextError.Shutdown => true,
+            _ => ?,
+        }
+        assert rejected
+
+        let cancelled = spin_once(first_sub, std.time.millis(10), first_source) { _ => assert false }?
+        assert cancelled is .Cancelled
+        assert first_sub.take()? is .Some(message) && message.data == "queued"
+        let active = spin_once(second_sub, std.time.millis(10), second_source) { message =>
+            assert message.data == "plain"
+        }?
+        assert active is .Dispatched
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+priv layer ShutdownOnSleep(context: Context): std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        std.sys.Clock.Test.advance(duration)
+        context.shutdown()
+    }
+}
+
+test "context shutdown during a real executor wait cancels the spin after one sleep" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let node = context.create_node("node", "/")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+        let source = context.cancellation()
+        defer source.close()
+        let result = provide { ShutdownOnSleep(context) } {
+            spin_once(subscription, std.time.millis(10), source) { _ => assert false }?
+        }
+        assert result is .Cancelled
+        assert !context.ok()
+        assert std.sys.Clock.Test.reading() == 1_000_000
+    }
+}
+
+test "closing a context cancels an outstanding shared source" {
+    let context = Context.init([])?
+    let source = context.cancellation()
+    defer source.close()
+    context.close()
+    assert source.is_cancelled()
+}
