@@ -310,8 +310,12 @@ pub fn Session.poll(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
 pub fn Session.take(mut session: Session, meta: std.os.Fd, user: std.os.Fd) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     pump_session_take(mut session, meta, user)?
-    if session.config.qos.reliability is .Reliable { return session.reliable_inbox.take() }
-    session.inbox.take()
+    take_session_queued(mut session, std.time.wall_ns())
+}
+
+priv fn take_session_queued(mut session: Session, now: i64) -> Option<Vec<u8>> {
+    if session.config.qos.reliability is .Reliable { return session.reliable_inbox.take_at(now) }
+    session.inbox.take_at(now)
 }
 
 /// Take the oldest reliable sample, including its RTPS identities.
@@ -322,7 +326,7 @@ pub fn Session.take_sample(mut session: Session, meta: std.os.Fd, user: std.os.F
         fail .Backend { message: "DDS loopback sample identities require a reliable reader" }
     }
     pump_session_take(mut session, meta, user)?
-    session.reliable_inbox.take_sample()
+    session.reliable_inbox.take_sample_at(std.time.wall_ns())
 }
 
 priv fn pump_session_take(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
@@ -481,7 +485,8 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     let bytes = move std.mem.take(mut session.bytes)
     defer { session.bytes = move bytes }
     for _ in 0..SESSION_POLL_BUDGET {
-        if request_inbox_full(session.reliable_inbox) { break }
+        if session.reliable_inbox.request_backpressure
+            && request_inbox_full(mut session.reliable_inbox, std.time.wall_ns()) { break }
         bytes.clear()
         let .Some(datagram) = bros.udp.receive(user, mut bytes, SESSION_MAX_DATAGRAM)? else { break }
         if datagram.addr.ip() != session.peer_meta.ip() { continue }
@@ -489,7 +494,7 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
             defer { graph = .Some(move graph_writer) }
             graph_writer.observe_user(bytes) ?? ()
         }
-        session.observe_user(user, bytes) catch {
+        observe_session_user(mut session, user, bytes) catch {
             std.Malformed { .. } => continue,
             err => fail err,
         }
@@ -510,7 +515,7 @@ priv fn expire_session_history(mut session: Session, now: u64) {
     session.writer = .Some(move writer)
 }
 
-priv fn Session.observe_user(mut session: Session, user: std.os.Fd, raw: [u8])
+priv fn observe_session_user_at(mut session: Session, user: std.os.Fd, raw: [u8], now: i64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     if move std.mem.take(mut session.writer) is .Some(writer) {
         defer { session.writer = .Some(move writer) }
@@ -522,12 +527,12 @@ priv fn Session.observe_user(mut session: Session, user: std.os.Fd, raw: [u8])
     if session.publisher { return }
     let .Some(remote) = session.peer.remote() else { return }
     if session.config.qos.reliability is .Reliable {
-        let replies = session.reliable_inbox.receive(raw, session.local, remote, session.peer.endpoints())?
+        let replies = session.reliable_inbox.receive_at(raw, session.local, remote, session.peer.endpoints(), now)?
         for reply in replies {
             let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reply.port), reply.packet)?
         }
     } else {
-        session.inbox.receive(raw, session.local, remote, session.peer.endpoints())?
+        session.inbox.receive_at(raw, session.local, remote, session.peer.endpoints(), now)?
     }
 }
 
@@ -539,8 +544,8 @@ priv fn Session.progress_user(mut session: Session, user: std.os.Fd, now: u64)
 }
 
 priv fn observe_session_user(mut session: Session, user: std.os.Fd, raw: [u8])
-    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    session.observe_user(user, raw)?
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    observe_session_user_at(mut session, user, raw, std.time.wall_ns())?
 }
 
 priv fn progress_session_user(mut session: Session, user: std.os.Fd, now: u64)

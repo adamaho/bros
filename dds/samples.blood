@@ -50,13 +50,16 @@ priv struct PendingSample {
     sequence: SampleSequence
     bytes: u64
     assembly: bros.rtps.Reassembly
+    time: SampleTime
+    expires_at: Option<i64>
 }
 
 pub struct Inbox {
     priv depth: u64
     priv string_type: bool
     priv reader_id: [u8; 4]
-    priv samples: std.VecDeque<Vec<u8>>
+    priv samples: std.VecDeque<TimedSample<Vec<u8>>>
+    priv next_expiry: Option<i64>
     priv sequences: Vec<SampleSequence>
     priv pending: Vec<PendingSample>
 }
@@ -73,6 +76,7 @@ pub fn Inbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) 
         string_type: type_name == "std_msgs/msg/String",
         reader_id,
         samples: std.VecDeque.new(),
+        next_expiry: .None,
         sequences: [],
         pending: [],
     }
@@ -81,7 +85,14 @@ pub fn Inbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) 
 pub fn Inbox.receive(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
     retain_sample_writers(mut inbox, remote, writers)
-    receive_samples(mut inbox, raw, local, remote, writers, false)?
+    receive_samples(mut inbox, raw, local, remote, writers, false, .None)?
+}
+
+/// Receive using wall-clock nanoseconds and the matched writer's lifespan.
+pub fn Inbox.receive_at(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
+    writers: [bros.rtps.SedpEndpoint], now: i64) fails { std.Malformed } {
+    retain_sample_writers(mut inbox, remote, writers)
+    receive_samples(mut inbox, raw, local, remote, writers, false, .Some(now))?
 }
 
 /// Ingest a datagram with the source peer's match list, preserving other peers' protocol state.
@@ -89,7 +100,13 @@ pub fn Inbox.receive(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 
 pub fn Inbox.receive_peer(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
     inbox.reconcile_peer(remote, writers)
-    receive_samples(mut inbox, raw, local, remote, writers, true)?
+    receive_samples(mut inbox, raw, local, remote, writers, true, .None)?
+}
+
+pub fn Inbox.receive_peer_at(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
+    writers: [bros.rtps.SedpEndpoint], now: i64) fails { std.Malformed } {
+    inbox.reconcile_peer(remote, writers)
+    receive_samples(mut inbox, raw, local, remote, writers, true, .Some(now))?
 }
 
 /// Retire unmatched writers for this prefix only. Pass an empty list when the peer expires.
@@ -100,13 +117,19 @@ pub fn Inbox.reconcile_peer(mut inbox: Inbox, remote: [u8; 12], writers: [bros.r
 }
 
 priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
-    writers: [bros.rtps.SedpEndpoint], limit_writers: bool) fails { std.Malformed } {
+    writers: [bros.rtps.SedpEndpoint], limit_writers: bool, now: Option<i64>) fails { std.Malformed } {
     let message = bros.rtps.parse_message(raw)?
     if message.header.guid_prefix != remote { return }
     let addressed_to_us = true
+    let time = SampleTime { now }
+    inbox.pending.retain { entry => !sample_expired(entry.expires_at, now) }
     while message.next()? is .Some(sub) {
         // Only consume direct samples from the source in the RTPS header.
         if sub.id == SAMPLE_INFO_SRC { break }
+        if sub.id == bros.rtps.INFO_TS {
+            observe_sample_time(mut time, sub)
+            continue
+        }
         if sub.id == SAMPLE_INFO_DST {
             if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
             addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
@@ -117,29 +140,50 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             let .Some(data) = bros.rtps.parse_live_data(sub) catch {
                 std.Malformed { .. } => continue,
             } else { continue }
-            let .Some(guid) = sample_route(writers, remote, inbox.reader_id, data.reader_id, data.writer_id) else { continue }
+            let .Some((guid, lifespan)) = sample_route(writers, remote, inbox.reader_id, data.reader_id, data.writer_id) else { continue }
             let index = sample_sequence_index(inbox, guid)
             if !sample_is_new(inbox, index, data.writer_sn) { continue }
             if limit_writers && !can_admit_sample_writer(inbox, guid, index) { continue }
             let size = sample_length(inbox, data.payload) catch { std.Malformed { .. } => continue }
-            store_sample(mut inbox, index, SampleSequence { guid, sn: data.writer_sn }, data.payload[..size].to_vec())
+            let sequence = SampleSequence { guid, sn: data.writer_sn }
+            let first = if pending_sample_index(inbox, sequence) is .Some(at) {
+                fragment_sample_time(inbox.pending[at].time, time)
+            } else { time }
+            let expires_at = sample_expiry(first, lifespan)
+            record_sample_sequence(mut inbox, index, sequence)
+            if !sample_expired(expires_at, now) {
+                store_sample(mut inbox, data.payload[..size].to_vec(), expires_at, now)
+            }
         } else if sub.id == bros.rtps.DATA_FRAG {
             let frag = bros.rtps.parse_data_frag(sub) catch { std.Malformed { .. } => continue }
-            let .Some(guid) = sample_route(writers, remote, inbox.reader_id, frag.reader_id, frag.writer_id) else { continue }
+            let .Some((guid, lifespan)) = sample_route(writers, remote, inbox.reader_id, frag.reader_id, frag.writer_id) else { continue }
             let index = sample_sequence_index(inbox, guid)
             if !sample_is_new(inbox, index, frag.writer_sn) || !fragment_is_live(frag, sub.flags) { continue }
             if limit_writers && !can_admit_sample_writer(inbox, guid, index) { continue }
             let sequence = SampleSequence { guid, sn: frag.writer_sn }
-            let .Some(payload) = assemble_sample(mut inbox, sequence, frag) else { continue }
+            let .Some(sample) = assemble_sample(mut inbox, sequence, frag, time, lifespan) else { continue }
+            let payload = std.mem.take(mut sample.sample)
             let size = sample_length(inbox, payload) catch { std.Malformed { .. } => continue }
             payload.truncate(size)
-            store_sample(mut inbox, index, sequence, move payload)
+            record_sample_sequence(mut inbox, index, sequence)
+            store_sample(mut inbox, move payload, sample.expires_at, now)
         }
     }
 }
 
 pub fn Inbox.take(mut inbox: Inbox) -> Option<Vec<u8>> {
-    inbox.samples.pop_front()
+    take_sample_payload(mut inbox, .None)
+}
+
+pub fn Inbox.take_at(mut inbox: Inbox, now: i64) -> Option<Vec<u8>> {
+    take_sample_payload(mut inbox, .Some(now))
+}
+
+priv fn take_sample_payload(mut inbox: Inbox, now: Option<i64>) -> Option<Vec<u8>> {
+    while inbox.samples.pop_front() is .Some(sample) {
+        if !sample_expired(sample.expires_at, now) { return .Some(std.mem.take(mut sample.sample)) }
+    }
+    .None
 }
 
 priv fn reset_sample_writers(mut inbox: Inbox) {
@@ -171,10 +215,13 @@ priv fn sample_writer_matches(writers: [bros.rtps.SedpEndpoint], remote: [u8; 12
 }
 
 priv fn sample_route(writers: [bros.rtps.SedpEndpoint], remote: [u8; 12],
-    local_reader_id: [u8; 4], reader_id: [u8; 4], writer_id: [u8; 4]) -> Option<[u8; 16]> {
+    local_reader_id: [u8; 4], reader_id: [u8; 4], writer_id: [u8; 4]) -> Option<([u8; 16], Option<u64>)> {
     if reader_id != local_reader_id && reader_id != [0; 4] { return .None }
     let guid = packet_guid(remote, writer_id)
-    if sample_writer_matches(writers, remote, guid) { .Some(guid) } else { .None }
+    for writer in writers {
+        if writer.endpoint_guid == guid { return .Some((guid, writer.lifespan_ns)) }
+    }
+    .None
 }
 
 priv fn sample_sequence_index(inbox: Inbox, guid: [u8; 16]) -> u64 {
@@ -202,26 +249,57 @@ priv fn sample_is_new(inbox: Inbox, index: u64, sn: i64) -> bool {
     index == inbox.sequences.len() || sn > inbox.sequences[index].sn
 }
 
-priv fn store_sample(mut inbox: Inbox, index: u64, sequence: SampleSequence, move payload: Vec<u8>) {
+priv fn record_sample_sequence(mut inbox: Inbox, index: u64, sequence: SampleSequence) {
     if index == inbox.sequences.len() {
         inbox.sequences.push(sequence)
     } else {
         inbox.sequences[index].sn = sequence.sn
     }
     inbox.pending.retain { entry => entry.sequence.guid != sequence.guid || entry.sequence.sn > sequence.sn }
-    if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
-    inbox.samples.push_back(move payload)
 }
 
-priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.rtps.DataFrag) -> Option<Vec<u8>> {
-    let index = inbox.pending.find_index { entry =>
+priv fn store_sample(mut inbox: Inbox, move payload: Vec<u8>, expires_at: Option<i64>, now: Option<i64>) {
+    if inbox.samples.len() == inbox.depth && sample_expired(inbox.next_expiry, now) {
+        inbox.next_expiry = .None
+        for _ in 0..inbox.samples.len() {
+            let .Some(sample) = inbox.samples.pop_front() else { break }
+            if !sample_expired(sample.expires_at, now) {
+                inbox.next_expiry = earliest_sample_expiry(inbox.next_expiry, sample.expires_at)
+                inbox.samples.push_back(move sample)
+            }
+        }
+    }
+    if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
+    inbox.next_expiry = earliest_sample_expiry(inbox.next_expiry, expires_at)
+    inbox.samples.push_back(TimedSample { sample: move payload, expires_at })
+}
+
+priv fn pending_sample_index(inbox: Inbox, sequence: SampleSequence) -> Option<u64> {
+    inbox.pending.find_index { entry =>
         entry.sequence.guid == sequence.guid && entry.sequence.sn == sequence.sn
     }
-    if index is .Some(at) {
+}
+
+priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.rtps.DataFrag, time: SampleTime,
+    lifespan: Option<u64>) -> Option<TimedSample<Vec<u8>>> {
+    if pending_sample_index(inbox, sequence) is .Some(at) {
+        let first = fragment_sample_time(inbox.pending[at].time, time)
+        let expires_at = sample_expiry(first, lifespan)
+        if sample_expired(expires_at, time.now) {
+            let _ = inbox.pending.try_remove(at)
+            return .None
+        }
         let .Ok(result) = try inbox.pending[at].assembly.insert(sequence.guid, frag) else { return .None }
-        if result.is_some() { let _ = inbox.pending.try_remove(at) }
-        return result
+        if move result is .Some(payload) {
+            let _ = inbox.pending.try_remove(at)
+            return .Some(TimedSample { sample: move payload, expires_at })
+        }
+        inbox.pending[at].time = first
+        inbox.pending[at].expires_at = expires_at
+        return .None
     }
+    let expires_at = sample_expiry(time, lifespan)
+    if sample_expired(expires_at, time.now) { return .None }
 
     // Match Reassembly's two exact-size buffers, including the rounded-up bitmap.
     let size = frag.sample_size.to_u64()
@@ -237,8 +315,9 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
     }
     let assembly = bros.rtps.Reassembly.new(frag.sample_size)
     let .Ok(result) = try assembly.insert(sequence.guid, frag) else { return .None }
-    if result.is_none() { inbox.pending.push(PendingSample { sequence, bytes, assembly: move assembly }) }
-    result
+    if move result is .Some(payload) { return .Some(TimedSample { sample: move payload, expires_at }) }
+    inbox.pending.push(PendingSample { sequence, bytes, assembly: move assembly, time, expires_at })
+    .None
 }
 
 priv fn fragment_is_live(frag: bros.rtps.DataFrag, flags: u8) -> bool {

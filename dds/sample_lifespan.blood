@@ -1,0 +1,50 @@
+namespace bros.dds
+
+@derive(Copy)
+priv struct TimedSample<T> {
+    sample: T
+    expires_at: Option<i64>
+}
+
+@derive(Copy)
+priv struct SampleTime {
+    now: Option<i64>
+    source: Option<i64> = .None
+}
+
+priv fn observe_sample_time(mut time: SampleTime, sub: bros.rtps.Submessage) {
+    // An invalid or malformed timestamp must not leak the previous timestamp.
+    if time.now.is_some() { time.source = bros.rtps.decode_info_timestamp(sub) ?? .None }
+}
+
+priv fn sample_expiry(time: SampleTime, lifespan: Option<u64>) -> Option<i64> {
+    let .Some(now) = time.now else { return .None }
+    let .Some(duration) = lifespan else { return .None }
+    if duration == 0 { return .Some(std.i64.MIN) }
+    let start = time.source ?? now
+    // Bias the signed wall time into an unsigned range before adding the
+    // duration. An unrepresentable deadline cannot expire on this clock.
+    let sign: u64 = 1 << 63
+    let biased = start.to_u64() ^ sign
+    if duration > std.u64.MAX - biased { return .None }
+    .Some(((biased + duration) ^ sign).to_i64())
+}
+
+priv fn sample_expired(expires_at: Option<i64>, now: Option<i64>) -> bool {
+    now is .Some(time) && expires_at is .Some(deadline) && time >= deadline
+}
+
+priv fn earliest_sample_expiry(first: Option<i64>, second: Option<i64>) -> Option<i64> {
+    let .Some(a) = first else { return second }
+    let .Some(b) = second else { return first }
+    .Some(std.num.min(a, b))
+}
+
+// Retain the first fragment's arrival time and the first available source
+// timestamp. Later fragments without INFO_TS cannot refresh the lifespan.
+priv fn fragment_sample_time(first: SampleTime, incoming: SampleTime) -> SampleTime {
+    SampleTime {
+        now: if first.now.is_some() { first.now } else { incoming.now },
+        source: if first.source.is_some() { first.source } else { incoming.source },
+    }
+}

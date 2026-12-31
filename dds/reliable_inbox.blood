@@ -14,7 +14,7 @@ pub struct ReceivedSample {
 priv struct ExpectedReply {
     request: bros.rtps.SampleIdentity,
     reader_guid: [u8; 16],
-    sample: Option<ReceivedSample>,
+    sample: Option<TimedSample<ReceivedSample>>,
 }
 
 @derive(Copy)
@@ -22,6 +22,7 @@ priv struct ReliableRoute {
     guid: [u8; 16],
     port: u16,
     topic_fragments: bool,
+    lifespan: Option<u64>,
 }
 
 priv struct ReliableWriter {
@@ -41,6 +42,8 @@ priv struct ReliableAssembly {
     bytes: u64,
     blocked_admissions: u64,
     assembly: bros.rtps.Reassembly,
+    time: SampleTime,
+    expires_at: Option<i64>,
 }
 
 /// Reliable user data for one local subscription.
@@ -50,7 +53,8 @@ pub struct ReliableInbox {
     priv reader_id: [u8; 4],
     priv request_backpressure: bool,
     priv writers: Vec<ReliableWriter>,
-    priv samples: std.VecDeque<ReceivedSample>,
+    priv samples: std.VecDeque<TimedSample<ReceivedSample>>,
+    priv next_expiry: Option<i64>,
     priv expected_replies: Option<Vec<ExpectedReply>>,
     priv fragments: Vec<ReliableAssembly>,
     priv large_history_bytes: u64,
@@ -69,6 +73,7 @@ pub fn ReliableInbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [
         request_backpressure: false,
         writers: [],
         samples: std.VecDeque.new(),
+        next_expiry: .None,
         expected_replies: .None,
         fragments: [],
         large_history_bytes: 0,
@@ -98,33 +103,81 @@ pub fn ReliableInbox.take(mut inbox: ReliableInbox) -> Option<Vec<u8>> {
     .Some(std.mem.take(mut sample.payload))
 }
 
+pub fn ReliableInbox.take_at(mut inbox: ReliableInbox, now: i64) -> Option<Vec<u8>> {
+    let .Some(sample) = inbox.take_sample_at(now) else { return .None }
+    .Some(std.mem.take(mut sample.payload))
+}
+
 /// Consumes the same KeepLast history as `take`, including the RTPS identities.
 pub fn ReliableInbox.take_sample(mut inbox: ReliableInbox) -> Option<ReceivedSample> {
+    take_reliable_sample(mut inbox, .None)
+}
+
+pub fn ReliableInbox.take_sample_at(mut inbox: ReliableInbox, now: i64) -> Option<ReceivedSample> {
+    take_reliable_sample(mut inbox, .Some(now))
+}
+
+priv fn take_reliable_sample(mut inbox: ReliableInbox, now: Option<i64>) -> Option<ReceivedSample> {
+    expire_reliable_fragments(mut inbox, now)
+    while move pop_reliable_sample(mut inbox) is .Some(entry) {
+        if !sample_expired(entry.expires_at, now) { return .Some(move entry.sample) }
+    }
+    .None
+}
+
+priv fn pop_reliable_sample(mut inbox: ReliableInbox) -> Option<TimedSample<ReceivedSample>> {
     let .Some(sample) = inbox.samples.pop_front() else { return .None }
-    inbox.large_history_bytes -= reliable_large_bytes(sample.payload.len())
+    inbox.large_history_bytes -= reliable_large_bytes(sample.sample.payload.len())
     .Some(move sample)
 }
 
-priv fn request_inbox_full(inbox: ReliableInbox) -> bool {
-    inbox.request_backpressure && inbox.samples.len() >= inbox.depth
+priv fn expire_reliable_history(mut inbox: ReliableInbox, now: Option<i64>) {
+    if !sample_expired(inbox.next_expiry, now) { return }
+    inbox.next_expiry = .None
+    for _ in 0..inbox.samples.len() {
+        let .Some(entry) = inbox.samples.pop_front() else { break }
+        if sample_expired(entry.expires_at, now) {
+            inbox.large_history_bytes -= reliable_large_bytes(entry.sample.payload.len())
+        } else {
+            inbox.next_expiry = earliest_sample_expiry(inbox.next_expiry, entry.expires_at)
+            inbox.samples.push_back(move entry)
+        }
+    }
+}
+
+priv fn request_inbox_full(mut inbox: ReliableInbox, now: i64) -> bool {
+    if !inbox.request_backpressure || inbox.samples.len() < inbox.depth { return false }
+    expire_reliable_history(mut inbox, .Some(now))
+    inbox.samples.len() >= inbox.depth
 }
 
 /// Ingest one user datagram and return at most one directed reply per matched writer.
 /// Each writer's control reply reflects all applicable submessages in the datagram.
 pub fn ReliableInbox.receive(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) -> Vec<ReaderReply> fails { std.Malformed } {
-    receive_reliable_samples(mut inbox, raw, local, remote, writers, .None)?
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .None, .None)?
+}
+
+/// Receive using wall-clock nanoseconds and the matched writer's lifespan.
+pub fn ReliableInbox.receive_at(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
+    writers: [bros.rtps.SedpEndpoint], now: i64) -> Vec<ReaderReply> fails { std.Malformed } {
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .None, .Some(now))?
 }
 
 /// Ingest a datagram with the source peer's match list, preserving other peers' protocol state.
 /// Admit up to 32 writers across all peers. Replies are directed to the source peer.
 pub fn ReliableInbox.receive_peer(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) -> Vec<ReaderReply> fails { std.Malformed } {
-    receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote))?
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote), .None)?
+}
+
+pub fn ReliableInbox.receive_peer_at(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
+    writers: [bros.rtps.SedpEndpoint], now: i64) -> Vec<ReaderReply> fails { std.Malformed } {
+    receive_reliable_samples(mut inbox, raw, local, remote, writers, .Some(remote), .Some(now))?
 }
 
 priv fn receive_reliable_samples(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
-    writers: [bros.rtps.SedpEndpoint], scope: Option<[u8; 12]>) -> Vec<ReaderReply> fails { std.Malformed } {
+    writers: [bros.rtps.SedpEndpoint], scope: Option<[u8; 12]>, now: Option<i64>) -> Vec<ReaderReply> fails { std.Malformed } {
     if raw.len() > SESSION_MAX_DATAGRAM { fail std.Malformed { at: SESSION_MAX_DATAGRAM } }
     let message = bros.rtps.parse_message(raw)?
     if message.header.guid_prefix != remote { return [] }
@@ -132,14 +185,20 @@ priv fn receive_reliable_samples(mut inbox: ReliableInbox, raw: [u8], local: [u8
     validate_reliable_framing(message)?
     let routes = reliable_routes(writers)
     retain_reliable_writers(mut inbox, routes, scope)
+    expire_reliable_fragments(mut inbox, now)
     let addressed_to_us = true
+    let time = SampleTime { now }
     while message.next()? is .Some(sub) {
         if sub.id == SAMPLE_INFO_SRC { break }
+        if sub.id == bros.rtps.INFO_TS {
+            observe_sample_time(mut time, sub)
+            continue
+        }
         if sub.id == SAMPLE_INFO_DST {
             addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
             continue
         }
-        if addressed_to_us { receive_reliable_change(mut inbox, sub, message.header, routes, scope.is_some())? }
+        if addressed_to_us { receive_reliable_change(mut inbox, sub, message.header, routes, scope.is_some(), time)? }
     }
 
     let replies: Vec<ReaderReply> = []
@@ -193,7 +252,7 @@ priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange
 }
 
 priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submessage, source: bros.rtps.Header,
-    routes: [ReliableRoute], limit_writers: bool) fails { std.Malformed } {
+    routes: [ReliableRoute], limit_writers: bool, time: SampleTime) fails { std.Malformed } {
     let .Some(change) = read_reliable_change(sub) ?? .None else { return }
     let (reader_id, writer_id) = match change {
         .Data { data, .. } => (data.reader_id, data.writer_id),
@@ -214,9 +273,13 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
             let related = bros.rtps.parse_related_sample_identity(data.inline_qos, little, source.vendor_id) catch {
                 std.Malformed { .. } => return
             }
-            let payload: [u8] = if retired {
-                // Reserve the empty payload to resolve lifecycle changes. Live
-                // DATA always includes at least its four-byte encapsulation.
+            let sequence = SampleSequence { guid, sn: data.writer_sn }
+            let first = if reliable_fragment_index(inbox, sequence) is .Some(at) {
+                fragment_sample_time(inbox.fragments[at].time, time)
+            } else { time }
+            let expires_at = sample_expiry(first, route.lifespan)
+            let payload: [u8] = if retired || sample_expired(expires_at, time.now) {
+                // Resolve expired and lifecycle changes without storing a payload.
                 []
             } else if inbox.string_type {
                 string_sample(data.payload) catch { std.Malformed { .. } => return }
@@ -224,7 +287,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
                 data.payload
             }
             let i = reliable_writer_slot(mut inbox, guid)
-            let released = inbox.writers[i].reader.on_data_with_identity(data.writer_sn, payload, related)
+            let released = inbox.writers[i].reader.on_data_expiring(data.writer_sn, payload, related, expires_at)
             prune_reliable_fragments(mut inbox, i)
             released
         },
@@ -236,7 +299,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
                 return
             }
             let i = reliable_writer_slot(mut inbox, guid)
-            receive_reliable_fragment(mut inbox, i, frag)
+            receive_reliable_fragment(mut inbox, i, frag, time, route.lifespan)
         },
         .Gap(gap) => {
             let i = reliable_writer_slot(mut inbox, guid)
@@ -257,15 +320,21 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
             return
         },
     }
+    release_reliable_history(mut inbox, guid, move released, time.now)
+}
+
+priv fn release_reliable_history(mut inbox: ReliableInbox, guid: [u8; 16], move released: Vec<bros.rtps.ReliableSample>,
+    now: Option<i64>) {
     if inbox.depth == 0 { return }
     // Each batch is already in writer order; transfer the owned payloads.
     for sample in mut released {
-        if sample.payload.is_empty() { continue }
-        enqueue_reliable_sample(mut inbox, ReceivedSample {
+        if sample.payload.is_empty() || sample_expired(sample.expires_at, now) { continue }
+        let received = ReceivedSample {
             identity: bros.rtps.SampleIdentity { writer_guid: guid, sequence_number: sample.sn },
             related: sample.related,
             payload: std.mem.take(mut sample.payload),
-        })
+        }
+        enqueue_reliable_sample(mut inbox, TimedSample { sample: move received, expires_at: sample.expires_at }, now)
     }
 }
 
@@ -317,29 +386,39 @@ priv fn append_fragment_requests(mut writer: ReliableWriter, fragments: [Reliabl
     }
 }
 
-priv fn enqueue_reliable_sample(mut inbox: ReliableInbox, move sample: ReceivedSample) {
+priv fn enqueue_reliable_sample(mut inbox: ReliableInbox, move sample: TimedSample<ReceivedSample>, now: Option<i64>) {
     if inbox.expected_replies.is_none() {
         if !inbox.request_backpressure {
-            let bytes = reliable_large_bytes(sample.payload.len())
+            let bytes = reliable_large_bytes(sample.sample.payload.len())
+            if inbox.samples.len() == inbox.depth || inbox.large_history_bytes + bytes > FRAGMENT_BUFFER_BYTES {
+                expire_reliable_history(mut inbox, now)
+            }
             // Topic KeepLast also evicts oldest samples when the large-payload budget is full.
             while inbox.samples.len() == inbox.depth || inbox.large_history_bytes + bytes > FRAGMENT_BUFFER_BYTES {
-                let _ = inbox.take_sample()
+                let _ = pop_reliable_sample(mut inbox)
             }
             inbox.large_history_bytes += bytes
         }
         // Request readers preserve the entire batch from the last admitted
         // datagram, including any changes it releases from the RTPS reorder
         // windows. Session won't read another datagram until there's room.
+        inbox.next_expiry = earliest_sample_expiry(inbox.next_expiry, sample.expires_at)
         inbox.samples.push_back(move sample)
         return
     }
-    let .Some(related) = sample.related else { return }
+    let .Some(related) = sample.sample.related else { return }
     let .Some(expected) = move std.mem.take(mut inbox.expected_replies) else { return }
     defer { inbox.expected_replies = .Some(move expected) }
     for entry in mut expected {
         if related.sequence_number == entry.request.sequence_number
             && (related.writer_guid == entry.reader_guid || related.writer_guid == entry.request.writer_guid) {
-            if entry.sample.is_none() { entry.sample = .Some(move sample) }
+            if move std.mem.take(mut entry.sample) is .Some(previous) {
+                if !sample_expired(previous.expires_at, now) {
+                    entry.sample = .Some(move previous)
+                    return
+                }
+            }
+            entry.sample = .Some(move sample)
             return
         }
     }
@@ -352,11 +431,20 @@ priv fn reliable_large_bytes(size: u64) -> u64 {
     if size > SESSION_MAX_DATAGRAM { size } else { 0 }
 }
 
-priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.rtps.DataFrag)
+priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.rtps.DataFrag, time: SampleTime,
+    lifespan: Option<u64>)
     -> Vec<bros.rtps.ReliableSample> {
     if !inbox.writers[i].reader.awaits_fragment(frag.writer_sn) { return [] }
     let sequence = SampleSequence { guid: inbox.writers[i].guid, sn: frag.writer_sn }
-    let .Some(payload) = assemble_reliable_fragment(mut inbox, sequence, frag) else { return [] }
+    let index = reliable_fragment_index(inbox, sequence)
+    let first = if index is .Some(at) { fragment_sample_time(inbox.fragments[at].time, time) } else { time }
+    let expires_at = sample_expiry(first, lifespan)
+    if sample_expired(expires_at, time.now) {
+        let released = inbox.writers[i].reader.on_data(sequence.sn, [])
+        prune_reliable_fragments(mut inbox, i)
+        return released
+    }
+    let .Some(payload) = assemble_reliable_fragment(mut inbox, sequence, frag, index, first, expires_at) else { return [] }
     if inbox.string_type {
         let normalized = string_sample(payload) catch { std.Malformed { .. } => return [] }
         payload.truncate(normalized.len())
@@ -364,28 +452,38 @@ priv fn receive_reliable_fragment(mut inbox: ReliableInbox, i: u64, frag: bros.r
     let bytes = reliable_large_bytes(payload.len())
     if bytes != 0 && !inbox.writers[i].reader.fragment_is_next(frag.writer_sn) {
         let used: u64 = 0
-        for writer in inbox.writers { used += writer.reader.large_pending_bytes() }
+        for writer in mut inbox.writers {
+            if time.now is .Some(now) { writer.reader.expire_pending(now) }
+            used += writer.reader.large_pending_bytes()
+        }
         // Leave the SN missing for whole-sample repair. In-order repair can
         // always enter, since it releases immediately rather than waiting.
         if used + bytes > FRAGMENT_BUFFER_BYTES { return [] }
     }
-    let released = inbox.writers[i].reader.on_reassembled_data(frag.writer_sn, move payload)
+    let released = inbox.writers[i].reader.on_reassembled_data_expiring(frag.writer_sn, move payload, expires_at)
     prune_reliable_fragments(mut inbox, i)
     released
 }
 
-priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSequence, frag: bros.rtps.DataFrag)
-    -> Option<Vec<u8>> {
-    let index = inbox.fragments.find_index { entry =>
+priv fn reliable_fragment_index(inbox: ReliableInbox, sequence: SampleSequence) -> Option<u64> {
+    inbox.fragments.find_index { entry =>
         entry.sequence.guid == sequence.guid && entry.sequence.sn == sequence.sn
     }
+}
+
+priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSequence, frag: bros.rtps.DataFrag,
+    index: Option<u64>, time: SampleTime, expires_at: Option<i64>) -> Option<Vec<u8>> {
     if index is .Some(at) {
         let remaining = inbox.fragments[at].assembly.fragments_remaining()
         let .Ok(result) = try inbox.fragments[at].assembly.insert(sequence.guid, frag) else { return .None }
         if result.is_some() {
             let _ = inbox.fragments.try_remove(at)
-        } else if inbox.fragments[at].assembly.fragments_remaining() < remaining {
-            inbox.fragments[at].blocked_admissions = 0
+        } else {
+            inbox.fragments[at].time = time
+            inbox.fragments[at].expires_at = expires_at
+            if inbox.fragments[at].assembly.fragments_remaining() < remaining {
+                inbox.fragments[at].blocked_admissions = 0
+            }
         }
         return result
     }
@@ -420,9 +518,22 @@ priv fn assemble_reliable_fragment(mut inbox: ReliableInbox, sequence: SampleSeq
     let assembly = bros.rtps.Reassembly.new(frag.sample_size)
     let .Ok(result) = try assembly.insert(sequence.guid, frag) else { return .None }
     if result.is_none() {
-        inbox.fragments.push(ReliableAssembly { sequence, bytes, blocked_admissions: 0, assembly: move assembly })
+        inbox.fragments.push(ReliableAssembly { sequence, bytes, blocked_admissions: 0, assembly: move assembly, time, expires_at })
     }
     result
+}
+
+priv fn expire_reliable_fragments(mut inbox: ReliableInbox, now: Option<i64>) {
+    if now.is_none() { return }
+    while (inbox.fragments.find_index { entry => sample_expired(entry.expires_at, now) }) is .Some(at) {
+        let sequence = inbox.fragments[at].sequence
+        let _ = inbox.fragments.try_remove(at)
+        let .Some(i) = inbox.writers.find_index { writer => writer.guid == sequence.guid } else { continue }
+        // An expired incomplete change is irrelevant: stop both whole-sample
+        // and fragment repair and let later received changes advance.
+        let released = inbox.writers[i].reader.on_data(sequence.sn, [])
+        release_reliable_history(mut inbox, sequence.guid, move released, now)
+    }
 }
 
 priv fn reliable_fragment_is_next(writers: [ReliableWriter], sequence: SampleSequence) -> bool {
@@ -448,7 +559,7 @@ priv fn reliable_routes(writers: [bros.rtps.SedpEndpoint]) -> Vec<ReliableRoute>
         for locator in writer.unicast {
             if locator.address == PACKET_LOOPBACK && locator.port != 0 {
                 let topic_fragments = !writer.topic_name.starts_with("rq/") && !writer.topic_name.starts_with("rr/")
-                routes.push(ReliableRoute { guid: writer.endpoint_guid, port: locator.port, topic_fragments })
+                routes.push(ReliableRoute { guid: writer.endpoint_guid, port: locator.port, topic_fragments, lifespan: writer.lifespan_ns })
                 break
             }
         }

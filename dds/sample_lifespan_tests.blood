@@ -1,0 +1,159 @@
+namespace bros.dds
+
+priv fn lifespan_writer() -> bros.rtps.SedpEndpoint {
+    let writer = rx_writer(1)
+    writer.lifespan_ns = .Some(10)
+    writer
+}
+
+priv fn lifespan_data(mut packet: std.bytes.Bytes, sn: i64, value: u8) fails { std.Malformed, std.Overflow } {
+    packet.push_bytes(rx_data(SAMPLE_READER_ID, SAMPLE_WRITER_ID, sn, lifespan_payload(value), .None)?)
+}
+
+priv fn lifespan_payload(value: u8) -> Vec<u8> {
+    [0, 1, 0, 0, value, 0, 0, 0]
+}
+
+priv fn lifespan_fragment(mut packet: std.bytes.Bytes, sn: i64, number: u32, payload: [u8])
+    fails { std.Malformed, std.Overflow } {
+    packet.push_bytes(bros.rtps.encode_data_frag(sample_test_piece(sn, number, payload), true)?)
+}
+
+test "DDS reader lifespan follows INFO_TS within each datagram and falls back to reception time" {
+    let best = Inbox.new(5, "example/msg/Sample")
+    let reliable = ReliableInbox.new(5, "example/msg/Sample")
+    let writers = [lifespan_writer()]
+    let timed = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    timed.push_bytes(bros.rtps.encode_info_timestamp(.Some(90), true)?)
+    lifespan_data(mut timed, 1, 1)?
+    timed.push_bytes(bros.rtps.encode_info_timestamp(.None, false)?)
+    lifespan_data(mut timed, 2, 2)?
+    timed.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), false)?)
+    lifespan_data(mut timed, 3, 3)?
+    let unstamped = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_data(mut unstamped, 4, 4)?
+    best.receive_at(timed, RX_LOCAL, RX_REMOTE, writers, 100)?
+    best.receive_at(unstamped, RX_LOCAL, RX_REMOTE, writers, 109)?
+    let _ = reliable.receive_at(timed, RX_LOCAL, RX_REMOTE, writers, 100)?
+    let _ = reliable.receive_at(unstamped, RX_LOCAL, RX_REMOTE, writers, 109)?
+    assert best.take_at(109) == .Some(lifespan_payload(2))
+    assert reliable.take_at(109) == .Some(lifespan_payload(2))
+    assert best.take_at(110) == .Some(lifespan_payload(4))
+    assert reliable.take_at(110) == .Some(lifespan_payload(4))
+    assert best.take_at(110).is_none() && reliable.take_at(110).is_none()
+}
+
+test "DDS reader lifespan removes expired entries before KeepLast can evict live entries" {
+    let best = Inbox.new(2, "example/msg/Sample")
+    let reliable = ReliableInbox.new(2, "example/msg/Sample")
+    let writers = [lifespan_writer()]
+    let packet = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    packet.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
+    lifespan_data(mut packet, 1, 1)?
+    packet.push_bytes(bros.rtps.encode_info_timestamp(.Some(95), true)?)
+    lifespan_data(mut packet, 2, 2)?
+    let next = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_data(mut next, 3, 3)?
+    best.receive_at(packet, RX_LOCAL, RX_REMOTE, writers, 100)?
+    let _ = reliable.receive_at(packet, RX_LOCAL, RX_REMOTE, writers, 100)?
+    best.receive_at(next, RX_LOCAL, RX_REMOTE, writers, 105)?
+    let _ = reliable.receive_at(next, RX_LOCAL, RX_REMOTE, writers, 105)?
+    let live: [u8; 2] = [1, 3]
+    for value in live {
+        assert best.take_at(105) == .Some(lifespan_payload(value))
+        assert reliable.take_at(105) == .Some(lifespan_payload(value))
+    }
+}
+
+test "DDS reader lifespan discards expired reordered DATA without leaving ACK holes" {
+    let inbox = ReliableInbox.new(1, "example/msg/Sample")
+    let writers = [lifespan_writer()]
+    let second = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    second.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
+    lifespan_data(mut second, 2, 2)?
+    assert inbox.receive_peer_at(second, RX_LOCAL, RX_REMOTE, writers, 100)?.is_empty()
+    assert inbox.take_at(100).is_none()
+
+    let repair = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_data(mut repair, 3, 3)?
+    repair.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
+    lifespan_data(mut repair, 1, 1)?
+    repair.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 3, 1)?)
+    let ack = rx_ack(inbox.receive_peer_at(repair, RX_LOCAL, RX_REMOTE, writers, 110)?, RX_PORT)?
+    assert ack.reader_sn_state.base() == 4 && ack.reader_sn_state.num_bits() == 0
+    assert_rx_sample(inbox.take_sample_at(110), writers[0].endpoint_guid, 3, lifespan_payload(3), .None)
+    assert inbox.take_at(110).is_none()
+}
+
+test "DDS reader lifespan follows fragmented payloads across datagrams into KeepLast" {
+    let best = Inbox.new(2, "example/msg/Sample")
+    let reliable = ReliableInbox.new(2, "example/msg/Sample")
+    let writers = [lifespan_writer()]
+    let first = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    first.push_bytes(bros.rtps.encode_info_timestamp(.Some(95), true)?)
+    lifespan_fragment(mut first, 1, 1, [0, 1, 0, 0])?
+    let last = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_fragment(mut last, 1, 2, [1, 2, 3, 4])?
+    best.receive_at(first, RX_LOCAL, RX_REMOTE, writers, 100)?
+    let _ = reliable.receive_at(first, RX_LOCAL, RX_REMOTE, writers, 100)?
+    best.receive_at(last, RX_LOCAL, RX_REMOTE, writers, 104)?
+    let _ = reliable.receive_at(last, RX_LOCAL, RX_REMOTE, writers, 104)?
+    assert best.samples.len() == 1 && reliable.samples.len() == 1
+    assert best.take_at(105).is_none() && reliable.take_at(105).is_none()
+}
+
+test "DDS reader lifespan stops reliable repairs for expired incomplete samples" {
+    let inbox = ReliableInbox.new(2, "example/msg/Sample")
+    let writers = [lifespan_writer()]
+    let fragments = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    fragments.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
+    lifespan_fragment(mut fragments, 1, 1, [0, 1, 0, 0])?
+    assert inbox.receive_at(fragments, RX_LOCAL, RX_REMOTE, writers, 100)?.is_empty()
+    assert inbox.fragments.len() == 1
+    let trailing = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    lifespan_data(mut trailing, 2, 2)?
+    let _ = inbox.receive_at(trailing, RX_LOCAL, RX_REMOTE, writers, 109)?
+    assert inbox.take_at(109).is_none()
+    assert inbox.take_at(110) == .Some(lifespan_payload(2))
+    let beat = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    beat.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 2, 1)?)
+    beat.push_bytes(rx_fragment_heartbeat(SAMPLE_READER_ID, 1, 2)?)
+    let ack = rx_ack(inbox.receive_at(beat, RX_LOCAL, RX_REMOTE, writers, 110)?, RX_PORT)?
+    assert ack.reader_sn_state.base() == 3 && ack.reader_sn_state.num_bits() == 0
+    assert inbox.fragments.is_empty()
+    assert inbox.take_at(110).is_none()
+}
+
+test "DDS session polls and takes using wall time for the matched writer lifespan" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let sender = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(user)?)
+        let writer = session_test_endpoint(packet_guid(RX_REMOTE, SAMPLE_WRITER_ID), std.sys.Net.local_port(sender)?, .Reliable)
+        writer.lifespan_ns = .Some(10_000_000)
+        let config = session_config()
+        config.qos = bros.QoS.keep_last(2)
+        let session = Session.new(RX_LOCAL, 100, 0, 1, config, false)?
+        session_test_match(mut session, RX_REMOTE, [writer])?
+        assert session.peer.endpoints()[0].lifespan_ns == .Some(10_000_000)
+
+        let first = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+        first.push_bytes(bros.rtps.encode_info_timestamp(.Some(std.time.wall_ns()), true)?)
+        lifespan_data(mut first, 1, 1)?
+        bros.udp.send(sender, addr, first)?
+        session.poll(meta, user)?
+        assert session.reliable_inbox.samples.len() == 1
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        assert session.take_sample(meta, user)?.is_none()
+
+        // A fresh packet that omits INFO_TS gets its own reception deadline.
+        let next = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+        lifespan_data(mut next, 2, 2)?
+        bros.udp.send(sender, addr, next)?
+        assert session.take(meta, user)? == .Some(lifespan_payload(2))
+    }
+}
