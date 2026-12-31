@@ -164,6 +164,26 @@ its two-second timeout while the publisher remained alive. The
 [timed memory test](logging/logger_tests.blood) checks the exact expiry
 boundary for both unread and replayed records.
 
+### Lifecycle, graph discovery and sample expiration
+
+Stock Lyrical clients exercised all five [lifecycle services](lifecycle/server.blood)
+over loopback. Configuration and activation produced transition IDs
+`1, 10, 3, 30` in order. A rejected request produced no additional edges.
+In the other direction, the Blood CLI changed a stock node by label and
+by ID. Both lifecycle list modes matched the stock CLI output byte for byte.
+
+One [graph reader](dds/graph_reader.blood) received distinct snapshots
+from two stock Lyrical participants. After one process was killed, its
+graph expired and the surviving participant remained visible. This check
+used configured loopback slots.
+
+The [timed UDP test](dds/timed_udp_tests.blood) uses a controlled clock.
+A reliable sample received 100 ms after publication expired at 500 ms
+from publication. The reader delivered the next sample, and the writer
+observed cumulative ACK bases 2 and 3. Separately, a Blood reader received
+live samples from stock reliable and best-effort writers advertising
+a 10-second lifespan. That stock check covered live delivery only.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
