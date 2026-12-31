@@ -100,11 +100,14 @@ priv fn send_session_packet(fd: std.os.Fd, addr: std.sys.SocketAddr, packet: [u8
     }
 }
 
-priv fn peer_spdp(raw: [u8], remote: [u8; 12], port: u16) -> bool fails { std.Malformed } {
-    for participant in bros.rtps.decode_spdp_packet(raw)? {
-        if !std.bytes.eq(participant.participant_guid[..12], remote) { continue }
-        for locator in participant.metatraffic_unicast {
-            if locator.address == SESSION_LOOPBACK && locator.port == port { return true }
+priv fn contains_spdp(raw: [u8]) -> bool fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    while message.next()? is .Some(sub) {
+        // Only a prefilter: Peer.observe decides whether this DATA is live
+        // and intended for our participant and discovery reader.
+        if sub.id == bros.rtps.DATA && (sub.flags & 4) != 0 && sub.body.len() >= 12
+            && std.bytes.eq(sub.body[8..12], [0, 1, 0, 0xc2]) {
+            return true
         }
     }
     false
@@ -112,28 +115,30 @@ priv fn peer_spdp(raw: [u8], remote: [u8; 12], port: u16) -> bool fails { std.Ma
 
 priv fn observe_meta(mut session: Session, now: u64) -> Option<bros.rtps.AckNack>
     fails { std.Malformed, std.Overflow } {
-    let message = bros.rtps.parse_message(session.bytes)?
-    let source = message.header.guid_prefix
     let previous = session.peer.remote()
-    if previous.is_some() && previous != .Some(source) {
-        // Only a valid SPDP announcement for the configured slot can replace
-        // the peer. Probe it before discarding the existing match.
-        if source == session.local || !peer_spdp(session.bytes, source, session.peer_meta.port())? { return .None }
+    let refresh = false
+    if previous.is_some() && contains_spdp(session.bytes)? {
+        // A fresh Peer can become matched only if this datagram contains an
+        // accepted SPDP announcement. Keep the active SEDP state on refresh.
         let candidate = Peer.new(session.local, session.peer_meta.port(), session.config, session.publisher)?
         let reply = candidate.observe(session.bytes)?
-        if candidate.remote().is_none() { return .None }
-        session.peer = move candidate
-        session.last_peer_spdp = .Some(now)
-        session.next_spdp = 0
-        session.next_sedp = 0
-        return reply
+        if candidate.remote().is_some() {
+            if candidate.remote() != previous {
+                session.peer = move candidate
+                session.last_peer_spdp = .Some(now)
+                session.next_spdp = 0
+                session.next_sedp = 0
+                return reply
+            }
+            refresh = true
+        }
     }
 
     let reply = session.peer.observe(session.bytes)?
     if previous.is_none() && session.peer.remote().is_some() {
         session.last_peer_spdp = .Some(now)
         session.next_spdp = 0
-    } else if previous.is_some() && peer_spdp(session.bytes, source, session.peer_meta.port())? {
+    } else if refresh {
         session.last_peer_spdp = .Some(now)
     }
     reply

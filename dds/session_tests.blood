@@ -62,6 +62,62 @@ test "DDS session polls both sockets within a fixed budget when unmatched" {
     }
 }
 
+test "DDS session expires when only rejected SPDP traffic follows a valid refresh" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let sender = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let dest = std.sys.SocketAddr.localhost(std.sys.Net.local_port(meta)?)
+        let remote: [u8; 12] = [2; 12]
+        let session = Session.new([1; 12], 100, 0, 1, session_config(), true)?
+
+        bros.udp.send(sender, dest, participant_packet(remote, 100, 1, false, 1)?)?
+        session.publish(meta, user, [0])?
+        assert session.peer.remote() == .Some(remote)
+
+        std.sys.Clock.Test.advance(std.time.millis(3000))
+        bros.udp.send(sender, dest, participant_packet(remote, 100, 1, false, 2)?)?
+        session.publish(meta, user, [0])?
+        assert session.last_peer_spdp == .Some(std.sys.Clock.Test.reading())
+
+        std.sys.Clock.Test.advance(std.time.millis(3000))
+        let valid = participant_packet(remote, 100, 1, false, 3)?
+        let wrong_dest = std.bytes.Bytes.new()
+        wrong_dest.push_bytes(valid[..20])
+        wrong_dest.push_bytes([0x0e, 1, 12, 0])
+        wrong_dest.push_bytes([9; 12])
+        wrong_dest.push_bytes(valid[20..])
+        bros.udp.send(sender, dest, wrong_dest)?
+
+        let wrong_reader = valid.clone()
+        wrong_reader[31] = 0x04
+        bros.udp.send(sender, dest, wrong_reader)?
+        bros.udp.send(sender, dest, participant_packet(remote, 100, 1, true, 3)?)?
+
+        let message = bros.rtps.parse_message(valid)?
+        let .Some(sub) = message.next()? else { fail std.Malformed { at: 20 } }
+        let data = bros.rtps.parse_data(sub)?
+        let disposed = std.bytes.Bytes.new()
+        disposed.push_bytes(valid[..20])
+        let status: [u8; 12] = [0x71, 0, 4, 0, 0, 0, 0, 1, 1, 0, 0, 0]
+        disposed.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+            reader_id: data.reader_id, writer_id: data.writer_id, writer_sn: data.writer_sn,
+            inline_qos: .Some(status), payload: data.payload,
+        }, true)?)
+        bros.udp.send(sender, dest, disposed)?
+
+        session.publish(meta, user, [0])?
+        assert session.peer.remote() == .Some(remote)
+
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        session.publish(meta, user, [0])?
+        assert session.peer.remote().is_none()
+    }
+}
+
 test "DDS sessions exchange repeated samples and rematch a recreated peer" {
     provide { std.sys.Net.Live, std.sys.Clock.Test } {
         let domain: u32 = 43
