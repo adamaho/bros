@@ -238,6 +238,12 @@ score estimates at exact scan timestamps.
 
 ### Drive the simulator over DDS without ROS
 
+For a stationary test, run the [late observer example](examples/burger_launch/README.md#discover-a-simulated-burger-from-a-late-observer)
+in an isolated Ubuntu container. With `--discover-telemetry`, the simulator and
+observer find each other over loopback DDS without configured peers. The
+observer starts after the map is published, checks the retained map and
+verifies a shared timestamp across six live streams.
+
 For a live detour, the [route follower](examples/burger_follow/README.md)
 reads the retained obstacle map and follows a planned path using odometry.
 Run the [supervised example](examples/burger_launch/README.md) with
