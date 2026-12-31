@@ -1,0 +1,96 @@
+namespace bros.visualization_msgs.msg
+
+priv fn round_trip<M: bros.Message>(message: M) fails { std.Overflow, std.Malformed } {
+    let bytes = message.encode()?
+    let decoded: M = bros.Message.decode(bytes)?
+    assert decoded.encode()? == bytes
+}
+
+test "Lyrical visualization message defaults round-trip as CDR1" {
+    let marker = Marker.default()
+    assert marker.pose.orientation.w == 1.0
+    assert marker.scale.x == 0.0
+    assert marker.texture.data.is_empty()
+    assert marker.mesh_file.data.is_empty()
+    let interactive = InteractiveMarker.default()
+    assert interactive.pose.orientation.w == 1.0
+    assert interactive.scale == 0.0
+    let control = InteractiveMarkerControl.default()
+    assert control.orientation.w == 1.0
+    assert control.interaction_mode == InteractiveMarkerControl.NONE
+    assert Marker.ARROW_STRIP == 12
+    assert Marker.MODIFY == Marker.ADD
+    round_trip(ImageMarker.default())?
+    round_trip(interactive)?
+    round_trip(control)?
+    round_trip(InteractiveMarkerFeedback.default())?
+    round_trip(InteractiveMarkerInit.default())?
+    round_trip(InteractiveMarkerPose.default())?
+    round_trip(InteractiveMarkerUpdate.default())?
+    round_trip(marker)?
+    round_trip(MarkerArray.default())?
+    round_trip(MenuEntry.default())?
+    round_trip(MeshFile.default())?
+    round_trip(UVCoordinate.default())?
+}
+
+test "Lyrical visualization codecs round-trip nested resources, poses, and erasures" {
+    let marker = Marker.default()
+    marker.id = -7
+    marker.texture.format = "png"
+    marker.texture.data = [0, 128, 255]
+    marker.mesh_file = MeshFile { filename: "probe.stl", data: [255, 128, 0] }
+    marker.uv_coordinates = [UVCoordinate { u: 0.25, v: 0.75 }]
+    marker.mesh_use_embedded_materials = true
+    let control = InteractiveMarkerControl.default()
+    control.interaction_mode = InteractiveMarkerControl.MOVE_ROTATE_3D
+    control.markers = [move marker]
+    let interactive = InteractiveMarker.default()
+    interactive.name = "handle"
+    interactive.controls = [move control]
+    interactive.menu_entries = [MenuEntry { id: 7, parent_id: 0, title: "Inspect", command: "", command_type: MenuEntry.FEEDBACK }]
+    let pose = InteractiveMarkerPose.default()
+    pose.name = "handle"
+    pose.pose.position.x = 1.25
+    let update = InteractiveMarkerUpdate {
+        server_id: "probe", seq_num: 3, type: InteractiveMarkerUpdate.UPDATE,
+        markers: [move interactive], poses: [move pose], erases: ["old", "other"],
+    }
+    let bytes = update.encode()?
+    let decoded: InteractiveMarkerUpdate = bros.Message.decode(bytes)?
+    assert decoded.seq_num == 3
+    assert decoded.poses[0].pose.position.x == 1.25
+    assert decoded.erases[1] == "other"
+    let resource = decoded.markers[0].controls[0].markers[0]
+    assert resource.id == -7
+    assert resource.mesh_file.filename == "probe.stl"
+    assert resource.mesh_file.data == [255, 128, 0]
+    assert resource.texture.data == [0, 128, 255]
+    assert resource.uv_coordinates[0].v == 0.75
+    assert resource.mesh_use_embedded_materials
+    assert (try InteractiveMarkerUpdate.decode(bytes.view_of()[0..bytes.len() - 3])).is_err()
+}
+
+test "ImageMarker.filled is an unsigned byte rather than a CDR boolean" {
+    let marker = ImageMarker.default()
+    marker.filled = 2
+    let decoded = ImageMarker.decode(marker.encode()?)?
+    assert decoded.filled == 2
+}
+
+test "Lyrical visualization codecs reject counts larger than the payload" {
+    // MarkerArray starts with a count, followed by inline Marker messages.
+    assert (try MarkerArray.decode([0, 1, 0, 0, 255, 255, 255, 255])).is_err()
+    let writer = bros.cdr.Writer.new()
+    writer.write_string("mesh.stl")?
+    writer.write_u32(std.u32.MAX)
+    assert (try MeshFile.decode(writer.finish())).is_err()
+}
+
+test "MeshFile matches the stock Lyrical Fast DDS byte sequence" {
+    let stock: Vec<u8> = [0, 1, 0, 0, 2, 0, 0, 0, 109, 0, 0, 0, 3, 0, 0, 0, 0, 128, 255, 0]
+    let message = MeshFile.decode(stock)?
+    assert message.filename == "m"
+    assert message.data == [0, 128, 255]
+    assert message.encode()?.view_of() == stock.view_of()[0..19]
+}
