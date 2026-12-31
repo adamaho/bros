@@ -16,6 +16,33 @@ priv fn scan_cloud_float(cloud: bros.sensor_msgs.msg.PointCloud2, at: u64) -> f3
     std.f32.from_bits(std.bytes.load_u32_le(cloud.data, at))
 }
 
+test "Burger scan through URDF and odometry lands on the four room walls" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 0 }
+    let drive = bros.sim.Drive.new()
+    drive.step(0.2, 0.5, 2_000_000_000)?
+    let scan = bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp)
+    let tree = bros.urdf.parse(bros.sim.robot_description().data)?
+    let buffer = bros.tf.Buffer.new()
+    buffer.ingest_static(bros.tf2_msgs.msg.TFMessage { transforms: tree.fixed_transforms(stamp)? })?
+    buffer.ingest_dynamic(bros.tf2_msgs.msg.TFMessage { transforms: [drive.transform(stamp)] })?
+    let cloud = transform_laser_scan_to_point_cloud(buffer, "odom", scan, -1.0, CHANNEL_NONE)?
+    assert cloud.width == 360 && cloud.point_step == 12
+    let walls: [bool; 4] = [false; 4]
+    for i in 0..360 {
+        let x = scan_cloud_float(cloud, i * 12)
+        let y = scan_cloud_float(cloud, i * 12 + 4)
+        let z = scan_cloud_float(cloud, i * 12 + 8)
+        assert (std.f32.max(x.abs(), y.abs()) - 2.0).abs() < 0.00001
+        assert (z - 0.143).abs() < 0.00001
+        if x.abs() > y.abs() {
+            walls[if x > 0.0 { 0 } else { 1 }] = true
+        } else {
+            walls[if y > 0.0 { 2 } else { 3 }] = true
+        }
+    }
+    assert walls == [true; 4]
+}
+
 test "transformed scan interpolates first and last poses by original beam index" {
     let scan = timed_test_scan()
     let first = scan.header.stamp.to_ns()?
