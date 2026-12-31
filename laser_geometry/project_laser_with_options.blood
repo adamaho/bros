@@ -5,6 +5,7 @@ pub const CHANNEL_INTENSITY: u8 = 1
 pub const CHANNEL_INDEX: u8 = 2
 pub const CHANNEL_DISTANCE: u8 = 4
 pub const CHANNEL_TIMESTAMP: u8 = 8
+pub const CHANNEL_VIEWPOINT: u8 = 16
 pub const CHANNEL_DEFAULT: u8 = CHANNEL_INTENSITY | CHANNEL_INDEX
 
 /// Project in the scan frame with ROS 2 Lyrical `LaserProjection.projectLaser`
@@ -19,6 +20,7 @@ pub fn project_laser_with_options(scan: bros.sensor_msgs.msg.LaserScan, range_cu
     let index = (channels & CHANNEL_INDEX) != 0
     let distance = (channels & CHANNEL_DISTANCE) != 0
     let timestamp = (channels & CHANNEL_TIMESTAMP) != 0
+    let viewpoint = (channels & CHANNEL_VIEWPOINT) != 0
     let float32 = bros.sensor_msgs.msg.POINT_FIELD_FLOAT32
     let fields: Vec<bros.sensor_msgs.msg.PointField> = []
     append_projection_field(mut fields, "x", float32)
@@ -28,6 +30,11 @@ pub fn project_laser_with_options(scan: bros.sensor_msgs.msg.LaserScan, range_cu
     if index { append_projection_field(mut fields, "index", bros.sensor_msgs.msg.POINT_FIELD_INT32) }
     if distance { append_projection_field(mut fields, "distances", float32) }
     if timestamp { append_projection_field(mut fields, "stamps", float32) }
+    if viewpoint {
+        append_projection_field(mut fields, "vp_x", float32)
+        append_projection_field(mut fields, "vp_y", float32)
+        append_projection_field(mut fields, "vp_z", float32)
+    }
     let point_step = fields.len().to_u32() * 4
 
     let cutoff = if range_cutoff < 0.0 { scan.range_max.to_f64() } else { range_cutoff }
@@ -37,9 +44,11 @@ pub fn project_laser_with_options(scan: bros.sensor_msgs.msg.LaserScan, range_cu
     for i in 0..scan.ranges.len() {
         let range = scan.ranges[i]
         let meters = range.to_f64()
-        if !(meters < cutoff && range >= scan.range_min) { continue }
+        if !(range.is_finite() && meters < cutoff && range >= scan.range_min) { continue }
+        let angle = angle_min + i.to_f64() * increment
+        if !angle.is_finite() { continue }
         if data.len() + point_step.to_u64() > std.u32.MAX.to_u64() { fail std.Overflow {} }
-        let (sin, cos) = std.f64.sin_cos(angle_min + i.to_f64() * increment)
+        let (sin, cos) = std.f64.sin_cos(angle)
         data.push_u32_le((meters * cos).to_f32().to_bits())
         data.push_u32_le((meters * sin).to_f32().to_bits())
         data.push_u32_le(0)
@@ -50,6 +59,12 @@ pub fn project_laser_with_options(scan: bros.sensor_msgs.msg.LaserScan, range_cu
         if index { data.push_u32_le(i.to_u32()) }
         if distance { data.push_u32_le(range.to_bits()) }
         if timestamp { data.push_u32_le((i.to_f32() * scan.time_increment).to_bits()) }
+        if viewpoint {
+            // The sensor is at the origin when projecting in the scan frame.
+            data.push_u32_le(0)
+            data.push_u32_le(0)
+            data.push_u32_le(0)
+        }
     }
     let row_step = data.len().to_u32()
     let header = bros.std_msgs.msg.Header { stamp: scan.header.stamp, frame_id: scan.header.frame_id.clone() }
