@@ -217,6 +217,10 @@ link names; hidden subdirectories and linked subdirectories are skipped.
 A missing package or an unset or empty `AMENT_PREFIX_PATH` exits 1.
 Invalid command arguments exit 2.
 
+On Linux and macOS, `pkg executables` checks execute access with the
+process's effective credentials. Stock ROS uses real credentials.
+The lists can differ when the two sets of credentials differ.
+
 ## List installed interface types
 
 ```sh
@@ -233,10 +237,6 @@ These commands read installed `rosidl_interfaces` markers in
 alone or together to select interface kinds. `package` sorts names within
 each selected kind, or sorts all names when no filters are given. An installed
 package without matching interfaces prints nothing; an unknown package exits 1.
-
-On Linux and macOS, `pkg executables` checks execute access with the
-process's effective credentials. Stock ROS uses real credentials.
-The lists can differ when the two sets of credentials differ.
 
 ## Run an installed executable
 
