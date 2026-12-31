@@ -353,6 +353,11 @@ the same `ROS_DOMAIN_ID`, `--spin-time` (five seconds by default), and local and
 repeatable peer-slot settings as [node list](#list-nodes). Its depth is 5; it
 requests reliable or transient-local delivery only if every discovered
 publisher offers that policy.
+For `topic hz`, `topic bw`, and `topic delay`, `--discover-peers` listens
+for loopback multicast announcements for up to half of `--spin-time`.
+Monitoring uses the resulting set of up to eight slots for the whole run.
+If no peers announce, type lookup fails. To include a publisher on a new
+slot, restart the monitor while that publisher is announcing.
 Passing either liveliness flag selects the sensor-data profile with the
 specified overrides, while still discovering the topic type.
 
@@ -990,6 +995,12 @@ before creating output. Supported types, regardless of topic name:
 - `sensor_msgs/msg/LaserScan`, `sensor_msgs/msg/Imu`,
   `sensor_msgs/msg/JointState`, and `sensor_msgs/msg/PointCloud2`
 - `tf2_msgs/msg/TFMessage` and `geometry_msgs/msg/TwistStamped`
+
+With `--discover-peers`, recording uses the same initial multicast window as
+`topic list` and keeps the discovered slots for the recording. Start the
+publishers during that window. An empty window fails before creating the bag.
+The default local slot is 9 in this mode. `--peer-slot` and `--discover-peers`
+cannot be combined.
 
 Each MCAP schema includes its nested `.msg` definitions. There is no late type
 discovery. Subscriptions use KeepLast depth 5, requesting reliable delivery
