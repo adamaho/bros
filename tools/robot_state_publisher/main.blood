@@ -1,6 +1,6 @@
 namespace robot_state_publisher
 
-priv const USAGE: str = "Usage: robot_state_publisher URDF_PATH [--ros-args [-r FROM:=TO] [-p use_sim_time:=true]]\n"
+priv const USAGE: str = "Usage: robot_state_publisher [--parameter-services] URDF_PATH [--ros-args [-r FROM:=TO] [-p NAME:=VALUE]]\n"
 // Leave room for the CDR encapsulation, string length, and NUL terminator.
 priv const MAX_URDF_BYTES: u64 = bros.dds.WRITER_MAX_SAMPLE_BYTES - 9
 priv const DESCRIPTION_QOS: bros.QoS = bros.QoS { depth: 1, reliability: .Reliable, durability: .TransientLocal }
@@ -8,13 +8,26 @@ priv const DESCRIPTION_QOS: bros.QoS = bros.QoS { depth: 1, reliability: .Reliab
 priv struct UsageError { message: str }
 priv struct UrdfError { message: str }
 
-priv fn urdf_path(args: [str]) -> Option<str> fails { UsageError } {
-    if args.len() == 1 {
-        let path = args[0]
-        if path == "-h" || path == "--help" { return .None }
-        if !path.is_empty() && !path.starts_with("-") { return .Some(path.clone()) }
+priv struct Arguments {
+    path: str
+    parameter_services: bool
+}
+
+priv fn parse_arguments(args: [str]) -> Option<Arguments> fails { UsageError } {
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") { return .None }
+    let path = ""
+    let parameter_services = false
+    for arg in args {
+        if arg == "--parameter-services" && !parameter_services {
+            parameter_services = true
+        } else if path.is_empty() && !arg.is_empty() && !arg.starts_with("-") {
+            path = arg.clone()
+        } else {
+            fail UsageError { message: "expected one URDF path and optional --parameter-services" }
+        }
     }
-    fail UsageError { message: "expected one URDF path" }
+    if path.is_empty() { fail UsageError { message: "expected one URDF path" } }
+    .Some(Arguments { path, parameter_services })
 }
 
 priv fn parse_domain(value: Option<str>) -> u32 fails { UsageError } {
@@ -58,8 +71,38 @@ priv fn poll_state(mut state: bros.robot_state_publisher.RobotStatePublisher, no
 }
 
 priv fn use_sim_time(mut node: bros.Node) -> bool fails { bros.parameters.Error } {
-    let value = node.declare_parameter("use_sim_time", .Bool(false), bros.parameters.Descriptor {})?
+    let value = node.declare_parameter("use_sim_time", .Bool(false), bros.parameters.Descriptor { read_only: true })?
     value is .Bool(true)
+}
+
+priv fn declare_publisher_parameters(mut node: bros.Node, source: str) -> bros.robot_state_publisher.Options
+    fails { bros.parameters.Error, UsageError, UrdfError, std.Malformed, std.Overflow } {
+    let read_only = bros.parameters.Descriptor { read_only: true }
+    let defaults = bros.robot_state_publisher.Options {}
+    let frequency = node.declare_parameter("publish_frequency", .Double(defaults.publish_frequency), read_only)?
+    let prefix = node.declare_parameter("frame_prefix", .String(defaults.frame_prefix.clone()), read_only)?
+    let ignore = node.declare_parameter("ignore_timestamp", .Bool(defaults.ignore_timestamp), read_only)?
+    let description = node.declare_parameter("robot_description", .String(source.clone()), read_only)?
+    let topic_mode = node.declare_parameter("use_robot_description_topic", .Bool(false), read_only)?
+    if description is .String(text) && text != source {
+        fail UsageError { message: "robot_description comes from URDF_PATH" }
+    }
+    if topic_mode is .Bool(true) {
+        fail UsageError { message: "use_robot_description_topic is unsupported; provide URDF_PATH" }
+    }
+    let .Double(publish_frequency) = frequency else {
+        fail bros.parameters.Error.WrongType { name: "publish_frequency" }
+    }
+    let .String(frame_prefix) = move prefix else {
+        fail bros.parameters.Error.WrongType { name: "frame_prefix" }
+    }
+    // ros2 param dump requests all declared values in one unfragmented reply.
+    let names = node.handle_list_parameters(bros.rcl_interfaces.srv.ListParametersRequest {}).result.names
+    let reply = node.handle_get_parameters(bros.rcl_interfaces.srv.GetParametersRequest { names }).encode()?
+    if reply.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES {
+        fail UrdfError { message: "URDF and settings exceed the DDS parameter reply size with --parameter-services" }
+    }
+    bros.robot_state_publisher.Options { publish_frequency, frame_prefix, ignore_timestamp: ignore is .Bool(true) }
 }
 
 priv fn open_time_source(node: bros.Node, enabled: bool, mut clock: bros.time.Clock) -> Option<bros.time.TimeSource>
@@ -81,24 +124,43 @@ priv fn poll_time(source: Option<bros.time.TimeSource>, mut clock: bros.time.Clo
     clock.now_ns()?
 }
 
-priv fn serve(node: bros.Node, move source: str, move tree: bros.urdf.Tree, simulated: bool)
-    needs { bros.Transport, std.sys.Clock }
+priv fn close_parameter_server(move server: Option<bros.ParameterServer>) needs { std.sys.Net } {
+    if move server is .Some(active) { active.close() }
+}
+
+priv fn serve(move node: bros.Node, move source: str, move tree: bros.urdf.Tree, simulated: bool,
+    move options: bros.robot_state_publisher.Options, domain: u32, parameter_services: bool,
+)
+    needs { bros.Transport, std.sys.Clock, std.sys.Net, std.sys.Random }
     fails { bros.NameError, bros.TransportError, bros.robot_state_publisher.Error, bros.urdf.KinematicsError,
-        bros.tf.TransformError, bros.time.ClockError, std.Overflow, std.Malformed } {
+        bros.tf.TransformError, bros.time.ClockError, bros.services.Error, std.Overflow, std.Malformed } {
     let clock = bros.time.Clock.new(.Ros)
     let time_source = open_time_source(node, simulated, mut clock)?
     defer {
         if time_source is .Some(subscription) { subscription.destroy()? }
     }
     let stamp = bros.builtin_interfaces.msg.Time.from_ns(clock.now_ns()?)?
-    let state = bros.robot_state_publisher.RobotStatePublisher.new(node, move tree,
-        bros.robot_state_publisher.Options {}, stamp)?
+    let state = bros.robot_state_publisher.RobotStatePublisher.new(node, move tree, move options, stamp)?
     defer state.destroy()?
     let description = publish_description(node, move source)?
     defer description.destroy()?
+    let server: Option<bros.ParameterServer> = if parameter_services {
+        // Topic transport uses slot 2. Services use six slot pairs and one stock peer at slot 0.
+        .Some(bros.ParameterServer.open(move node, domain, 3, 0, 0, 10)?)
+    } else {
+        .None
+    }
+    defer close_parameter_server(move server)
     while true {
         let now_ns = poll_time(time_source, mut clock)?
         poll_state(mut state, now_ns)?
+        if move std.mem.take(mut server) is .Some(active) {
+            defer close_parameter_server(move std.mem.replace(mut server, .Some(move active)))
+            let _ = active.poll() catch {
+                bros.services.Error.Unavailable => 0,
+                _ => ?,
+            }
+        }
         std.sys.Clock.sleep(std.time.millis(5))
     }
 }
@@ -108,17 +170,22 @@ pub fn main() -> u8 {
         try {
             let context = bros.Context.init(std.os.args())?
             defer context.close()
-            let .Some(path) = urdf_path(context.non_ros_arguments())? else {
+            let .Some(args) = parse_arguments(context.non_ros_arguments())? else {
                 std.sys.Stdio.write_out(USAGE)?
                 return 0
             }
             let node = context.create_node("robot_state_publisher", "/")?
             let simulated = use_sim_time(mut node)?
             let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
-            let (source, tree) = read_urdf(path)?
+            let (source, tree) = read_urdf(args.path)?
+            let options = if args.parameter_services {
+                declare_publisher_parameters(mut node, source)?
+            } else {
+                bros.robot_state_publisher.Options {}
+            }
             provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
                 provide { bros.dds.MultiLoopback(domain, 2, [0, 1]) } {
-                    serve(node, move source, move tree, simulated)?
+                    serve(move node, move source, move tree, simulated, move options, domain, args.parameter_services)?
                 }
             }
             0
@@ -136,7 +203,16 @@ pub fn main() -> u8 {
                 2
             },
             bros.parameters.Error.WrongType { name } => {
-                std.sys.Stdio.eprintln("robot_state_publisher: $name must be a boolean")
+                let expected = match name {
+                    "publish_frequency" => "double",
+                    "frame_prefix" | "robot_description" => "string",
+                    _ => "boolean",
+                }
+                std.sys.Stdio.eprintln("robot_state_publisher: $name must be a $expected")
+                2
+            },
+            bros.robot_state_publisher.Error.InvalidPublishFrequency => {
+                std.sys.Stdio.eprintln("robot_state_publisher: publish_frequency must be greater than 0 and at most 1000 Hz")
                 2
             },
             _ => {

@@ -1,11 +1,17 @@
 namespace robot_state_publisher
 
 test "robot_state_publisher requires a single file path and validates the loopback domain" {
-    assert urdf_path(["robot.urdf"])? == .Some("robot.urdf")
-    assert urdf_path(["--help"])?.is_none()
-    assert (try urdf_path([])).is_err()
-    assert (try urdf_path(["robot.urdf", "other.urdf"])).is_err()
-    assert (try urdf_path(["--unknown"])).is_err()
+    let .Some(defaults) = parse_arguments(["robot.urdf"])? else { assert false; return }
+    assert defaults.path == "robot.urdf"
+    assert !defaults.parameter_services
+    let .Some(enabled) = parse_arguments(["--parameter-services", "robot.urdf"])? else { assert false; return }
+    assert enabled.path == "robot.urdf"
+    assert enabled.parameter_services
+    assert parse_arguments(["--help"])?.is_none()
+    assert (try parse_arguments([])).is_err()
+    assert (try parse_arguments(["robot.urdf", "other.urdf"])).is_err()
+    assert (try parse_arguments(["--unknown"])).is_err()
+    assert (try parse_arguments(["--parameter-services"])).is_err()
     assert parse_domain(.None)? == 0
     assert parse_domain(.Some("232"))? == 232
     assert (try parse_domain(.Some("233"))).is_err()
@@ -88,6 +94,80 @@ test "robot_state_publisher declares a boolean use_sim_time through the context"
         false
     } catch {
         bros.parameters.Error.WrongType { name } => name == "use_sim_time",
+        _ => ?,
+    }
+}
+
+test "robot_state_publisher parameters describe the loaded URDF and effective startup settings" {
+    let context = bros.Context.init([
+        "--ros-args", "-p", "use_sim_time:=true", "-p", "publish_frequency:=12.5",
+        "-p", "frame_prefix:=burger/", "-p", "ignore_timestamp:=true",
+    ])?
+    defer context.close()
+    let node = context.create_node("robot_state_publisher", "/")?
+    assert use_sim_time(mut node)?
+    let source = bros.sim.robot_description().data
+    let options = declare_publisher_parameters(mut node, source)?
+    assert options.publish_frequency == 12.5
+    assert options.frame_prefix == "burger/"
+    assert options.ignore_timestamp
+
+    let names = ["robot_description", "publish_frequency", "frame_prefix", "ignore_timestamp",
+        "use_sim_time", "use_robot_description_topic"]
+    let response = node.handle_get_parameters(bros.rcl_interfaces.srv.GetParametersRequest {
+        names: names.to_vec(),
+    })
+    assert response.values.len() == names.len()
+    assert response.values[0].string_value == source
+    assert response.values[1].double_value == options.publish_frequency
+    assert response.values[2].string_value == options.frame_prefix
+    assert response.values[3].bool_value == options.ignore_timestamp
+    assert response.values[4].bool_value
+    assert !response.values[5].bool_value
+
+    let described = node.handle_describe_parameters(bros.rcl_interfaces.srv.DescribeParametersRequest {
+        names: names.to_vec(),
+    })
+    assert described.descriptors.len() == names.len()
+    for descriptor in described.descriptors { assert descriptor.read_only }
+
+    let update = bros.rcl_interfaces.msg.Parameter {
+        name: "frame_prefix",
+        value: bros.rcl_interfaces.msg.ParameterValue.from_value(.String("changed/")),
+    }
+    let set = node.handle_set_parameters(bros.rcl_interfaces.srv.SetParametersRequest { parameters: [update.clone()] })
+    assert set.results.len() == 1
+    assert !set.results[0].successful
+    assert set.results[0].reason.contains("read-only")
+    let atomic = node.handle_set_parameters_atomically(bros.rcl_interfaces.srv.SetParametersAtomicallyRequest {
+        parameters: [update],
+    })
+    assert !atomic.result.successful
+    let .String(prefix) = node.get_parameter("frame_prefix")? else { assert false; return }
+    assert prefix == "burger/"
+}
+
+test "robot_state_publisher rejects parameter overrides that disagree with its file-backed mode" {
+    let source = bros.sim.robot_description().data
+    for rule in ["robot_description:=different", "use_robot_description_topic:=true", "publish_frequency:=20"] {
+        let context = bros.Context.init(["--ros-args", "-p", rule.clone()])?
+        defer context.close()
+        let node = context.create_node("robot_state_publisher", "/")?
+        let _ = use_sim_time(mut node)?
+        let options: Option<bros.robot_state_publisher.Options> = try declare_publisher_parameters(mut node, source)
+        assert options.is_none()
+    }
+}
+
+test "robot_state_publisher validates the combined parameter dump size" {
+    let node = bros.Node.new("robot_state_publisher", "/")?
+    let _ = use_sim_time(mut node)?
+    let source = std.text.from_utf8(Vec.filled(bros.dds.SERVICE_MAX_PAYLOAD_BYTES, 32))?
+    assert try {
+        let _ = declare_publisher_parameters(mut node, source)?
+        false
+    } catch {
+        UrdfError { message } => message.contains("parameter reply size"),
         _ => ?,
     }
 }

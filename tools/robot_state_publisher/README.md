@@ -29,7 +29,7 @@ With simulated time enabled, the startup `/tf_static` stamp is zero. The
 publisher uses the latest valid `/clock` sample for clock-jump detection,
 holding that time between samples. A backward jump resets the joint
 publication gate. Moving transforms still carry their input joint-state
-stamps. The command does not expose ROS parameter services.
+stamps.
 
 The executable uses DDS over UDPv4 loopback in `ROS_DOMAIN_ID` (default `0`).
 It binds participant slot `2` and talks to peers in slots `0` and `1`. Run
@@ -40,6 +40,44 @@ and topic remaps:
 ```sh
 .blood/robot_state_publisher /path/to/robot.urdf \
   --ros-args -r __ns:=/burger -r joint_states:=wheel_states
+```
+
+## Opt-in parameter services
+
+Pass `--parameter-services` before `--ros-args` to expose the six ROS
+parameter services under the resolved node name. The default invocation
+does not open parameter services.
+
+```sh
+.blood/robot_state_publisher --parameter-services /path/to/robot.urdf \
+  --ros-args -r __ns:=/burger -p publish_frequency:=12.5 -p frame_prefix:=burger/
+```
+
+`robot_description` is the exact file text also published on the topic.
+`publish_frequency` (double, default `20.0`), `frame_prefix` (string,
+default empty), `ignore_timestamp` (bool, default `false`), and
+`use_sim_time` (bool, default `false`) report the settings applied at startup.
+`use_robot_description_topic` is `false` because this tool loads the model
+from a file.
+
+Stock Lyrical 3.5.6 exposes these parameters by default and can reload the
+URDF from a valid runtime `robot_description` assignment. This tool fixes
+its model and settings at startup: both set services return a read-only
+rejection, including for an assignment of the current value. Changing
+settings requires restarting the tool. The file and settings together must
+fit one unfragmented DDS service reply (less than 64 KiB including CDR
+overhead). The larger topic-only URDF limit still applies without the flag.
+
+Parameter services use additional participant slots `3`–`14` in the same
+domain and expect the parameter client at slot `0`. Run the CLI commands one
+at a time without a daemon, before starting other ROS peers in that domain:
+
+```sh
+ros2 param list /burger/robot_state_publisher --no-daemon
+ros2 param get /burger/robot_state_publisher robot_description --no-daemon
+ros2 param dump /burger/robot_state_publisher --no-daemon
+ros2 param describe /burger/robot_state_publisher frame_prefix --no-daemon
+ros2 param set /burger/robot_state_publisher frame_prefix changed/ --no-daemon
 ```
 
 ## Stock ROS 2 Lyrical smoke test
