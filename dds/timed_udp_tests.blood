@@ -3,53 +3,61 @@ namespace bros.dds
 test "reliable DDS loopback expires queued DATA without breaking cumulative ACKs" {
     provide { std.sys.Net.Live, std.sys.Clock.Test } {
         let domain: u32 = 198
-        let writer_sockets = bind_loopback_primary(loopback_ports(domain, 2, 3)?)?
-        defer close_loopback_sockets(move writer_sockets)
-        let reader_sockets = bind_loopback_primary(loopback_ports(domain, 3, 2)?)?
-        defer close_loopback_sockets(move reader_sockets)
+        for attempt in 0..8 {
+            let writer_slot = 2 + attempt * 2
+            let reader_slot = writer_slot + 1
+            let writer_ports = loopback_ports(domain, writer_slot, reader_slot)?
+            let .Some(writer_sockets) = move bind_loopback_pair(writer_ports, true)? else { continue }
+            defer close_loopback_sockets(move writer_sockets)
+            let reader_ports = loopback_ports(domain, reader_slot, writer_slot)?
+            let .Some(reader_sockets) = move bind_loopback_pair(reader_ports, true)? else { continue }
+            defer close_loopback_sockets(move reader_sockets)
 
-        let config = bros.EndpointConfig {
-            topic: "/timed_samples",
-            type_name: "std_msgs/msg/UInt8",
-            qos: bros.QoS.keep_last(2),
-        }
-        let offered = config.clone()
-        offered.qos.lifespan_ns = .Some(500_000_000)
-        let writer = Session.new([81; 12], domain, 2, 3, offered, true)?
-        let reader = Session.new([82; 12], domain, 3, 2, config, false)?
-        for _ in 0..8 {
+            let config = bros.EndpointConfig {
+                topic: "/timed_samples",
+                type_name: "std_msgs/msg/UInt8",
+                qos: bros.QoS.keep_last(2),
+            }
+            let offered = config.clone()
+            offered.qos.lifespan_ns = .Some(500_000_000)
+            let writer = Session.new([81; 12], domain, writer_slot, reader_slot, offered, true)?
+            let reader = Session.new([82; 12], domain, reader_slot, writer_slot, config, false)?
+            for _ in 0..8 {
+                writer.poll(writer_sockets.meta, writer_sockets.user)?
+                reader.poll(reader_sockets.meta, reader_sockets.user)?
+                if writer.matched() && reader.matched() { break }
+            }
+            assert writer.matched() && reader.matched()
+            assert reader.peer.endpoints()[0].lifespan_ns == offered.qos.lifespan_ns
+
+            writer.publish(writer_sockets.meta, writer_sockets.user, [0, 1, 0, 0, 17])?
+            std.sys.Clock.Test.advance(std.time.millis(100))
             writer.poll(writer_sockets.meta, writer_sockets.user)?
             reader.poll(reader_sockets.meta, reader_sockets.user)?
-            if writer.matched() && reader.matched() { break }
+            assert reader.reliable_inbox.samples.len() == 1
+            writer.poll(writer_sockets.meta, writer_sockets.user)?
+            let .Some(before) = writer.writer else { fail bros.TransportError.UnknownPublisher }
+            assert before.history.readers[0] is .Some(ack) && ack.ack_base == 2
+
+            // Expire 500 ms after publication, only 400 ms after the reader received DATA.
+            std.sys.Clock.Test.advance(std.time.millis(400))
+            assert reader.take_sample(reader_sockets.meta, reader_sockets.user)?.is_none()
+
+            let live: Vec<u8> = [0, 1, 0, 0, 42]
+            writer.publish(writer_sockets.meta, writer_sockets.user, live)?
+            std.sys.Clock.Test.advance(std.time.millis(100))
+            writer.poll(writer_sockets.meta, writer_sockets.user)?
+            let .Some(sample) = reader.take_sample(reader_sockets.meta, reader_sockets.user)? else {
+                fail bros.TransportError.Backend { message: "live sample missing after the queued sample expired" }
+            }
+            assert sample.identity.writer_guid == writer.endpoint_guid()
+            assert sample.identity.sequence_number == 2 && sample.payload == live
+            assert reader.take_sample(reader_sockets.meta, reader_sockets.user)?.is_none()
+            writer.poll(writer_sockets.meta, writer_sockets.user)?
+            let .Some(after) = writer.writer else { fail bros.TransportError.UnknownPublisher }
+            assert after.history.readers[0] is .Some(ack) && ack.ack_base == 3
+            return
         }
-        assert writer.matched() && reader.matched()
-        assert reader.peer.endpoints()[0].lifespan_ns == offered.qos.lifespan_ns
-
-        writer.publish(writer_sockets.meta, writer_sockets.user, [0, 1, 0, 0, 17])?
-        std.sys.Clock.Test.advance(std.time.millis(100))
-        writer.poll(writer_sockets.meta, writer_sockets.user)?
-        reader.poll(reader_sockets.meta, reader_sockets.user)?
-        assert reader.reliable_inbox.samples.len() == 1
-        writer.poll(writer_sockets.meta, writer_sockets.user)?
-        let .Some(before) = writer.writer else { fail bros.TransportError.UnknownPublisher }
-        assert before.history.readers[0] is .Some(ack) && ack.ack_base == 2
-
-        // Expire 500 ms after publication, only 400 ms after the reader received DATA.
-        std.sys.Clock.Test.advance(std.time.millis(400))
-        assert reader.take_sample(reader_sockets.meta, reader_sockets.user)?.is_none()
-
-        let live: Vec<u8> = [0, 1, 0, 0, 42]
-        writer.publish(writer_sockets.meta, writer_sockets.user, live)?
-        std.sys.Clock.Test.advance(std.time.millis(100))
-        writer.poll(writer_sockets.meta, writer_sockets.user)?
-        let .Some(sample) = reader.take_sample(reader_sockets.meta, reader_sockets.user)? else {
-            fail bros.TransportError.Backend { message: "live sample missing after the queued sample expired" }
-        }
-        assert sample.identity.writer_guid == writer.endpoint_guid()
-        assert sample.identity.sequence_number == 2 && sample.payload == live
-        assert reader.take_sample(reader_sockets.meta, reader_sockets.user)?.is_none()
-        writer.poll(writer_sockets.meta, writer_sockets.user)?
-        let .Some(after) = writer.writer else { fail bros.TransportError.UnknownPublisher }
-        assert after.history.readers[0] is .Some(ack) && ack.ack_base == 3
+        fail bros.TransportError.Backend { message: "no free DDS loopback slot pair for the lifespan test" }
     }
 }
