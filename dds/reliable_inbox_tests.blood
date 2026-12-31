@@ -159,3 +159,50 @@ test "reliable DDS inbox applies GAP before replying and rejects malformed packe
     assert inbox.take() == .Some(payload.to_vec())
     assert inbox.take().is_none()
 }
+
+test "reliable DDS inbox resolves disposed and unregistered DATA without releasing its payload" {
+    let writers = [rx_writer(1)]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let live: [u8; 8] = [0, 1, 0, 0, 2, 0, 0, 0]
+    let retired: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+    for status in 1..3 {
+        let inbox = ReliableInbox.new(10, "example/msg/Sample")
+        let packet = std.bytes.Bytes.new()
+        packet.push_bytes(data_packet(RX_REMOTE, reader, 2, live)?)
+        let invalid_status: [u8; 8] = [0x71, 0, 0, 0, 1, 0, 0, 0]
+        packet.push_bytes(rx_data(SAMPLE_READER_ID, SAMPLE_WRITER_ID, 1, retired, .Some(invalid_status))?)
+        packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 2, 1)?)
+        let missing = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+        assert missing.reader_sn_state.base() == 1 && missing.reader_sn_state.requests(1)
+        assert !missing.reader_sn_state.requests(2) && inbox.take().is_none()
+
+        packet.clear()
+        packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header {
+            minor: 3, vendor_id: [0; 2], guid_prefix: RX_REMOTE,
+        }))
+        let lifecycle: [u8; 12] = [0x71, 0, 4, 0, 0, 0, 0, status.to_u8(), 1, 0, 0, 0]
+        packet.push_bytes(rx_data(SAMPLE_READER_ID, SAMPLE_WRITER_ID, 1, retired, .Some(lifecycle))?)
+        packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 2, 2)?)
+        let complete = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+        assert complete.final_flag && complete.reader_sn_state.base() == 3
+        assert complete.reader_sn_state.num_bits() == 0
+        assert inbox.take() == .Some(live.to_vec()) && inbox.take().is_none()
+    }
+}
+
+test "reliable DDS inbox can forget a writer that remains in the match list" {
+    let inbox = ReliableInbox.new(10, "example/msg/Sample")
+    let writers = [rx_writer(1), rx_writer(7)]
+    let payload: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(data_packet(RX_REMOTE, packet_guid(RX_LOCAL, SAMPLE_READER_ID), 1, payload)?)
+    packet.push_bytes(rx_data(SAMPLE_READER_ID, [0, 0, 7, 3], 1, payload, .None)?)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 1, 10)?)
+    let first = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert first.count == 1 && first.reader_sn_state.base() == 2
+    assert inbox.take().is_some() && inbox.take().is_some() && inbox.take().is_none()
+    inbox.forget_writer(writers[0].endpoint_guid)
+    let rematch = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert rematch.count == 1 && rematch.reader_sn_state.base() == 2
+    assert inbox.take() == .Some(payload.to_vec()) && inbox.take().is_none()
+}

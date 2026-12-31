@@ -39,6 +39,11 @@ pub fn ReliableInbox.reconcile(mut inbox: ReliableInbox, writers: [bros.rtps.Sed
     retain_reliable_writers(mut inbox, reliable_routes(writers))
 }
 
+/// Reset a specific writer even if discovery rematches its GUID in the same packet.
+pub fn ReliableInbox.forget_writer(mut inbox: ReliableInbox, guid: [u8; 16]) {
+    inbox.writers.retain { writer => writer.guid != guid }
+}
+
 pub fn ReliableInbox.take(mut inbox: ReliableInbox) -> Option<Vec<u8>> {
     inbox.samples.pop_front()
 }
@@ -87,7 +92,7 @@ priv fn validate_reliable_framing(message: bros.rtps.Message) fails { std.Malfor
 
 @derive(Copy)
 priv enum ReliableChange {
-    Data(bros.rtps.Data),
+    Data { data: bros.rtps.Data, retired: bool },
     Gap(bros.rtps.Gap),
     Heartbeat(bros.rtps.Heartbeat),
 }
@@ -96,8 +101,12 @@ priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange
     match sub.id {
         bros.rtps.DATA => {
             if (sub.flags & 0x1c) != 4 { return .None }
-            let .Some(data) = bros.rtps.parse_live_data(sub)? else { return .None }
-            .Some(.Data(data))
+            if bros.rtps.parse_live_data(sub)? is .Some(data) {
+                .Some(.Data { data, retired: false })
+            } else {
+                // A successful None denotes validated disposed/unregistered DATA.
+                .Some(.Data { data: bros.rtps.parse_data(sub)?, retired: true })
+            }
         },
         bros.rtps.GAP => .Some(.Gap(bros.rtps.parse_gap(sub)?)),
         bros.rtps.HEARTBEAT => .Some(.Heartbeat(bros.rtps.parse_heartbeat(sub)?)),
@@ -109,7 +118,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
     routes: [ReliableRoute]) fails { std.Malformed } {
     let .Some(change) = read_reliable_change(sub) ?? .None else { return }
     let (reader_id, writer_id) = match change {
-        .Data(data) => (data.reader_id, data.writer_id),
+        .Data { data, .. } => (data.reader_id, data.writer_id),
         .Gap(gap) => (gap.reader_id, gap.writer_id),
         .Heartbeat(beat) => (beat.reader_id, beat.writer_id),
     }
@@ -118,8 +127,12 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
     if reliable_port(routes, guid).is_none() { return }
 
     let released = match change {
-        .Data(data) => {
-            let payload = if inbox.string_type {
+        .Data { data, retired } => {
+            let payload: [u8] = if retired {
+                // Reserve the empty payload to resolve lifecycle changes. Live
+                // DATA always includes at least its four-byte encapsulation.
+                []
+            } else if inbox.string_type {
                 string_sample(data.payload) catch { std.Malformed { .. } => return }
             } else {
                 data.payload
@@ -139,6 +152,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
     if inbox.depth == 0 { return }
     // Each batch is already in writer order; transfer the owned payloads.
     for sample in mut released {
+        if sample.payload.is_empty() { continue }
         if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
         inbox.samples.push_back(std.mem.take(mut sample.payload))
     }
