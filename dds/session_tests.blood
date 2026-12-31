@@ -454,6 +454,8 @@ test "DDS reliable session repairs a live sample and GAPs an expired sample at t
         std.sys.Clock.Test.advance(std.time.millis(1))
         writer.publish(meta, pub_user, [0, 1, 0, 0, 2])?
         let live = session_test_datagram(sub_user)?
+        let data = session_timestamped_sub(live, 1_000_000)?
+        assert bros.rtps.parse_data(data)?.writer_sn == 2
 
         let ack = writer_test_ack(SAMPLE_READER_ID, 1, [1, 2], 1, false)?
         let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(pub_user)?)
@@ -468,6 +470,90 @@ test "DDS reliable session repairs a live sample and GAPs an expired sample at t
         let beat = bros.rtps.parse_heartbeat(writer_test_sub(heartbeat, reader)?)?
         assert beat.first_sn == 2 && beat.last_sn == 2
     }
+}
+
+test "DDS finite lifespan timestamps DATA and fragments within the UDP budget and preserves fragment repairs" {
+    for reliability in [bros.Reliability.BestEffort, bros.Reliability.Reliable] {
+        provide { std.sys.Net.Live, std.sys.Clock.Test } {
+            let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move pub_user)
+            let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move sub_user)
+            let local: [u8; 12] = [1; 12]
+            let remote: [u8; 12] = [2; 12]
+            let reader = packet_guid(remote, SAMPLE_READER_ID)
+            let config = session_config()
+            config.qos = bros.QoS { reliability, lifespan_ns: .Some(1_000_000_000), ..bros.QoS.default() }
+            let writer = Session.new(local, 100, 0, 1, config, true)?
+            session_test_match(mut writer, remote, [
+                session_test_endpoint(reader, std.sys.Net.local_port(sub_user)?, reliability),
+            ])?
+            progress_session_user(mut writer, pub_user, 0)?
+            if reliability is .Reliable { let _ = session_test_datagram(sub_user)? }
+
+            let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES - 12 + 1, 0)
+            provide { SessionTestWallClock } {
+                publish_session_user(mut writer, pub_user, payload[..payload.len() - 1])?
+            }
+            let packet = session_test_datagram(sub_user)?
+            assert packet.len() == SESSION_MAX_DATAGRAM
+            let data = bros.rtps.parse_data(session_timestamped_sub(packet, 2_000_000_000)?)?
+            assert data.writer_sn == 1 && data.payload.len() == payload.len() - 1
+
+            std.sys.Clock.Test.advance(std.time.nanos(62_500_000))
+            provide { SessionTestWallClock } {
+                publish_session_user(mut writer, pub_user, payload)?
+            }
+            let first = session_test_datagram(sub_user)?
+            let second = session_test_datagram(sub_user)?
+            for packet in [first.view_of(), second.view_of()] {
+                assert packet.len() <= SESSION_MAX_DATAGRAM
+                let frag = bros.rtps.parse_data_frag(session_timestamped_sub(packet, 2_062_500_000)?)?
+                assert frag.writer_sn == 2 && frag.sample_size.to_u64() == payload.len()
+            }
+            if reliability is .BestEffort { continue }
+            let beat_packet = session_test_datagram(sub_user)?
+            let beat = bros.rtps.parse_heartbeat_frag(writer_test_sub(beat_packet, reader)?)?
+            assert beat.writer_sn == 2 && beat.last_fragment_num == 2
+
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let nack = bros.rtps.NackFrag {
+                reader_id: SAMPLE_READER_ID, writer_id: SAMPLE_WRITER_ID, writer_sn: 2,
+                fragment_number_state: bros.rtps.FragmentNumberSet.new(2, [2])?, count: 1,
+            }
+            observe_session_user(mut writer, pub_user, writer_test_nack_frag(remote, local, nack)?)?
+            progress_session_user(mut writer, pub_user, std.sys.Clock.now())?
+            assert session_test_datagram(sub_user)? == second
+
+            let ack = writer_test_ack(SAMPLE_READER_ID, 2, [2], 1, true)?
+            observe_session_user(mut writer, pub_user, ack_packet(remote, local, ack))?
+            progress_session_user(mut writer, pub_user, std.sys.Clock.now())?
+            assert session_test_datagram(sub_user)? == first
+            assert session_test_datagram(sub_user)? == second
+        }
+    }
+}
+
+priv layer SessionTestWallClock: std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 2_000_000_000 + std.sys.Clock.Test.reading().to_i64() }
+    }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) { std.sys.Clock.Test.advance(duration) }
+}
+
+priv fn session_timestamped_sub(raw: [u8], timestamp_ns: i64) -> bros.rtps.Submessage fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    let .Some(destination) = message.next()? else { fail std.Malformed { at: 20 } }
+    assert destination.id == SAMPLE_INFO_DST
+    let .Some(info) = message.next()? else { fail std.Malformed { at: 36 } }
+    assert info.flags == 1 && bros.rtps.decode_info_timestamp(info)? == .Some(timestamp_ns)
+    let .Some(sample) = message.next()? else { fail std.Malformed { at: 48 } }
+    let id = sample.id
+    let flags = sample.flags
+    assert message.next()?.is_none()
+    bros.rtps.Submessage { id, flags, body: raw[52..] }
 }
 
 test "DDS session polls both sockets within a fixed budget when unmatched" {

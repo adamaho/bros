@@ -1,15 +1,16 @@
 namespace bros.dds
 
-// One fragment per datagram, leaving room for RTPS, INFO_DST and DATA_FRAG.
+// One fragment per datagram, leaving room for RTPS, INFO_DST, INFO_TS and DATA_FRAG.
 priv const USER_FRAGMENT_BYTES: u64 = 60 * 1024
 
 priv fn data_frag_packet(local: [u8; 12], reader: [u8; 16], sn: i64, payload: [u8], offset: u64,
-    writer_id: [u8; 4] = SAMPLE_WRITER_ID)
+    writer_id: [u8; 4] = SAMPLE_WRITER_ID, info_timestamp: [u8] = [])
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
     let end = std.num.min(offset + USER_FRAGMENT_BYTES, payload.len())
     let remote: [u8; 12] = [0; 12]
     for i in 0..12 { remote[i] = reader[i] }
     let packet = directed_discovery_packet(local, remote)
+    packet.push_bytes(info_timestamp)
     packet.push_bytes(bros.rtps.encode_data_frag(bros.rtps.DataFrag {
         reader_id: [reader[12], reader[13], reader[14], reader[15]],
         writer_id,
@@ -25,16 +26,16 @@ priv fn data_frag_packet(local: [u8; 12], reader: [u8; 16], sn: i64, payload: [u
 }
 
 priv fn send_user_sample(fd: std.os.Fd, addr: std.sys.SocketAddr, local: [u8; 12],
-    reader: [u8; 16], sn: i64, payload: [u8], writer_id: [u8; 4] = SAMPLE_WRITER_ID)
+    reader: [u8; 16], sn: i64, payload: [u8], writer_id: [u8; 4] = SAMPLE_WRITER_ID, info_timestamp: [u8] = [])
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    if payload.len() <= MAX_SAMPLE_BYTES {
-        let packet = writer_data_packet(local, reader, writer_id, sn, payload)?
+    if payload.len() <= max_data_payload(info_timestamp) {
+        let packet = writer_data_packet(local, reader, writer_id, sn, payload, info_timestamp)?
         let _ = send_session_packet(fd, addr, packet)?
         return
     }
     let offset: u64 = 0
     while offset < payload.len() {
-        let packet = data_frag_packet(local, reader, sn, payload, offset, writer_id)?
+        let packet = data_frag_packet(local, reader, sn, payload, offset, writer_id, info_timestamp)?
         // A best-effort sample with a missing fragment cannot be delivered.
         if !send_session_packet(fd, addr, packet)? { break }
         offset += USER_FRAGMENT_BYTES

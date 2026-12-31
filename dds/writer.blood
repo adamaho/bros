@@ -35,6 +35,7 @@ priv struct WriterReader {
 priv struct WriterSample {
     sn: i64
     recorded_ns: Option<u64>
+    info_timestamp: Vec<u8>
     payload: Vec<u8>
     related: Option<bros.rtps.SampleIdentity>
     destination: Option<[u8; 16]>
@@ -145,11 +146,11 @@ priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rt
     destination: Option<[u8; 16]>)
     -> i64 fails { std.Malformed, std.Overflow } {
     writer_validate_record(writer, payload, related)?
-    writer_retain(mut writer, payload, related, destination, .None)
+    writer_retain(mut writer, payload, related, destination, .None, [])
 }
 
 priv fn writer_record_at(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
-    destination: Option<[u8; 16]>, now_ns: u64, lifespan_ns: u64)
+    destination: Option<[u8; 16]>, now_ns: u64, lifespan_ns: u64, info_timestamp: [u8] = [])
     -> i64 fails { std.Malformed, std.Overflow } {
     writer_validate_record(writer, payload, related)?
     writer.expire(now_ns, lifespan_ns)
@@ -157,7 +158,7 @@ priv fn writer_record_at(mut writer: Writer, payload: [u8], related: Option<bros
         writer.last_sn += 1
         return writer.last_sn
     }
-    writer_retain(mut writer, payload, related, destination, .Some(now_ns))
+    writer_retain(mut writer, payload, related, destination, .Some(now_ns), info_timestamp)
 }
 
 priv fn writer_validate_record(writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>)
@@ -174,13 +175,15 @@ priv fn writer_validate_record(writer: Writer, payload: [u8], related: Option<br
 }
 
 priv fn writer_retain(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
-    destination: Option<[u8; 16]>, recorded_ns: Option<u64>) -> i64 {
+    destination: Option<[u8; 16]>, recorded_ns: Option<u64>, info_timestamp: [u8]) -> i64 {
     while writer.history.len() == writer.depth || writer.history_bytes + payload.len() > WRITER_MAX_HISTORY_BYTES {
         let .Some(evicted) = writer.history.pop_front() else { break }
         writer.history_bytes -= evicted.payload.len()
     }
     writer.last_sn += 1
-    writer.history.push_back(WriterSample { sn: writer.last_sn, recorded_ns, payload: payload.to_vec(), related, destination })
+    writer.history.push_back(WriterSample {
+        sn: writer.last_sn, recorded_ns, info_timestamp: info_timestamp.to_vec(), payload: payload.to_vec(), related, destination,
+    })
     writer.history_bytes += payload.len()
     writer.last_sn
 }
@@ -189,7 +192,7 @@ priv fn writer_retain(mut writer: Writer, payload: [u8], related: Option<bros.rt
 pub fn Writer.data(writer: Writer, guid: [u8; 16], sn: i64) -> Option<Vec<u8>>
     fails { std.Malformed, std.Overflow } {
     let .Some(sample) = writer_sample(writer, guid, sn) else { return .None }
-    if sample.payload.len() > MAX_SAMPLE_BYTES { return .None }
+    if sample.payload.len() > max_data_payload(sample.info_timestamp) { return .None }
     .Some(retained_data_packet(writer, guid, sn, sample)?)
 }
 
@@ -204,7 +207,7 @@ priv fn retained_data_packet(writer: Writer, guid: [u8; 16], sn: i64, sample: Wr
     if sample.related is .Some(related) {
         return service_data_packet(writer.local, guid, writer.entity, sn, related, sample.payload.view_of())?
     }
-    writer_data_packet(writer.local, guid, writer.entity, sn, sample.payload.view_of())?
+    writer_data_packet(writer.local, guid, writer.entity, sn, sample.payload.view_of(), sample.info_timestamp)?
 }
 
 /// Build a directed HEARTBEAT. The caller decides when to send (including

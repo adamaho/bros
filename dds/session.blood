@@ -237,6 +237,12 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
         }
         let remaining = WRITER_MAX_READERS
         let lifespan = session.config.qos.lifespan_ns
+        // Encode once at publication so every reader and repair gets the same
+        // wall time. Retention still uses the independent monotonic clock.
+        let info_timestamp: Vec<u8> = if lifespan.is_some() && lifespan != .Some(0)
+            && session.service_direction.is_none() && related.is_none() {
+            bros.rtps.encode_info_timestamp(.Some(std.time.wall_ns()), true)?
+        } else { [] }
         let sn = if move std.mem.take(mut session.writer) is .Some(writer) {
             defer { session.writer = .Some(move writer) }
             let destination: Option<[u8; 16]> = .None
@@ -253,7 +259,7 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
                 }
             }
             let sn = if lifespan is .Some(lifespan_ns) {
-                writer_record_at(mut writer.history, payload, related, destination, std.sys.Clock.now(), lifespan_ns)?
+                writer_record_at(mut writer.history, payload, related, destination, std.sys.Clock.now(), lifespan_ns, info_timestamp)?
             } else {
                 writer_record(mut writer.history, payload, related, destination)?
             }
@@ -262,7 +268,8 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
                 if peers is .Some(active) && !multi_writer_has_peer(active, reader.guid) { continue }
                 let addr = std.sys.SocketAddr.localhost(reader.port)
                 let _ = send_reliable_sample(writer.history, user, addr, reader.guid, sn)?
-                if payload.len() > MAX_SAMPLE_BYTES && writer.history.heartbeat_frag(reader.guid, sn)? is .Some(packet) {
+                if payload.len() > max_data_payload(info_timestamp)
+                    && writer.history.heartbeat_frag(reader.guid, sn)? is .Some(packet) {
                     let _ = send_session_packet(user, addr, packet)?
                 }
                 remaining -= 1
@@ -276,11 +283,11 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
         if related.is_some() || lifespan == .Some(0) { return sn }
         if peers is .Some(active) {
             if remaining > 0 && !active.is_empty() {
-                session.next_best_effort = send_multi_best_effort(session, active, user, sn, payload, remaining)?
+                session.next_best_effort = send_multi_best_effort(session, active, user, sn, payload, remaining, info_timestamp)?
             }
         } else if session.peer.acked() {
             let budget = WRITER_MAX_READERS
-            let _ = send_session_best_effort(session, session.peer.endpoints(), user, sn, payload, mut budget)?
+            let _ = send_session_best_effort(session, session.peer.endpoints(), user, sn, payload, mut budget, info_timestamp)?
         }
         sn
     } catch {
