@@ -1,0 +1,91 @@
+namespace bag_writer_probe.benchmark
+
+priv layer FileSink(fd: std.os.Fd): bros.bag.writer.Sink needs { std.sys.Fs } {
+    fn write_all(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+}
+
+priv fn burger_schema(name: str, id: u16) -> bros.bag.writer.Schema fails { NotFound } {
+    match name {
+        "rosgraph_msgs/msg/Clock" => bros.bag.ros2msg.clock(id),
+        "tf2_msgs/msg/TFMessage" => bros.bag.ros2msg.tf_message(id),
+        "sensor_msgs/msg/Imu" => bros.bag.ros2msg.imu(id),
+        "nav_msgs/msg/Odometry" => bros.bag.ros2msg.odometry(id),
+        "sensor_msgs/msg/PointCloud2" => bros.bag.ros2msg.point_cloud2(id),
+        "sensor_msgs/msg/JointState" => bros.bag.ros2msg.joint_state(id),
+        "nav_msgs/msg/OccupancyGrid" => bros.bag.ros2msg.occupancy_grid(id),
+        "std_msgs/msg/String" => bros.bag.writer.Schema { id, name: name.clone(), definition: "string data\n" },
+        "sensor_msgs/msg/LaserScan" => bros.bag.ros2msg.laser_scan(id),
+        _ => fail NotFound {},
+    }
+}
+
+priv fn record(path: str, schemas: [bros.bag.writer.Schema], channels: [bros.bag.writer.Channel],
+    messages: [bros.bag.mcap.Message], compression: bros.bag.writer.ChunkCompression)
+    -> u64 needs { std.sys.Fs } fails { std.sys.IoError, bros.bag.writer.Error } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close(move fd)?
+    provide { FileSink(fd) } {
+        let limits = bros.bag.writer.Limits { max_file_bytes: 64 * 1024 * 1024, ..bros.bag.writer.Limits.default() }
+        let writer = bros.bag.writer.Writer.open_indexed_with_compression(schemas, channels, limits, 256 * 1024, compression)?
+        for message in messages { writer.append(message)? }
+        bros.bag.writer.Writer.finish(move writer)?
+    }
+}
+
+priv fn verify(path: str, messages: [bros.bag.mcap.Message], size: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, bros.bag.mcap.Error, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() != size { fail std.Malformed { at: bytes.len() } }
+    let decoded = bros.bag.mcap.read(bytes)?
+    if decoded.messages.len() != messages.len() { fail std.Malformed { at: decoded.messages.len() } }
+    for i in 0..messages.len() {
+        let expected = messages[i]
+        let actual = decoded.messages[i]
+        if expected.channel_id != actual.channel_id || expected.sequence != actual.sequence
+            || expected.log_time_ns != actual.log_time_ns || expected.publish_time_ns != actual.publish_time_ns
+            || expected.data != actual.data {
+            fail std.Malformed { at: i }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, bros.bag.mcap.Error, bros.bag.writer.Error, std.Malformed, NotFound } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let input = args.get(0)?
+        let output_dir = args.get(1)?
+        let bag = bros.bag.mcap.read(std.sys.Fs.read(input)?)?
+        let schemas: Vec<bros.bag.writer.Schema> = []
+        for id in bag.schemas.keys_view() {
+            schemas.push(burger_schema(bag.schemas.get(id)?.name, id)?)
+        }
+        let channels: Vec<bros.bag.writer.Channel> = []
+        for id in bag.channels.keys_view() {
+            let channel = bag.channels.get(id)?
+            channels.push(bros.bag.writer.Channel {
+                id, schema_id: channel.schema_id, topic: channel.topic.clone(),
+                offered_qos_profiles: channel.offered_qos_profiles ?? "[]",
+            })
+        }
+        std.sys.Fs.create_dir_mode(output_dir, 0o755)?
+        for trial in 0..6 {
+            // Alternate which mode writes first so both see the same trial order.
+            for order in 0..2 {
+                let zstd = (trial + order) % 2 == 1
+                let name = if zstd { "zstd" } else { "none" }
+                let compression = if zstd { bros.bag.writer.ChunkCompression.Zstd } else { bros.bag.writer.ChunkCompression.None }
+                let path = std.path.join(output_dir, "$name.mcap")
+                let start = std.time.Timer.start()
+                let size: u64 = 0
+                for _ in 0..50 {
+                    size = record(path, schemas, channels, bag.messages, compression)?
+                }
+                let elapsed = start.elapsed_ns()
+                verify(path, bag.messages, size)?
+                std.sys.Stdio.write_out("$trial $name $size ${elapsed / 50} ns (${bag.messages.len()} messages)\n")?
+            }
+        }
+    }
+}

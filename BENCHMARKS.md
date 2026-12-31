@@ -26,6 +26,44 @@ measured 2.393–5.163 ms and had a lower p99 in four of six blocks. Faster
 polling used a larger average share of one CPU during the shorter trials.
 The defaults remain at 10 ms.
 
+## Streaming MCAP Zstd on a Burger recording
+
+Use the [stock Burger recording procedure](README.md#check-a-stock-recording-of-the-simulated-room)
+to obtain the input MCAP. The benchmark rewrites the same messages, in file
+order, using a 256 KiB chunk limit in both modes. It builds ROS 2 schemas for
+the Burger topics and compares every message's channel, sequence, timestamps
+and CDR bytes after reading each output back.
+
+```sh
+export TMPDIR="$PWD/.blood/tmp" BLOOD_JOBS=1
+mkdir -p "$TMPDIR"
+run=$(mktemp -d "$TMPDIR/mcap-bench.XXXXXX")
+blood build bag_writer_probe.benchmark.main -o "$run/bag-writer-benchmark"
+taskset -c 3 "$run/bag-writer-benchmark" "$capture/burger.mcap" "$run/bags" \
+  | tee "$run/timings.log"
+```
+
+Each mode writes 50 files per batch, with six batches and alternating mode
+order. The benchmark reports average nanoseconds per file for each batch.
+This measures open/truncate through close on the `TMPDIR` filesystem,
+excluding input parsing and output verification; it includes the effect of
+writing fewer bytes.
+
+On CPU 3 of an Intel Core i7-7700K with `TMPDIR` on ext4, the input was a
+Lyrical capture with 2,390 messages on ten topics (SHA-256
+`bf5c7f9ce0e8fbd446e83e917499f1c603c217c5f744dc051b65e88f90de020f`).
+Both outputs had four chunks. The native run produced:
+
+| Mode | File bytes | Median per file | Range across batch means |
+| --- | ---: | ---: | ---: |
+| Uncompressed | 1,007,673 | 25.84 ms | 12.95–53.83 ms |
+| Zstd | 102,240 | 6.31 ms | 1.63–8.69 ms |
+
+Zstd reduced the file size by 89.9%. Stock Lyrical rosbag2 0.33.5
+reported 2,390 messages in the Zstd file and published `/scan` and `/odom`
+in a `--network none` container using `ros2 bag play --message-order received`.
+The measured wall times depend on the filesystem and host load.
+
 ## Burger exploration under encoder and gyro errors
 
 ```sh
