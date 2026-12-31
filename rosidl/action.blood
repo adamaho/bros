@@ -76,16 +76,22 @@ priv fn parse_action_section(action: MessageName, section_name: str, source: str
 /// send-goal, and get-result envelopes in `bros.<package>.action`, with
 /// inherent CDR1 cursor and payload codecs. Fields declared in the `.action`
 /// still refer to `.msg` types. Empty sections use the Lyrical IDL dummy byte;
-/// their payload decoders also accept the Fast DDS reserved tail.
+/// their payload and envelope decoders also accept the Fast DDS reserved tail.
 /// The same field and inline array limits as `generate_message` apply.
 pub fn generate_action(action: Action) -> str fails { GenerateError } {
     let namespace_name = action_namespace(action.name.package_name)
-    let source = "namespace $namespace_name\n\n"
-    source.push(generate_payload_type(action.goal, namespace_name, true)?)
-    source.push("\n")
-    source.push(generate_payload_type(action.result, namespace_name, true)?)
-    source.push("\n")
-    source.push(generate_payload_type(action.feedback, namespace_name, true)?)
+    let source = "namespace $namespace_name\n"
+    let empty_goal = action.goal.fields().len() == 0
+    let empty_result = action.result.fields().len() == 0
+    let empty_feedback = action.feedback.fields().len() == 0
+    for (payload, empty) in [
+        (action.goal(), empty_goal),
+        (action.result(), empty_result),
+        (action.feedback(), empty_feedback),
+    ] {
+        source.push("\n")
+        source.push(generate_payload_type(payload, namespace_name, if empty { 3 } else { 0 })?)
+    }
     let goal_id = action_field("goal_id", .Nested {
         name: MessageName { package_name: "unique_identifier_msgs", name: "UUID" },
     })
@@ -97,15 +103,21 @@ pub fn generate_action(action: Action) -> str fails { GenerateError } {
     let feedback = action_field("feedback", .Nested { name: action.feedback.name() })
     let accepted = action_field("accepted", .Primitive { kind: .Bool })
     let status = action_field("status", .Primitive { kind: .Int8 })
-    for envelope in [
-        action_envelope(action.name, "FeedbackMessage", [goal_id.clone(), move feedback], .Some("feedback")),
-        action_envelope(action.name, "SendGoal_Request", [goal_id.clone(), move goal], .Some("goal")),
-        action_envelope(action.name, "SendGoal_Response", [move accepted, move stamp], .None),
-        action_envelope(action.name, "GetResult_Request", [move goal_id], .None),
-        action_envelope(action.name, "GetResult_Response", [move status, move result], .Some("result")),
-    ] {
+    // Stock Fast DDS rounds these empty tails to four bytes: UUID + dummy
+    // leaves three reserved bytes, while status + dummy leaves two.
+    let envelopes: [(Message, u8); 5] = [
+        (action_envelope(action.name, "FeedbackMessage", [goal_id.clone(), move feedback], .Some("feedback")),
+            if empty_feedback { 3 } else { 0 }),
+        (action_envelope(action.name, "SendGoal_Request", [goal_id.clone(), move goal], .Some("goal")),
+            if empty_goal { 3 } else { 0 }),
+        (action_envelope(action.name, "SendGoal_Response", [move accepted, move stamp], .None), 0),
+        (action_envelope(action.name, "GetResult_Request", [move goal_id], .None), 0),
+        (action_envelope(action.name, "GetResult_Response", [move status, move result], .Some("result")),
+            if empty_result { 2 } else { 0 }),
+    ]
+    for (envelope, padding) in envelopes {
         source.push("\n")
-        source.push(generate_payload_type(envelope, namespace_name, false)?)
+        source.push(generate_payload_type(envelope, namespace_name, padding)?)
     }
     source
 }
