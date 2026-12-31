@@ -1,0 +1,71 @@
+namespace bros.dds
+
+test "multi loopback receives independent reliable sequences and preserves queued samples after peer expiry" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 187
+        let first_prefix: [u8; 12] = [81; 12]
+        let second_prefix: [u8; 12] = [82; 12]
+        let first_ports = loopback_ports(domain, 1, 0)?
+        let second_ports = loopback_ports(domain, 2, 0)?
+        let first_sockets = bind_loopback_primary(first_ports)?
+        defer close_loopback_sockets(move first_sockets)
+        let second_sockets = bind_loopback_primary(second_ports)?
+        defer close_loopback_sockets(move second_sockets)
+        let first = new_shared_participant(first_prefix, domain, 1, 0, first_ports.user)?
+        let second = new_shared_participant(second_prefix, domain, 2, 0, second_ports.user)?
+        let config = shared_string_config("/multi_receive", bros.QoS.keep_last(8))
+        let _ = add_shared_participant_endpoint(mut first, config, true, .None)?
+        let _ = add_shared_participant_endpoint(mut second, config, true, .None)?
+        let writer_id = writer_entity(first.endpoints[0].session.endpoint_guid())
+        assert writer_id == writer_entity(second.endpoints[0].session.endpoint_guid())
+
+        provide { bros.dds.MultiLoopback(domain, 0, [1, 2]) } {
+            let subscription = bros.Transport.subscribe(config, .None)?
+            for _ in 0..80 {
+                bros.Transport.poll()?
+                poll_shared_sockets(mut first, first_sockets)?
+                poll_shared_sockets(mut second, second_sockets)?
+                if first.endpoints[0].session.matched() && second.endpoints[0].session.matched() { break }
+                std.sys.Clock.Test.advance(std.time.millis(25))
+            }
+            assert first.endpoints[0].session.matched()
+            assert second.endpoints[0].session.matched()
+
+            for (first_text, second_text) in [("first 1", "second 1"), ("first 2", "second 2")] {
+                let first_payload = bros.std_msgs.msg.String { data: first_text.clone() }.encode()?
+                let second_payload = bros.std_msgs.msg.String { data: second_text.clone() }.encode()?
+                publish_session_user(mut first.endpoints[0].session, first_sockets.user, first_payload)?
+                bros.Transport.poll()?
+                publish_session_user(mut second.endpoints[0].session, second_sockets.user, second_payload)?
+                bros.Transport.poll()?
+            }
+
+            // Leave both writers' delivered samples unread, and put SN 4 in the
+            // survivor's reorder window before it sends SN 3.
+            let reader = second.endpoints[0].session.peer.endpoints()[0].endpoint_guid
+            let fourth = bros.std_msgs.msg.String { data: "second 4" }.encode()?
+            let packet = writer_data_packet(second_prefix, reader, writer_id, 4, fourth)?
+            let receiver_ports = loopback_ports(domain, 0, 1)?
+            bros.udp.send(second_sockets.user, std.sys.SocketAddr.localhost(receiver_ports.user), packet)?
+            bros.Transport.poll()?
+
+            // Refresh only the second peer for longer than the first peer's lease.
+            for _ in 0..24 {
+                std.sys.Clock.Test.advance(std.time.millis(250))
+                poll_shared_sockets(mut second, second_sockets)?
+                bros.Transport.poll()?
+            }
+            let expired = bros.std_msgs.msg.String { data: "expired 3" }.encode()?
+            publish_session_user(mut first.endpoints[0].session, first_sockets.user, expired)?
+            bros.Transport.poll()?
+            let third = bros.std_msgs.msg.String { data: "second 3" }.encode()?
+            publish_session_user(mut second.endpoints[0].session, second_sockets.user, third)?
+
+            for expected in ["first 1", "second 1", "first 2", "second 2", "second 3", "second 4"] {
+                let .Some(payload) = bros.Transport.take(subscription)? else { assert false; return }
+                assert bros.std_msgs.msg.String.decode(payload)?.data == expected
+            }
+            assert bros.Transport.take(subscription)?.is_none()
+        }
+    }
+}
