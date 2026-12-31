@@ -1,23 +1,72 @@
 namespace burger_explore
 
 test "Burger reaches a frontier and measures more free and occupied cells after moving" {
-    let report = run(MAX_TICKS)?
-    assert report.outcome.is_ok()
-    assert report.frontiers_reached > 0 && report.frontiers_reached <= MAX_ROUTES
-    assert report.ticks > 0 && report.ticks <= MAX_TICKS
-    assert report.scans > 2
-    assert std.f64.hypot(report.position.x, report.position.y) >= RESOLUTION.to_f64() * 0.99
-    assert report.before.free > 0 && report.after.free > report.before.free
-    assert report.before.occupied > 0 && report.after.occupied > report.before.occupied
-    assert report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+    let sources: [PoseSource; 2] = [.Truth, .Wheels]
+    for source in sources {
+        let report = run(MAX_TICKS, source)?
+        assert report.outcome.is_ok()
+        assert report.frontiers_reached > 0 && report.frontiers_reached <= MAX_ROUTES
+        assert report.ticks > 0 && report.ticks <= MAX_TICKS
+        assert report.scans > 2
+        assert std.f64.hypot(report.position.x, report.position.y) >= RESOLUTION.to_f64() * 0.99
+        assert report.before.free > 0 && report.after.free > report.before.free
+        assert report.before.occupied > 0 && report.after.occupied > report.before.occupied
+        assert report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+    }
 }
 
 test "Burger stops at its tick bound before reaching the frontier" {
-    let report = run(1)?
-    assert report.outcome is .Err(.TickLimit)
-    assert report.ticks == 1
-    assert report.frontiers_reached == 0
-    assert report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+    let sources: [PoseSource; 2] = [.Truth, .Wheels]
+    for source in sources {
+        let report = run(1, source)?
+        assert report.outcome is .Err(.TickLimit)
+        assert report.ticks == 1
+        assert report.frontiers_reached == 0
+        assert report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+    }
+}
+
+test "wheel mapping follows joint positions when they disagree with lidar simulation truth" {
+    let drive = bros.sim.Drive.new()
+    let truth = new_explorer(mut drive, .Truth)?
+    let wheels = new_explorer(mut drive, .Wheels)?
+    // Both scans see the stationary obstacle. Only the wheel estimator
+    // receives encoder readings indicating that the robot moved forward.
+    truth.ticks += 2
+    wheels.ticks += 1
+    let joints = drive.joint_state(sim_stamp(wheels, 0))
+    let angle = 0.30 / bros.sim.WheelOdometryConfig.burger().wheel_radius
+    joints.position[0] = angle
+    joints.position[1] = angle
+    let _ = update_odometry(mut wheels, joints)?
+    scan_room(mut truth, drive, [OBSTACLE])?
+    scan_room(mut wheels, drive, [OBSTACLE])?
+    let truth_grid = truth.mapper.snapshot()
+    let wheel_grid = wheels.mapper.snapshot()
+    let row = 41 * SIZE.to_u64()
+    assert truth_grid.data[row + 45] == 100
+    assert truth_grid.data[row + 51] != 100
+    assert wheel_grid.data[row + 45] != 100
+    assert wheel_grid.data[row + 51] == 100
+}
+
+test "wheel mapping rejects stale odometry without counting or integrating the scan" {
+    let drive = bros.sim.Drive.new()
+    let explorer = new_explorer(mut drive, .Wheels)?
+    scan_room(mut explorer, drive, [OBSTACLE])?
+    let before = explorer.mapper.snapshot()
+    explorer.ticks += 1
+    assert (try scan_room(mut explorer, drive, [OBSTACLE])) is .Err(.UnsynchronizedScan)
+    let after = explorer.mapper.snapshot()
+    assert explorer.scans == 1
+    assert after.header.stamp.sec == before.header.stamp.sec
+    assert after.header.stamp.nanosec == before.header.stamp.nanosec
+    assert after.data == before.data
+
+    let joints = drive.joint_state(sim_stamp(explorer, 0))
+    let _ = update_odometry(mut explorer, joints)?
+    scan_room(mut explorer, drive, [OBSTACLE])?
+    assert explorer.scans == 2
 }
 
 test "motion guard needs observed clearance outside the surveyed spawn pad" {

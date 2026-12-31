@@ -4,15 +4,21 @@ From the workspace root:
 
 ```sh
 blood run burger_explore.main
+blood run burger_explore.main -- --wheel-pose
 blood test examples/burger_explore
 ```
 
 This runs the Burger drive, lidar, known-pose `Mapper`, and `plan_frontier`
 in one Blood process. It uses no ROS nodes, network, display, or simulator
 occupancy map. A small obstacle casts a lidar shadow in the square room.
-The drive's true pose generates the scan and places it in the mapper.
-Planning and steering use ideal wheel odometry from simulated joint states.
-The physical simulator checks room and obstacle collisions independently.
+The drive's true pose generates the lidar returns in both modes. The default
+also uses that pose to place scans in the map. With `--wheel-pose`, the mapper
+uses only the pose estimated by `WheelOdometry` from simulated joint positions.
+It rejects scans unless their timestamps exactly match the wheel estimate.
+Wheel mode takes a stationary startup tick to get an estimate before the first
+scan; that tick is excluded from the reported motion count. Planning and
+steering use wheel odometry in both modes. The physical simulator checks room
+and obstacle collisions independently.
 
 The mapper starts unknown. The fixture assumes a surveyed clear disk of
 radius 0.17 m around the stationary spawn at `(0, 0)`. Only unknown cells
@@ -37,3 +43,15 @@ the final waypoint. A successful run reaches a frontier, moves away from
 the spawn, and observes increases in both free and occupied area. The run
 is bounded by three routes and 1,200 motion ticks of 20 ms. It sends a final
 zero-velocity tick and checks zero twist, including when exploration fails.
+
+Measured in the ideal simulator fixture:
+
+| Mapping pose | Observed free cells | Observed occupied cells | Frontiers reached | Scans | Motion ticks | Final twist |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Simulator truth (default) | 6,119 → 6,258 | 297 → 303 | 1 | 11 | 316 | Zero |
+| Wheel odometry | 6,119 → 6,258 | 297 → 303 | 1 | 11 | 316 | Zero |
+
+Both modes completed with the same coverage in this no-slip fixture. The tests
+also make the encoder-derived pose disagree with simulator truth and verify that
+the mapped obstacle follows the encoder-derived pose. A stale-pose test verifies
+that rejection leaves the map and scan count unchanged.

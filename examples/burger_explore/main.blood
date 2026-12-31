@@ -29,6 +29,7 @@ priv enum ExploreError {
     Mapping(bros.mapping.MappingError)
     Odometry
     Scan
+    UnsynchronizedScan
     Drive
 }
 
@@ -38,10 +39,17 @@ priv struct Coverage {
     occupied: u64,
 }
 
+@derive(Copy)
+priv enum PoseSource {
+    Truth
+    Wheels
+}
+
 priv struct Explorer {
     mapper: bros.mapping.Mapper,
     wheels: bros.sim.WheelOdometry,
     odom: bros.geometry_msgs.msg.PoseStamped,
+    pose_source: PoseSource,
     ticks: u64,
     scans: u64,
     frontiers_reached: u64,
@@ -50,6 +58,11 @@ priv struct Explorer {
 priv fn stamp_at(ticks: u64) -> bros.builtin_interfaces.msg.Time {
     let ns = ticks * STEP_NS
     bros.builtin_interfaces.msg.Time { sec: (ns / 1_000_000_000).to_i32(), nanosec: (ns % 1_000_000_000).to_u32() }
+}
+
+priv fn sim_stamp(explorer: Explorer, ticks_ahead: u64) -> bros.builtin_interfaces.msg.Time {
+    let startup_ticks: u64 = if explorer.pose_source is .Wheels { 1 } else { 0 }
+    stamp_at(startup_ticks + explorer.ticks + ticks_ahead)
 }
 
 priv fn coverage(grid: bros.nav_msgs.msg.OccupancyGrid) -> Coverage {
@@ -103,19 +116,40 @@ priv fn motion_clear(grid: bros.nav_msgs.msg.OccupancyGrid, position: bros.geome
     true
 }
 
-priv fn Explorer.scan(mut explorer: Explorer, drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle])
+priv fn scan_room(mut explorer: Explorer, drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle])
     fails { ExploreError } {
-    // base_scan shares base_footprint's planar pose. Only the sensor and
-    // known-pose mapper see the simulator pose.
-    let truth = bros.mapping.SensorPose { x: drive.x, y: drive.y, yaw: drive.yaw }
-    let stamp = stamp_at(explorer.ticks)
-    let scan = bros.sim.room_scan_with_obstacles(truth.x, truth.y, truth.yaw, stamp, obstacles) catch { _ => fail .Scan }
-    explorer.mapper.integrate(scan, truth) catch { error => fail .Mapping(error) }
+    let stamp = sim_stamp(explorer, 0)
+    let scan = bros.sim.room_scan_with_obstacles(drive.x, drive.y, drive.yaw, stamp, obstacles) catch { _ => fail .Scan }
+    if explorer.pose_source is .Wheels {
+        integrate_wheel_scan(mut explorer, scan)?
+    } else {
+        let truth = bros.mapping.SensorPose { x: drive.x, y: drive.y, yaw: drive.yaw }
+        explorer.mapper.integrate(scan, truth) catch { error => fail .Mapping(error) }
+    }
     explorer.scans += 1
+}
+
+priv fn integrate_wheel_scan(mut explorer: Explorer, scan: bros.sensor_msgs.msg.LaserScan)
+    fails { ExploreError } {
+    let stamp = scan.header.stamp
+    let odom_stamp = explorer.odom.header.stamp
+    if stamp.sec != odom_stamp.sec || stamp.nanosec != odom_stamp.nanosec { fail .UnsynchronizedScan }
+    // base_scan shares base_footprint's planar pose.
+    let pose = explorer.odom.pose
+    let sensor_pose = bros.mapping.SensorPose { x: pose.position.x, y: pose.position.y, yaw: heading(pose.orientation) }
+    explorer.mapper.integrate(scan, sensor_pose) catch { error => fail .Mapping(error) }
 }
 
 priv fn heading(q: bros.geometry_msgs.msg.Quaternion) -> f64 {
     2.0 * std.f64.atan2(q.z, q.w)
+}
+
+priv fn update_odometry(mut explorer: Explorer, joints: bros.sensor_msgs.msg.JointState)
+    -> bros.geometry_msgs.msg.Twist fails { ExploreError } {
+    let sample = explorer.wheels.update(joints) catch { _ => fail .Odometry }
+    let .Some(odom) = move sample else { fail .Odometry }
+    explorer.odom = bros.geometry_msgs.msg.PoseStamped { header: odom.header.clone(), pose: odom.pose.pose }
+    odom.twist.twist
 }
 
 priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle],
@@ -142,11 +176,9 @@ priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obsta
         if !motion_clear(grid, pose.position, linear * DT) { fail .UnsafeMotion }
         drive.step_with_obstacles(linear, angular, obstacles) catch { _ => fail .Drive }
         explorer.ticks += 1
-        let stamp = stamp_at(explorer.ticks)
-        let sample = explorer.wheels.update(drive.joint_state(stamp)) catch { _ => fail .Odometry }
-        let .Some(odom) = move sample else { fail .Odometry }
-        explorer.odom = bros.geometry_msgs.msg.PoseStamped { header: odom.header.clone(), pose: odom.pose.pose }
-        if linear > 0.0 && odom.twist.twist.linear.x <= 0.0 { fail .CollisionVeto }
+        let joints = drive.joint_state(sim_stamp(explorer, 0))
+        let twist = update_odometry(mut explorer, joints)?
+        if linear > 0.0 && twist.linear.x <= 0.0 { fail .CollisionVeto }
     }
 }
 
@@ -161,7 +193,7 @@ priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [b
             let final_waypoint = index + 1 == path.poses.len()
             follow_waypoint(mut explorer, mut drive, obstacles, grid, path.poses[index].pose, final_waypoint, limit)?
             if explorer.ticks != previous_tick {
-                explorer.scan(drive, obstacles)?
+                scan_room(mut explorer, drive, obstacles)?
                 grid = planning_grid(explorer.mapper)
             }
         }
@@ -187,9 +219,8 @@ priv struct Run {
     stopped: bros.geometry_msgs.msg.Twist,
 }
 
-priv fn run(limit: u64) -> Run fails { bros.mapping.MappingError, bros.sim.WheelOdometryError, ExploreError,
-    bros.sim.DriveError } {
-    let drive = bros.sim.Drive.new()
+priv fn new_explorer(mut drive: bros.sim.Drive, pose_source: PoseSource) -> Explorer
+    fails { bros.mapping.MappingError, bros.sim.WheelOdometryError, ExploreError, bros.sim.DriveError } {
     let stamp = stamp_at(0)
     let config = bros.sim.WheelOdometryConfig.burger()
     let wheels = bros.sim.WheelOdometry.new(move config)?
@@ -204,17 +235,32 @@ priv fn run(limit: u64) -> Run fails { bros.mapping.MappingError, bros.sim.Wheel
             orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
         },
     }
-    let explorer = Explorer { mapper: move mapper, wheels: move wheels, odom: move odom, ticks: 0,
+    let explorer = Explorer { mapper: move mapper, wheels: move wheels, odom: move odom, pose_source, ticks: 0,
         scans: 0, frontiers_reached: 0 }
+    if pose_source is .Wheels {
+        // The first encoder sample only sets the baseline. A stationary tick
+        // yields a stamped estimate before the first scan in wheel mode.
+        drive.step(0.0, 0.0, STEP_NS)?
+        let joints = drive.joint_state(sim_stamp(explorer, 0))
+        let _ = update_odometry(mut explorer, joints)?
+    }
+    move explorer
+}
+
+priv fn run(limit: u64, pose_source: PoseSource) -> Run fails {
+    bros.mapping.MappingError, bros.sim.WheelOdometryError, ExploreError, bros.sim.DriveError
+} {
+    let drive = bros.sim.Drive.new()
+    let explorer = new_explorer(mut drive, pose_source)?
     let obstacles: [bros.sim.RoomObstacle; 1] = [OBSTACLE]
-    explorer.scan(drive, obstacles[..])?
+    scan_room(mut explorer, drive, obstacles[..])?
     let before = coverage(explorer.mapper.snapshot())
     let outcome = try explore(mut explorer, mut drive, obstacles[..], before, std.num.min(limit, MAX_TICKS))
 
     // Send one stationary tick on completion or failure, even if the
     // physical room guard rejected the preceding motion.
     drive.step(0.0, 0.0, STEP_NS)?
-    let stopped = drive.odometry(stamp_at(explorer.ticks + 1)).twist.twist
+    let stopped = drive.odometry(sim_stamp(explorer, 1)).twist.twist
     Run {
         outcome: move outcome, before, after: coverage(explorer.mapper.snapshot()), position: explorer.odom.pose.position,
         ticks: explorer.ticks, scans: explorer.scans, frontiers_reached: explorer.frontiers_reached, stopped,
@@ -222,18 +268,29 @@ priv fn run(limit: u64) -> Run fails { bros.mapping.MappingError, bros.sim.Wheel
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio } {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let pose_source: PoseSource = if args.is_empty() {
+            .Truth
+        } else if args.len() == 1 && args[0] == "--wheel-pose" {
+            .Wheels
+        } else {
+            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose]")
+            return 1
+        }
         try {
-            let report = run(MAX_TICKS)?
+            let report = run(MAX_TICKS, pose_source)?
             let twist = report.stopped
             let stopped = twist.linear.x == 0.0 && twist.angular.z == 0.0
+            let completed = report.outcome.is_ok()
+            let source = if pose_source is .Wheels { "wheel odometry" } else { "simulator truth" }
             let cell_area = RESOLUTION.to_f64() * RESOLUTION.to_f64()
-            std.sys.Stdio.write_out("Burger exploration: ${report.frontiers_reached} frontiers reached, ${report.scans} scans, ${report.ticks} motion ticks\n")?
+            std.sys.Stdio.write_out("Burger exploration (mapping pose: $source): ${report.frontiers_reached} frontiers reached, ${report.scans} scans, ${report.ticks} motion ticks; completed: $completed\n")?
             std.sys.Stdio.write_out("Observed free: ${report.before.free} -> ${report.after.free} cells (${report.before.free.to_f64() * cell_area} -> ${report.after.free.to_f64() * cell_area} m²)\n")?
             std.sys.Stdio.write_out("Observed occupied: ${report.before.occupied} -> ${report.after.occupied} cells (${report.before.occupied.to_f64() * cell_area} -> ${report.after.occupied.to_f64() * cell_area} m²)\n")?
             std.sys.Stdio.write_out("Wheel odometry: x=${report.position.x} m, y=${report.position.y} m; zero twist: $stopped\n")?
             if report.outcome is .Err(error) { std.sys.Stdio.eprintln("Exploration stopped: $error") }
-            if report.outcome.is_ok() && stopped { 0 } else { 1 }
+            if completed && stopped { 0 } else { 1 }
         } catch {
             _ => {
                 std.sys.Stdio.eprintln("Burger exploration: setup, stop, or output error")
