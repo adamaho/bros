@@ -1,0 +1,37 @@
+namespace bros.dds
+
+/// Enable a bounded, correlation-keyed history on a service response reader
+/// before polling. RTPS continues to acknowledge all received changes.
+pub fn Session.use_reply_history(mut session: Session) {
+    session.reliable_inbox.expected_replies = .Some([])
+}
+
+/// Reserve one receive slot for a sent request. The peer may use either the
+/// request writer GUID or our reply reader GUID in its related identity.
+pub fn Session.expect_reply(mut session: Session, request: bros.rtps.SampleIdentity) -> bool {
+    let reader_guid = session.endpoint_guid()
+    let .Some(expected) = move std.mem.take(mut session.reliable_inbox.expected_replies) else { return false }
+    defer { session.reliable_inbox.expected_replies = .Some(move expected) }
+    if expected.len() == session.reliable_inbox.depth { return false }
+    expected.push(ExpectedReply { request, reader_guid, sample: .None })
+    true
+}
+
+/// Release the receive slot and discard any unread response.
+pub fn Session.forget_reply(mut session: Session, request_sequence: i64) {
+    let .Some(expected) = move std.mem.take(mut session.reliable_inbox.expected_replies) else { return }
+    defer { session.reliable_inbox.expected_replies = .Some(move expected) }
+    expected.retain { entry => entry.request.sequence_number != request_sequence }
+}
+
+/// Poll the response reader and consume the response for this request, if any.
+pub fn Session.take_reply(mut session: Session, meta: std.os.Fd, user: std.os.Fd, request_sequence: i64)
+    -> Option<ReceivedSample> needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    session.poll(meta, user)?
+    let .Some(expected) = move std.mem.take(mut session.reliable_inbox.expected_replies) else { return .None }
+    defer { session.reliable_inbox.expected_replies = .Some(move expected) }
+    for entry in mut expected {
+        if entry.request.sequence_number == request_sequence { return std.mem.take(mut entry.sample) }
+    }
+    .None
+}

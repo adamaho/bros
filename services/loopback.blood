@@ -51,11 +51,6 @@ priv fn ServiceLoopbackConfig.bind(config: ServiceLoopbackConfig, publisher: boo
     bind_service_sockets(if request { config.request_ports } else { config.reply_ports })?
 }
 
-priv struct BufferedReply {
-    id: RequestId
-    payload: Vec<u8>
-}
-
 priv struct ServicePair {
     id: u64
     name: str
@@ -63,7 +58,6 @@ priv struct ServicePair {
     reader: bros.dds.Session
     client_calls: ClientCorrelation
     server_calls: ServerCorrelation
-    replies: Vec<BufferedReply>
     last_request_sequence: i64
 }
 
@@ -87,11 +81,12 @@ priv fn new_service_pair(config: ServiceLoopbackConfig, id: u64, name: str) -> S
         let reply = bros.dds.Session.new_service(service_prefix(config.prefix_seed, id, false),
             config.domain, config.slot + 1, config.peer_reply_slot, endpoint, !client, .Response)?
         let (writer, reader) = if client { (move request, move reply) } else { (move reply, move request) }
+        if client { reader.use_reply_history() }
         ServicePair {
             id, name: name.clone(), writer: move writer, reader: move reader,
             client_calls: ClientCorrelation.new(config.max_pending),
             server_calls: ServerCorrelation.new(config.max_pending),
-            replies: [], last_request_sequence: 0,
+            last_request_sequence: 0,
         }
     } catch {
         _ => fail .Unavailable,
@@ -121,13 +116,17 @@ priv fn ServicePair.send_call(mut pair: ServicePair, client: Client, request: br
         err => fail err,
     }
     let .Some(id) = tracked else { fail .Unavailable }
+    if !pair.reader.expect_reply(identity) {
+        let _ = pair.client_calls.remove_request(client, id)
+        fail .Unavailable
+    }
     id
 }
 
 priv fn ServicePair.take_call(mut pair: ServicePair, server: Server, writer: ServiceSockets, reader: ServiceSockets)
     -> Option<Request> needs { std.sys.Net, std.sys.Clock } fails { Error, std.Malformed } {
     pair.writer.poll(writer.meta, writer.user) catch { _ => fail .Unavailable }
-    if pair.server_calls.requests.len() == pair.server_calls.max_pending {
+    if !pair.writer.matched() || pair.server_calls.requests.len() == pair.server_calls.max_pending {
         pair.reader.poll(reader.meta, reader.user) catch { _ => fail .Unavailable }
         return .None
     }
@@ -155,29 +154,13 @@ priv fn ServicePair.take_reply(mut pair: ServicePair, client: Client, id: Reques
 ) -> Option<bros.example_interfaces.srv.AddTwoIntsResponse> needs { std.sys.Net, std.sys.Clock } fails { Error, std.Malformed } {
     let pending = pair.client_calls.requests.find_index { call => call.id == id }
     if pending.is_none() { fail .UnknownRequest }
-    let buffered = pair.replies.find_index { reply => reply.id == id }
-    if buffered is .Some(index) {
-        let .Some(reply) = pair.replies.try_remove(index) else { fail .UnknownRequest }
-        let _ = pair.client_calls.remove_request(client, id)
-        return .Some(bros.example_interfaces.srv.AddTwoIntsResponse.decode(reply.payload)?)
-    }
     pair.writer.poll(writer.meta, writer.user) catch { _ => fail .Unavailable }
-    // Retain responses for other live calls without hiding responses that
-    // arrived ahead of the one the caller is polling for.
-    for _ in 0..pair.client_calls.max_pending {
-        let sample = pair.reader.take_sample(reader.meta, reader.user) catch { _ => fail .Unavailable }
-        let .Some(received) = sample else { break }
-        let .Some(target) = pair.client_calls.match_response(client, received.related) else { continue }
-        if target == id {
-            let _ = pair.client_calls.remove_request(client, id)
-            return .Some(bros.example_interfaces.srv.AddTwoIntsResponse.decode(received.payload)?)
-        }
-        let already_buffered = pair.replies.find_index { reply => reply.id == target }
-        if already_buffered.is_none() {
-            pair.replies.push(BufferedReply { id: target, payload: move received.payload })
-        }
-    }
-    .None
+    let incoming = pair.reader.take_reply(reader.meta, reader.user, id.sequence.to_i64()) catch { _ => fail .Unavailable }
+    let .Some(received) = incoming else { return .None }
+    if pair.client_calls.match_response(client, received.related) != .Some(id) { return .None }
+    let _ = pair.client_calls.remove_request(client, id)
+    pair.reader.forget_reply(id.sequence.to_i64())
+    .Some(bros.example_interfaces.srv.AddTwoIntsResponse.decode(received.payload)?)
 }
 
 priv fn service_loopback_config(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
@@ -327,7 +310,7 @@ pub layer AddTwoIntsTransport.Loopback(domain: u32, slot: u64, peer_request_slot
             defer { active = .Some(move pair) }
             if pair.id != client.id { fail .UnknownClient }
             if !pair.client_calls.remove_request(client, id) { return false }
-            pair.replies.retain { reply => reply.id != id }
+            pair.reader.forget_reply(id.sequence.to_i64())
             true
         }
     }

@@ -11,6 +11,12 @@ pub struct ReceivedSample {
     pub payload: Vec<u8>,
 }
 
+priv struct ExpectedReply {
+    request: bros.rtps.SampleIdentity,
+    reader_guid: [u8; 16],
+    sample: Option<ReceivedSample>,
+}
+
 @derive(Copy)
 priv struct ReliableRoute {
     guid: [u8; 16],
@@ -28,6 +34,7 @@ pub struct ReliableInbox {
     priv string_type: bool,
     priv writers: Vec<ReliableWriter>,
     priv samples: std.VecDeque<ReceivedSample>,
+    priv expected_replies: Option<Vec<ExpectedReply>>,
 }
 
 pub fn ReliableInbox.new(depth: u64, type_name: str) -> ReliableInbox {
@@ -36,6 +43,7 @@ pub fn ReliableInbox.new(depth: u64, type_name: str) -> ReliableInbox {
         string_type: type_name == "std_msgs/msg/String",
         writers: [],
         samples: std.VecDeque.new(),
+        expected_replies: .None,
     }
 }
 
@@ -164,12 +172,29 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
     // Each batch is already in writer order; transfer the owned payloads.
     for sample in mut released {
         if sample.payload.is_empty() { continue }
-        if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
-        inbox.samples.push_back(ReceivedSample {
+        enqueue_reliable_sample(mut inbox, ReceivedSample {
             identity: bros.rtps.SampleIdentity { writer_guid: guid, sequence_number: sample.sn },
             related: sample.related,
             payload: std.mem.take(mut sample.payload),
         })
+    }
+}
+
+priv fn enqueue_reliable_sample(mut inbox: ReliableInbox, move sample: ReceivedSample) {
+    if inbox.expected_replies.is_none() {
+        if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
+        inbox.samples.push_back(move sample)
+        return
+    }
+    let .Some(related) = sample.related else { return }
+    let .Some(expected) = move std.mem.take(mut inbox.expected_replies) else { return }
+    defer { inbox.expected_replies = .Some(move expected) }
+    for entry in mut expected {
+        if related.sequence_number == entry.request.sequence_number
+            && (related.writer_guid == entry.reader_guid || related.writer_guid == entry.request.writer_guid) {
+            if entry.sample.is_none() { entry.sample = .Some(move sample) }
+            return
+        }
     }
 }
 
