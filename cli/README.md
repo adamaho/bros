@@ -1463,7 +1463,8 @@ if still paused.
 
 To watch generated `/clock` updates as you step, use the indexed fixture from
 the [Blood writer probe](../bag/README.md#check-stock-lyrical-interoperability).
-Keep stock echo running while calling `play_next`:
+Start the player first so that it binds its DDS slots before the stock
+processes start. Keep stock echo running while calling `play_next`:
 
 ```sh
 docker run --rm --init -i --pull never --network none \
@@ -1472,16 +1473,17 @@ docker run --rm --init -i --pull never --network none \
   -v "$PWD/.blood/bros:/bros:ro" \
   -v "$PWD/.blood/writer-probe-indexed.mcap:/probe.mcap:ro" \
   ros:lyrical-ros-base bash -se <<'SH'
-timeout -k 1s 30s /bros bag play /probe.mcap --topics /mcap_string \
+timeout -k 1s 45s /bros bag play /probe.mcap --topics /mcap_string \
   --clock-topics-all --start-paused --control-peer-slot 2 \
   --start-offset 0.25 --rate 1.3 &
 player=$!
+sleep 1
 ros2 topic echo /clock rosgraph_msgs/msg/Clock --no-daemon \
-  --qos-reliability best_effort --qos-durability volatile --timeout 15 &
+  --qos-reliability best_effort --qos-durability volatile --timeout 20 &
 echo_pid=$!
-sleep 3
+sleep 2
 for step in 1 2 3; do
-  timeout -k 1s 5s ros2 service call --timeout 3 /rosbag2_player/play_next \
+  timeout -k 1s 8s ros2 service call --timeout 6 /rosbag2_player/play_next \
     rosbag2_interfaces/srv/PlayNext '{}'
 done
 wait "$player"
@@ -1492,6 +1494,11 @@ SH
 Expect three `success=True` replies and `/clock` stamps of 1.75 s, 2 s, and
 2.5 s. The first stamp uses the start offset position; the next two use the
 previous step's bag timestamp.
+
+To check selective clock triggers, replace the playback arguments with
+`--topics /clock /mcap_string --clock-topics /mcap_string --start-paused --control-peer-slot 2`
+and make four calls. Expect the recorded 42.123 s stamp on the first step,
+followed by generated stamps of 1.5 s, 2 s, and 2.5 s.
 
 For a stock Lyrical check, generate the indexed fixture with the
 [Blood writer probe](../bag/README.md#check-stock-lyrical-interoperability).
