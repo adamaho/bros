@@ -4,7 +4,6 @@ pub const WRITER_MAX_DEPTH: u64 = 32
 pub const WRITER_MAX_READERS: u64 = 32
 priv const WRITER_MAX_DATAGRAM: u64 = 65_507
 
-@derive(Copy)
 priv struct WriterRequest {
     state: bros.rtps.SequenceNumberSet
     last_sn: i64
@@ -12,7 +11,6 @@ priv struct WriterRequest {
     revision: u64
 }
 
-@derive(Copy)
 priv struct WriterReader {
     guid: [u8; 16]
     first_sn: i64
@@ -38,6 +36,7 @@ pub struct Writer {
 pub struct WriterRepair {
     pub count: i32
     pub heartbeat: bool
+    priv writer: [u8; 16]
     priv reader: [u8; 16]
     priv revision: u64
     priv sequence_numbers: [i64; 32]
@@ -50,7 +49,12 @@ pub fn Writer.new(local: [u8; 12], depth: u64) -> Writer fails { std.Malformed, 
     if depth == 0 || depth > WRITER_MAX_DEPTH { fail std.Overflow {} }
     Writer {
         local, depth, last_sn: 0, heartbeat_count: 0, repair_revision: 0,
-        history: std.VecDeque.new(), readers: [.None; 32],
+        history: std.VecDeque.new(), readers: [
+            .None, .None, .None, .None, .None, .None, .None, .None,
+            .None, .None, .None, .None, .None, .None, .None, .None,
+            .None, .None, .None, .None, .None, .None, .None, .None,
+            .None, .None, .None, .None, .None, .None, .None, .None,
+        ],
     }
 }
 
@@ -119,7 +123,7 @@ pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
     let source = message.header.guid_prefix
     let from_source = true
     let addressed_to_us = true
-    let readers = writer.readers
+    let readers = writer.readers.clone()
     let revision = writer.repair_revision
     while message.next()? is .Some(sub) {
         if sub.id == SAMPLE_INFO_SRC {
@@ -133,7 +137,7 @@ pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
             if ack.writer_id != SAMPLE_WRITER_ID { continue }
             let guid = packet_guid(source, ack.reader_id)
             let .Some(index) = writer_reader_index(readers, guid) else { continue }
-            let .Some(reader) = readers[index] else { continue }
+            let .Some(reader) = readers[index].clone() else { continue }
             if reader.count is .Some(previous) && !writer_count_is_newer(ack.count, previous) { continue }
             let base = ack.reader_sn_state.base()
             if base > writer.last_sn + 1 { continue }
@@ -146,7 +150,7 @@ pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
                     state: ack.reader_sn_state, last_sn: writer.last_sn, heartbeat: !ack.final_flag, revision,
                 })
             }
-            readers[index] = .Some(reader)
+            readers[index] = .Some(move reader)
         }
     }
     writer.readers = readers
@@ -185,7 +189,8 @@ pub fn Writer.repair(writer: Writer, guid: [u8; 16]) -> Option<WriterRepair> fai
         gap = .Some(bros.rtps.Gap.new(writer_entity(guid), SAMPLE_WRITER_ID, missing[0], list)?)
     }
     .Some(WriterRepair {
-        count, heartbeat: request.heartbeat, reader: guid, revision: request.revision, sequence_numbers, len, gap,
+        count, heartbeat: request.heartbeat, writer: packet_guid(writer.local, SAMPLE_WRITER_ID),
+        reader: guid, revision: request.revision, sequence_numbers, len, gap,
     })
 }
 
@@ -193,18 +198,20 @@ pub fn WriterRepair.samples(repair: WriterRepair) -> [i64] { repair.sequence_num
 
 /// Build the directed GAP for unavailable changes, if any.
 pub fn Writer.gap_packet(writer: Writer, repair: WriterRepair) -> Option<Vec<u8>> {
+    if repair.writer != packet_guid(writer.local, SAMPLE_WRITER_ID) { return .None }
     let .Some(gap) = repair.gap else { return .None }
     .Some(writer_control_packet(writer, repair.reader, bros.rtps.encode_gap(gap, true)))
 }
 
 /// Clear the repair only after its packets were sent; never clear a newer request.
 pub fn Writer.complete_repair(mut writer: Writer, repair: WriterRepair) {
+    if repair.writer != packet_guid(writer.local, SAMPLE_WRITER_ID) { return }
     let .Some(index) = writer_reader_index(writer.readers, repair.reader) else { return }
-    let .Some(reader) = writer.readers[index] else { return }
+    let .Some(reader) = writer.readers[index].clone() else { return }
     let .Some(request) = reader.pending else { return }
     if request.revision != repair.revision { return }
     reader.pending = .None
-    writer.readers[index] = .Some(reader)
+    writer.readers[index] = .Some(move reader)
 }
 
 priv fn writer_reader_index(readers: [Option<WriterReader>; 32], guid: [u8; 16]) -> Option<u64> {

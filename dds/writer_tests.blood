@@ -172,3 +172,29 @@ test "reliable writer bounds depth reader count payload and late-join replay" {
     let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
     assert repair.samples().len() == 0 && writer.gap_packet(repair).is_some()
 }
+
+test "reliable writer rejects another writer's repair for the same reader and revision" {
+    let other_local: [u8; 12] = [3; 12]
+    let writer = Writer.new(WRITER_TEST_LOCAL, 1)?
+    let other = Writer.new(other_local, 1)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid) && other.match_reader(guid)
+    for sn in 1..=2 {
+        assert writer.record(WRITER_TEST_SAMPLE)? == sn.to_i64()
+        assert other.record(WRITER_TEST_SAMPLE)? == sn.to_i64()
+    }
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1], 7, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    other.receive(ack_packet(WRITER_TEST_REMOTE, other_local, ack))?
+    let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    let .Some(other_repair) = other.repair(guid)? else { fail std.Malformed { at: 0 } }
+    assert repair.revision == other_repair.revision
+    assert writer.gap_packet(repair).is_some() && other.gap_packet(other_repair).is_some()
+    assert writer.gap_packet(other_repair).is_none() && other.gap_packet(repair).is_none()
+    writer.complete_repair(other_repair)
+    other.complete_repair(repair)
+    assert writer.repair(guid)?.is_some() && other.repair(guid)?.is_some()
+    writer.complete_repair(repair)
+    other.complete_repair(other_repair)
+    assert writer.repair(guid)?.is_none() && other.repair(guid)?.is_none()
+}
