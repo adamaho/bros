@@ -712,7 +712,7 @@ Taking a status checks elapsed time without reading sockets. A subscription
 with a finite lease tracks each matched `.ManualByTopic` writer from its
 first accepted sample or liveliness HEARTBEAT.
 
-A configured `dds.Loopback` or `dds.SharedLoopback` subscription with a finite `.Automatic` or
+A `dds.Loopback`, `dds.SharedLoopback` or `dds.MultiLoopback` subscription with a finite `.Automatic` or
 `.ManualByParticipant` lease also tracks compatible finite writers through
 fresh assertions from the peer's advertised built-in participant-message
 writer. An `.Automatic` subscription accepts both automatic and manual

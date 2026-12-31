@@ -74,6 +74,10 @@ one-second lease. The harness kills the stock process without discovery
 teardown, so the reader must report that the lease expired while the
 original match is still present.
 
+Replace `reader-automatic` in the command below with `reader-automatic-shared`
+to check `SharedLoopback` or `reader-automatic-multi` to check `MultiLoopback`
+with the stock publisher on slot 0 and a second configured slot 2 left idle.
+
 ```sh
 mkdir -p .blood
 blood build liveliness_loopback.main -o .blood/liveliness-loopback
