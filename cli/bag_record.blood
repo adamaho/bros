@@ -12,7 +12,6 @@ priv struct BagRecording {
     topics: Vec<str>,
     duration_ns: u64,
     options: GraphListOptions,
-    announce: bool,
 }
 
 priv fn parse_bag_record(args: [str]) -> BagRecording fails { UsageError } {
@@ -22,7 +21,6 @@ priv fn parse_bag_record(args: [str]) -> BagRecording fails { UsageError } {
     let graph_args: Vec<str> = []
     let cache_set = false
     let storage_set = false
-    let announce = false
     let at: u64 = 0
     while at < args.len() {
         let flag = args[at]
@@ -30,12 +28,7 @@ priv fn parse_bag_record(args: [str]) -> BagRecording fails { UsageError } {
         if flag == "-d" || flag == "--max-bag-duration" {
             fail UsageError { message: "$flag splits and continues recording in ROS 2; bag splitting is unsupported. Use --duration SECONDS to stop after one segment." }
         }
-        if flag == "--announce" {
-            if announce { fail UsageError { message: "--announce may only be specified once" } }
-            announce = true
-            continue
-        }
-        if flag == "--discover-peers" {
+        if flag == "--discover-peers" || flag == "--announce" {
             graph_args.push(flag.clone())
             continue
         }
@@ -86,8 +79,7 @@ priv fn parse_bag_record(args: [str]) -> BagRecording fails { UsageError } {
     let .Some(duration_ns) = duration_ns else { fail UsageError { message: "bag record requires --duration SECONDS" } }
     if topics.is_empty() { fail UsageError { message: "bag record requires --topics" } }
     let options = parse_graph_list(graph_args, .BagRecord)?
-    if announce && !options.discover_peers { fail UsageError { message: "--announce requires --discover-peers" } }
-    BagRecording { path: move path, topics: move topics, duration_ns, options, announce }
+    BagRecording { path: move path, topics: move topics, duration_ns, options }
 }
 
 priv fn record_schema(type_name: str, topic: str) -> bros.bag.writer.Schema fails { BagError } {
@@ -329,26 +321,9 @@ priv fn record_bag(recording: BagRecording)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { UsageError, BagError, std.sys.IoError, std.Overflow, bros.TransportError } {
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), recording.options)?
-    if recording.announce {
-        let slot = recording.options.local_slot
-        validate_local_slot(domain, slot, true)?
-        provide { bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(domain, slot, []) } {
-            let timer = std.time.Timer.start()
-            let budget = recording.options.spin_ns
-            {
-                let listener = bros.rtps.LoopbackSpdpListener.open(domain, slot)?
-                defer bros.rtps.LoopbackSpdpListener.close(move listener)
-                bros.dds.enable_shared_spdp_multicast()?
-                while timer.elapsed_ns() < budget / 2 {
-                    bros.dds.MultiDiscovery.poll_peers(mut listener)?
-                    std.sys.Clock.sleep(std.time.nanos(std.num.min(RECORD_POLL_NS, (budget / 2).saturating_sub(timer.elapsed_ns()))))
-                }
-            }
-            while timer.elapsed_ns() < budget {
-                bros.Transport.poll()?
-                std.sys.Clock.sleep(std.time.nanos(std.num.min(RECORD_POLL_NS, budget.saturating_sub(timer.elapsed_ns()))))
-            }
-            let offers = bros.dds.TopicOffers.publishers()?
+    if recording.options.announce {
+        provide { bros.dds.MultiLoopback(domain, recording.options.local_slot, []) } {
+            let offers = discover_active_topic_offers(domain, recording.options)?
             let (configs, schemas, channels) = recording_plan(recording, offers)?
             write_recording_directory(recording.path, configs, schemas, channels, recording.duration_ns)?
         }

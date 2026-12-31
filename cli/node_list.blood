@@ -3,6 +3,7 @@ namespace bros_cli
 priv const DEFAULT_GRAPH_SPIN_NS: u64 = 5_000_000_000
 priv const MAX_GRAPH_SPIN_SECONDS: u64 = 10
 priv const GRAPH_POLL_NS: u64 = 10_000_000
+priv const ACTIVE_DISCOVERY_POLL_NS: u64 = 5_000_000
 priv const MAX_GRAPH_PEERS: u64 = 8
 priv const DISCOVERY_LOCAL_SLOT: u64 = 9
 
@@ -15,6 +16,7 @@ priv struct GraphListOptions {
     local_slot: u64,
     verbose: bool = false,
     discover_peers: bool = false,
+    announce: bool = false,
 }
 
 @derive(Copy, Eq)
@@ -39,6 +41,7 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
     let spin_ns: Option<u64> = .None
     let peer_slots: Vec<u64> = []
     let discover_peers = false
+    let announce = false
     let local_slot: Option<u64> = .None
     let include_hidden = false
     let show_types = false
@@ -72,6 +75,10 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
             "--count-actions" if kind == .Action && !count => count = true,
             "--count-nodes" if kind == .Node && !count => count = true,
             "--discover-peers" if !discover_peers => discover_peers = true,
+            "--announce" if kind == .TopicMeasurement || kind == .BagRecord => {
+                if announce { fail UsageError { message: "--announce may only be specified once" } }
+                announce = true
+            },
             "--spin-time" if spin_ns.is_none() => {
                 let error = UsageError { message: "--spin-time requires seconds from 0 to ${MAX_GRAPH_SPIN_SECONDS}" }
                 if at == args.len() { fail error }
@@ -102,6 +109,7 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
     if discover_peers && !peer_slots.is_empty() {
         fail UsageError { message: "--discover-peers and --peer-slot cannot be used together" }
     }
+    if announce && !discover_peers { fail UsageError { message: "--announce requires --discover-peers" } }
     if !discover_peers && peer_slots.is_empty() { peer_slots.push(0) }
     let local = if local_slot is .Some(slot) {
         if peer_slots.contains(slot) {
@@ -117,12 +125,12 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
         slot
     }
     (GraphListOptions { spin_ns: spin_ns ?? DEFAULT_GRAPH_SPIN_NS, include_hidden, show_types, count,
-        peer_slots: move peer_slots, local_slot: local, verbose, discover_peers }, operand)
+        peer_slots: move peer_slots, local_slot: local, verbose, discover_peers, announce }, operand)
 }
 
 priv fn graph_list_domain(value: Option<str>, options: GraphListOptions) -> u32 fails { UsageError } {
     let domain = parse_domain(value)?
-    if options.discover_peers { validate_local_slot(domain, options.local_slot)? }
+    if options.discover_peers { validate_local_slot(domain, options.local_slot, options.announce)? }
     for slot in options.peer_slots {
         validate_slots(domain, options.local_slot, slot)?
     }
@@ -142,6 +150,29 @@ priv fn prepare_graph_list(domain: u32, move options: GraphListOptions) -> Graph
     needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.Overflow } {
     if !options.discover_peers { return move options }
     provide { bros.rtps.SpdpSocket.Live } { listen_for_graph_peers(domain, move options)? }
+}
+
+// The caller provides one MultiLoopback for discovery and the subscriptions that follow.
+priv fn discover_active_topic_offers(domain: u32, options: GraphListOptions) -> Vec<bros.rtps.SedpEndpoint>
+    needs { bros.Transport, bros.dds.MultiDiscovery, bros.dds.SharedSpdp, bros.dds.TopicOffers,
+        std.sys.Net, std.sys.Clock, std.os.Libc }
+    fails { bros.TransportError, std.sys.IoError, std.Overflow } {
+    let timer = std.time.Timer.start()
+    let budget = options.spin_ns
+    provide { bros.rtps.SpdpSocket.Live } {
+        let listener = bros.rtps.LoopbackSpdpListener.open(domain, options.local_slot)?
+        defer bros.rtps.LoopbackSpdpListener.close(move listener)
+        bros.dds.enable_shared_spdp_multicast()?
+        while timer.elapsed_ns() < budget / 2 {
+            bros.dds.MultiDiscovery.poll_peers(mut listener)?
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(ACTIVE_DISCOVERY_POLL_NS, (budget / 2).saturating_sub(timer.elapsed_ns()))))
+        }
+    }
+    while timer.elapsed_ns() < budget {
+        bros.Transport.poll()?
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(ACTIVE_DISCOVERY_POLL_NS, budget.saturating_sub(timer.elapsed_ns()))))
+    }
+    bros.dds.TopicOffers.publishers()?
 }
 
 priv fn visible_node_names(nodes: [bros.graph.NodeInfo], include_hidden: bool) -> Vec<str> {

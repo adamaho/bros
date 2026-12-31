@@ -356,9 +356,11 @@ requests reliable or transient-local delivery only if every discovered
 publisher offers that policy.
 For `topic hz`, `topic bw`, and `topic delay`, `--discover-peers` listens
 for loopback multicast announcements for up to half of `--spin-time`.
-Monitoring uses the resulting set of up to eight slots for the whole run.
-If no peers announce, type lookup fails. To include a publisher on a new
-slot, restart the monitor while that publisher is announcing.
+Add `--announce` on Linux when peers need to discover the monitor before
+they offer topics. The monitor then subscribes with the same DDS participant
+it announced during discovery. Both modes monitor up to eight discovered
+peer slots. If no peers announce, type lookup fails. To include a publisher
+on a new slot, restart the monitor while that publisher is announcing.
 Passing either liveliness flag selects the sensor-data profile with the
 specified overrides, while still discovering the topic type.
 
