@@ -309,3 +309,58 @@ test "DDS inbox caps aggregate fragment memory including receipt bitmaps" {
     assert inbox.pending[0].sequence.sn == 1
     assert inbox.pending[0].bytes == FRAGMENT_BUFFER_BYTES / 2 + FRAGMENT_BUFFER_BYTES / 64
 }
+
+@derive(Copy)
+priv enum SampleWriterLoss { Expiry, Replacement, Retirement }
+
+test "DDS session forgets samples when a writer rematches before the next user datagram" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let sender = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let meta_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(meta)?)
+        let user_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(user)?)
+        let writer = match_endpoint(SAMPLE_WRITER_ID)
+        let announcement = participant_packet(SAMPLE_TEST_REMOTE, 100, 1, true, 1)?
+        let alive = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+        alive.push_bytes(match_sedp(writer, true, [0; 4], 1)?)
+        let first = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+        sample_test_fragment(mut first, sample_test_piece(9, 1, SAMPLE_TEST_BYTES[..4]))
+        let tail = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+        sample_test_fragment(mut tail, sample_test_piece(9, 2, SAMPLE_TEST_BYTES[4..]))
+        let prior = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 8, SAMPLE_TEST_BYTES)?
+        let restarted = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 1, SAMPLE_TEST_BYTES)?
+
+        for loss in [SampleWriterLoss.Expiry, SampleWriterLoss.Replacement, SampleWriterLoss.Retirement] {
+            let session = Session.new(SAMPLE_TEST_LOCAL, 100, 0, 1, match_config(), false)?
+            bros.udp.send(sender, meta_addr, announcement)?
+            bros.udp.send(sender, meta_addr, alive)?
+            bros.udp.send(sender, user_addr, prior)?
+            bros.udp.send(sender, user_addr, first)?
+            assert session.take(meta, user)? == .Some(SAMPLE_TEST_BYTES.to_vec())
+            assert session.inbox.pending.len() == 1
+
+            match loss {
+                .Expiry => std.sys.Clock.Test.advance(std.time.millis(5_000)),
+                .Replacement => bros.udp.send(sender, meta_addr, participant_packet([3; 12], 100, 1, true, 1)?)?,
+                .Retirement => {
+                    let retired = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+                    retired.push_bytes(match_retirement(3, 2, .Some(writer.endpoint_guid), []))
+                    bros.udp.send(sender, meta_addr, retired)?
+                },
+            }
+            let rematch = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+            rematch.push_bytes(match_sedp(writer, true, [0; 4], 3)?)
+            bros.udp.send(sender, meta_addr, announcement)?
+            bros.udp.send(sender, meta_addr, rematch)?
+            bros.udp.send(sender, user_addr, tail)?
+            assert session.take(meta, user)?.is_none()
+            assert session.peer.endpoints().len() == 1
+            bros.udp.send(sender, user_addr, restarted)?
+            assert session.take(meta, user)? == .Some(SAMPLE_TEST_BYTES.to_vec())
+        }
+    }
+}

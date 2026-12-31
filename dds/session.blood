@@ -152,6 +152,7 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     let now = std.sys.Clock.now()
     if session.last_peer_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
         session.peer = Peer.new(session.local, session.peer_meta.port(), session.config, session.publisher)?
+        reset_sample_writers(mut session.inbox)
         session.last_peer_spdp = .None
         session.next_sedp = 0
     }
@@ -161,12 +162,21 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         let .Some(datagram) = bros.udp.receive(meta, mut session.bytes, SESSION_MAX_DATAGRAM)? else { break }
         // Direct peers may send from an ephemeral port.
         if datagram.addr.ip() != session.peer_meta.ip() { continue }
+        let previous = session.peer.remote()
         let reply = observe_meta(mut session, now) catch {
             std.Malformed { .. } => continue,
             err => fail err,
         }
-        if reply is .Some(ack) && session.peer.remote() is .Some(remote) {
-            let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, remote, ack))?
+        // Apply each discovery datagram before reading the next one: the same
+        // writer GUID can rematch before any datagram arrives on the user socket.
+        let remote = session.peer.remote()
+        if remote != previous {
+            reset_sample_writers(mut session.inbox)
+        } else if remote is .Some(prefix) {
+            retain_sample_writers(mut session.inbox, prefix, session.peer.endpoints())
+        }
+        if reply is .Some(ack) && remote is .Some(prefix) {
+            let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, prefix, ack))?
         }
     }
 
