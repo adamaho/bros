@@ -1,5 +1,54 @@
 # ROS 2 Lyrical baseline
 
+## TF2 LookupTransform action round trips
+
+One persistent Blood client per trial sent 200 measured requests after
+readiness and warmup. All 1,600 measured calls across four pairs returned
+the expected transform. With the default 10 ms client polling interval,
+both servers had a median near 20.4 ms. The Blood server had a higher
+99th percentile in every pair.
+
+| Server | Trial p50 range | Trial p99 range |
+| --- | ---: | ---: |
+| Lyrical C++ `tf2_ros/buffer_server` | 20.354–20.448 ms | 21.121–22.647 ms |
+| Blood `buffer_server` | 20.372–20.399 ms | 30.587–30.791 ms |
+
+These timings include action traffic, polling and scheduling on a shared
+host after discovery. The Blood server also requested a 10 ms sleep
+between polls. See the [trial results and commands](examples/buffer_server/README.md)
+for CPU contention, fixture differences and timing boundaries.
+
+A separate [polling experiment](examples/buffer_server/README.md#polling-sensitivity)
+verified 7,200 calls across 36 trials. Reducing the Blood client and server
+polling intervals from 10 ms to 1 ms reduced the Blood p99 range from
+30.418–30.822 ms to 3.518–3.995 ms. With the same 1 ms client, stock C++
+measured 2.393–5.163 ms and had a lower p99 in four of six blocks. Faster
+polling used a larger average share of one CPU during the shorter trials.
+The defaults remain at 10 ms.
+
+## Burger exploration under encoder and gyro errors
+
+```sh
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-stress
+```
+
+This [offline Burger simulation](examples/burger_explore/README.md) uses a
+fixed stationary calibration sequence and varies motion noise across seeds
+137, 541 and 1729. Opposing wheel scale errors have different magnitudes,
+so the errors no longer cancel during straight motion.
+
+| Estimator | Encoder errors (left/right) | Completed | Scans per run | Change in free / occupied cells |
+| --- | --- | ---: | ---: | ---: |
+| Raw gyro | Both profiles | 0/6 | 1 | 0 / 0 |
+| Gyro with measured bias subtracted | Both profiles | 0/6 | 1 | 0 / 0 |
+| Wheel-assisted | +1.5% / −0.5% | 0/3 | 8 | +140 / +5 |
+| Wheel-assisted | −1.5% / +0.5% | 3/3 | 11 | +135 / +10 |
+
+All 18 trials stopped at zero twist. The command exits 1 because three
+wheel-assisted trials hit the 1,200-tick limit. Each map is compared with
+its own scans replayed at true poses. A run with only the startup scan can
+score perfect map overlap without exploring any new cells.
+
 ## Blood laser projection
 
 `blood bench` measures one projection and the lifetime of its returned
