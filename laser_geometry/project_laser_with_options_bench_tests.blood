@@ -1,0 +1,54 @@
+namespace bros.laser_geometry
+
+priv const BENCH_CHANNELS: u8 = CHANNEL_DEFAULT | CHANNEL_DISTANCE | CHANNEL_TIMESTAMP | CHANNEL_VIEWPOINT
+priv const BENCH_RANGE_CUTOFF: f64 = 4.0
+
+priv fn validate_channel_bench(scan: bros.sensor_msgs.msg.LaserScan, points: u64) fails { std.Overflow } {
+    let cloud = project_laser_with_options(scan, BENCH_RANGE_CUTOFF, BENCH_CHANNELS)?
+    validate_projection_layout(cloud, scan, points,
+        ["x", "y", "z", "intensity", "index", "distances", "stamps", "vp_x", "vp_y", "vp_z"])
+    let point: u64 = 0
+    for beam in 0..scan.ranges.len() {
+        if beam % 12 < 3 { continue }
+        let at = point * 40
+        validate_projection_xyz(cloud.data, at, scan, beam)
+        assert std.bytes.load_u32_le(cloud.data, at + 12) == scan.intensities[beam].to_bits()
+        assert std.bytes.load_u32_le(cloud.data, at + 16) == beam.to_u32()
+        assert std.bytes.load_u32_le(cloud.data, at + 20) == scan.ranges[beam].to_bits()
+        assert std.bytes.load_u32_le(cloud.data, at + 24) == (beam.to_f32() * scan.time_increment).to_bits()
+        assert std.bytes.load_u32_le(cloud.data, at + 28) == 0
+        assert std.bytes.load_u32_le(cloud.data, at + 32) == 0
+        assert std.bytes.load_u32_le(cloud.data, at + 36) == 0
+        point += 1
+    }
+    assert point == points
+}
+
+priv fn measure_project_laser_channels(mut b: std.perf.Bencher, beams: u64) -> u64 {
+    try {
+        let inputs = [projection_bench_scan(beams)]
+        let points = beams / 12 * 9
+        validate_channel_bench(inputs[0], points)?
+        b.set_bytes_per_iter(points * 40)
+        let sample = (points - 1) * 40
+        let checksum: u64 = 0
+        while b.step() {
+            let cloud = project_laser_with_options(inputs[(0u64).black_box()], BENCH_RANGE_CUTOFF, BENCH_CHANNELS)?
+            checksum = checksum.wrapping_add(cloud.data[sample.black_box()].to_u64())
+        }
+        checksum
+    } catch {
+        std.Overflow { .. } => {
+            assert false
+            0
+        }
+    }
+}
+
+pub fn bench_project_laser_channels_360(mut b: std.perf.Bencher) -> u64 {
+    measure_project_laser_channels(mut b, 360)
+}
+
+pub fn bench_project_laser_channels_1080(mut b: std.perf.Bencher) -> u64 {
+    measure_project_laser_channels(mut b, 1080)
+}

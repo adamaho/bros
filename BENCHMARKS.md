@@ -1,5 +1,79 @@
 # ROS 2 Lyrical baseline
 
+## Blood laser projection
+
+`blood bench` measures one projection and the lifetime of its returned
+`PointCloud2`, including a byte read into a checksum. Fixture creation and
+validation of the header, field layout and packed points happen before the
+timed loop. The synthetic scans span one turn and repeat a 12-beam pattern:
+one infinite range, one below minimum, one at 4 m and nine between 2 and
+2.75 m. At 360 and 1,080 beams, XYZ retains 300 and 900 points respectively
+(12 bytes/point). The options benchmark uses a 4 m exclusive cutoff and
+requests intensity, index, distance, timestamp and viewpoint. It retains
+270 and 810 points (40 bytes/point).
+
+The XYZ comparison copies the same benchmark file into the `c6376d0`
+checkout, before the channel-options change (`8eb381e`, integrated as
+`d4c0edd`). At `a55cb01`, XYZ delegates to the shared projector introduced
+in `1e0748c`. The channel runs measure `a55cb01` only. These are in-process
+Blood measurements on synthetic scans; they exclude serialization and
+transport.
+
+Both checkouts used Blood 0.0.28 (`de7e0ab5`, `-O3` benchmarks) on a shared
+Intel Core i7-7700K with Linux 7.0.0-48-generic (x86-64), pinned to logical
+CPU 3. Four consecutive XYZ pairs alternated which revision ran first:
+before/current, current/before, before/current, current/before. Four
+channel runs followed. Each invocation collected 15 samples per case
+with a 200 ms warmup target and a 600 ms total measurement target.
+
+The table reports the median and min–max of the four run medians.
+Allocation counts and cumulative heap bytes per projection were identical
+across the four runs of each case.
+
+| Projection | Revision | Beams | Median (µs) | Run median range (µs) | Allocs/projection | Heap bytes/projection |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| XYZ | `c6376d0` | 360 | 5.10 | 5.05–5.25 | 8 | 8,384 |
+| XYZ | `a55cb01` | 360 | 5.11 | 5.06–8.03 | 8 | 8,384 |
+| XYZ | `c6376d0` | 1,080 | 15.30 | 14.89–16.09 | 10 | 32,976 |
+| XYZ | `a55cb01` | 1,080 | 15.39 | 14.96–22.49 | 10 | 32,976 |
+| All channels | `a55cb01` | 360 | 7.29 | 7.11–11.89 | 12 | 34,144 |
+| All channels | `a55cb01` | 1,080 | 20.01 | 19.78–33.19 | 13 | 66,920 |
+
+XYZ allocation counts and heap bytes matched between revisions at both
+sizes. XYZ timing medians differed by less than 1% at both sizes, within
+the observed run-to-run variation.
+
+### Reproduce the laser projection runs
+
+From the checkout containing the benchmarks, copy the XYZ file unchanged
+into a detached baseline worktree and run the benchmarks sequentially:
+
+```sh
+(
+set -e
+current=$PWD
+before="$current/../bros-laser-before"
+xyz=laser_geometry/project_laser_bench_tests.blood
+channels=laser_geometry/project_laser_with_options_bench_tests.blood
+export BLOOD_JOBS=1 TMPDIR="$current/.blood/tmp"
+mkdir -p "$TMPDIR"
+git worktree add --detach "$before" c6376d0
+cp "$xyz" "$before/$xyz"
+
+run_bench() (
+  cd "$1"
+  taskset -c 3 blood --json bench "$2" --samples 15 --warmup-ms 200 --min-ms 600
+)
+for checkout in "$before" "$current" "$current" "$before" \
+                "$before" "$current" "$current" "$before"; do
+  run_bench "$checkout" "$xyz"
+done
+for run in 1 2 3 4; do
+  run_bench "$current" "$channels"
+done
+)
+```
+
 ## Blood and stock C++ GetParameters servers
 
 Both servers answer `/blood_parameters/get_parameters` with `use_sim_time`

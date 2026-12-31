@@ -1,0 +1,98 @@
+namespace bros.laser_geometry
+
+priv fn projection_bench_scan(beams: u64) -> bros.sensor_msgs.msg.LaserScan {
+    let angle_increment = std.f32.PI * 2.0 / beams.to_f32()
+    let ranges = Vec.with_capacity<f32>(beams)
+    let intensities = Vec.with_capacity<f32>(beams)
+    for beam in 0..beams {
+        let range = match beam % 12 {
+            0 => std.f32.INFINITY,
+            1 => 0.5,
+            2 => 4.0,
+            _ => 2.0 + (beam % 4).to_f32() * 0.25,
+        }
+        ranges.push(range)
+        intensities.push((beam % 64).to_f32())
+    }
+    bros.sensor_msgs.msg.LaserScan {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 9 },
+            frame_id: "laser",
+        },
+        angle_min: -std.f32.PI, angle_max: std.f32.PI - angle_increment, angle_increment,
+        time_increment: 0.1 / beams.to_f32(), scan_time: 0.1, range_min: 1.0, range_max: 8.0,
+        ranges: move ranges, intensities: move intensities,
+    }
+}
+
+priv fn validate_projection_layout(cloud: bros.sensor_msgs.msg.PointCloud2,
+    scan: bros.sensor_msgs.msg.LaserScan, points: u64, names: [str]) {
+    assert cloud.header.frame_id == scan.header.frame_id
+    assert cloud.header.stamp.sec == scan.header.stamp.sec
+    assert cloud.header.stamp.nanosec == scan.header.stamp.nanosec
+    assert cloud.height == 1 && cloud.width.to_u64() == points
+    assert !cloud.is_bigendian && !cloud.is_dense
+    let point_step = names.len() * 4
+    assert cloud.point_step.to_u64() == point_step
+    assert cloud.row_step.to_u64() == points * point_step
+    assert cloud.data.len() == cloud.row_step.to_u64()
+    assert cloud.fields.len() == names.len()
+    for i in 0..names.len() {
+        let field = cloud.fields[i]
+        let datatype = if names[i] == "index" { bros.sensor_msgs.msg.POINT_FIELD_INT32 }
+            else { bros.sensor_msgs.msg.POINT_FIELD_FLOAT32 }
+        assert field.name == names[i] && field.offset == i.to_u32() * 4
+        assert field.datatype == datatype && field.count == 1
+    }
+}
+
+priv fn validate_projection_xyz(data: [u8], at: u64, scan: bros.sensor_msgs.msg.LaserScan, beam: u64) {
+    let angle = scan.angle_min.to_f64() + beam.to_f64() * scan.angle_increment.to_f64()
+    let range = scan.ranges[beam].to_f64()
+    let x = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+    let y = std.f32.from_bits(std.bytes.load_u32_le(data, at + 4))
+    assert (x - (range * std.f64.cos(angle)).to_f32()).abs() < 0.000_01
+    assert (y - (range * std.f64.sin(angle)).to_f32()).abs() < 0.000_01
+    assert std.bytes.load_u32_le(data, at + 8) == 0
+}
+
+priv fn validate_xyz_bench(scan: bros.sensor_msgs.msg.LaserScan, points: u64) fails { std.Overflow } {
+    let cloud = project_laser(scan)?
+    validate_projection_layout(cloud, scan, points, ["x", "y", "z"])
+    let point: u64 = 0
+    for beam in 0..scan.ranges.len() {
+        if beam % 12 < 2 { continue }
+        validate_projection_xyz(cloud.data, point * 12, scan, beam)
+        point += 1
+    }
+    assert point == points
+}
+
+priv fn measure_project_laser(mut b: std.perf.Bencher, beams: u64) -> u64 {
+    try {
+        let inputs = [projection_bench_scan(beams)]
+        let points = beams / 12 * 10
+        validate_xyz_bench(inputs[0], points)?
+        b.set_bytes_per_iter(points * 12)
+        let sample = (points - 1) * 12
+        let checksum: u64 = 0
+        while b.step() {
+            let cloud = project_laser(inputs[(0u64).black_box()])?
+            checksum = checksum.wrapping_add(cloud.data[sample.black_box()].to_u64())
+        }
+        checksum
+    } catch {
+        std.Overflow { .. } => {
+            assert false
+            0
+        }
+    }
+}
+
+pub fn bench_project_laser_xyz_360(mut b: std.perf.Bencher) -> u64 {
+    measure_project_laser(mut b, 360)
+}
+
+pub fn bench_project_laser_xyz_1080(mut b: std.perf.Bencher) -> u64 {
+    measure_project_laser(mut b, 1080)
+}
