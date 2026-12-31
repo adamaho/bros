@@ -1,0 +1,242 @@
+namespace discover_once
+
+priv const SUBSCRIPTIONS_ANNOUNCER: u32 = 0x00000010
+priv const SUBSCRIPTIONS_DETECTOR: u32 = 0x00000020
+priv const SUBSCRIPTIONS_WRITER: [u8; 4] = [0, 0, 4, 0xc2]
+priv const SUBSCRIPTIONS_READER: [u8; 4] = [0, 0, 4, 0xc7]
+priv const CHATTER_WRITER: [u8; 4] = [0, 0, 1, 0x03]
+priv const CHATTER_TOPIC: str = "rt/chatter"
+priv const CHATTER_TYPE: str = "std_msgs::msg::dds_::String_"
+
+@derive(Copy)
+priv struct SendReader {
+    guid: [u8; 16]
+    port: u16
+}
+
+@derive(Copy)
+priv enum SendPublication { Pending, Sent, Acked }
+
+priv struct SendDiscovery {
+    subscriptions: bros.rtps.ReaderState
+    reader: Option<SendReader>
+    publication: SendPublication
+}
+
+priv fn send_once(text: str) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    try {
+        send_chatter(text)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("RTPS publish: ${kind.message()} ($path)")
+            1
+        },
+        std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("RTPS publish: sample or packet out of range")
+            1
+        },
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("RTPS publish: invalid sample or packet at offset $at")
+            1
+        },
+        std.os.Errno { .. } => {
+            std.sys.Stdio.eprintln("RTPS publish: could not generate participant GUID")
+            1
+        },
+    }
+}
+
+priv fn send_chatter(text: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, std.Overflow, std.Malformed } {
+    // DATA is the last submessage. Limit the String to one IPv4 UDP datagram.
+    if text.len() > MAX_UDP_BYTES - (20 + 16 + 24 + 9) { fail std.Overflow {} }
+    let sample = bros.encode_string(text)?
+    let ports = bros.addressing.unicast_ports(0, 1)?
+    let peer = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(0, 0)?.discovery)
+    let local = announcement(ports.discovery, .Active)?
+    local.participant.builtin_endpoint_set = SPDP_ENDPOINTS | PUBLICATIONS_ANNOUNCER | SUBSCRIPTIONS_DETECTOR
+    local.default_unicast = [bros.rtps.Udpv4Locator { address: LOOPBACK, port: ports.user }]
+    let prefix = guid_prefix(local.participant.participant_guid)
+    let writer = send_publication(prefix, ports.user)?
+    let discovery_fd = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+    defer std.sys.Net.close_quiet(move discovery_fd)
+    let user_fd = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+    defer std.sys.Net.close_quiet(move user_fd)
+    let bytes = std.bytes.Bytes.with_capacity(MAX_UDP_BYTES)
+    let state = SendDiscovery {
+        subscriptions: bros.rtps.ReaderState.new(), reader: .None, publication: .Pending,
+    }
+    let remote: Option<[u8; 12]> = .None
+    let timer = std.time.Timer.start()
+    let next_announcement: u64 = 0
+    let sequence: i64 = 1
+    while true {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= WAIT_MS { break }
+        if elapsed >= next_announcement {
+            bros.udp.send(discovery_fd, peer, bros.rtps.encode_spdp_packet(local, sequence)?)?
+            if remote is .Some(target) && !(state.publication is .Acked) {
+                bros.udp.send(discovery_fd, peer, send_publication_packet(prefix, target, writer, sequence.to_i32())?)?
+                state.publication = .Sent
+            }
+            sequence += 1
+            next_announcement = elapsed + ANNOUNCE_MS
+        }
+        bytes.clear()
+        let .Some(datagram) = bros.udp.receive(discovery_fd, mut bytes, MAX_UDP_BYTES)? else {
+            std.sys.Clock.sleep(std.time.millis(std.num.min(10, WAIT_MS - elapsed).to_i64()))
+            continue
+        }
+        if datagram.addr.ip() != peer.ip() { continue }
+        if remote.is_none() {
+            remote = send_peer(bytes, prefix, peer.port()) catch {
+                std.Malformed { .. } => continue,
+            }
+        }
+        let .Some(target) = remote else { continue }
+        let ack = send_discovery(mut state, bytes, prefix, target) catch {
+            std.Malformed { .. } => continue,
+        }
+        if ack is .Some(reply) {
+            bros.udp.send(discovery_fd, peer, publication_ack(prefix, target, reply))?
+        }
+        if state.publication is .Acked && state.reader is .Some(reader) {
+            let packet = send_packet(prefix, target)
+            let guid = reader.guid
+            let address = std.sys.SocketAddr.localhost(reader.port)
+            packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+                reader_id: [guid[12], guid[13], guid[14], guid[15]],
+                writer_id: CHATTER_WRITER,
+                writer_sn: 1,
+                inline_qos: .None,
+                payload: sample,
+            }, true)?)
+            bros.udp.send(user_fd, address, packet)?
+            std.sys.Stdio.write_out("RTPS publish: sent /chatter std_msgs/msg/String to reader ${std.enc.hex_str(guid)} at ${address.text()}\n")?
+            return
+        }
+    }
+    let waiting = if state.reader.is_none() { "matching SEDP /chatter subscription" } else { "SEDP publication ACK" }
+    fail std.sys.IoError { kind: .TimedOut, path: "waiting for $waiting from ${peer.text()}" }
+}
+
+priv fn send_peer(raw: [u8], local: [u8; 12], port: u16) -> Option<[u8; 12]> fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    let remote = message.header.guid_prefix
+    if remote == local || remote == [0; 12] { return .None }
+    let required = PUBLICATIONS_DETECTOR | SUBSCRIPTIONS_ANNOUNCER
+    for participant in bros.rtps.decode_spdp_packet(raw)? {
+        if guid_prefix(participant.participant_guid) != remote { continue }
+        if (participant.builtin_endpoint_set & required) != required { continue }
+        for locator in participant.metatraffic_unicast {
+            if locator.address == LOOPBACK && locator.port == port { return .Some(remote) }
+        }
+    }
+    .None
+}
+
+priv fn send_discovery(mut state: SendDiscovery, raw: [u8], local: [u8; 12], remote: [u8; 12])
+    -> Option<bros.rtps.AckNack> fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    if message.header.guid_prefix != remote { return .None }
+    let updated = SendDiscovery {
+        subscriptions: state.subscriptions, reader: state.reader, publication: state.publication,
+    }
+    let addressed_to_us = true
+    let ack: Option<bros.rtps.AckNack> = .None
+    while message.next()? is .Some(sub) {
+        if sub.id == INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
+            continue
+        }
+        if !addressed_to_us { continue }
+        if sub.id == bros.rtps.ACKNACK {
+            if updated.publication is .Sent {
+                let reply = bros.rtps.parse_acknack(sub)?
+                // This writer has only SN 1. Base 2 acknowledges it cumulatively.
+                if reply.reader_id == PUBLICATIONS_READER && reply.writer_id == PUBLICATIONS_WRITER
+                    && reply.reader_sn_state.base() == 2 && reply.reader_sn_state.num_bits() == 0 {
+                    updated.publication = .Acked
+                }
+            }
+            continue
+        }
+        if sub.id == bros.rtps.HEARTBEAT {
+            let beat = bros.rtps.parse_heartbeat(sub)?
+            if beat.writer_id != SUBSCRIPTIONS_WRITER { continue }
+            if beat.reader_id != SUBSCRIPTIONS_READER && beat.reader_id != [0; 4] { continue }
+            let response = updated.subscriptions.on_heartbeat(beat, SUBSCRIPTIONS_READER)?
+            if !beat.final_flag || !response.final_flag { ack = .Some(response) }
+            continue
+        }
+        let .Some(sample) = bros.rtps.decode_sedp_data(sub, remote)? else { continue }
+        if !(sample.kind is .Subscription) || !updated.subscriptions.deliver(sample.writer_sn) { continue }
+        if send_reader(sample.endpoint) is .Some(reader) { updated.reader = .Some(reader) }
+    }
+    state = move updated
+    ack
+}
+
+priv fn send_reader(endpoint: bros.rtps.SedpEndpoint) -> Option<SendReader> {
+    if endpoint.topic_name != CHATTER_TOPIC || endpoint.type_name != CHATTER_TYPE
+        || endpoint.endpoint_guid[15] != 0x04 || !(endpoint.reliability is .BestEffort)
+        || !(endpoint.durability is .Volatile) {
+        return .None
+    }
+    for locator in endpoint.unicast {
+        if locator.address == LOOPBACK {
+            return .Some(SendReader { guid: endpoint.endpoint_guid, port: locator.port })
+        }
+    }
+    .None
+}
+
+priv fn send_publication(prefix: [u8; 12], port: u16) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let guid: [u8; 16] = [0; 16]
+    for i in 0..12 { guid[i] = prefix[i] }
+    for i in 0..4 { guid[12 + i] = CHATTER_WRITER[i] }
+    bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
+        endpoint_guid: guid,
+        topic_name: CHATTER_TOPIC,
+        type_name: CHATTER_TYPE,
+        reliability: .BestEffort,
+        durability: .Volatile,
+        unicast: [bros.rtps.Udpv4Locator { address: LOOPBACK, port }],
+    }, .Publication)?
+}
+
+priv fn send_publication_packet(local: [u8; 12], remote: [u8; 12], publication: [u8], count: i32)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let packet = send_packet(local, remote)
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: PUBLICATIONS_READER,
+        writer_id: PUBLICATIONS_WRITER,
+        writer_sn: 1,
+        inline_qos: .None,
+        payload: publication,
+    }, true)?)
+    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: PUBLICATIONS_READER,
+        writer_id: PUBLICATIONS_WRITER,
+        first_sn: 1,
+        last_sn: 1,
+        count,
+        final_flag: false,
+        liveliness: false,
+    }, true)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn send_packet(local: [u8; 12], remote: [u8; 12]) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header {
+        minor: 3, vendor_id: [0; 2], guid_prefix: local,
+    }))
+    packet.push_bytes([INFO_DST, 1, 12, 0])
+    packet.push_bytes(remote)
+    move packet
+}
