@@ -1,0 +1,103 @@
+namespace bros.rtps
+
+@derive(Copy)
+pub enum ReassemblyError {
+    WrongSample,
+    SampleTooLarge,
+    InvalidFragment,
+    ConflictingFragment,
+}
+
+@derive(Copy)
+priv struct ReassemblySample {
+    writer_guid: [u8; 16],
+    writer_sn: i64,
+    sample_size: u32,
+    fragment_size: u16,
+}
+
+/// A one-shot assembler. The first valid DATA_FRAG fixes the writer GUID,
+/// sequence number, and fragmentation geometry. Use a fresh assembler for another sample.
+pub struct Reassembly {
+    priv max_sample_bytes: u32,
+    priv sample: Option<ReassemblySample>,
+    priv remaining: u64,
+    priv payload: Vec<u8>,
+    priv received: Vec<u8>,
+}
+
+/// Allocates nothing until the first valid fragment. A sample uses its declared
+/// byte length and one bitmap byte per eight fragments (rounded up).
+pub fn Reassembly.new(max_sample_bytes: u32) -> Reassembly {
+    Reassembly { max_sample_bytes, sample: .None, remaining: 0, payload: [], received: [] }
+}
+
+/// Inserts sample bytes from a DATA_FRAG. The caller supplies the full source
+/// writer GUID, whose entity ID must match the fragment. Inline QoS is not assembled.
+/// Returns the complete sample once, including its encapsulation. Identical
+/// duplicates are harmless; conflicting overlaps fail without changing the state.
+/// After completion, further well-formed fragments for that sample return None.
+pub fn Reassembly.insert(mut assembly: Reassembly, writer_guid: [u8; 16], frag: DataFrag)
+    -> Option<Vec<u8>> fails { ReassemblyError } {
+    if std.bytes.cmp(writer_guid[12..], frag.writer_id) != .Equal { fail .WrongSample }
+    if frag.sample_size > assembly.max_sample_bytes { fail .SampleTooLarge }
+    let sample_size = frag.sample_size.to_u64()
+    let size = frag.fragment_size.to_u64()
+    let count = frag.fragments_in_submessage.to_u64()
+    if frag.writer_sn <= 0 || sample_size < ENCAPSULATION_SIZE || size == 0 || size > sample_size
+        || frag.fragment_starting_num == 0 || count == 0 {
+        fail .InvalidFragment
+    }
+    let total = (sample_size + size - 1) / size
+    let first = frag.fragment_starting_num.to_u64() - 1
+    let end = first + count
+    if end > total { fail .InvalidFragment }
+    let start_byte = first * size
+    let end_byte = std.num.min(end * size, sample_size)
+    if frag.payload.len() != end_byte - start_byte { fail .InvalidFragment }
+
+    if assembly.sample is .Some(sample) {
+        if std.bytes.cmp(sample.writer_guid, writer_guid) != .Equal || sample.writer_sn != frag.writer_sn {
+            fail .WrongSample
+        }
+        if sample.sample_size != frag.sample_size || sample.fragment_size != frag.fragment_size {
+            fail .InvalidFragment
+        }
+        if assembly.remaining == 0 { return .None }
+    } else {
+        assembly.sample = .Some(ReassemblySample {
+            writer_guid, writer_sn: frag.writer_sn, sample_size: frag.sample_size, fragment_size: frag.fragment_size,
+        })
+        assembly.remaining = total
+        assembly.payload = Vec.filled(sample_size, 0)
+        assembly.received = Vec.filled((total + 7) / 8, 0)
+    }
+
+    // Check every overlap before copying even the new parts of an incoming run.
+    let added: u64 = 0
+    for index in first..end {
+        let mask: u8 = 1 << (index % 8).to_u8()
+        if (assembly.received[index / 8] & mask) == 0 {
+            added += 1
+        } else {
+            let from = index * size
+            let to = std.num.min(from + size, sample_size)
+            if std.bytes.cmp(assembly.payload[from..to], frag.payload[from - start_byte..to - start_byte]) != .Equal {
+                fail .ConflictingFragment
+            }
+        }
+    }
+    if added == 0 { return .None }
+
+    assembly.payload.copy_from_slice(start_byte, frag.payload, 0, frag.payload.len())
+    for index in first..end {
+        let mask: u8 = 1 << (index % 8).to_u8()
+        let byte = index / 8
+        assembly.received[byte] = assembly.received[byte] | mask
+    }
+    assembly.remaining -= added
+    if assembly.remaining != 0 { return .None }
+
+    assembly.received = []
+    .Some(std.mem.take(mut assembly.payload))
+}
