@@ -1,0 +1,33 @@
+namespace liveliness_loopback
+
+priv fn write_automatic()
+    needs { bros.Transport, bros.MatchedEvents, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.sys.IoError } {
+    let node = bros.Node.new("automatic_liveliness_writer", "/")?
+    let qos = bros.QoS { liveliness_lease_duration_ns: .Some(LEASE_NS), ..bros.QoS.default() }
+    let publisher = node.create_publisher<bros.std_msgs.msg.String>(TOPIC, qos)?
+    defer publisher.destroy()?
+    let discovery = std.time.Timer.start()
+    loop {
+        if discovery.elapsed_ms() >= TIMEOUT_MS {
+            fail std.sys.IoError { kind: .TimedOut, path: "automatic writer discovery" }
+        }
+        bros.Transport.poll()?
+        if publisher.take_publication_matched()? is .Some(status) {
+            if status != MATCH {
+                fail bros.TransportError.Backend { message: "automatic writer expected one reader match" }
+            }
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let quiet = std.time.Timer.start()
+    while quiet.elapsed_ns() < 3 * LEASE_NS {
+        bros.Transport.poll()?
+        if publisher.take_publication_matched()?.is_some() {
+            fail bros.TransportError.Backend { message: "automatic writer match changed while idle" }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.write_out("automatic writer: matched for three leases without publishing samples\n")?
+}

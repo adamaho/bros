@@ -1,0 +1,93 @@
+namespace bros.dds
+
+priv fn test_assertion_packet(packet: [u8], sn: i64) fails { std.Malformed, NotFound } {
+    let message = bros.rtps.parse_message(packet)?
+    assert message.header.guid_prefix == WLP_LOCAL
+    let destination = message.next()?.get()?
+    assert destination.id == PEER_INFO_DST && std.bytes.eq(destination.body, WLP_REMOTE)
+    let assertion = bros.rtps.parse_participant_liveliness(message.next()?.get()?, WLP_LOCAL)?.get()?
+    assert assertion.kind is .Automatic && assertion.writer_sn == sn
+}
+
+priv fn test_assertion_heartbeat(packet: [u8], sn: i64, final_flag: bool) fails { std.Malformed, NotFound } {
+    let message = bros.rtps.parse_message(packet)?
+    assert message.next()?.get()?.id == PEER_INFO_DST
+    let beat = bros.rtps.parse_heartbeat(message.next()?.get()?)?
+    assert beat.writer_id == WLP_WRITER && beat.reader_id == WLP_READER
+    assert beat.first_sn == sn && beat.last_sn == sn && beat.final_flag == final_flag && !beat.liveliness
+}
+
+test "Configured automatic DDS writer asserts on metatraffic and repairs one retained participant message" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(7412))?
+        defer std.sys.Net.close_quiet(move peer)
+        let peer_user = bros.udp.bind(std.sys.SocketAddr.localhost(7413))?
+        defer std.sys.Net.close_quiet(move peer_user)
+        let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(meta)?)
+        let config = session_config()
+        config.qos.liveliness_lease_duration_ns = .Some(1_000_000_000)
+        let writer = Session.new(WLP_LOCAL, 0, 0, 1, config, true)?
+        writer.poll(meta, user)?
+        let announcement = bros.rtps.decode_spdp_packet(session_test_datagram(peer)?)?
+        assert announcement[0].has_participant_message_writer()
+        assert announcement[0].participant_message_reader_reliability().is_none()
+
+        let spdp = topic_participant_packet(WLP_REMOTE, 0, 1, false, 1, 0)?
+        bros.udp.send(peer, target, spdp)?
+        writer.poll(meta, user)?
+        let _ = session_test_datagram(peer)? // SPDP reply.
+        let _ = session_test_datagram(peer)? // SEDP.
+        let bytes = std.bytes.Bytes.new()
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+        let enabled = topic_participant_packet(WLP_REMOTE, 0, 1, false, 2, bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?
+        bros.udp.send(peer, target, enabled)?
+        writer.poll(meta, user)?
+        test_assertion_packet(session_test_datagram(peer)?, 1)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 1, false)?
+        writer.poll(meta, user)?
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+        std.sim.ClockCtrl.advance(500_000_000)
+        writer.poll(meta, user)?
+        let _ = session_test_datagram(peer)? // Periodic SPDP.
+        let _ = session_test_datagram(peer)? // Periodic SEDP.
+        test_assertion_packet(session_test_datagram(peer)?, 2)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 2, false)?
+        assert bros.udp.receive(peer_user, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        assert writer.user_sn == 0
+
+        let wrong = directed_discovery_packet(WLP_REMOTE, WLP_OTHER)
+        wrong.push_bytes(match_ack(WLP_READER, WLP_WRITER, 3, [])?)
+        bros.udp.send(peer, target, wrong)?
+        let nack = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        nack.push_bytes(match_ack(WLP_READER, WLP_WRITER, 1, [1, 2])?)
+        bros.udp.send(peer, target, nack)?
+        writer.poll(meta, user)?
+        let gaps = session_test_datagram(peer)?
+        let message = bros.rtps.parse_message(gaps)?
+        assert message.next()?.get()?.id == PEER_INFO_DST
+        let gap = bros.rtps.parse_gap(message.next()?.get()?)?
+        assert gap.writer_id == WLP_WRITER && gap.reader_id == WLP_READER
+        let state = bros.rtps.ReaderState.new()
+        state.on_gap(gap)
+        assert state.next_expected() == 2
+        test_assertion_packet(session_test_datagram(peer)?, 2)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 2, false)?
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+        let ack = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        ack.push_bytes(bros.rtps.encode_acknack(bros.rtps.AckNack {
+            reader_id: WLP_READER, writer_id: WLP_WRITER, reader_sn_state: bros.rtps.SequenceNumberSet.new(3, [])?,
+            count: 2, final_flag: true,
+        }, true))
+        bros.udp.send(peer, target, ack)?
+        std.sim.ClockCtrl.advance(USER_HEARTBEAT_NS)
+        writer.poll(meta, user)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 2, true)?
+    }
+}

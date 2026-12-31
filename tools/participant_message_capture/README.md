@@ -1,8 +1,9 @@
 # Capture stock Fast DDS participant liveliness
 
 The Blood capture tool prints loopback IPv4 UDP traffic as hex: full RTPS
-datagrams for `WLP`, and serialized DATA payloads for `SPDP`, `PUBLICATION`,
-and `SUBSCRIPTION`. It uses Linux packet sockets (`CAP_NET_RAW`). Run it with
+datagrams for `WLP` and `WLP_ACK` (the latter also prints the ACKNACK base),
+and serialized DATA payloads for `SPDP`, `PUBLICATION`, and `SUBSCRIPTION`.
+It uses Linux packet sockets (`CAP_NET_RAW`). Run it with
 disposable stock peers in an isolated container. Only the stock peers
 participate in DDS discovery and liveliness.
 
@@ -55,6 +56,7 @@ endpoints (mask bits `0x400` and `0x800`) and omits
 
 The [Blood tests](../../participant_liveliness_tests.blood) use two full
 captured WLP datagrams and extracted discovery parameters. They verify the
-static codec and discovery metadata only. The capture does not exercise Blood
-as a DDS participant. The [automatic Loopback reader example](../../examples/liveliness_loopback/README.md#automatic-reader-with-stock-fast-dds)
-exercises live discovery and automatic lease renewal separately.
+static codec and discovery metadata only. The stock-only run above does not
+exercise Blood as a DDS participant. The [automatic Loopback reader](../../examples/liveliness_loopback/README.md#automatic-reader-with-stock-fast-dds)
+and [writer](../../examples/liveliness_loopback/README.md#automatic-writer-with-stock-fast-dds)
+examples exercise live discovery and automatic assertions.

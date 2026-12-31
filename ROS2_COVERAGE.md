@@ -130,6 +130,11 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   through three silent leases, and reported expiry on the original match
   after abrupt publisher loss. The second configured `MultiLoopback` peer
   slot was idle.
+- **Configured loopback:** The [automatic writer probe](examples/liveliness_loopback/README.md#automatic-writer-with-stock-fast-dds)
+  matches a stock reliable Lyrical Fast DDS reader and stays silent on the
+  user topic for three one-second leases. A loopback capture verifies
+  participant-message assertions and advancing stock ACKNACK bases.
+  The stock CLI does not report reader liveliness events.
 - **Wire fixture:** The [participant-message capture](tools/participant_message_capture/README.md)
   records automatic and manual-by-participant writer-liveliness DATA from
   unmodified Lyrical Fast DDS peers. Blood decodes both kinds and produces

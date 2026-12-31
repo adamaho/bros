@@ -723,11 +723,20 @@ accepts loopback datagrams from ephemeral UDP source ports and checks the RTPS
 prefix against the discovered participant.
 That prefix check does not authenticate the sender.
 
+A configured `dds.Loopback` topic publisher with a finite `.Automatic` lease
+advertises the built-in participant-message writer. Poll it more frequently
+than half the offered lease to send automatic assertions on the discovery
+socket, even when the publisher sends no topic samples. The built-in writer
+uses one retained assertion for reliable repair and has its own sequence
+numbers independent of topic DATA. A zero lease cannot keep a reader live.
+Automatic participant-message sending is limited to the configured single
+peer; it does not provide automatic publisher liveliness-loss events.
+
 The [DDS liveliness loopback example](examples/liveliness_loopback/README.md)
 uses `LivelinessEvents` on two live UDP peers to check an assertion without
 data, lease expiry, and recovery by writing on the existing match. Its
-[stock Fast DDS run](examples/liveliness_loopback/README.md#automatic-reader-with-stock-fast-dds)
-exercises automatic lease renewal while the publisher is idle.
+[stock Fast DDS runs](examples/liveliness_loopback/README.md#automatic-reader-with-stock-fast-dds)
+exercise automatic liveliness in both directions while the publisher is idle.
 
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `IncompatibleQoSEvents`. For a publisher

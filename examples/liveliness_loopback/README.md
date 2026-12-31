@@ -103,3 +103,43 @@ wait "$publisher" 2>/dev/null || true
 wait "$reader"
 SH
 ```
+
+## Automatic writer with stock Fast DDS
+
+The Blood writer uses configured `Loopback` (domain 0, slot 1) with a one-second
+automatic lease. It matches a stock Fast DDS subscription on slot 0 and polls
+for another three seconds without calling `publish()` or `assert_liveliness()`.
+The loopback capture checks for automatic participant messages and advancing
+built-in ACKNACK bases from the stock reader. This checks DDS wire receipt;
+`ros2 topic echo` does not report subscription liveliness status.
+
+```sh
+mkdir -p .blood
+blood build liveliness_loopback.main -o .blood/liveliness-loopback
+blood build participant_message_capture.main -o .blood/participant-message-capture
+docker run --init --rm --pull never --network none -i \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST -e PYTHONUNBUFFERED=1 \
+  -v "$PWD/.blood/liveliness-loopback:/live:ro" \
+  -v "$PWD/.blood/participant-message-capture:/capture:ro" \
+  ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5 \
+  timeout -k 2s 20s bash -se <<'SH'
+/capture >/tmp/wire.log &
+capture=$!
+ros2 topic echo /liveliness_chatter std_msgs/msg/String \
+  --qos-reliability reliable --qos-liveliness automatic \
+  --qos-liveliness-lease-duration-seconds 1 >/tmp/reader.log 2>&1 &
+reader=$!
+trap 'kill "$capture" "$reader" 2>/dev/null || true; cat /tmp/reader.log' EXIT
+until grep -q '^ready$' /tmp/wire.log; do
+  kill -0 "$capture" "$reader"
+  sleep 0.05
+done
+/live writer-automatic
+kill -0 "$reader"
+grep -q '^WLP .*000000010000000000000000$' /tmp/wire.log
+awk '$1 == "WLP_ACK" && $2 > 1 && $2 > latest { latest = $2; ++advances }
+     END { print "Advancing participant-message ACKs:", advances; exit !(advances >= 4) }' /tmp/wire.log
+test ! -s /tmp/reader.log
+SH
+```

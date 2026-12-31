@@ -1,0 +1,57 @@
+namespace bros.dds
+
+priv struct ParticipantMessageWriter {
+    writer: SessionWriter
+    reliable: bool = false
+    interval: u64
+    next_assertion: u64 = 0
+}
+
+priv fn new_participant_message_writer(local: [u8; 12], lease: u64)
+    -> ParticipantMessageWriter fails { bros.TransportError } {
+    // Every assertion supersedes the last. The generic writer repairs only
+    // the retained change and answers requests for evicted changes with GAP.
+    let history = writer_with_entity(local, bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID, 1) catch {
+        std.Malformed { .. } => fail .Backend { message: "DDS loopback requires a nonzero GUID prefix" },
+        std.Overflow { .. } => fail .Backend { message: "DDS participant message history depth is out of range" },
+    }
+    ParticipantMessageWriter {
+        writer: SessionWriter { history: move history, readers: [], next_repair: 0 },
+        interval: std.num.max(1, lease / 2),
+    }
+}
+
+priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWriter, peer: Peer) {
+    let reader: Option<[u8; 16]> = if peer.remote() is .Some(prefix) && peer.participant_message_reader.is_some() {
+        .Some(packet_guid(prefix, bros.rtps.PARTICIPANT_MESSAGE_READER_ID))
+    } else { .None }
+    let reliable = peer.participant_message_reader is .Some(.Reliable)
+    if messages.writer.readers.get_cloned(0) is .Some(current) {
+        if reader == .Some(current.guid) && reliable == messages.reliable { return }
+        messages.writer.history.unmatch_reader(current.guid)
+        messages.writer.readers.clear()
+    }
+    messages.reliable = reliable
+    let .Some(guid) = reader else { return }
+    if messages.writer.history.match_reader(guid) {
+        messages.writer.readers.push(SessionReaderRoute {
+            guid, port: peer.peer_port, next_heartbeat: 0, prefer_whole_repair: false,
+        })
+        messages.next_assertion = 0
+    }
+}
+
+priv fn progress_participant_message_writer(mut messages: ParticipantMessageWriter, meta: std.os.Fd, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let .Some(reader) = messages.writer.readers.get_cloned(0) else { return }
+    if now >= messages.next_assertion {
+        let payload = bros.rtps.participant_liveliness_payload(messages.writer.history.local, .Automatic)?
+        let sn = messages.writer.history.record(payload)?
+        messages.next_assertion = now.saturating_add(messages.interval)
+        messages.writer.readers[0].next_heartbeat = 0
+        if messages.writer.history.data(reader.guid, sn)? is .Some(packet) {
+            let _ = send_session_packet(meta, std.sys.SocketAddr.localhost(reader.port), packet)?
+        }
+    }
+    if messages.reliable { progress_session_writer(mut messages.writer, meta, now)? }
+}
