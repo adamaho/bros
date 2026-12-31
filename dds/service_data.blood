@@ -1,0 +1,62 @@
+namespace bros.dds
+
+// Maximum DATA body in an IPv4 UDP datagram, with just the RTPS and DATA headers.
+priv const MAX_SERVICE_DATA_BODY_BYTES: u64 = 65_507 - 20 - 4
+
+pub struct ServiceData {
+    pub data: bros.rtps.Data,
+    /// Identity of this DATA sample, independent of its related identity.
+    pub identity: bros.rtps.SampleIdentity,
+    pub related: Option<bros.rtps.SampleIdentity>,
+}
+
+/// Builds a directed, unfragmented service request or reply. The payload includes
+/// its encapsulation. Use distinct writer and reader entity IDs for each direction.
+pub fn service_data_packet(local: [u8; 12], reader: [u8; 16], writer_id: [u8; 4], sn: i64,
+    related: bros.rtps.SampleIdentity, payload: [u8],
+) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    // The directed packet uses the unknown vendor ID. Fast DDS 3.6.3 accepts
+    // the standard PID 0x0083 from this source and ignores the legacy alias.
+    let qos = bros.rtps.encode_related_sample_identity(related, true, [0; 2])?
+    if payload.len() > MAX_SAMPLE_BYTES - qos.len() { fail std.Overflow {} }
+    let data = bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: [reader[12], reader[13], reader[14], reader[15]],
+        writer_id,
+        writer_sn: sn,
+        inline_qos: .Some(qos.view_of()),
+        payload,
+    }, true)?
+    let remote: [u8; 12] = [0; 12]
+    for i in 0..12 { remote[i] = reader[i] }
+    let packet = directed_discovery_packet(local, remote)
+    packet.push_bytes(data)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+/// Parses one unfragmented, live DATA submessage after the caller resolves its
+/// source (including INFO_SRC, if applicable) and destination. The payload
+/// borrows the input and includes its encapsulation and any wire padding.
+/// Non-DATA or lifecycle samples return None; error offsets are body-relative.
+pub fn parse_service_data(sub: bros.rtps.Submessage, source: bros.rtps.Header)
+    -> Option<ServiceData> from { sub } fails { std.Malformed } {
+    if sub.id != bros.rtps.DATA || (sub.flags & 0x1c) != 4 { return .None }
+    if sub.body.len() > MAX_SERVICE_DATA_BODY_BYTES {
+        fail std.Malformed { at: MAX_SERVICE_DATA_BODY_BYTES }
+    }
+    let .Some(data) = bros.rtps.parse_live_data(sub)? else { return .None }
+    let related: Option<bros.rtps.SampleIdentity> = .None
+    if data.inline_qos is .Some(qos) {
+        let qos_start = sub.body.len() - data.payload.len() - qos.len()
+        related = bros.rtps.parse_related_sample_identity(.Some(qos), (sub.flags & 1) != 0, source.vendor_id) catch {
+            std.Malformed { at } => fail std.Malformed { at: qos_start + at }
+        }
+    }
+    .Some(ServiceData {
+        data,
+        identity: bros.rtps.SampleIdentity {
+            writer_guid: packet_guid(source.guid_prefix, data.writer_id),
+            sequence_number: data.writer_sn,
+        },
+        related,
+    })
+}

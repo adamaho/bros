@@ -1,0 +1,106 @@
+namespace bros.dds
+
+priv const SERVICE_CLIENT: [u8; 12] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+priv const SERVICE_SERVER: [u8; 12] = [1, 15, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+priv const REQUEST_WRITER: [u8; 16] = b"\x01\x0f\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x21\x03"
+priv const RESPONSE_READER: [u8; 16] = b"\x01\x0f\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x20\x04"
+priv const REQUEST_READER: [u8; 16] = b"\x01\x0f\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x00\x00\x30\x04"
+priv const RESPONSE_WRITER: [u8; 16] = b"\x01\x0f\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x00\x00\x31\x03"
+
+test "service DATA packet sends a directed request with the standard PID and unknown vendor ID" {
+    let related = bros.services.request_related_identity(RESPONSE_READER)
+    let raw = service_data_packet(SERVICE_CLIENT, REQUEST_READER, [0, 0, 0x21, 3], 7, related, [0, 1, 0, 0, 5])?
+    let message = bros.rtps.parse_message(raw)?
+    assert message.header.guid_prefix == SERVICE_CLIENT
+    assert message.header.vendor_id == [0; 2]
+    assert message.next()? is .Some(dst) && dst.id == 0x0e && std.bytes.eq(dst.body, SERVICE_SERVER)
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    assert sub.flags == 7
+    assert std.bytes.eq(sub.body[20..24], [0x83, 0, 24, 0])
+    assert std.bytes.eq(sub.body[24..40], RESPONSE_READER)
+    assert std.bytes.eq(sub.body[40..52], [255, 255, 255, 255, 0, 0, 0, 0, 1, 0, 0, 0])
+    let .Some(sample) = parse_service_data(sub, message.header)? else { fail std.Malformed { at: 40 } }
+    assert sample.data.reader_id == [0, 0, 0x30, 4]
+    assert sample.identity.writer_guid == REQUEST_WRITER && sample.identity.sequence_number == 7
+    assert sample.related is .Some(id) && id.sequence_number == bros.rtps.UNKNOWN_SEQUENCE_NUMBER
+    assert std.bytes.eq(sample.data.payload, [0, 1, 0, 0, 5])
+    assert message.next()?.is_none()
+}
+
+test "service DATA parser reads the Fast DDS PID pair and gates legacy-only replies by source vendor" {
+    // Little-endian Fast DDS 3.6.3 response layout: its DATA sequence is 9;
+    // the original request sequence 7 is carried under both PIDs.
+    let body: Vec<u8> = [
+        0, 0, 16, 0, 0, 0, 0x20, 4, 0, 0, 0x31, 3, 0, 0, 0, 0, 9, 0, 0, 0,
+        0x83, 0, 24, 0, 1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0x20, 4, 0, 0, 0, 0, 7, 0, 0, 0,
+        0x0f, 0x80, 24, 0, 1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 0x20, 4, 0, 0, 0, 0, 7, 0, 0, 0,
+        1, 0, 0, 0, 0, 1, 0, 0, 5, 0, 0, 0,
+    ]
+    let stock = bros.rtps.Header { minor: 5, vendor_id: [1, 15], guid_prefix: SERVICE_SERVER }
+    let other = bros.rtps.Header { minor: 5, vendor_id: [0; 2], guid_prefix: SERVICE_SERVER }
+    let sub = bros.rtps.Submessage { id: bros.rtps.DATA, flags: 7, body }
+    let .Some(reply) = parse_service_data(sub, stock)? else { fail std.Malformed { at: 0 } }
+    assert reply.identity.writer_guid == RESPONSE_WRITER && reply.identity.sequence_number == 9
+    assert reply.related is .Some(id) && id.writer_guid == RESPONSE_READER && id.sequence_number == 7
+    assert std.bytes.eq(reply.data.payload, body[80..])
+    let other_reply = parse_service_data(bros.rtps.Submessage { id: bros.rtps.DATA, flags: 7, body }, other)?
+    assert other_reply is .Some(sample) && sample.related.is_some()
+
+    // Change the standard PID to an unknown parameter, leaving the legacy alias.
+    let legacy = body.clone()
+    legacy[20] = 0xfe
+    let legacy_sub = bros.rtps.Submessage { id: bros.rtps.DATA, flags: 7, body: legacy }
+    let legacy_reply = parse_service_data(legacy_sub, stock)?
+    assert legacy_reply is .Some(sample) && sample.related.is_some()
+    let ignored_legacy = parse_service_data(bros.rtps.Submessage { id: bros.rtps.DATA, flags: 7, body: legacy }, other)?
+    assert ignored_legacy is .Some(sample) && sample.related.is_none()
+
+    let conflict = body.clone()
+    conflict[72] = 8
+    let bad_sub = bros.rtps.Submessage { id: bros.rtps.DATA, flags: 7, body: conflict }
+    let malformed = try parse_service_data(bad_sub, stock)
+    assert malformed is .Err(std.Malformed { at: 48 })
+}
+
+test "service DATA packet enforces the encapsulation and IPv4 UDP payload bounds" {
+    let related = bros.rtps.SampleIdentity { writer_guid: RESPONSE_READER, sequence_number: 7 }
+    let writer_id: [u8; 4] = [0, 0, 0x31, 3]
+    let short = try {
+        let _ = service_data_packet(SERVICE_SERVER, RESPONSE_READER, writer_id, 9, related, [0; 3])?
+        false
+    } catch {
+        std.Malformed { .. } => true
+        std.Overflow {} => false
+    }
+    assert short
+    let limit: u64 = 65_507 - 20 - 16 - 24 - 32
+    let payload: Vec<u8> = Vec.filled(limit + 1, 0)
+    let raw = service_data_packet(SERVICE_SERVER, RESPONSE_READER, writer_id, 9, related, payload[..limit])?
+    assert raw.len() == 65_507
+    let too_large = try {
+        let _ = service_data_packet(SERVICE_SERVER, RESPONSE_READER, writer_id, 9, related, payload)?
+        false
+    } catch {
+        std.Overflow {} => true
+        std.Malformed { .. } => false
+    }
+    assert too_large
+
+    let message = bros.rtps.parse_message(raw)?
+    let _ = message.next()?
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    let received = parse_service_data(sub, message.header)?
+    assert received is .Some(sample) && sample.data.payload.len() == limit
+    let truncated = bros.rtps.Submessage { id: bros.rtps.DATA, flags: 7, body: raw[40..95] }
+    let truncated_at = try {
+        let _ = parse_service_data(truncated, message.header)?
+        0u64
+    } catch {
+        std.Malformed { at } => at
+    }
+    assert truncated_at == 52
+    let oversized: Vec<u8> = Vec.filled(MAX_SERVICE_DATA_BODY_BYTES + 1, 0)
+    let oversized_sub = bros.rtps.Submessage { id: bros.rtps.DATA, flags: 7, body: oversized }
+    let oversized_result = try parse_service_data(oversized_sub, message.header)
+    assert oversized_result is .Err(std.Malformed { at }) && at == MAX_SERVICE_DATA_BODY_BYTES
+}
