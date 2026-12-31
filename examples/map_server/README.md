@@ -2,7 +2,9 @@
 
 This Blood example serves `nav_msgs/srv/GetMap` on `/map` for 30 seconds.
 It returns the simulator's static 82×82 room map in `odom`, with 5 cm cells,
-zero simulation timestamps, a free interior, and a one-cell occupied border.
+zero simulation timestamps, a free interior, and a one-cell occupied border
+by default. `--obstacle` marks column 45, row 41 occupied, matching
+`burger_udp --obstacle`. It can be combined with `--blood-peer`.
 It uses DDS domain 0 and loopback slots 1 and 2; the stock Fast DDS caller
 uses slot 0. With `--blood-peer`, the server instead accepts requests
 from a Blood `SerializedClient` on slot 13 and sends replies to slot 14.
@@ -33,7 +35,8 @@ SH
 ```
 
 The response has an origin of `(-2.05, -2.05, 0.0)` and 6,724 row-major
-cells: `100` on the border and `0` in the interior. Run the Blood codec and
+cells: `100` on the border and `0` in the interior except for the optional
+obstacle. Run the Blood codec and
 map tests with:
 
 ```sh
