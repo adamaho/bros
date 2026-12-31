@@ -1,6 +1,6 @@
 namespace rosidl_gen
 
-priv const USAGE: str = "Usage: rosidl_gen PACKAGE FILE.msg|FILE.srv|FILE.action [FILE ...]\n       rosidl_gen --type-hash PACKAGE FILE.msg|FILE.srv|FILE.action [DEP_PACKAGE DEP.msg ...]\nGenerate Blood bindings for the listed interfaces and write one source file to stdout.\nWith --type-hash, write the root RIHS01 hash to stdout. List all transitive dependencies as package/file pairs, including ServiceEventInfo and Time for services and actions, and UUID for actions.\n"
+priv const USAGE: str = "Usage: rosidl_gen [--service-events] PACKAGE FILE.msg|FILE.srv|FILE.action [FILE ...]\n       rosidl_gen --type-hash PACKAGE FILE.msg|FILE.srv|FILE.action [DEP_PACKAGE DEP.msg ...]\nGenerate Blood bindings for the listed interfaces and write one source file to stdout.\nWith --service-events, also generate each .srv introspection payload, which requires ServiceEventInfo and Time bindings.\nWith --type-hash, write the root RIHS01 hash to stdout. List all transitive dependencies as package/file pairs, including ServiceEventInfo and Time for services and actions, and UUID for actions.\n"
 
 pub fn main() -> u8 {
     provide { std.sys.Host } { run() }
@@ -12,7 +12,9 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return write_output(USAGE)
     }
     let type_hash = args.len() > 0 && args[0] == "--type-hash"
-    if args.len() < 2 || (type_hash && args.len() % 2 == 0) {
+    let service_events = args.len() > 0 && args[0] == "--service-events"
+    let package_index = if service_events { 1u64 } else { 0u64 }
+    if args.len() < package_index + 2 || (type_hash && args.len() % 2 == 0) {
         std.sys.Stdio.eprintln(USAGE.trim())
         return 2
     }
@@ -20,7 +22,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         if type_hash {
             hash_interface(args[1], args[2], args.view_of()[3..args.len()])?
         } else {
-            generate(args[0], args.view_of()[1..args.len()])?
+            generate(args[package_index], args.view_of()[package_index + 1..args.len()], service_events)?
         }
     } catch {
         InputError { path, line, detail } => {
@@ -59,7 +61,8 @@ priv enum HashInput {
     Action { schema: bros.rosidl.Action },
 }
 
-priv fn generate(package_name: str, paths: [str]) -> str needs { std.sys.Fs } fails { InputError } {
+priv fn generate(package_name: str, paths: [str], service_events: bool) -> str
+    needs { std.sys.Fs } fails { InputError } {
     let result = ""
     let seen: Set<str> = Set.new()
     for path in paths {
@@ -74,7 +77,7 @@ priv fn generate(package_name: str, paths: [str]) -> str needs { std.sys.Fs } fa
         let file = read_interface_file(path, filename, extension)?
         let generated = match extension {
             "msg" => generate_msg(package_name, file)?,
-            "srv" => generate_srv(package_name, file)?,
+            "srv" => generate_srv(package_name, file, service_events)?,
             _ => generate_action(package_name, file)?,
         }
         if !result.is_empty() { result.push("\n") }
@@ -197,9 +200,12 @@ priv fn parse_srv(package_name: str, file: InterfaceFile) -> bros.rosidl.Service
     }
 }
 
-priv fn generate_srv(package_name: str, file: InterfaceFile) -> str fails { InputError } {
+priv fn generate_srv(package_name: str, file: InterfaceFile, service_events: bool) -> str fails { InputError } {
     let service = parse_srv(package_name, file)?
-    bros.rosidl.generate_service(service) catch {
+    try {
+        if service_events { bros.rosidl.generate_service_with_event(service)? }
+        else { bros.rosidl.generate_service(service)? }
+    } catch {
         bros.rosidl.GenerateError.UnsupportedField { field, detail } => {
             let section: u64 = if (try bros.rosidl.generate_message(service.request())).is_err() { 0 } else { 1 }
             fail generation_error(file, section, field, detail)
