@@ -1,0 +1,106 @@
+namespace bros_cli
+
+test "param dump accepts a root-relative node and one trailing blood peer flag" {
+    let .Param(command) = parse_command(["param", "dump", "robot/camera", "--blood-peer"])? else {
+        assert false
+        return
+    }
+    assert command.action is .Dump
+    assert command.service == "/robot/camera/list_parameters"
+    assert command.blood_peer
+    assert (try parse_command(["param", "dump", "/bad-node"])).is_err()
+    assert (try parse_command(["param", "dump", "--blood-peer"])).is_err()
+    assert (try parse_command(["param", "dump", "/node", "--output-dir", "."])).is_err()
+    assert (try parse_command(["param", "dump", "/node", "--blood-peer", "--blood-peer"])).is_err()
+}
+
+test "param dump sorts mapping keys without detaching values from their wire names" {
+    let names = ["camera.rate", "camera.model", "camera-mode", "camera.gain.left", "camera.enabled", "camera.y"]
+    let values: Vec<bros.parameters.Value> = [.Integer(30), .String("true"), .NotSet, .Double(1.0), .Bool(true), .String("y")]
+    let wire = values.map { value => bros.rcl_interfaces.msg.ParameterValue.from_value(value) }
+    assert format_parameter_dump("/robot/camera", names, wire)? == """
+/robot/camera:
+  ros__parameters:
+    camera:
+      enabled: true
+      gain:
+        left: 1.0
+      model: 'true'
+      rate: 30
+      y: 'y'
+    camera-mode: null
+
+
+"""
+}
+
+test "param dump preserves YAML scalar types and renders arrays in Lyrical order" {
+    let names = ["bools", "bytes", "doubles", "empty", "ints", "strings", "on"]
+    let values: Vec<bros.parameters.Value> = [
+        .BoolArray([true, false]), .ByteArray([0, 65, 255]),
+        .DoubleArray([1.0e-7, -0.0, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY]),
+        .StringArray([]), .IntegerArray([-1, 2]),
+        .StringArray(["on", "42", "2026-01-01", "line\nnext", "plain", ""]),
+        .String("value"),
+    ]
+    let wire = values.map { value => bros.rcl_interfaces.msg.ParameterValue.from_value(value) }
+    let output = format_parameter_dump("/node", names, wire)?
+    assert output == r#"/node:
+  ros__parameters:
+    bools:
+    - true
+    - false
+    bytes:
+    - !!binary AA==
+    - !!binary QQ==
+    - !!binary /w==
+    doubles:
+    - 1.0e-07
+    - -0.0
+    - .nan
+    - .inf
+    - -.inf
+    empty: []
+    ints:
+    - -1
+    - 2
+    'on': value
+    strings:
+    - 'on'
+    - "42"
+    - "2026-01-01"
+    - "line\nnext"
+    - plain
+    - ''
+
+"#
+    let _ = yaml.Doc.parse(output)?
+}
+
+test "param dump handles an empty list and rejects inconsistent parameter replies" {
+    let integer = bros.rcl_interfaces.msg.ParameterValue.from_value(.Integer(1))
+    let unknown = bros.rcl_interfaces.msg.ParameterValue { r#type: 255 }
+    assert format_parameter_dump("/node", [], [])? == "/node:\n  ros__parameters: {}\n\n"
+    assert (try format_parameter_dump("/node", ["param"], [])).is_err()
+    assert (try format_parameter_dump("/node", ["param"], [unknown])).is_err()
+    assert (try format_parameter_dump("/node", ["a", "a"], [integer.clone(), integer.clone()])).is_err()
+    assert (try format_parameter_dump("/node", ["a.child", "a"], [integer.clone(), integer])).is_err()
+}
+
+test "param dump uses the remaining list deadline for get and releases the peer slots" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let remaining: u64 = 5_000_000
+        let timer = std.time.Timer.start()
+        std.sys.Clock.Test.advance(std.time.nanos(PARAM_DUMP_TIMEOUT_NS - remaining))
+        let service = "/absent/get_parameters"
+        let result = dump_parameters(domain, true, "/absent", ["sample"], timer) catch {
+            ParamError { message } => message,
+            _ => ?,
+        }
+        assert result == "timed out waiting for parameter service (/absent/get_parameters)"
+        assert timer.elapsed_ns() == PARAM_DUMP_TIMEOUT_NS
+        let client = bros.services.SerializedClient.open(domain, 13, 1, 2, service, GET_PARAMETERS_TYPE, 1)?
+        client.close()
+    }
+}

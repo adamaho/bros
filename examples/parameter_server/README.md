@@ -32,6 +32,7 @@ blood build bros_cli.main -o .blood/bros
 Start the server with `--blood-peer` and append the same flag to each
 `bros param` command. The CLI uses server slot pairs 1/2 for `get`, 3/4
 for `set`, 5/6 for `list`, and 11/12 for `describe`.
+`dump` calls `list`, then `get` on the same client slots.
 
 ```sh
 docker run --rm --network none \
@@ -45,6 +46,7 @@ docker run --rm --network none \
 
     /bros param get /blood_parameters camera.rate --blood-peer
     /bros param list /blood_parameters --blood-peer
+    /bros param dump /blood_parameters --blood-peer
     /bros param describe /blood_parameters camera.model --blood-peer
     /bros param set /blood_parameters camera.rate 60 --blood-peer
     /bros param get /blood_parameters camera.rate --blood-peer
@@ -55,8 +57,9 @@ docker run --rm --network none \
   '
 ```
 
-Expect rate `30`, the four camera parameter names, and a descriptor with
-`Read only: true`. Setting rate succeeds and the next `get` prints `60`.
+Expect rate `30`, the four camera parameter names, a YAML dump with those
+values under `/blood_parameters` → `ros__parameters` → `camera`, and a
+descriptor with `Read only: true`. Setting rate succeeds and the next `get` prints `60`.
 Setting the model fails with a read-only rejection; the final `get` still
 prints `demo`.
 

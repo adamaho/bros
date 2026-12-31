@@ -690,6 +690,7 @@ feedback topic and goal, result, and cancel services. Both topic searches find
 ```sh
 .blood/bros param get /robot/state_publisher use_sim_time
 .blood/bros param list /robot/state_publisher
+.blood/bros param dump /robot/state_publisher
 .blood/bros param describe /robot/state_publisher use_sim_time
 .blood/bros param set /robot/state_publisher use_sim_time true
 ```
@@ -700,6 +701,22 @@ parameter and prints its type and value, for example
 `Boolean value is: False`. `list` recursively lists the node's
 parameters in alphabetical order, one indented name per line.
 `describe` shows the declared type, read-only flag and available constraints.
+
+`dump` writes a ROS 2 YAML parameter document to stdout. The absolute node
+name is the top-level key, `ros__parameters` holds the values, and dots in
+parameter names become nested mappings. Keys are sorted in each mapping.
+Scalar and array elements retain their YAML types, including `null` for
+unset values and `!!binary` elements in byte arrays. YAML quoting and byte
+layout can differ from stock `ros2 param dump`. An empty array carries no
+element type in YAML; empty arrays, nulls, non-finite doubles, and binary
+elements are outside the `bros` parameter override input subset.
+
+`dump` uses one recursive list request, then one bulk get request within the
+same eight-second deadline. It does not take an atomic snapshot or batch large
+requests: names and values must fit unfragmented DDS service payloads
+(up to 65,415 bytes each). Duplicates, names that collide with a nested
+mapping, paths deeper than 64 components, and emitted keys over 1,024 bytes
+are rejected.
 
 `set` updates one parameter and prints `Set parameter successful` when the
 node accepts it. Pass `VALUE` as one argument in the same single-line YAML
@@ -716,12 +733,13 @@ produces an error. For example, `bros param delete /blood_parameters
 camera.rate --blood-peer` exercises the rejection path: the example
 server declares `camera.rate` as a static integer.
 
-Discovery and the reply share a five-second timeout. Usage errors exit 2;
+For all parameter commands except `dump`, discovery and the reply share a
+five-second timeout. Usage errors exit 2;
 an unavailable parameter, rejected update, timeout, or invalid reply exits 1.
 
 These commands use UDPv4 loopback and `ROS_DOMAIN_ID` as above, with
 DDS slots 1 and 2 for `bros` and slot 0 for the stock ROS peer. Append
-`--blood-peer` to these commands to use slots 13 and 14 and
+`--blood-peer` to any parameter command to use slots 13 and 14 and
 target the matching service pair of the
 [Blood parameter server example](../examples/parameter_server/README.md).
 Start that server with `--blood-peer` as well, and run the commands
@@ -1283,17 +1301,22 @@ Expect `/first_tf` and `/second_tf`. The CLI uses local slot `2`.
 Stock ROS parameter server → `bros param`, inside a fresh container:
 
 ```sh
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 ros2 run tf2_ros static_transform_publisher \
   --frame-id world --child-frame-id sensor \
   --ros-args -r __node:=param_peer -r __ns:=/interop &
 peer=$!
 /bros param get /interop/param_peer use_sim_time
 /bros param list /interop/param_peer
+/bros param dump /interop/param_peer > /tmp/bros-params.yaml
+ros2 param dump /interop/param_peer --no-daemon --timeout 5 > /tmp/ros-params.yaml
+diff -u /tmp/ros-params.yaml /tmp/bros-params.yaml
 /bros param set /interop/param_peer use_sim_time true
 /bros param get /interop/param_peer use_sim_time
 kill "$peer"
 ```
 
 Expect `Boolean value is: False` from the first `get`, indented names
-including `frame_id` and `use_sim_time` from `list`, then
+including `frame_id` and `use_sim_time` from `list`, matching YAML from both
+dump commands, then
 `Set parameter successful` and `Boolean value is: True`.

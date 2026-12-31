@@ -1,0 +1,131 @@
+namespace bros_cli
+
+// Fast DDS can take a three-second heartbeat interval per call to advance a
+// late-joining reliable reader beyond previous replies.
+priv const PARAM_DUMP_TIMEOUT_NS: u64 = 8_000_000_000
+
+priv fn dump_parameters(domain: u32, blood_peer: bool, node: str, names: [str], timer: std.time.Timer) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.TransportError, ParamError } {
+    if names.is_empty() { return format_parameter_dump(node, names, [])? }
+    let service = "$node/get_parameters"
+    let response = try {
+        let request = bros.rcl_interfaces.srv.GetParametersRequest { names: names.to_vec() }.encode()?
+        if request.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+        let payload = call_parameter_service(domain, blood_peer, service, GET_PARAMETERS_TYPE, timer, request,
+            PARAM_DUMP_TIMEOUT_NS)?
+        bros.rcl_interfaces.srv.GetParametersResponse.decode(payload)?
+    } catch {
+        std.Malformed { .. } => fail ParamError { message: "invalid parameter service data ($service)" },
+        std.Overflow { .. } => fail ParamError { message: "parameter service request is too large ($service)" },
+        _ => ?,
+    }
+    format_parameter_dump(node, names, response.values)?
+}
+
+priv struct DumpEntry {
+    path: Vec<str>,
+    index: u64,
+}
+
+priv fn format_parameter_dump(node: str, names: [str], values: [bros.rcl_interfaces.msg.ParameterValue]) -> str
+    fails { ParamError } {
+    if names.len() != values.len() {
+        fail ParamError { message: "expected ${names.len()} parameter values, got ${values.len()}" }
+    }
+    if names.is_empty() { return "$node:\n  ros__parameters: {}\n\n" }
+    let entries: Vec<DumpEntry> = []
+    for index in 0..names.len() {
+        let path = names[index].split(".")
+        if path.len() > 64 { fail ParamError { message: "parameter dump nesting exceeds 64 components" } }
+        entries.push(DumpEntry { path: move path, index })
+    }
+    entries.sort_by { a, b => std.slice.cmp(a.path, b.path) }
+
+    let output = "$node:\n  ros__parameters:\n"
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let path = entry.path
+        let shared: u64 = 0
+        if i > 0 {
+            let previous = entries[i - 1].path
+            while shared < previous.len() && shared < path.len() && previous[shared] == path[shared] {
+                shared += 1
+            }
+            if shared == previous.len() {
+                fail ParamError { message: "duplicate or conflicting parameter name ${std.json.encode(names[entry.index])}" }
+            }
+        }
+        let value = values[entry.index].to_value() catch {
+            bros.rcl_interfaces.msg.ParameterValueError.UnknownType { tag } =>
+                fail ParamError { message: "Unknown parameter type '$tag' for parameter ${std.json.encode(names[entry.index])}" },
+        }
+        for depth in shared..path.len() {
+            let indent = std.text.repeat("  ", depth + 2)
+            let key = parameter_dump_string(path[depth], true)
+            if key.len() > 1024 { fail ParamError { message: "parameter dump key exceeds 1024 YAML bytes" } }
+            output.push("$indent$key:")
+            if depth + 1 == path.len() {
+                push_parameter_dump_value(mut output, indent, value)
+            } else { output.push("\n") }
+        }
+    }
+    output.push("\n")
+    output
+}
+
+priv fn push_parameter_dump_value(mut output: str, indent: str, value: bros.parameters.Value) {
+    match value {
+        .NotSet => output.push(" null\n"),
+        .Bool(v) => output.push(" $v\n"),
+        .Integer(v) => output.push(" $v\n"),
+        .Double(v) => output.push(" ${parameter_dump_double(v)}\n"),
+        .String(v) => output.push(" ${parameter_dump_string(v)}\n"),
+        .ByteArray(v) => push_parameter_dump_sequence(mut output, indent, v, parameter_dump_byte),
+        .BoolArray(v) => push_parameter_dump_sequence(mut output, indent, v, std.text.show<bool>),
+        .IntegerArray(v) => push_parameter_dump_sequence(mut output, indent, v, std.text.show<i64>),
+        .DoubleArray(v) => push_parameter_dump_sequence(mut output, indent, v, parameter_dump_double),
+        .StringArray(v) => push_parameter_dump_sequence(mut output, indent, v, |item| parameter_dump_string(item)),
+    }
+}
+
+priv fn push_parameter_dump_sequence<T>(mut output: str, indent: str, values: [T], format: T -> str) {
+    if values.is_empty() { output.push(" []\n") }
+    else {
+        output.push("\n")
+        for value in values { output.push("$indent- ${format(value)}\n") }
+    }
+}
+
+priv fn parameter_dump_byte(value: u8) -> str {
+    // Lyrical's PyYAML emits each Python bytes object as a binary scalar.
+    "!!binary ${std.enc.base64_str([value], .Standard)}"
+}
+
+priv fn parameter_dump_double(value: f64) -> str {
+    if value.is_nan() { return ".nan" }
+    if value.is_infinite() { return if value < 0.0 { "-.inf" } else { ".inf" } }
+    let text = format_parameter_double(value)
+    if text.contains(".") { return text }
+    let exponent = text.find("e") ?? text.len()
+    // YAML 1.1 requires a decimal point even if the exponent is present.
+    "${text[..exponent]}.0${text[exponent..]}"
+}
+
+priv fn parameter_dump_string(value: str, key: bool = false) -> str {
+    if value.is_empty() { return "''" }
+    let first = value.byte(0)
+    if !(std.text.is_ascii_alpha(first) || first == '_' || first == '/') { return quoted_yaml_string(value) }
+    for at in 0..value.len() {
+        let byte = value.byte(at)
+        if !(std.text.is_ascii_alnum(byte) || byte == '_' || byte == '/' || byte == '-' || byte == '.') {
+            return quoted_yaml_string(value)
+        }
+    }
+    // PyYAML leaves y/n keys alone, but ROS parameter overrides accept y/n values as booleans.
+    match std.text.ascii_lower_str(value) {
+        "y" | "n" if !key => "'$value'",
+        "yes" | "no" | "on" | "off" | "true" | "false" | "null" => "'$value'",
+        _ => value.clone(),
+    }
+}
