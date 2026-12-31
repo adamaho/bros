@@ -58,9 +58,9 @@ test "DDS topic discovery accepts subscription-only peers and retires SEDP endpo
     }
 }
 
-test "DDS topic discovery reports capacity before acknowledging an unrecorded publication or subscription" {
+test "DDS topic and service discovery report capacity before acknowledging an unrecorded endpoint" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        for publisher in [true, false] {
+        for (publisher, services) in [(true, false), (false, false), (true, true), (false, true)] {
             let domain: u32 = 205
             let source = GRAPH_TEST_LOCAL
             let ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
@@ -68,7 +68,8 @@ test "DDS topic discovery reports capacity before acknowledging an unrecorded pu
             defer std.sys.Net.close_quiet(move meta)
             let destination = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery)
             let cache = bros.graph.Cache.new()
-            let reader = GraphReader.open_topics(domain, 1, [0])?
+            let reader = if services { GraphReader.open_services(domain, 1, [0])? }
+                else { GraphReader.open_topics(domain, 1, [0])? }
             defer reader.close(mut cache)
             let kind: u8 = if publisher { 3 } else { 4 }
             let sedp = SharedSedp.new(source, ports.user)?
@@ -76,10 +77,13 @@ test "DDS topic discovery reports capacity before acknowledging an unrecorded pu
             reader.poll(mut cache)?
             let _ = session_test_datagram(meta)?
 
+            let category = if services { "service" } else { "topic" }
+            let wire_type = if services { "nav_msgs::srv::dds_::GetMap_Response_" } else { "std_msgs::msg::dds_::String_" }
             let samples: Vec<SedpSample> = []
             for key in 1..=PEER_MAX_TOPIC_ENDPOINTS {
                 let id: [u8; 4] = [0, (key / 256).to_u8(), (key % 256).to_u8(), kind]
-                samples.push(sedp.announce_named(id, GRAPH_QOS, "rt/topic$key", "std_msgs::msg::dds_::String_")?)
+                let name = if services { "rr/map${key}Reply" } else { "rt/topic$key" }
+                samples.push(sedp.announce_named(id, GRAPH_QOS, name, wire_type.clone())?)
             }
             for packet in sedp.packets(reader.local, samples, .None, .None, 8192)? {
                 bros.udp.send(meta, destination, packet)?
@@ -87,14 +91,18 @@ test "DDS topic discovery reports capacity before acknowledging an unrecorded pu
             }
             assert reader.topic_endpoints().len() == PEER_MAX_TOPIC_ENDPOINTS
 
-            let service = sedp.announce_named([0, 1, 2, kind], GRAPH_QOS,
-                "rr/mapReply", "nav_msgs::srv::dds_::GetMap_Response_")?
-            for packet in sedp.packets(reader.local, [service], .None, .None, 8192)? {
+            let unrelated = if services {
+                sedp.announce_named([0, 1, 2, kind], GRAPH_QOS, "rt/odom", "nav_msgs::msg::dds_::Odometry_")?
+            } else {
+                sedp.announce_named([0, 1, 2, kind], GRAPH_QOS, "rr/mapReply", "nav_msgs::srv::dds_::GetMap_Response_")?
+            }
+            for packet in sedp.packets(reader.local, [unrelated], .None, .None, 8192)? {
                 bros.udp.send(meta, destination, packet)?
                 reader.poll(mut cache)?
             }
             assert reader.topic_endpoints().len() == PEER_MAX_TOPIC_ENDPOINTS
-            let extra = sedp.announce_named([0, 1, 1, kind], GRAPH_QOS, "rt/extra", "std_msgs::msg::dds_::String_")?
+            let extra_name = if services { "rr/extraReply" } else { "rt/extra" }
+            let extra = sedp.announce_named([0, 1, 1, kind], GRAPH_QOS, extra_name.clone(), wire_type)?
             let beat = SedpHeartbeat { first_sn: 1, last_sn: extra.sequence_number(), count: 1 }
             let publication: Option<SedpHeartbeat> = if publisher { .Some(beat) } else { .None }
             let subscription: Option<SedpHeartbeat> = if publisher { .None } else { .Some(beat) }
@@ -106,7 +114,7 @@ test "DDS topic discovery reports capacity before acknowledging an unrecorded pu
                 assert false
                 return
             }
-            assert message == "DDS topic discovery capacity exhausted: more than 256 topic $direction from one participant"
+            assert message == "DDS $category discovery capacity exhausted: more than 256 $category $direction from one participant"
             let bytes = std.bytes.Bytes.new()
             assert bros.udp.receive(meta, mut bytes, 8192)?.is_none()
             assert reader.topic_endpoints().len() == PEER_MAX_TOPIC_ENDPOINTS
@@ -118,7 +126,7 @@ test "DDS topic discovery reports capacity before acknowledging an unrecorded pu
             reader.poll(mut cache)?
             bros.udp.send(meta, destination, overflow[0])?
             reader.poll(mut cache)?
-            assert reader.topic_endpoints().any { endpoint => endpoint.topic_name == "rt/extra" }
+            assert reader.topic_endpoints().any { endpoint => endpoint.topic_name == extra_name }
         }
     }
 }
@@ -152,5 +160,21 @@ test "DDS service discovery excludes unrelated topics and malformed services" {
         assert endpoints.len() == 2
         assert (endpoints.any { endpoint => endpoint.topic_name == "rq/mapRequest" })
         assert (endpoints.any { endpoint => endpoint.topic_name == "rr/mapReply" })
+
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        reader.poll(mut cache)?
+        assert reader.topic_endpoints().is_empty()
+        let replacement = SharedSedp.new(GRAPH_TEST_LOCAL, ports.user)?
+        let next = replacement.announce_named([0, 0, 1, 4], GRAPH_QOS,
+            "rq/new_mapRequest", "nav_msgs::srv::dds_::GetMap_Request_")?
+        let noise = replacement.announce_named([0, 0, 1, 3], GRAPH_QOS,
+            "rt/odom", "nav_msgs::msg::dds_::Odometry_")?
+        bros.udp.send(meta, destination, replacement.participant_packet(domain, 0, 1)?)?
+        for packet in replacement.packets(reader.local, [next, noise], .None, .None, 8192)? {
+            bros.udp.send(meta, destination, packet)?
+        }
+        reader.poll(mut cache)?
+        let current = reader.topic_endpoints()
+        assert current.len() == 1 && current[0].topic_name == "rq/new_mapRequest"
     }
 }
