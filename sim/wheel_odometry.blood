@@ -1,0 +1,145 @@
+namespace bros.sim
+
+pub struct WheelOdometryConfig {
+    pub wheel_radius: f64,
+    pub wheel_separation: f64,
+    pub left_joint: str,
+    pub right_joint: str,
+    pub odom_frame: str,
+    pub base_frame: str,
+}
+
+pub fn WheelOdometryConfig.burger() -> WheelOdometryConfig {
+    WheelOdometryConfig {
+        wheel_radius: WHEEL_RADIUS,
+        wheel_separation: WHEEL_SEPARATION,
+        left_joint: "wheel_left_joint",
+        right_joint: "wheel_right_joint",
+        odom_frame: ODOM_FRAME,
+        base_frame: BASE_FRAME,
+    }
+}
+
+@derive(Copy)
+pub enum WheelOdometryError {
+    InvalidConfig,
+    InvalidTimestamp,
+    NonIncreasingTimestamp,
+    InvalidWheelPositions,
+    NonFiniteMotion,
+}
+
+@derive(Copy)
+priv struct WheelSample {
+    stamp_ns: i64,
+    left: f64,
+    right: f64,
+}
+
+/// Planar, no-slip odometry from unwrapped wheel positions in radians.
+pub struct WheelOdometry {
+    priv config: WheelOdometryConfig,
+    priv previous: Option<WheelSample>,
+    priv x: f64,
+    priv y: f64,
+    priv yaw: f64,
+}
+
+/// Start at the odometry origin facing +X. Geometry is in meters.
+pub fn WheelOdometry.new(move config: WheelOdometryConfig) -> WheelOdometry fails { WheelOdometryError } {
+    if !config.wheel_radius.is_finite() || config.wheel_radius <= 0.0 ||
+        !config.wheel_separation.is_finite() || config.wheel_separation <= 0.0 ||
+        config.left_joint.is_empty() || config.right_joint.is_empty() || config.left_joint == config.right_joint ||
+        config.odom_frame.is_empty() || config.base_frame.is_empty() || config.odom_frame == config.base_frame {
+        fail .InvalidConfig
+    }
+    WheelOdometry { config: move config, previous: .None, x: 0.0, y: 0.0, yaw: 0.0 }
+}
+
+/// Start a new sampling interval after a known clock or encoder jump, keeping
+/// the current pose. The next valid message establishes a fresh baseline.
+pub fn WheelOdometry.reset_baseline(mut odom: WheelOdometry) {
+    odom.previous = .None
+}
+
+/// Produce odometry stamped with the input time, with body-frame twist averaged
+/// over the interval. The first sample establishes a baseline and returns None.
+/// Only the named wheel positions are used; velocity and effort are ignored.
+/// Timestamps must increase strictly. A failed update leaves all state intact.
+/// Covariances are zero for this ideal model.
+pub fn WheelOdometry.update(mut odom: WheelOdometry, joints: bros.sensor_msgs.msg.JointState)
+    -> Option<bros.nav_msgs.msg.Odometry> fails { WheelOdometryError } {
+    let stamp = joints.header.stamp
+    let stamp_ns = stamp.to_ns() catch { _ => fail .InvalidTimestamp }
+    let (left, right) = wheel_positions(odom.config, joints)?
+    let sample = WheelSample { stamp_ns, left, right }
+    let .Some(previous) = odom.previous else {
+        odom.previous = .Some(sample)
+        return .None
+    }
+    if stamp_ns <= previous.stamp_ns { fail .NonIncreasingTimestamp }
+
+    let dt = (stamp_ns - previous.stamp_ns).to_f64() / 1_000_000_000.0
+    let left_distance = (left - previous.left) * odom.config.wheel_radius
+    let right_distance = (right - previous.right) * odom.config.wheel_radius
+    let distance = left_distance * 0.5 + right_distance * 0.5
+    let turn = (right_distance - left_distance) / odom.config.wheel_separation
+    let yaw = odom.yaw + turn
+    let linear = distance / dt
+    let angular = turn / dt
+    if !yaw.is_finite() || !linear.is_finite() || !angular.is_finite() {
+        fail .NonFiniteMotion
+    }
+
+    // The exact circular arc's chord points along the midpoint heading.
+    // The sinc form also converges smoothly to straight-line motion.
+    let half_turn = turn * 0.5
+    let chord = distance * (if half_turn == 0.0 { 1.0 } else { half_turn.sin() / half_turn })
+    let (sin_heading, cos_heading) = std.f64.sin_cos(odom.yaw + half_turn)
+    let x = odom.x + chord * cos_heading
+    let y = odom.y + chord * sin_heading
+    if !x.is_finite() || !y.is_finite() { fail .NonFiniteMotion }
+
+    odom.previous = .Some(sample)
+    odom.x = x
+    odom.y = y
+    odom.yaw = yaw
+    .Some(bros.nav_msgs.msg.Odometry {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: odom.config.odom_frame.clone() },
+        child_frame_id: odom.config.base_frame.clone(),
+        pose: bros.geometry_msgs.msg.PoseWithCovariance {
+            pose: bros.geometry_msgs.msg.Pose {
+                position: bros.geometry_msgs.msg.Point { x, y, z: 0.0 },
+                orientation: yaw_rotation(yaw),
+            },
+            covariance: [0.0; 36],
+        },
+        twist: bros.geometry_msgs.msg.TwistWithCovariance {
+            twist: bros.geometry_msgs.msg.Twist {
+                linear: bros.geometry_msgs.msg.Vector3 { x: linear, y: 0.0, z: 0.0 },
+                angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: angular },
+            },
+            covariance: [0.0; 36],
+        },
+    })
+}
+
+priv fn wheel_positions(config: WheelOdometryConfig, joints: bros.sensor_msgs.msg.JointState)
+    -> (f64, f64) fails { WheelOdometryError } {
+    if joints.name.len() != joints.position.len() { fail .InvalidWheelPositions }
+    let left: Option<f64> = .None
+    let right: Option<f64> = .None
+    for i in 0..joints.name.len() {
+        if joints.name[i] == config.left_joint {
+            if left.is_some() { fail .InvalidWheelPositions }
+            left = .Some(joints.position[i])
+        } else if joints.name[i] == config.right_joint {
+            if right.is_some() { fail .InvalidWheelPositions }
+            right = .Some(joints.position[i])
+        }
+    }
+    let .Some(left_position) = left else { fail .InvalidWheelPositions }
+    let .Some(right_position) = right else { fail .InvalidWheelPositions }
+    if !left_position.is_finite() || !right_position.is_finite() { fail .InvalidWheelPositions }
+    (left_position, right_position)
+}

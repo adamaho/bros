@@ -1,0 +1,144 @@
+namespace bros.sim
+
+test "wheel odometry tracks Burger straight, turning, arc, and stop trajectories" {
+    let drive = Drive.new()
+    let odom = WheelOdometry.new(WheelOdometryConfig.burger())?
+    // Start before zero and include subsecond steps on either side.
+    let ns: i64 = -1_250_000_000
+    assert odom.update(drive.joint_state(bros.builtin_interfaces.msg.Time.from_ns(ns)?))? is .None
+
+    let trajectory: [(f64, f64, i64); 6] = [
+        (0.1, 0.0, 750_000_000),
+        (0.0, 0.5, 500_000_000),
+        (0.1, 0.5, 2_000_000_000),
+        (0.0, 0.0, 250_000_000),
+        (-0.1, -0.5, 2_000_000_000),
+        (0.1, 1e-8, 1_000_000_000),
+    ]
+    for (linear, angular, dt) in trajectory {
+        drive.step(linear, angular, dt.to_u64())?
+        ns += dt
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+        let joints = drive.joint_state(stamp)
+        joints.name = ["wheel_right_joint", "caster_joint", "wheel_left_joint"]
+        joints.position = [drive.right_angle, 99.0, drive.left_angle]
+        joints.velocity = []
+        let .Some(actual) = odom.update(joints)? else {
+            assert false
+            return
+        }
+        let expected = drive.odometry(stamp)
+        assert actual.header.stamp.to_ns()? == ns
+        assert actual.header.frame_id == expected.header.frame_id
+        assert actual.child_frame_id == expected.child_frame_id
+        let p = actual.pose.pose.position
+        let q = actual.pose.pose.orientation
+        assert (p.x - expected.pose.pose.position.x).abs() < 1e-12
+        assert (p.y - expected.pose.pose.position.y).abs() < 1e-12
+        assert p.z == 0.0 && q.x == 0.0 && q.y == 0.0
+        assert (q.z - expected.pose.pose.orientation.z).abs() < 1e-12
+        assert (q.w - expected.pose.pose.orientation.w).abs() < 1e-12
+        let v = actual.twist.twist.linear
+        let w = actual.twist.twist.angular
+        assert (v.x - linear).abs() < 1e-12 && v.y == 0.0 && v.z == 0.0
+        assert (w.z - angular).abs() < 1e-12 && w.x == 0.0 && w.y == 0.0
+    }
+}
+
+test "wheel odometry rejects timestamp errors and rebases after explicit time jumps" {
+    let drive = Drive.new()
+    let odom = WheelOdometry.new(WheelOdometryConfig.burger())?
+    let initial = bros.builtin_interfaces.msg.Time { sec: 100, nanosec: 500_000_000 }
+    let next = bros.builtin_interfaces.msg.Time { sec: 101, nanosec: 0 }
+    assert odom.update(drive.joint_state(initial))? is .None
+    drive.step(0.1, 0.0, 500_000_000)?
+
+    let malformed = bros.builtin_interfaces.msg.Time { sec: 101, nanosec: 1_000_000_000 }
+    assert (try odom.update(drive.joint_state(malformed))) is .Err(.InvalidTimestamp)
+    assert (try odom.update(drive.joint_state(initial))) is .Err(.NonIncreasingTimestamp)
+    let earlier = bros.builtin_interfaces.msg.Time { sec: -10, nanosec: 0 }
+    assert (try odom.update(drive.joint_state(earlier))) is .Err(.NonIncreasingTimestamp)
+    let .Some(first) = odom.update(drive.joint_state(next))? else {
+        assert false
+        return
+    }
+    assert (first.pose.pose.position.x - 0.05).abs() < 1e-12
+    assert (first.twist.twist.linear.x - 0.1).abs() < 1e-12
+
+    // A known clock reset may coincide with the encoder origin changing.
+    let restarted = Drive.new()
+    odom.reset_baseline()
+    assert odom.update(restarted.joint_state(earlier))? is .None
+    restarted.step(0.1, 0.0, 1_000_000_000)?
+    let after_reset = bros.builtin_interfaces.msg.Time { sec: -9, nanosec: 0 }
+    let .Some(second) = odom.update(restarted.joint_state(after_reset))? else {
+        assert false
+        return
+    }
+    assert (second.pose.pose.position.x - 0.15).abs() < 1e-12
+    assert (second.twist.twist.linear.x - 0.1).abs() < 1e-12
+
+    odom.reset_baseline()
+    let resume = bros.builtin_interfaces.msg.Time { sec: 2_000_000_000, nanosec: 0 }
+    assert odom.update(restarted.joint_state(resume))? is .None
+    let resumed = bros.builtin_interfaces.msg.Time { sec: 2_000_000_000, nanosec: 1 }
+    let .Some(stopped) = odom.update(restarted.joint_state(resumed))? else {
+        assert false
+        return
+    }
+    assert (stopped.pose.pose.position.x - 0.15).abs() < 1e-12
+    assert stopped.twist.twist.linear.x == 0.0
+}
+
+test "wheel odometry validates geometry and wheel positions without consuming a failed sample" {
+    let invalid = WheelOdometryConfig.burger()
+    invalid.wheel_radius = 0.0
+    assert (try WheelOdometry.new(move invalid)) is .Err(.InvalidConfig)
+    let invalid = WheelOdometryConfig.burger()
+    invalid.wheel_separation = std.f64.NAN
+    assert (try WheelOdometry.new(move invalid)) is .Err(.InvalidConfig)
+
+    let odom = WheelOdometry.new(WheelOdometryConfig {
+        wheel_radius: 0.5, wheel_separation: 2.0,
+        left_joint: "left", right_joint: "right",
+        odom_frame: "wheel_odom", base_frame: "chassis",
+    })?
+    let joints = bros.sensor_msgs.msg.JointState {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+            frame_id: "ignored",
+        },
+        name: ["left", "right"],
+        position: [4.0, 5.0],
+        velocity: [],
+        effort: [],
+    }
+    assert odom.update(joints)? is .None
+    joints.header.stamp.nanosec = 1
+    joints.position = [6.0]
+    assert (try odom.update(joints)) is .Err(.InvalidWheelPositions)
+    joints.position = [6.0, 8.0]
+    joints.name = ["left", "other"]
+    assert (try odom.update(joints)) is .Err(.InvalidWheelPositions)
+    joints.name = ["left", "right", "right"]
+    joints.position = [6.0, 8.0, 8.0]
+    assert (try odom.update(joints)) is .Err(.InvalidWheelPositions)
+    joints.name = ["left", "right"]
+    joints.position = [std.f64.INFINITY, 8.0]
+    assert (try odom.update(joints)) is .Err(.InvalidWheelPositions)
+    joints.position = [std.f64.MAX, std.f64.MAX]
+    assert (try odom.update(joints)) is .Err(.NonFiniteMotion)
+
+    joints.header.stamp.sec = 1
+    joints.header.stamp.nanosec = 0
+    joints.position = [6.0, 8.0]
+    let .Some(actual) = odom.update(joints)? else {
+        assert false
+        return
+    }
+    assert actual.header.frame_id == "wheel_odom" && actual.child_frame_id == "chassis"
+    assert actual.twist.twist.linear.x == 1.25
+    assert actual.twist.twist.angular.z == 0.25
+    assert (actual.pose.pose.position.x - 5.0 * std.f64.sin(0.25)).abs() < 1e-12
+    assert (actual.pose.pose.position.y - 5.0 * (1.0 - std.f64.cos(0.25))).abs() < 1e-12
+}
