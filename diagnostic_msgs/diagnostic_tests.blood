@@ -1,0 +1,107 @@
+namespace bros.diagnostic_msgs.msg
+
+// Stock ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization.
+// GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1:glibc.malloc.tcache_count=0
+// gave zeroed internal alignment bytes.
+priv fn lyrical_diagnostics() -> [u8; 136] {
+    [
+        0, 1, 0, 0, 0xf4, 0xff, 0xff, 0xff,
+        0x59, 1, 0, 0, 5, 0, 0, 0,
+        0x62, 0x61, 0x73, 0x65, 0, 0, 0, 0,
+        2, 0, 0, 0, 1, 0, 0, 0,
+        6, 0, 0, 0, 0x6d, 0x6f, 0x74, 0x6f,
+        0x72, 0, 0, 0, 5, 0, 0, 0,
+        0x77, 0x61, 0x72, 0x6d, 0, 0, 0, 0,
+        3, 0, 0, 0, 0x6d, 0x31, 0, 0,
+        2, 0, 0, 0, 5, 0, 0, 0,
+        0x74, 0x65, 0x6d, 0x70, 0, 0, 0, 0,
+        3, 0, 0, 0, 0x34, 0x32, 0, 0,
+        5, 0, 0, 0, 0x75, 0x6e, 0x69, 0x74,
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0, 3, 0, 0, 4, 0, 0, 0,
+        0x67, 0x70, 0x73, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+test "diagnostic messages match stock Lyrical CDR1 in both directions" {
+    assert KeyValue.type_name() == "diagnostic_msgs/msg/KeyValue"
+    assert DiagnosticStatus.type_name() == "diagnostic_msgs/msg/DiagnosticStatus"
+    assert DiagnosticArray.type_name() == "diagnostic_msgs/msg/DiagnosticArray"
+    assert OK == 0 && WARN == 1 && ERROR == 2 && STALE == 3
+
+    let fixture = lyrical_diagnostics()
+    let array: DiagnosticArray = bros.Message.decode(fixture)?
+    assert array.header.stamp.sec == -12 && array.header.stamp.nanosec == 345
+    assert array.header.frame_id == "base" && array.status.len() == 2
+    let motor = array.status[0]
+    assert motor.level == WARN && motor.name == "motor"
+    assert motor.message == "warm" && motor.hardware_id == "m1"
+    assert motor.values.len() == 2
+    assert motor.values[0].key == "temp" && motor.values[0].value == "42"
+    assert motor.values[1].key == "unit" && motor.values[1].value == ""
+    let gps = array.status[1]
+    assert gps.level == STALE && gps.name == "gps"
+    assert gps.message == "" && gps.hardware_id == "" && gps.values.is_empty()
+    assert array.encode()?.view_of() == fixture[..]
+
+    // Stock standalone serialization of the first status matches the
+    // aligned slice in the array with its own encapsulation.
+    let status_fixture = std.bytes.Bytes.new()
+    status_fixture.push_bytes(fixture[..4])
+    status_fixture.push_bytes(fixture[28..105])
+    let status: DiagnosticStatus = bros.Message.decode(status_fixture)?
+    assert status.encode()?.view_of() == status_fixture.view_of()
+    assert motor.encode()?.view_of() == status_fixture.view_of()
+
+    let pair_fixture: [u8; 23] = [
+        0, 1, 0, 0, 5, 0, 0, 0,
+        0x74, 0x65, 0x6d, 0x70, 0, 0, 0, 0,
+        3, 0, 0, 0, 0x34, 0x32, 0,
+    ]
+    let pair: KeyValue = bros.Message.decode(pair_fixture)?
+    assert pair.key == "temp" && pair.value == "42"
+    assert pair.encode()?.view_of() == pair_fixture[..]
+    assert motor.values[0].encode()?.view_of() == pair_fixture[..]
+}
+
+test "diagnostic array preserves empty sequences and accepts any octet level" {
+    let empty: [u8; 24] = [
+        0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let array: DiagnosticArray = bros.Message.decode(empty)?
+    assert array.status.is_empty()
+    assert array.encode()?.view_of() == empty[..]
+
+    let fixture = lyrical_diagnostics()
+    fixture[28] = 255
+    fixture[21] = 0xa5 // Nonzero internal padding is valid CDR.
+    let decoded: DiagnosticArray = bros.Message.decode(fixture)?
+    assert decoded.status[0].level == 255
+    fixture[21] = 0
+    assert decoded.encode()?.view_of() == fixture[..]
+}
+
+test "diagnostic array rejects truncation, extra bytes, and impossible sequence counts" {
+    let fixture = lyrical_diagnostics()
+    for length in 0..fixture.len() {
+        let truncated: Result<DiagnosticArray, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert truncated.is_err()
+    }
+    let extra = fixture[..].to_vec()
+    extra.push(0)
+    let trailing: Result<DiagnosticArray, std.Malformed> = try bros.Message.decode(extra)
+    assert trailing.is_err()
+
+    let counts: [u64; 2] = [24, 56]
+    for at in counts {
+        let invalid = fixture
+        for offset in at..(at + 4) {
+            invalid[offset] = 0xff
+        }
+        let oversized: Result<DiagnosticArray, std.Malformed> = try bros.Message.decode(invalid)
+        assert oversized.is_err()
+    }
+}
