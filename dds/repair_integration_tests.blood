@@ -1,0 +1,121 @@
+namespace bros.dds
+
+priv const REPAIR_WRITER: [u8; 12] = [1; 12]
+priv const REPAIR_READER: [u8; 12] = [2; 12]
+priv const REPAIR_PORT: u16 = 7411
+priv const REPAIR_TYPE: str = "example/msg/Sample"
+priv const REPAIR_ONE: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+priv const REPAIR_TWO: [u8; 8] = [0, 1, 0, 0, 2, 0, 0, 0]
+priv const REPAIR_THREE: [u8; 8] = [0, 1, 0, 0, 3, 0, 0, 0]
+
+priv fn repair_endpoint() -> bros.rtps.SedpEndpoint {
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: packet_guid(REPAIR_WRITER, SAMPLE_WRITER_ID),
+        topic_name: "rt/test",
+        type_name: "example::msg::dds_::Sample_",
+        reliability: .Reliable,
+        durability: .Volatile,
+        unicast: [bros.rtps.Udpv4Locator { address: PACKET_LOOPBACK, port: REPAIR_PORT }],
+    }
+}
+
+priv fn repair_submessage(packet: [u8], source: [u8; 12], destination: [u8; 12])
+    -> bros.rtps.Submessage fails { std.Malformed } {
+    let message = bros.rtps.parse_message(packet)?
+    assert message.header.guid_prefix == source
+    let .Some(info) = message.next()? else { fail std.Malformed { at: 20 } }
+    assert info.id == SAMPLE_INFO_DST && std.bytes.eq(info.body, destination)
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    let id = sub.id
+    let flags = sub.flags
+    assert message.next()?.is_none()
+    bros.rtps.Submessage { id, flags, body: packet[40..] }
+}
+
+priv fn request_dropped_data(mut writer: Writer, mut inbox: ReliableInbox, reader: [u8; 16])
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let writers = [repair_endpoint()]
+    assert writer.match_reader(reader)
+    assert writer.record(REPAIR_ONE)? == 1
+    let .Some(first) = writer.data(reader, 1)? else { fail std.Malformed { at: 0 } }
+    assert inbox.receive(first, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
+    assert writer.record(REPAIR_TWO)? == 2
+    // Capture the original datagram, but drop it before it reaches the inbox.
+    let .Some(dropped) = writer.data(reader, 2)? else { fail std.Malformed { at: 0 } }
+    assert writer.record(REPAIR_THREE)? == 3
+    let .Some(third) = writer.data(reader, 3)? else { fail std.Malformed { at: 0 } }
+    assert inbox.receive(third, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
+    assert inbox.take() == .Some(REPAIR_ONE.to_vec())
+    assert inbox.take().is_none()
+
+    let .Some(heartbeat) = writer.heartbeat(reader)? else { fail std.Malformed { at: 0 } }
+    let replies = inbox.receive(heartbeat, REPAIR_READER, REPAIR_WRITER, writers)?
+    assert replies.len() == 1 && replies[0].port == REPAIR_PORT
+    let sub = repair_submessage(replies[0].packet, REPAIR_READER, REPAIR_WRITER)?
+    let ack = bros.rtps.parse_acknack(sub)?
+    assert ack.writer_id == SAMPLE_WRITER_ID && ack.reader_id == SAMPLE_READER_ID
+    assert ack.count == 1 && !ack.final_flag
+    let state = ack.reader_sn_state
+    assert state.base() == 2 && state.num_bits() == 1 && state.requests(2)
+    // The one little-endian bitmap word has only its most significant bit set.
+    assert (sub.flags & 1) == 1 && std.bytes.eq(sub.body[20..24], [0, 0, 0, 0x80])
+    assert inbox.take().is_none()
+    writer.receive(replies[0].packet)?
+    dropped
+}
+
+test "reliable DDS repair exchanges DATA and ACKNACK datagrams after one dropped sample" {
+    let writer = Writer.new(REPAIR_WRITER, 3)?
+    let inbox = ReliableInbox.new(3, REPAIR_TYPE)
+    let reader = packet_guid(REPAIR_READER, SAMPLE_READER_ID)
+    let writers = [repair_endpoint()]
+    let dropped = request_dropped_data(mut writer, mut inbox, reader)?
+    let .Some(repair) = writer.repair(reader)? else { fail std.Malformed { at: 0 } }
+    assert repair.count == 1 && repair.heartbeat
+    let samples = repair.samples()
+    assert samples.len() == 1 && samples[0] == 2
+    assert writer.gap_packet(repair).is_none()
+    let .Some(resent) = writer.data(reader, samples[0])? else { fail std.Malformed { at: 0 } }
+    let data = bros.rtps.parse_data(repair_submessage(resent, REPAIR_WRITER, REPAIR_READER)?)?
+    assert data.writer_sn == 2 && std.bytes.eq(data.payload, REPAIR_TWO)
+    assert std.bytes.eq(resent, dropped)
+    assert inbox.receive(resent, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
+    assert inbox.take() == .Some(REPAIR_TWO.to_vec())
+    assert inbox.take() == .Some(REPAIR_THREE.to_vec())
+    assert inbox.take().is_none()
+    assert inbox.receive(resent, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
+    assert inbox.take().is_none()
+
+    let .Some(heartbeat) = writer.heartbeat(reader)? else { fail std.Malformed { at: 0 } }
+    let replies = inbox.receive(heartbeat, REPAIR_READER, REPAIR_WRITER, writers)?
+    assert replies.len() == 1 && replies[0].port == REPAIR_PORT
+    writer.complete_repair(repair)
+    let complete = bros.rtps.parse_acknack(repair_submessage(replies[0].packet, REPAIR_READER, REPAIR_WRITER)?)?
+    assert complete.count == 2 && complete.final_flag
+    assert complete.reader_sn_state.base() == 4 && complete.reader_sn_state.num_bits() == 0
+    writer.receive(replies[0].packet)?
+    assert writer.repair(reader)?.is_none()
+    let .Some(final_heartbeat) = writer.heartbeat(reader)? else { fail std.Malformed { at: 0 } }
+    assert bros.rtps.parse_heartbeat(repair_submessage(final_heartbeat, REPAIR_WRITER, REPAIR_READER)?)?.final_flag
+}
+
+test "reliable DDS repair GAP releases buffered DATA when the requested sample was evicted" {
+    let writer = Writer.new(REPAIR_WRITER, 2)?
+    let inbox = ReliableInbox.new(3, REPAIR_TYPE)
+    let reader = packet_guid(REPAIR_READER, SAMPLE_READER_ID)
+    let writers = [repair_endpoint()]
+    let dropped = request_dropped_data(mut writer, mut inbox, reader)?
+    assert writer.record([0, 1, 0, 0, 4, 0, 0, 0])? == 4
+    assert writer.data(reader, 2)?.is_none()
+    let .Some(repair) = writer.repair(reader)? else { fail std.Malformed { at: 0 } }
+    assert repair.samples().is_empty()
+    let .Some(gap) = writer.gap_packet(repair) else { fail std.Malformed { at: 0 } }
+    assert repair_submessage(gap, REPAIR_WRITER, REPAIR_READER)?.id == bros.rtps.GAP
+    // Deliver the GAP alone, before a HEARTBEAT could advance the reader.
+    assert inbox.receive(gap, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
+    assert inbox.take() == .Some(REPAIR_THREE.to_vec())
+    assert inbox.take().is_none()
+    assert inbox.receive(gap, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
+    assert inbox.receive(dropped, REPAIR_READER, REPAIR_WRITER, writers)?.is_empty()
+    assert inbox.take().is_none()
+}
