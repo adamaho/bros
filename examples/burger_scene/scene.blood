@@ -1,0 +1,110 @@
+namespace burger_scene
+
+priv const COLUMN: u64 = 45
+priv const ROW: u64 = 41
+priv const BEAMS: u64 = 360
+priv const METERS_TOLERANCE: f64 = 0.000_01
+
+priv enum SceneError {
+    Invalid { topic: str, detail: str },
+}
+
+priv fn aligned_pose(pose: bros.geometry_msgs.msg.Pose, x: f64, y: f64) -> bool {
+    let p = pose.position
+    let q = pose.orientation
+    p.x == x && p.y == y && p.z == 0.0 && q.x == 0.0 && q.y == 0.0 && q.z == 0.0 && q.w == 1.0
+}
+
+priv fn stationary_at_origin(odom: bros.nav_msgs.msg.Odometry) -> bool {
+    let v = odom.twist.twist.linear
+    let w = odom.twist.twist.angular
+    odom.header.frame_id == "odom" && odom.child_frame_id == "base_footprint" &&
+        aligned_pose(odom.pose.pose, 0.0, 0.0) &&
+        v.x == 0.0 && v.y == 0.0 && v.z == 0.0 && w.x == 0.0 && w.y == 0.0 && w.z == 0.0
+}
+
+priv fn verify_map(grid: bros.nav_msgs.msg.OccupancyGrid) fails { SceneError } {
+    if grid.header.frame_id != "odom" || grid.header.stamp.sec != 0 || grid.header.stamp.nanosec != 0 ||
+        grid.info.map_load_time.sec != 0 || grid.info.map_load_time.nanosec != 0 ||
+        grid.info.width != 82 || grid.info.height != 82 || grid.info.resolution != 0.05 ||
+        !aligned_pose(grid.info.origin, -2.05, -2.05) || !grid.has_consistent_dimensions() {
+        fail .Invalid { topic: "/map", detail: "expected the time-zero 82 by 82 room grid in odom at 5 cm resolution" }
+    }
+    let last = grid.info.width.to_u64() - 1
+    for y in 0..=last {
+        for x in 0..=last {
+            let occupied = x == 0 || x == last || y == 0 || y == last || (x == COLUMN && y == ROW)
+            let expected: i8 = if occupied { 100 } else { 0 }
+            if grid.data[y * grid.info.width.to_u64() + x] != expected {
+                fail .Invalid { topic: "/map", detail: "unexpected occupancy at ($x,$y), expected $expected" }
+            }
+        }
+    }
+}
+
+// The scanner is at the initial XY origin. Only the first quadrant can hit
+// the obstacle, which lies entirely ahead and to the left of the scanner.
+priv fn obstacle_distance(grid: bros.nav_msgs.msg.OccupancyGrid, dx: f64, dy: f64) -> f64 {
+    if dx <= 0.0 || dy <= 0.0 { return std.f64.INFINITY }
+    let origin = grid.info.origin.position
+    let size = grid.info.resolution.to_f64()
+    let left = origin.x + COLUMN.to_f64() * size
+    let bottom = origin.y + ROW.to_f64() * size
+    let enter = std.f64.max(left / dx, bottom / dy)
+    let exit = std.f64.min((left + size) / dx, (bottom + size) / dy)
+    if enter <= exit { enter } else { std.f64.INFINITY }
+}
+
+// The inner edges of the occupied border are the room walls.
+priv fn wall_distance(grid: bros.nav_msgs.msg.OccupancyGrid, dx: f64, dy: f64) -> f64 {
+    let origin = grid.info.origin.position
+    let size = grid.info.resolution.to_f64()
+    let x = if dx < 0.0 { origin.x + size } else { origin.x + (grid.info.width - 1).to_f64() * size }
+    let y = if dy < 0.0 { origin.y + size } else { origin.y + (grid.info.height - 1).to_f64() * size }
+    std.f64.min(x / dx, y / dy)
+}
+
+priv fn verify_scan(grid: bros.nav_msgs.msg.OccupancyGrid, scan: bros.sensor_msgs.msg.LaserScan) fails { SceneError } {
+    if scan.header.frame_id != "base_scan" || scan.ranges.len() != BEAMS || !scan.intensities.is_empty() ||
+        scan.angle_min != 0.0 || scan.angle_max != 6.28 ||
+        scan.angle_increment != (6.28 / (BEAMS - 1).to_f64()).to_f32() ||
+        scan.range_min != 0.12 || scan.range_max != 3.5 || scan.scan_time != 0.2 || scan.time_increment != 0.0 {
+        fail .Invalid { topic: "/scan", detail: "expected Burger 360-beam geometry in base_scan" }
+    }
+    for beam in 0..BEAMS {
+        let (dy, dx) = std.f64.sin_cos(beam.to_f64() * scan.angle_increment.to_f64())
+        let expected = std.f64.min(wall_distance(grid, dx, dy), obstacle_distance(grid, dx, dy))
+        let range = scan.ranges[beam].to_f64()
+        if !((range - expected).abs() <= METERS_TOLERANCE) {
+            fail .Invalid { topic: "/scan", detail: "beam $beam: got $range m, expected $expected m from the map" }
+        }
+    }
+}
+
+priv fn verify_points(scan: bros.sensor_msgs.msg.LaserScan, cloud: bros.sensor_msgs.msg.PointCloud2) fails { SceneError } {
+    // Every beam in the stationary room is within the projection's valid range.
+    if cloud.header.frame_id != scan.header.frame_id || cloud.height != 1 || cloud.width.to_u64() != BEAMS ||
+        cloud.fields.len() != 3 || cloud.is_bigendian || cloud.is_dense || cloud.point_step != 12 ||
+        cloud.row_step.to_u64() != BEAMS * 12 || cloud.data.len() != BEAMS * 12 {
+        fail .Invalid { topic: "/points", detail: "expected 360 packed little-endian XYZ points in base_scan" }
+    }
+    let names = ["x", "y", "z"]
+    for axis in 0..names.len() {
+        let field = cloud.fields[axis]
+        if field.name != names[axis] || field.offset.to_u64() != axis * 4 ||
+            field.datatype != bros.sensor_msgs.msg.POINT_FIELD_FLOAT32 || field.count != 1 {
+            fail .Invalid { topic: "/points", detail: "unexpected ${names[axis]} field layout" }
+        }
+    }
+    for beam in 0..BEAMS {
+        let (dy, dx) = std.f64.sin_cos(scan.angle_min.to_f64() + beam.to_f64() * scan.angle_increment.to_f64())
+        let range = scan.ranges[beam].to_f64()
+        let offset = beam * 12
+        let x = std.f32.from_bits(std.bytes.load_u32_le(cloud.data, offset)).to_f64()
+        let y = std.f32.from_bits(std.bytes.load_u32_le(cloud.data, offset + 4)).to_f64()
+        let z = std.f32.from_bits(std.bytes.load_u32_le(cloud.data, offset + 8))
+        if !((x - range * dx).abs() <= METERS_TOLERANCE && (y - range * dy).abs() <= METERS_TOLERANCE && z == 0.0) {
+            fail .Invalid { topic: "/points", detail: "point $beam disagrees with the corresponding scan beam" }
+        }
+    }
+}

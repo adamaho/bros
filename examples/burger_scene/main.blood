@@ -1,0 +1,111 @@
+namespace burger_scene
+
+priv const TIMEOUT_NS: u64 = 6_000_000_000
+priv const SCAN_PERIOD_NS: i64 = 200_000_000
+
+priv fn stamp_ns(stamp: bros.builtin_interfaces.msg.Time, topic: str) -> i64 fails { SceneError } {
+    let ns = stamp.to_ns() catch {
+        _ => fail .Invalid { topic: topic.clone(), detail: "invalid timestamp" },
+    }
+    if ns <= 0 { fail .Invalid { topic: topic.clone(), detail: "expected a positive simulation timestamp" } }
+    ns
+}
+
+priv fn scan_stamp(stamp: bros.builtin_interfaces.msg.Time, topic: str) -> i64 fails { SceneError } {
+    let ns = stamp_ns(stamp, topic)?
+    if ns % SCAN_PERIOD_NS != 0 {
+        fail .Invalid { topic: topic.clone(), detail: "unexpected scan stamp $ns ns" }
+    }
+    ns
+}
+
+priv fn observe() -> str needs { bros.Transport, std.sys.Clock }
+    fails { bros.NameError, bros.TransportError, std.Malformed, SceneError } {
+    let node = bros.Node.new("burger_scene", "/")?
+    let retained = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let map_sub = node.create_subscription<bros.nav_msgs.msg.OccupancyGrid>("/map", retained)?
+    defer map_sub.destroy()?
+    let scan_sub = node.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", bros.QoS.sensor_data())?
+    defer scan_sub.destroy()?
+    let points_sub = node.create_subscription<bros.sensor_msgs.msg.PointCloud2>("/points", bros.QoS.sensor_data())?
+    defer points_sub.destroy()?
+    let odom_sub = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", bros.QoS.default())?
+    defer odom_sub.destroy()?
+
+    let grid: Option<bros.nav_msgs.msg.OccupancyGrid> = .None
+    let scan: Option<bros.sensor_msgs.msg.LaserScan> = .None
+    let points: Option<bros.sensor_msgs.msg.PointCloud2> = .None
+    let scan_ns: i64 = 0
+    let points_ns: i64 = 0
+    let odom_ns: i64 = 0
+    let stationary = false
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < TIMEOUT_NS {
+        if grid.is_none() && map_sub.take()? is .Some(message) {
+            verify_map(message)?
+            grid = .Some(move message)
+        }
+
+        // Hold one sample per stream. Advance the lagging streams only, so
+        // a missing best-effort sample cannot pair with a different ROS stamp.
+        let target = std.num.max(scan_ns, std.num.max(points_ns, odom_ns))
+        if (scan_ns == 0 || scan_ns < target) && scan_sub.take()? is .Some(message) {
+            scan_ns = scan_stamp(message.header.stamp, "/scan")?
+            scan = .Some(move message)
+        }
+        if (points_ns == 0 || points_ns < target) && points_sub.take()? is .Some(message) {
+            points_ns = scan_stamp(message.header.stamp, "/points")?
+            points = .Some(move message)
+        }
+        if (odom_ns == 0 || odom_ns < target) && odom_sub.take()? is .Some(message) {
+            let ns = stamp_ns(message.header.stamp, "/odom")?
+            if ns % SCAN_PERIOD_NS == 0 {
+                odom_ns = ns
+                stationary = stationary_at_origin(message)
+            }
+        }
+
+        if scan_ns > 0 && scan_ns == points_ns && scan_ns == odom_ns &&
+            grid is .Some(map) && scan is .Some(laser) && points is .Some(cloud) {
+            if !stationary {
+                fail .Invalid { topic: "/odom", detail: "expected the initial stopped pose at $odom_ns ns" }
+            }
+            verify_scan(map, laser)?
+            verify_points(laser, cloud)?
+            if timer.elapsed_ns() >= TIMEOUT_NS { break }
+            return "Burger scene: retained /map with obstacle (45,41); /odom, 360 /scan beams and 360 /points agree at $scan_ns ns at the initial stopped pose (beam 8: ${laser.ranges[8]} m; beam 0: ${laser.ranges[0]} m)\n"
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(2_000_000, TIMEOUT_NS.saturating_sub(timer.elapsed_ns()))))
+    }
+    fail .Invalid {
+        topic: "scene", detail: "timed out; retained map: ${grid.is_some()}, /scan: $scan_ns ns, /points: $points_ns ns, /odom at scan cadence: $odom_ns ns",
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.eprintln("Usage: burger_scene (isolated stationary Burger simulator only)")
+            return 2
+        }
+        try {
+            provide { bros.dds.SharedLoopback(0, 2, 1) } {
+                std.sys.Stdio.write_out(observe()?)?
+            }
+            0
+        } catch {
+            SceneError.Invalid { topic, detail } => {
+                std.sys.Stdio.eprintln("burger_scene: $topic: $detail")
+                1
+            },
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("burger_scene: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("burger_scene: subscription or message error")
+                1
+            },
+        }
+    }
+}
