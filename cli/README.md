@@ -30,6 +30,17 @@ samples sent before matching can be dropped. A successful exit does
 not confirm delivery; check the subscriber. Usage errors exit 2;
 transport, message, and I/O errors exit 1.
 
+## Run an installed executable
+
+```sh
+.blood/bros run PACKAGE EXECUTABLE [args...]
+```
+
+`run` looks up the package in `AMENT_PREFIX_PATH` and starts its executable
+from `lib/PACKAGE`. It passes every remaining argument verbatim, including
+`--ros-args`, and inherits stdin, stdout and stderr. The CLI does not initialize
+ROS networking and returns the child's exit code (or `128 + signal`).
+
 ## Inspect an MCAP bag
 
 ```sh

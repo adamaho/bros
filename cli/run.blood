@@ -1,0 +1,55 @@
+namespace bros_cli
+
+priv struct RunError { message: str }
+
+// The standard Process.run_status connects stdin to the null device. Use the
+// raw spawn API so all three streams are inherited and argv stays byte-exact.
+priv service RunProcess {
+    fn run(command: std.sys.RawCommand, options: std.sys.SpawnOptions) -> std.sys.Exit fails { std.sys.IoError }
+}
+
+priv layer LiveRunProcess: RunProcess needs { std.sys.Process } {
+    fn run(command: std.sys.RawCommand, options: std.sys.SpawnOptions) -> std.sys.Exit fails { std.sys.IoError } {
+        std.sys.run_raw_inherit(command, options)?
+    }
+}
+
+priv fn run_installed() -> u8
+    needs { std.sys.Env, std.sys.Fs, RunProcess }
+    fails { UsageError, RunError, std.sys.IoError }
+{
+    let package = std.sys.Env.arg(1) ?? ""
+    let executable = std.sys.Env.arg(2) ?? ""
+    if package.is_empty() || executable.is_empty() {
+        fail UsageError { message: "expected run PACKAGE EXECUTABLE [args...]" }
+    }
+    let program = bros.launch.resolve_executable(executable, .Some(package.clone())) catch {
+        bros.launch.Error.InvalidExecutable { .. } => fail RunError { message: "invalid executable name '$executable'" },
+        bros.launch.Error.ExecutableNotFound { path } => fail RunError { message: "executable not found: $path" },
+        bros.ament_index.Error.InvalidPackageName { .. } => fail RunError { message: "invalid package name '$package'" },
+        bros.ament_index.Error.MissingPrefixPath => fail RunError { message: "AMENT_PREFIX_PATH is not set or is empty" },
+        bros.ament_index.Error.PackageNotFound { .. } => fail RunError { message: "package '$package' not found" },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        std.Malformed { .. } => fail RunError { message: "invalid ament index marker for package '$package'" },
+        _ => fail RunError { message: "could not resolve '$executable' in package '$package'" },
+    }
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))]
+    let index: u64 = 3
+    while std.sys.Env.arg_bytes(index) is .Some(argument) {
+        argv.push(move argument)
+        index += 1
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let status = RunProcess.run(std.sys.RawCommand.new(move argv), options)?
+    match status {
+        .Code { code } => code,
+        .Signal { number } => ((128 + number.to_u64()) % 256).to_u8(),
+        .Unknown => 1,
+    }
+}

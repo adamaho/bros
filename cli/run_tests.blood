@@ -1,0 +1,79 @@
+namespace bros_cli
+
+priv layer CheckRun(expected: Vec<Vec<u8>>, status: std.sys.Exit): RunProcess {
+    fn run(command: std.sys.RawCommand, options: std.sys.SpawnOptions) -> std.sys.Exit fails { std.sys.IoError } {
+        assert options.stdin == .Inherit
+        assert options.stdout == .Inherit
+        assert options.stderr == .Inherit
+        assert !options.own_group
+        assert !options.detached
+        assert command.env.is_none()
+        assert command.cwd == ""
+        assert command.raw_win_args.is_none()
+        assert command.argv.len() == expected.len()
+        for index in 0..expected.len() {
+            assert command.argv[index].view_of().to_vec() == expected[index]
+        }
+        status
+    }
+}
+
+test "run passes literal argv and inherits stdio from the CLI" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let prefix = "/ros workspace"
+        let markers = "$prefix/share/ament_index/resource_index/packages"
+        let program = "$prefix/lib/demo_nodes/talker"
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", prefix)
+        std.sys.Env.Test.set("ROS_DOMAIN_ID", "ignored")
+        std.sys.Fs.make_dir_all(markers)?
+        std.sys.write_text("$markers/demo_nodes", "")?
+        std.sys.Fs.make_dir_all("$prefix/lib/demo_nodes")?
+        std.sys.write_text(program, "")?
+        for argument in ["run", "demo_nodes", "talker"] {
+            std.sys.Env.Test.push_arg(argument)
+        }
+        provide { CheckRun([std.bytes.of_str(program)], .Code { code: 0 }) } {
+            assert run_installed()? == 0
+        }
+        let expected: Vec<Vec<u8>> = [std.bytes.of_str(program)]
+        for argument in ["--help", r#"two words "quoted" ; $literal"#, "", "--ros-args", "-r", "chatter:=voice", "--"] {
+            std.sys.Env.Test.push_arg(argument)
+            expected.push(std.bytes.of_str(argument))
+        }
+        let raw: Vec<u8> = [255, 32, 128]
+        std.sys.Env.Test.push_arg_bytes(raw)
+        expected.push(raw)
+        provide { CheckRun(expected.clone(), .Code { code: 42 }) } {
+            assert run_installed()? == 42
+        }
+        provide { CheckRun(expected, .Signal { number: 15 }) } {
+            assert run_installed()? == 143
+        }
+    }
+}
+
+test "run reports missing operands and packages before spawning" {
+    provide { std.sys.MemFs, std.sys.Env.Test, CheckRun([], .Code { code: 0 }) } {
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay")
+        std.sys.Fs.make_dir_all("/overlay")?
+        std.sys.Env.Test.push_arg("run")
+        std.sys.Env.Test.push_arg("demo_nodes")
+        let missing_executable = try {
+            let _ = run_installed()?
+            false
+        } catch {
+            UsageError { .. } => true,
+            _ => ?,
+        }
+        assert missing_executable
+        std.sys.Env.Test.push_arg("talker")
+        let missing_package = try {
+            let _ = run_installed()?
+            false
+        } catch {
+            RunError { message } => message == "package 'demo_nodes' not found",
+            _ => ?,
+        }
+        assert missing_package
+    }
+}
