@@ -1,0 +1,95 @@
+namespace bros.dds
+
+priv const RELIABLE_NODE_PROBE: str = "discover"
+priv const RELIABLE_NODE_MESSAGES: [str; 3] = ["first", "second café", "third"]
+priv const RELIABLE_NODE_DEADLINE_MS: u64 = 5_000
+
+priv fn publish_reliable_node_messages(domain: u32, writer_slot: u64, reader_slot: u64,
+    discovered: std.sync.Atomic<bool>, delivered: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, std.Overflow, std.Malformed } {
+    provide { Loopback(domain, writer_slot, reader_slot) } {
+        let node = bros.Node.new("writer", "/reliable_node")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("chatter", bros.QoS.default())?
+        defer publisher.destroy()?
+
+        let timer = std.time.Timer.start()
+        // The Node API has no match query. Receipt of a probe confirms discovery.
+        while !discovered.load(.Acquire) && timer.elapsed_ms() < RELIABLE_NODE_DEADLINE_MS {
+            publisher.publish(bros.std_msgs.msg.String { data: RELIABLE_NODE_PROBE })?
+            std.tasks.sleep(std.time.millis(5)) ?? return
+        }
+        if !discovered.load(.Acquire) {
+            fail bros.TransportError.Backend { message: "reliable nodes did not discover each other" }
+        }
+        // Publish the measured messages once, without waiting between messages.
+        for text in RELIABLE_NODE_MESSAGES {
+            publisher.publish(bros.std_msgs.msg.String { data: text.clone() })?
+        }
+        while !delivered.load(.Acquire) && timer.elapsed_ms() < RELIABLE_NODE_DEADLINE_MS {
+            std.tasks.sleep(std.time.millis(5)) ?? return
+        }
+        if !delivered.load(.Acquire) {
+            fail bros.TransportError.Backend { message: "reliable publisher timed out waiting for delivery" }
+        }
+    }
+}
+
+priv fn take_reliable_node_messages(domain: u32, writer_slot: u64, reader_slot: u64,
+    discovered: std.sync.Atomic<bool>, delivered: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, std.Malformed } {
+    provide { Loopback(domain, reader_slot, writer_slot) } {
+        let node = bros.Node.new("reader", "/reliable_node")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("chatter", bros.QoS.default())?
+        defer subscription.destroy()?
+
+        let timer = std.time.Timer.start()
+        let next: u64 = 0
+        while next < RELIABLE_NODE_MESSAGES.len() && timer.elapsed_ms() < RELIABLE_NODE_DEADLINE_MS {
+            if subscription.take()? is .Some(message) {
+                // Probes already in flight are allowed before the first distinct message.
+                if next == 0 && message.data == RELIABLE_NODE_PROBE {
+                    discovered.store(true, .Release)
+                    continue
+                }
+                if message.data != RELIABLE_NODE_MESSAGES[next] {
+                    fail bros.TransportError.Backend { message: "unexpected reliable String at index $next: ${message.data}" }
+                }
+                next += 1
+            } else {
+                std.tasks.sleep(std.time.millis(5)) ?? return
+            }
+        }
+        if next != RELIABLE_NODE_MESSAGES.len() {
+            fail bros.TransportError.Backend { message: "reliable subscriber timed out after $next Strings" }
+        }
+        assert subscription.take()?.is_none()
+        delivered.store(true, .Release)
+    }
+}
+
+test "two Blood nodes discover each other and exchange ordered reliable typed Strings over UDP" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Pick adjacent participant slots within a domain; retry only on a bind failure.
+        for attempt in 0..4 {
+            let pair = std.rand.below(960)?
+            let domain = (216 + pair / 60).to_u32()
+            let writer_slot = (pair % 60) * 2
+            let reader_slot = writer_slot + 1
+            let discovered = std.sync.Atomic.new(false)
+            let delivered = std.sync.Atomic.new(false)
+            try {
+                let _ = all {
+                    take_reliable_node_messages(domain, writer_slot, reader_slot, discovered, delivered)?,
+                    publish_reliable_node_messages(domain, writer_slot, reader_slot, discovered, delivered)?,
+                }
+            } catch {
+                bros.TransportError.Backend { message } if attempt < 3 && message.starts_with("loopback bind on port ") => continue,
+                err => fail err,
+            }
+            assert delivered.load(.Acquire)
+            return
+        }
+    }
+}
