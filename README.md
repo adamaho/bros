@@ -28,7 +28,10 @@ The memory transport supports volatile queues, transient-local KeepLast replay a
 reliability matching.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
 on the transport that created them. `bros.dds.Loopback` connects the same
-typed `Node` API to a single local RTPS peer over UDP.
+typed `Node` API to a single local RTPS peer over UDP. For several remote
+processes, `bros.dds.MultiLoopback(0, 1, [0, 2])` shares one participant
+across local endpoints and talks to slots 0 and 2 in domain 0. Configure
+one to eight distinct remote slots. Discovery uses loopback unicast.
 
 `spin_once_with_timer` dispatches a single subscription or timer. Local
 `AddTwoInts` clients and servers can use an injected memory layer or
@@ -303,7 +306,7 @@ from SPDP. Large best-effort samples use RTPS fragmentation. The receiver
 bounds pending reassembly to 32 samples and 16 MiB.
 
 Reliable topic writers retain up to 1,000 samples and 16 MiB of payload per
-endpoint. Service writers are capped at 100 samples. Topic writers accept
+endpoint. Service writers are capped at 100 samples. Reliable topic writers accept
 serialized samples up to 1 MiB, using `DATA_FRAG`
 above 65,447 bytes. The reader requests missing sequence numbers
 and releases repaired messages in order. Once history evicts a requested

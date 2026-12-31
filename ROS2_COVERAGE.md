@@ -129,6 +129,20 @@ stock verified 183 consecutive outbound Images (18–200) and Blood
 verified 120 inbound Images, all acknowledged. Those stock runs did
 not capture repair traffic.
 
+### Concurrent observers and action clients
+
+In an isolated Lyrical container, `burger_udp --multi-peer` received 20
+stamped commands at 10 Hz from one stock process while another read
+`/odom`. The observer saw x rise from 0.002 m to 0.242 m and hold there.
+The simulator independently reported x = 0.242 m and zero final velocity.
+The exact distance depends on arrival times and the 500 ms command timeout.
+
+The [paired TF2 examples](examples/buffer_server/README.md) ran in an
+isolated Ubuntu container without ROS. The client verified an identity
+transform, `LOOKUP_ERROR` for an unknown frame and terminal cancellation
+of a queued lookup. The [stock server probe](README.md#read-transforms-from-stock-ros)
+still has a separate cancellation limitation.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
