@@ -1,0 +1,105 @@
+namespace bros.laser_geometry
+
+/// Projects into a fixed target frame like ROS 2 Lyrical's
+/// `transformLaserScanToPointCloud`. The header keeps the scan start stamp.
+/// Translation and rotation are interpolated between the first and last
+/// beam poses using the original beam indices. A zero TF time means latest.
+/// Use -1 for the scan's cutoff and CHANNEL_DEFAULT for the default channels.
+pub fn transform_laser_scan_to_point_cloud(
+    buffer: bros.tf.Buffer,
+    target_frame: str,
+    scan: bros.sensor_msgs.msg.LaserScan,
+    range_cutoff: f64,
+    channels: u8,
+) -> bros.sensor_msgs.msg.PointCloud2
+    fails { bros.tf.BufferError, bros.builtin_interfaces.msg.NanosecondsError, std.Overflow } {
+    let start_ns = scan.header.stamp.to_ns()?
+    let last_beam = if scan.ranges.is_empty() { 0 } else { scan.ranges.len() - 1 }
+    let end_ns = start_ns
+    if last_beam != 0 {
+        let duration_ns = last_beam.to_f64() * scan.time_increment.to_f64() * 1_000_000_000.0
+        // ROS durations truncate fractional nanoseconds toward zero.
+        let limit = -std.i64.MIN.to_f64()
+        if !(duration_ns >= -limit && duration_ns < limit) { fail std.Overflow {} }
+        end_ns = std.i64.checked_add(start_ns, duration_ns.to_i64())?
+    }
+    if target_frame == scan.header.frame_id {
+        return project_laser_with_options(scan, range_cutoff, channels)?
+    }
+    let start = scan_transform_at(buffer, target_frame, scan.header.frame_id, start_ns)?
+    let end = if end_ns == start_ns { start } else {
+        scan_transform_at(buffer, target_frame, scan.header.frame_id, end_ns)?
+    }
+    if last_beam > std.u32.MAX.to_u64() { fail std.Overflow {} }
+    let cloud = project_laser_with_options(scan, range_cutoff, channels | CHANNEL_INDEX)?
+    cloud.header.frame_id = target_frame.clone()
+    transform_scan_points(mut cloud, start, end, last_beam, channels) catch {
+        cause => fail bros.tf.BufferError.CacheError { cause },
+    }
+    move cloud
+}
+
+priv fn scan_transform_at(buffer: bros.tf.Buffer, target: str, source: str, stamp_ns: i64)
+    -> bros.tf.Transform fails { bros.tf.BufferError } {
+    if stamp_ns == 0 {
+        return buffer.lookup_transform(target, source)?
+    }
+    buffer.lookup_transform_at(target, source, stamp_ns)?
+}
+
+priv fn transform_scan_points(
+    mut cloud: bros.sensor_msgs.msg.PointCloud2,
+    start: bros.tf.Transform,
+    end: bros.tf.Transform,
+    last_beam: u64,
+    channels: u8,
+) -> () fails { bros.tf.TimeCacheError } {
+    let point_step = cloud.point_step.to_u64()
+    let index_offset: u64 = 12
+    let viewpoint_offset = point_step
+    for field in cloud.fields {
+        if field.name == "index" { index_offset = field.offset.to_u64() }
+        if field.name == "vp_x" { viewpoint_offset = field.offset.to_u64() }
+    }
+    let keep_index = (channels & CHANNEL_INDEX) != 0
+    let after_index = if keep_index { index_offset } else { index_offset + 4 }
+    if !keep_index {
+        cloud.fields.retain { field => field.name != "index" }
+        for field in mut cloud.fields {
+            if field.offset.to_u64() > index_offset { field.offset -= 4 }
+        }
+        cloud.point_step -= 4
+        cloud.row_step = cloud.point_step * cloud.width
+    }
+
+    // Use the TF cache's linear translation and shortest-arc SLERP, with
+    // beam indices as the interpolation coordinates instead of timestamps.
+    let poses = bros.tf.TimeCache.new(last_beam)
+    if cloud.width != 0 {
+        poses.insert(0, start)?
+        if last_beam != 0 { poses.insert(last_beam.to_i64(), end)? }
+    }
+    let data = std.bytes.Bytes.with_capacity(cloud.row_step.to_u64())
+    for i in 0..cloud.width.to_u64() {
+        let at = i * point_step
+        let point = cloud.data[at..at + point_step]
+        let beam = std.bytes.load_u32_le(point, index_offset)
+        let pose = poses.lookup(beam.to_i64())?
+        let x = std.f32.from_bits(std.bytes.load_u32_le(point, 0)).to_f64()
+        let y = std.f32.from_bits(std.bytes.load_u32_le(point, 4)).to_f64()
+        append_scan_xyz(mut data, pose.apply_point([x, y, 0.0]))
+        data.push_bytes(point[12..index_offset])
+        data.push_bytes(point[after_index..viewpoint_offset])
+        if viewpoint_offset < point_step {
+            // project_laser_with_options sets the viewpoint to the sensor origin.
+            append_scan_xyz(mut data, pose.translation())
+        }
+    }
+    cloud.data = std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn append_scan_xyz(mut data: std.bytes.Bytes, xyz: [f64; 3]) {
+    for axis in 0..3 {
+        data.push_u32_le(xyz[axis].to_f32().to_bits())
+    }
+}

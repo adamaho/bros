@@ -1,0 +1,138 @@
+namespace bros.laser_geometry
+
+priv fn timed_test_scan() -> bros.sensor_msgs.msg.LaserScan {
+    bros.sensor_msgs.msg.LaserScan {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 10, nanosec: 875_000_000 },
+            frame_id: "laser",
+        },
+        angle_min: 0.0, angle_max: 0.0, angle_increment: 0.0,
+        time_increment: 0.125, scan_time: 1.0, range_min: 1.0, range_max: 3.0,
+        ranges: [std.f32.NAN, 2.0, 3.0, 2.0, 2.0], intensities: [10.0, 11.0, 12.0, 13.0, 14.0],
+    }
+}
+
+priv fn scan_cloud_float(cloud: bros.sensor_msgs.msg.PointCloud2, at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(cloud.data, at))
+}
+
+test "transformed scan interpolates first and last poses by original beam index" {
+    let scan = timed_test_scan()
+    let first = scan.header.stamp.to_ns()?
+    let buffer = bros.tf.Buffer.new()
+    let start = bros.tf.Transform.new([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0])?
+    let middle = bros.tf.Transform.new([20.0, 30.0, 40.0], [0.0, 0.0, 0.0, 1.0])?
+    // The opposite-sign quaternion still gives a shortest-arc turn of +120 degrees.
+    let half_angle_sine = 0.75f64.sqrt()
+    let end = bros.tf.Transform.new([5.0, 10.0, 15.0], [0.0, 0.0, -half_angle_sine, -0.5])?
+    buffer.set_transform_dynamic("map", "laser", first, start)?
+    buffer.set_transform_dynamic("map", "laser", first + 250_000_000, middle)?
+    buffer.set_transform_dynamic("map", "laser", first + 500_000_000, end)?
+
+    let channels = CHANNEL_INTENSITY | CHANNEL_DISTANCE | CHANNEL_TIMESTAMP | CHANNEL_VIEWPOINT
+    let indexed = transform_laser_scan_to_point_cloud(buffer, "map", scan, -1.0, channels | CHANNEL_INDEX)?
+    let cloud = transform_laser_scan_to_point_cloud(buffer, "map", scan, -1.0, channels)?
+    assert cloud.header.frame_id == "map" && cloud.header.stamp.to_ns()? == first
+    assert cloud.width == 3 && cloud.height == 1 && !cloud.is_bigendian && !cloud.is_dense
+    assert cloud.point_step == 36 && cloud.row_step == 108 && cloud.data.len() == 108
+    assert indexed.point_step == 40 && indexed.row_step == 120 && indexed.data.len() == 120
+    assert indexed.fields[4].name == "index" && indexed.fields[4].offset == 16
+    let names: [str; 9] = ["x", "y", "z", "intensity", "distances", "stamps", "vp_x", "vp_y", "vp_z"]
+    assert cloud.fields.len() == names.len()
+    for i in 0..names.len() {
+        let field = cloud.fields[i]
+        assert field.name == names[i] && field.offset == i.to_u32() * 4
+    }
+    let beams: [u32; 3] = [1, 3, 4]
+    let x: [f32; 3] = [2.0 + 3.0f32.sqrt(), 4.0, 4.0]
+    let y: [f32; 3] = [5.0, 10.0, 10.0 + 3.0f32.sqrt()]
+    for i in 0..3 {
+        let at = i * 36
+        let indexed_at = i * 40
+        assert std.bytes.load_u32_le(indexed.data, indexed_at + 16) == beams[i]
+        assert cloud.data[at..at + 16] == indexed.data[indexed_at..indexed_at + 16]
+        assert cloud.data[at + 16..at + 36] == indexed.data[indexed_at + 20..indexed_at + 40]
+        let beam = beams[i].to_f32()
+        assert (scan_cloud_float(cloud, at) - x[i]).abs() < 0.000_01
+        assert (scan_cloud_float(cloud, at + 4) - y[i]).abs() < 0.000_01
+        assert scan_cloud_float(cloud, at + 8) == 3.0 + 3.0 * beam
+        assert scan_cloud_float(cloud, at + 12) == 10.0 + beam
+        assert scan_cloud_float(cloud, at + 16) == 2.0
+        assert scan_cloud_float(cloud, at + 20) == beam * 0.125
+        assert scan_cloud_float(cloud, at + 24) == 1.0 + beam
+        assert scan_cloud_float(cloud, at + 28) == 2.0 + 2.0 * beam
+        assert scan_cloud_float(cloud, at + 32) == 3.0 + 3.0 * beam
+    }
+}
+
+test "empty and single-beam scans use the header time and retain the requested layout" {
+    let scan = timed_test_scan()
+    scan.ranges = []
+    scan.intensities = []
+    scan.time_increment = std.f32.NAN
+    let buffer = bros.tf.Buffer.new()
+    let stamp = scan.header.stamp.to_ns()?
+    let pose = bros.tf.Transform.new([1.0, 2.0, 3.0], [0.0, 0.0, 1.0, 0.0])?
+    buffer.set_transform_dynamic("map", "laser", stamp, pose)?
+    let channels = CHANNEL_INTENSITY | CHANNEL_VIEWPOINT
+    let empty = transform_laser_scan_to_point_cloud(buffer, "map", scan, -1.0, channels)?
+    assert empty.header.frame_id == "map" && empty.header.stamp.to_ns()? == stamp
+    assert empty.width == 0 && empty.height == 1 && empty.point_step == 24
+    assert empty.row_step == 0 && empty.data.is_empty()
+    assert empty.fields.len() == 6 && empty.fields[3].name == "vp_x" && empty.fields[3].offset == 12
+    scan.ranges = [2.0]
+    let single = transform_laser_scan_to_point_cloud(buffer, "map", scan, -1.0, channels)?
+    assert single.width == 1 && single.row_step == 24
+    assert scan_cloud_float(single, 0) == -1.0
+    assert scan_cloud_float(single, 4) == 2.0
+    assert scan_cloud_float(single, 8) == 3.0
+    assert scan_cloud_float(single, 12) == 1.0
+    assert scan_cloud_float(single, 16) == 2.0
+    assert scan_cloud_float(single, 20) == 3.0
+}
+
+test "transformed scans check both TF endpoints even when all ranges are filtered" {
+    let scan = timed_test_scan()
+    let stamp = scan.header.stamp.to_ns()?
+    let buffer = bros.tf.Buffer.new()
+    let pose = bros.tf.Transform.new([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_dynamic("map", "laser", stamp, pose)?
+    let missing = try {
+        let _ = transform_laser_scan_to_point_cloud(buffer, "map", scan, 0.0, CHANNEL_NONE)?
+        false
+    } catch {
+        bros.tf.BufferError.CacheError { cause: .FutureExtrapolation { stamp_ns, latest_ns } } =>
+            stamp_ns == stamp + 500_000_000 && latest_ns == stamp,
+        _ => ?,
+    }
+    assert missing
+    buffer.set_transform_dynamic("map", "laser", stamp + 500_000_000, pose)?
+    let cloud = transform_laser_scan_to_point_cloud(buffer, "map", scan, 0.0, CHANNEL_NONE)?
+    assert cloud.header.frame_id == "map" && cloud.width == 0 && cloud.point_step == 12
+    assert cloud.fields.len() == 3 && cloud.row_step == 0 && cloud.data.is_empty()
+
+    scan.time_increment = std.f32.INFINITY
+    let overflowed = try {
+        let _ = transform_laser_scan_to_point_cloud(buffer, "map", scan, -1.0, CHANNEL_NONE)?
+        false
+    } catch {
+        std.Overflow {} => true,
+        _ => ?,
+    }
+    assert overflowed
+}
+
+test "transformed scans use the latest TF at time zero and bypass TF for identity" {
+    let scan = timed_test_scan()
+    scan.header.stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    scan.time_increment = 0.0
+    let buffer = bros.tf.Buffer.new()
+    let cloud = transform_laser_scan_to_point_cloud(buffer, "laser", scan, -1.0, CHANNEL_NONE)?
+    assert cloud.encode()?.view_of() == project_laser_with_options(scan, -1.0, CHANNEL_NONE)?.encode()?.view_of()
+
+    let pose = bros.tf.Transform.new([4.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_dynamic("map", "laser", 5_000_000_000, pose)?
+    let latest = transform_laser_scan_to_point_cloud(buffer, "map", scan, -1.0, CHANNEL_NONE)?
+    assert latest.width == 3 && latest.point_step == 12 && latest.header.stamp.to_ns()? == 0
+    for i in 0..3 { assert scan_cloud_float(latest, i * 12) == 6.0 }
+}
