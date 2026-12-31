@@ -1,0 +1,147 @@
+namespace bros_cli
+
+@derive(Copy)
+priv struct OccupancyGridEcho {
+    field: Option<OccupancyGridField>,
+    no_arr: bool,
+}
+
+@derive(Copy)
+priv enum OccupancyGridField {
+    Header, Stamp, Sec, Nanosec, FrameId,
+    Info, MapLoadTime, MapLoadSec, MapLoadNanosec, Resolution, Width, Height,
+    Origin, Position, PositionX, PositionY, PositionZ,
+    Orientation, OrientationX, OrientationY, OrientationZ, OrientationW,
+    Data(Option<u64>),
+}
+
+priv fn parse_occupancy_grid_field(path: str) -> OccupancyGridField fails { UsageError } {
+    match path {
+        "header" => .Header,
+        "header.stamp" => .Stamp,
+        "header.stamp.sec" => .Sec,
+        "header.stamp.nanosec" => .Nanosec,
+        "header.frame_id" => .FrameId,
+        "info" => .Info,
+        "info.map_load_time" => .MapLoadTime,
+        "info.map_load_time.sec" => .MapLoadSec,
+        "info.map_load_time.nanosec" => .MapLoadNanosec,
+        "info.resolution" => .Resolution,
+        "info.width" => .Width,
+        "info.height" => .Height,
+        "info.origin" => .Origin,
+        "info.origin.position" => .Position,
+        "info.origin.position.x" => .PositionX,
+        "info.origin.position.y" => .PositionY,
+        "info.origin.position.z" => .PositionZ,
+        "info.origin.orientation" => .Orientation,
+        "info.origin.orientation.x" => .OrientationX,
+        "info.origin.orientation.y" => .OrientationY,
+        "info.origin.orientation.z" => .OrientationZ,
+        "info.origin.orientation.w" => .OrientationW,
+        "data" => .Data(.None),
+        _ => {
+            let invalid = UsageError { message: "invalid OccupancyGrid field: ${std.json.encode(path)}" }
+            let (name, index) = parse_indexed_field(path, invalid)?
+            if name != "data" { fail invalid }
+            .Data(.Some(index))
+        },
+    }
+}
+
+priv fn grid_header_yaml(header: bros.std_msgs.msg.Header, indent: str) -> str {
+    let stamp_indent = "$indent  "
+    let frame = stock_block_yaml_string(truncate_topic_yaml_string(header.frame_id))
+    "${indent}stamp:\n${time_yaml(header.stamp, stamp_indent)}${indent}frame_id: $frame\n"
+}
+
+priv fn push_grid_orientation_yaml(mut output: str, indent: str, orientation: bros.geometry_msgs.msg.Quaternion) {
+    push_xyz_yaml(mut output, indent, orientation.x, orientation.y, orientation.z)
+    output.push("${indent}w: ${yaml_float(orientation.w)}\n")
+}
+
+priv fn push_grid_origin_yaml(mut output: str, indent: str, origin: bros.geometry_msgs.msg.Pose) {
+    let component_indent = "$indent  "
+    output.push("${indent}position:\n")
+    push_xyz_yaml(mut output, component_indent, origin.position.x, origin.position.y, origin.position.z)
+    output.push("${indent}orientation:\n")
+    push_grid_orientation_yaml(mut output, component_indent, origin.orientation)
+}
+
+priv fn push_grid_info_yaml(mut output: str, indent: str, info: bros.nav_msgs.msg.MapMetaData) {
+    let child_indent = "$indent  "
+    output.push("${indent}map_load_time:\n${time_yaml(info.map_load_time, child_indent)}")
+    output.push("${indent}resolution: ${yaml_float(info.resolution.to_f64())}\n")
+    output.push("${indent}width: ${info.width}\n${indent}height: ${info.height}\n")
+    output.push("${indent}origin:\n")
+    push_grid_origin_yaml(mut output, child_indent, info.origin)
+}
+
+priv fn occupancy_grid_yaml(message: bros.nav_msgs.msg.OccupancyGrid, no_arr: bool) -> str {
+    let output = "header:\n${grid_header_yaml(message.header, "  ")}info:\n"
+    push_grid_info_yaml(mut output, "  ", message.info)
+    if no_arr {
+        push_sequence_summary_yaml(mut output, "data", "int8", message.data.len())
+    } else if message.data.is_empty() {
+        output.push("data: []\n")
+    } else {
+        output.push("data:\n")
+        for cell in message.data[..std.num.min(message.data.len(), TOPIC_YAML_LIMIT)] {
+            output.push("- ${cell.to_i64()}\n")
+        }
+        if message.data.len() > TOPIC_YAML_LIMIT { output.push("- '...'\n") }
+    }
+    output.push("---\n")
+    output
+}
+
+priv fn grid_data_field(values: [i8], index: Option<u64>) -> str fails { TopicFieldError } {
+    if index is .Some(at) {
+        validate_field_index("data", at, values.len(), "array")?
+        return "${values[at].to_i64()}\n---\n"
+    }
+    // Lyrical prints a selected int8 sequence as a Python signed-byte array.
+    if values.is_empty() { return "array('b')\n---\n" }
+    let output = "array('b', ["
+    for at in 0..values.len() {
+        if at > 0 { output.push(", ") }
+        std.text.push_i64(mut output, values[at].to_i64())
+    }
+    output.push("])\n---\n")
+    output
+}
+
+priv fn occupancy_grid_field_yaml(message: bros.nav_msgs.msg.OccupancyGrid, field: OccupancyGridField) -> str
+    fails { TopicFieldError } {
+    let info = message.info
+    let position = info.origin.position
+    let orientation = info.origin.orientation
+    let output = ""
+    match field {
+        .Header => output.push(grid_header_yaml(message.header, "")),
+        .Stamp => output.push(time_yaml(message.header.stamp, "")),
+        .Sec => output.push("${message.header.stamp.sec}\n"),
+        .Nanosec => output.push("${message.header.stamp.nanosec}\n"),
+        .FrameId => output.push("${message.header.frame_id}\n"),
+        .Info => push_grid_info_yaml(mut output, "", info),
+        .MapLoadTime => output.push(time_yaml(info.map_load_time, "")),
+        .MapLoadSec => output.push("${info.map_load_time.sec}\n"),
+        .MapLoadNanosec => output.push("${info.map_load_time.nanosec}\n"),
+        .Resolution => return float_field_yaml(info.resolution.to_f64()),
+        .Width => output.push("${info.width}\n"),
+        .Height => output.push("${info.height}\n"),
+        .Origin => push_grid_origin_yaml(mut output, "", info.origin),
+        .Position => push_xyz_yaml(mut output, "", position.x, position.y, position.z),
+        .PositionX => return float_field_yaml(position.x),
+        .PositionY => return float_field_yaml(position.y),
+        .PositionZ => return float_field_yaml(position.z),
+        .Orientation => push_grid_orientation_yaml(mut output, "", orientation),
+        .OrientationX => return float_field_yaml(orientation.x),
+        .OrientationY => return float_field_yaml(orientation.y),
+        .OrientationZ => return float_field_yaml(orientation.z),
+        .OrientationW => return float_field_yaml(orientation.w),
+        .Data(index) => return grid_data_field(message.data, index)?,
+    }
+    output.push("---\n")
+    output
+}
