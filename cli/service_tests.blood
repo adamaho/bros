@@ -8,8 +8,8 @@ priv fn test_service_command(args: [str]) -> ServiceCommand fails { UsageError }
 }
 
 test "service call selects the canonical service and paired peer slots" {
-    let types = ["std_srvs/srv/Empty", "std_srvs/srv/SetBool", "std_srvs/srv/Trigger", "nav_msgs/srv/GetMap"]
-    let slots: [u64; 4] = [1, 3, 5, 1]
+    let types = ["std_srvs/srv/Empty", "std_srvs/srv/SetBool", "std_srvs/srv/Trigger", "nav_msgs/srv/GetMap", "tf2_msgs/srv/FrameGraph"]
+    let slots: [u64; 5] = [1, 3, 5, 1, 1]
     for index in 0..types.len() {
         let name = types[index]
         let .Service(stock) = parse_command(["service", "call", "robot/service", name.clone()])? else {
@@ -106,7 +106,7 @@ test "service call accepts flow and block boolean mappings and rejects invalid i
     assert (try parse_command(["service", "call", "/enabled", "roscpp/srv/Other"])).is_err()
     assert (try parse_command(["service", "call", "/enabled", set.clone(), "--timeout"])).is_err()
     assert (try parse_command(["service", "call", "/enabled", set.clone(), "--blood-peer", "--blood-peer"])).is_err()
-    for empty in ["std_srvs/srv/Empty", "std_srvs/srv/Trigger", "nav_msgs/srv/GetMap"] {
+    for empty in ["std_srvs/srv/Empty", "std_srvs/srv/Trigger", "nav_msgs/srv/GetMap", "tf2_msgs/srv/FrameGraph"] {
         assert (try parse_command(["service", "call", "/enabled", empty.clone(), "{data: false}"])).is_err()
     }
 }
@@ -118,6 +118,7 @@ test "service call stdin uses the same request as positional YAML for all suppor
         ("std_srvs/srv/SetBool", "---\ndata: YES # enable\n", 3u64),
         ("nav_msgs/srv/GetMap", "{}\n", 1u64),
         ("nav_msgs/srv/GetPlan", "start:\n  header: {frame_id: 'mapé'}\ntolerance: 0.25\n", 1u64),
+        ("tf2_msgs/srv/FrameGraph", "---\n{}\n", 1u64),
     ] {
         let .ServiceStdin(target) = parse_command(["service", "call", "--stdin", "robot/service",
             service.clone(), "--blood-peer"])? else { assert false; return }
@@ -213,6 +214,31 @@ test "service call formats the complete GetMap response with signed cells" {
     assert service_response_repr(.GetMap, stock)? == expected
     stock[stock.len() - 1] = 1
     assert (try service_response_repr(.GetMap, stock)).is_err()
+}
+
+test "FrameGraph service discovery with stdin retains the empty request and stock display" {
+    let .ServiceStdin(target) = parse_command(["service", "call", "/tf2_frames",
+        "tf2_msgs/srv/FrameGraph", "--discover-peers", "--stdin"])? else { assert false; return }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{}\n")
+        let command = read_service_stdin(move target)?
+        assert command.target.discover_peers
+        assert command.target.peer_request_slot == 0
+        assert service_request_payload(command.request)? == b"\0\x01\0\0\0"
+        assert service_request_repr(command.request) == "tf2_msgs.srv.FrameGraph_Request()"
+    }
+}
+
+test "FrameGraph replies preserve YAML and escape it like the stock response field" {
+    let empty = bros.tf2_msgs.srv.FrameGraphResponse { frame_yaml: "[]" }.encode()?
+    assert service_response_repr(.FrameGraph, empty)? == "tf2_msgs.srv.FrameGraph_Response(frame_yaml='[]')"
+    let single_quotes = bros.tf2_msgs.srv.FrameGraphResponse { frame_yaml: "tip:\n  parent: 'base'\n" }.encode()?
+    assert service_response_repr(.FrameGraph, single_quotes)? ==
+        "tf2_msgs.srv.FrameGraph_Response(frame_yaml=\"tip:\\n  parent: 'base'\\n\")"
+    let mixed = bros.tf2_msgs.srv.FrameGraphResponse { frame_yaml: "tipé:\r\n\tparent: \"'base'\\\\x\"\n\x1b" }.encode()?
+    assert service_response_repr(.FrameGraph, mixed)? ==
+        r#"tf2_msgs.srv.FrameGraph_Response(frame_yaml='tipé:\r\n\tparent: "\'base\'\\\\x"\n\x1b')"#
+    assert (try service_response_repr(.FrameGraph, mixed[..mixed.len() - 1])).is_err()
 }
 
 test "service calls time out without a peer before expanding stamps and close both client slots" {

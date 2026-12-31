@@ -17,6 +17,7 @@ priv enum ServiceRequest {
     SetBool(bool),
     GetMap,
     GetPlan(GetPlanCall),
+    FrameGraph,
 }
 
 priv struct ServiceTarget {
@@ -73,7 +74,7 @@ priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
     }
     let type_name = operands[1]
     let peer_slot: u64 = match type_name {
-        "std_srvs/srv/Empty" | "nav_msgs/srv/GetMap" | "nav_msgs/srv/GetPlan" => 1,
+        "std_srvs/srv/Empty" | "nav_msgs/srv/GetMap" | "nav_msgs/srv/GetPlan" | "tf2_msgs/srv/FrameGraph" => 1,
         "std_srvs/srv/SetBool" => 3,
         "std_srvs/srv/Trigger" => 5,
         _ => fail UsageError { message: "unsupported service type: ${std.json.encode(type_name)}" },
@@ -96,6 +97,7 @@ priv fn service_command_with_yaml(move target: ServiceTarget, input: str) -> Ser
         "std_srvs/srv/Trigger" => parse_service_request(.Trigger, input)?,
         "nav_msgs/srv/GetMap" => parse_service_request(.GetMap, input)?,
         "nav_msgs/srv/GetPlan" => parse_get_plan_request(input)?,
+        "tf2_msgs/srv/FrameGraph" => parse_service_request(.FrameGraph, input)?,
         _ => fail UsageError { message: "unsupported service type: ${std.json.encode(target.type_name)}" },
     }
     ServiceCommand { target: move target, request: move request }
@@ -139,6 +141,7 @@ priv fn service_request_payload(request: ServiceRequest) -> Vec<u8> fails { std.
         .SetBool(data) => bros.std_srvs.srv.SetBoolRequest { data }.encode(),
         .GetMap => bros.nav_msgs.srv.GetMapRequest {}.encode(),
         .GetPlan(plan) => plan.request.encode()?,
+        .FrameGraph => bros.tf2_msgs.srv.FrameGraphRequest {}.encode(),
     }
 }
 
@@ -150,6 +153,7 @@ priv fn service_request_repr(request: ServiceRequest) -> str {
         .GetMap => "nav_msgs.srv.GetMap_Request()",
         .GetPlan(plan) =>
             "nav_msgs.srv.GetPlan_Request(start=${format_service_pose_stamped(plan.request.start)}, goal=${format_service_pose_stamped(plan.request.goal)}, tolerance=${format_parameter_double(plan.display_tolerance)})",
+        .FrameGraph => "tf2_msgs.srv.FrameGraph_Request()",
     }
 }
 
@@ -174,6 +178,10 @@ priv fn service_response_repr(request: ServiceRequest, payload: [u8]) -> str fai
         .GetPlan(_) => {
             let response = bros.nav_msgs.srv.GetPlanResponse.decode(payload)?
             format_get_plan_response(response.plan)
+        },
+        .FrameGraph => {
+            let response = bros.tf2_msgs.srv.FrameGraphResponse.decode(payload)?
+            "tf2_msgs.srv.FrameGraph_Response(frame_yaml=${format_parameter_string(response.frame_yaml)})"
         },
     }
 }
@@ -265,7 +273,9 @@ priv fn query_service(domain: u32, command: ServiceCommand) -> str
     let timer = std.time.Timer.start()
     let target = command.target
     let peer = target.peer_request_slot
-    let (local, peer_reply) = if peer == 0 { (1u64, 0u64) } else { (13u64, peer + 1) }
+    let local: u64 = if peer == 0 { 1 } else { 13 }
+    // The configured FrameGraph server owns a single participant, like stock ROS.
+    let peer_reply = if peer == 0 || command.request is .FrameGraph { peer } else { peer + 1 }
     let client = bros.services.SerializedClient.open(domain, local, peer, peer_reply, target.name, target.type_name, 1)?
     defer client.close()
     request_service(mut client, timer, command)?
