@@ -35,6 +35,7 @@ pub struct Cache {
     priv participants: Vec<bros.rmw_dds_common.msg.ParticipantEntitiesInfo>
     priv endpoints: Vec<MatchedEndpoint>
     priv changed: bool
+    priv observation: Option<u64> = .None
 }
 
 pub fn Cache.new() -> Cache { Cache { participants: [], endpoints: [], changed: false } }
@@ -62,6 +63,7 @@ pub fn ObservableCache.cache(observed: ObservableCache) -> view Cache from { obs
 
 /// Run cache mutations and signal once if any changed the graph. Successful
 /// mutations are observable even if a later operation in the callback fails.
+/// Replacing the entire cache also signals if either cache contains graph data.
 /// Context shutdown suppresses signaling but does not affect cache mutations.
 pub fn ObservableCache.update<T: ?Discard>(mut observed: ObservableCache,
     update: |mut Cache| -> T fails E) -> T fails E {
@@ -72,9 +74,18 @@ pub fn ObservableCache.update<T: ?Discard>(mut observed: ObservableCache,
 /// example, a graph reader removing its participants when it closes).
 pub fn ObservableCache.update_with<T: ?Discard, A: ?Discard>(mut observed: ObservableCache,
     move arg: A, update: |mut Cache, move A| -> T fails E) -> T fails E {
+    let observation: Option<u64> = .Some(std.sync.next_unique_id())
+    let had_entries = !observed.cache.participants.is_empty() || !observed.cache.endpoints.is_empty()
+    observed.cache.observation = observation
     observed.cache.changed = false
     defer {
-        if observed.cache.changed { observed.guard.trigger() ?? () }
+        // Assigning another Cache through the mutable borrow can discard its change flag.
+        let replaced = observed.cache.observation != observation
+        let changed = if replaced {
+            had_entries || !observed.cache.participants.is_empty() || !observed.cache.endpoints.is_empty()
+        } else { observed.cache.changed }
+        observed.cache.observation = .None
+        if changed { observed.guard.trigger() ?? () }
     }
     update(mut observed.cache, move arg)?
 }
