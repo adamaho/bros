@@ -1,0 +1,92 @@
+namespace bros_cli
+
+test "GetPlan service call defaults match ROS and both peer routes use the same request" {
+    let service = "nav_msgs/srv/GetPlan"
+    let command = parse_service_command(["service", "call", "make_plan", service.clone()])?
+    let paired = parse_service_command(["service", "call", "/make_plan", service.clone(), "{}", "--blood-peer"])?
+    assert command.name == "/make_plan"
+    assert command.peer_request_slot == 0
+    assert paired.peer_request_slot == 1
+    let payload = service_request_payload(command.request)?
+    assert payload == service_request_payload(paired.request)?
+    let response = bros.nav_msgs.srv.GetPlanRequest.decode(payload)?
+    assert response.start.header.frame_id == ""
+    assert response.start.header.stamp.sec == 0
+    assert response.start.header.stamp.nanosec == 0
+    assert response.start.pose.position.x == 0.0
+    assert response.goal.pose.orientation.w == 1.0
+    assert response.start.pose.orientation.w == 1.0
+    assert response.tolerance == 0.0
+}
+
+test "GetPlan fills partial nested block and flow mappings, preserving explicit zeros" {
+    let input = """
+start:
+  header:
+    frame_id: "mapé"
+    stamp: {sec: -12, nanosec: 4294967295}
+  pose:
+    position: {x: 2, y: -0.5, z: 1.25e-3}
+    orientation: {z: 0.75}
+goal: {header: {frame_id: odom}, pose: {position: {y: 3}, orientation: {w: 0}}}
+tolerance: 0.11
+"""
+    let request = parse_get_plan_request(input)?
+    let decoded = bros.nav_msgs.srv.GetPlanRequest.decode(service_request_payload(request)?)?
+    assert decoded.start.header.frame_id == "mapé"
+    assert decoded.start.header.stamp.sec == -12
+    assert decoded.start.header.stamp.nanosec == std.u32.MAX
+    assert decoded.start.pose.position.x == 2.0
+    assert decoded.start.pose.position.y == -0.5
+    assert decoded.start.pose.position.z == 0.00125
+    assert decoded.start.pose.orientation.z == 0.75
+    assert decoded.start.pose.orientation.w == 1.0
+    assert decoded.goal.header.frame_id == "odom"
+    assert decoded.goal.pose.position.y == 3.0
+    assert decoded.goal.pose.orientation.w == 0.0
+    assert decoded.tolerance == 0.11f32
+    assert service_request_repr(request).ends_with(", tolerance=0.11)")
+}
+
+test "GetPlan rejects malformed, out of range, and oversized requests" {
+    for input in [
+        "", "[]", "{unknown: 1}", "{start: []}", "{goal: null}", "{start: {pose: 1}}",
+        "{start: {orientation: {w: 1}}}", "{goal: {pose: {position: {w: 1}}}}",
+        "{start: {pose: {orientation: {z: '1.0'}}}}", "{start: {pose: {position: {x: true}}}}",
+        "{start: {header: {frame_id: []}}}", "{goal: {header: {frame_id: \"a\\0b\"}}}",
+        "{start: {header: {stamp: {sec: -2147483649}}}}",
+        "{start: {header: {stamp: {nanosec: 4294967296}}}}",
+        "{goal: {header: {stamp: {nanosec: -1}}}}", "{tolerance: 1e40}",
+        "{start: {pose: {position: {x: 1, x: 2}}}}",
+        "{start: &p {}, goal: *p}", "{start: !pose {}}", "{}\n---\n{}",
+    ] {
+        assert (try parse_get_plan_request(input)).is_err()
+    }
+    let input = "{} # "
+    for _ in 0..8192 { input.push("x") }
+    assert (try parse_get_plan_request(input)).is_err()
+}
+
+test "GetPlan formats all Path poses and rejects a truncated or extended reply" {
+    let request = parse_get_plan_request("{}")?
+    // Stock CDR1 from nav_msgs/get_plan_tests.blood, including internal padding.
+    let stock = std.enc.hex_decode_vec(std.text.join([
+        "000100000c0000001503000003000000c3a900c502000000",
+        "fdffffff7b00000004000000e6b8ac00b09a17c5",
+        "000000000000f83f00000000000002c00000000000000940",
+        "000000000000e03f000000000000e0bf000000000000e03f000000000000e03f",
+        "04000000c80100000a000000626173655f6c696e6b00ae00",
+        "00000000000012c0000000000000154000000000008018c0",
+        "000000000000000000000000000000000000000000000000000000000000f03f",
+    ], ""))?
+    let expected = "nav_msgs.srv.GetPlan_Response(plan=nav_msgs.msg.Path(header=std_msgs.msg.Header(stamp=builtin_interfaces.msg.Time(sec=12, nanosec=789), frame_id='é'), poses=["
+    expected.push("geometry_msgs.msg.PoseStamped(header=std_msgs.msg.Header(stamp=builtin_interfaces.msg.Time(sec=-3, nanosec=123), frame_id='測'), pose=geometry_msgs.msg.Pose(position=geometry_msgs.msg.Point(x=1.5, y=-2.25, z=3.125), orientation=geometry_msgs.msg.Quaternion(x=0.5, y=-0.5, z=0.5, w=0.5))), ")
+    expected.push("geometry_msgs.msg.PoseStamped(header=std_msgs.msg.Header(stamp=builtin_interfaces.msg.Time(sec=4, nanosec=456), frame_id='base_link'), pose=geometry_msgs.msg.Pose(position=geometry_msgs.msg.Point(x=-4.5, y=5.25, z=-6.125), orientation=geometry_msgs.msg.Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)))]))")
+    assert service_response_repr(request, stock)? == expected
+    assert (try service_response_repr(request, stock[..(stock.len() - 1)])).is_err()
+    stock.push(0)
+    assert (try service_response_repr(request, stock)).is_err()
+    let empty = std.enc.hex_decode_vec("000100000000000000000000050000006f646f6d0000000000000000")?
+    assert service_response_repr(request, empty)? ==
+        "nav_msgs.srv.GetPlan_Response(plan=nav_msgs.msg.Path(header=std_msgs.msg.Header(stamp=builtin_interfaces.msg.Time(sec=0, nanosec=0), frame_id='odom'), poses=[]))"
+}

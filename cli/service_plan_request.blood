@@ -1,0 +1,115 @@
+namespace bros_cli
+
+priv const GET_PLAN_YAML_ERROR: UsageError = UsageError {
+    message: "expected a GetPlan YAML mapping (start, goal, and tolerance are optional; max 8 KiB)",
+}
+
+priv fn parse_get_plan_request(input: str) -> ServiceRequest fails { UsageError } {
+    let doc = yaml.Doc.parse_with(input, yaml.Options {
+        max_input_bytes: 8192,
+        max_decoded_bytes: 8192,
+        max_depth: 8,
+        max_nodes: 96,
+        allow_duplicate_keys: false,
+    }) catch { _ => fail GET_PLAN_YAML_ERROR }
+    let .Some(root) = doc.root_id() else { fail GET_PLAN_YAML_ERROR }
+    check_plan_mapping(doc, root, ["start", "goal", "tolerance"])?
+    let start = read_plan_pose_stamped(doc, doc.get(root, "start"))?
+    let goal = read_plan_pose_stamped(doc, doc.get(root, "goal"))?
+    let tolerance = read_plan_float(doc, root, "tolerance", 0.0)?
+    if tolerance.is_finite() && tolerance.abs() > std.f32.MAX.to_f64() { fail GET_PLAN_YAML_ERROR }
+    // The stock requester displays the value before serialization narrows it to float32.
+    .GetPlan(bros.nav_msgs.srv.GetPlanRequest { start, goal, tolerance: tolerance.to_f32() }, tolerance)
+}
+
+priv fn check_plan_mapping(doc: yaml.Doc, node: yaml.NodeId, fields: [str]) fails { UsageError } {
+    if doc.kind(node) != .Map || doc.tag(node).is_some() || doc.pair_count(node) > fields.len() {
+        fail GET_PLAN_YAML_ERROR
+    }
+    for index in 0..doc.pair_count(node) {
+        let .Some(key) = doc.at(node, index * 2) else { fail GET_PLAN_YAML_ERROR }
+        let name = read_plan_scalar(doc, key)?
+        if (!fields.any { field => field == name }) { fail GET_PLAN_YAML_ERROR }
+    }
+}
+
+priv fn read_plan_scalar(doc: yaml.Doc, node: yaml.NodeId) -> str fails { UsageError } {
+    if doc.kind(node) != .Scalar || doc.tag(node).is_some() || doc.is_null(node) {
+        fail GET_PLAN_YAML_ERROR
+    }
+    let .Some(text) = doc.as_str(node) else { fail GET_PLAN_YAML_ERROR }
+    text
+}
+
+priv fn read_plan_float(doc: yaml.Doc, node: yaml.NodeId, name: str, default_value: f64)
+    -> f64 fails { UsageError } {
+    let .Some(field) = doc.get(node, name) else { return default_value }
+    if doc.kind(field) != .Scalar || doc.tag(field).is_some() { fail GET_PLAN_YAML_ERROR }
+    if doc.as_f64(field) is .Some(value) { return value }
+    if doc.as_i64(field) is .Some(value) { return value.to_f64() }
+    if doc.as_u64(field) is .Some(value) { return value.to_f64() }
+    fail GET_PLAN_YAML_ERROR
+}
+
+priv fn read_plan_pose_stamped(doc: yaml.Doc, field: Option<yaml.NodeId>)
+    -> bros.geometry_msgs.msg.PoseStamped fails { UsageError } {
+    let .Some(node) = field else {
+        return bros.geometry_msgs.msg.PoseStamped { header: read_plan_header(doc, .None)?, pose: read_plan_pose(doc, .None)? }
+    }
+    check_plan_mapping(doc, node, ["header", "pose"])?
+    let header = read_plan_header(doc, doc.get(node, "header"))?
+    let pose = read_plan_pose(doc, doc.get(node, "pose"))?
+    bros.geometry_msgs.msg.PoseStamped { header, pose }
+}
+
+priv fn read_plan_header(doc: yaml.Doc, field: Option<yaml.NodeId>)
+    -> bros.std_msgs.msg.Header fails { UsageError } {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let frame_id = ""
+    if field is .Some(node) {
+        check_plan_mapping(doc, node, ["stamp", "frame_id"])?
+        if doc.get(node, "frame_id") is .Some(frame) {
+            frame_id = read_plan_scalar(doc, frame)?
+            if frame_id.contains("\0") { fail GET_PLAN_YAML_ERROR }
+        }
+        if doc.get(node, "stamp") is .Some(time) {
+            check_plan_mapping(doc, time, ["sec", "nanosec"])?
+            if doc.get(time, "sec") is .Some(sec) {
+                let _ = read_plan_scalar(doc, sec)?
+                let .Some(value) = doc.as_i64(sec) else { fail GET_PLAN_YAML_ERROR }
+                if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() { fail GET_PLAN_YAML_ERROR }
+                stamp.sec = value.to_i32()
+            }
+            if doc.get(time, "nanosec") is .Some(nanosec) {
+                let _ = read_plan_scalar(doc, nanosec)?
+                let .Some(value) = doc.as_u64(nanosec) else { fail GET_PLAN_YAML_ERROR }
+                if value > std.u32.MAX.to_u64() { fail GET_PLAN_YAML_ERROR }
+                stamp.nanosec = value.to_u32()
+            }
+        }
+    }
+    bros.std_msgs.msg.Header { stamp, frame_id }
+}
+
+priv fn read_plan_pose(doc: yaml.Doc, field: Option<yaml.NodeId>)
+    -> bros.geometry_msgs.msg.Pose fails { UsageError } {
+    let position = bros.geometry_msgs.msg.Point { x: 0.0, y: 0.0, z: 0.0 }
+    let orientation = bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    if field is .Some(node) {
+        check_plan_mapping(doc, node, ["position", "orientation"])?
+        if doc.get(node, "position") is .Some(point) {
+            check_plan_mapping(doc, point, ["x", "y", "z"])?
+            position.x = read_plan_float(doc, point, "x", 0.0)?
+            position.y = read_plan_float(doc, point, "y", 0.0)?
+            position.z = read_plan_float(doc, point, "z", 0.0)?
+        }
+        if doc.get(node, "orientation") is .Some(quaternion) {
+            check_plan_mapping(doc, quaternion, ["x", "y", "z", "w"])?
+            orientation.x = read_plan_float(doc, quaternion, "x", 0.0)?
+            orientation.y = read_plan_float(doc, quaternion, "y", 0.0)?
+            orientation.z = read_plan_float(doc, quaternion, "z", 0.0)?
+            orientation.w = read_plan_float(doc, quaternion, "w", 1.0)?
+        }
+    }
+    bros.geometry_msgs.msg.Pose { position, orientation }
+}

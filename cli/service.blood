@@ -2,8 +2,13 @@ namespace bros_cli
 
 priv struct ServiceCallError { message: str }
 
-@derive(Copy)
-priv enum ServiceRequest { Empty, Trigger, SetBool(bool), GetMap }
+priv enum ServiceRequest {
+    Empty,
+    Trigger,
+    SetBool(bool),
+    GetMap,
+    GetPlan(bros.nav_msgs.srv.GetPlanRequest, f64),
+}
 
 priv struct ServiceCommand {
     name: str,
@@ -25,23 +30,24 @@ priv fn parse_service_command(args: [str]) -> ServiceCommand fails { UsageError 
         _ => fail UsageError { message: "invalid service name: ${std.json.encode(operand)}" },
     }
     let type_name = args[3]
+    let input = if end == 5 { args[4] } else { "{}" }
     let (request, peer_slot) = match type_name {
-        "std_srvs/srv/Empty" => (ServiceRequest.Empty, 1u64),
-        "std_srvs/srv/SetBool" => (ServiceRequest.SetBool(false), 3u64),
-        "std_srvs/srv/Trigger" => (ServiceRequest.Trigger, 5u64),
-        "nav_msgs/srv/GetMap" => (ServiceRequest.GetMap, 1u64),
+        "std_srvs/srv/Empty" => (parse_service_request(.Empty, input)?, 1u64),
+        "std_srvs/srv/SetBool" => (parse_service_request(.SetBool(false), input)?, 3u64),
+        "std_srvs/srv/Trigger" => (parse_service_request(.Trigger, input)?, 5u64),
+        "nav_msgs/srv/GetMap" => (parse_service_request(.GetMap, input)?, 1u64),
+        "nav_msgs/srv/GetPlan" => (parse_get_plan_request(input)?, 1u64),
         _ => fail UsageError { message: "unsupported service type: ${std.json.encode(type_name)}" },
     }
-    let input = if end == 5 { args[4] } else { "{}" }
     ServiceCommand {
         name,
         type_name: type_name.clone(),
-        request: parse_service_request(request, input)?,
+        request: move request,
         peer_request_slot: if blood_peer { peer_slot } else { 0 },
     }
 }
 
-priv fn parse_service_request(request: ServiceRequest, input: str) -> ServiceRequest fails { UsageError } {
+priv fn parse_service_request(move request: ServiceRequest, input: str) -> ServiceRequest fails { UsageError } {
     let error = UsageError { message: if request is .SetBool(_) {
         "expected a YAML request mapping with an optional boolean data field"
     } else {
@@ -53,7 +59,7 @@ priv fn parse_service_request(request: ServiceRequest, input: str) -> ServiceReq
     let .Some(root) = doc.root_id() else { fail error }
     if doc.kind(root) != .Map || doc.tag(root).is_some() { fail error }
     let pairs = doc.pair_count(root)
-    if pairs == 0 { return request }
+    if pairs == 0 { return move request }
     if !(request is .SetBool(_)) || pairs != 1 { fail error }
     let .Some(value) = doc.get(root, "data") else { fail error }
     if doc.as_bool(value) is .Some(data) { return .SetBool(data) }
@@ -66,12 +72,13 @@ priv fn parse_service_request(request: ServiceRequest, input: str) -> ServiceReq
     }
 }
 
-priv fn service_request_payload(request: ServiceRequest) -> Vec<u8> {
+priv fn service_request_payload(request: ServiceRequest) -> Vec<u8> fails { std.Malformed, std.Overflow } {
     match request {
         .Empty => bros.std_srvs.srv.EmptyRequest {}.encode(),
         .Trigger => bros.std_srvs.srv.TriggerRequest {}.encode(),
         .SetBool(data) => bros.std_srvs.srv.SetBoolRequest { data }.encode(),
         .GetMap => bros.nav_msgs.srv.GetMapRequest {}.encode(),
+        .GetPlan(plan, _) => plan.encode()?,
     }
 }
 
@@ -81,6 +88,8 @@ priv fn service_request_repr(request: ServiceRequest) -> str {
         .Trigger => "std_srvs.srv.Trigger_Request()",
         .SetBool(data) => "std_srvs.srv.SetBool_Request(data=${format_parameter_bool(data)})",
         .GetMap => "nav_msgs.srv.GetMap_Request()",
+        .GetPlan(plan, tolerance) =>
+            "nav_msgs.srv.GetPlan_Request(start=${format_service_pose_stamped(plan.start)}, goal=${format_service_pose_stamped(plan.goal)}, tolerance=${format_parameter_double(tolerance)})",
     }
 }
 
@@ -102,6 +111,10 @@ priv fn service_response_repr(request: ServiceRequest, payload: [u8]) -> str fai
             let response = decode_get_map_reply(payload)?
             format_get_map_response(response.map)
         },
+        .GetPlan(_, _) => {
+            let response = bros.nav_msgs.srv.GetPlanResponse.decode(payload)?
+            format_get_plan_response(response.plan)
+        },
     }
 }
 
@@ -121,16 +134,11 @@ priv fn decode_get_map_reply(payload: [u8]) -> bros.nav_msgs.srv.GetMapResponse 
 }
 
 priv fn format_get_map_response(map: bros.nav_msgs.msg.OccupancyGrid) -> str {
-    let stamp = map.header.stamp
     let info = map.info
-    let loaded = info.map_load_time
-    let position = info.origin.position
-    let orientation = info.origin.orientation
     let output = "nav_msgs.srv.GetMap_Response(map=nav_msgs.msg.OccupancyGrid("
-    output.push("header=std_msgs.msg.Header(stamp=builtin_interfaces.msg.Time(sec=${stamp.sec}, nanosec=${stamp.nanosec}), frame_id=${format_parameter_string(map.header.frame_id)}), ")
-    output.push("info=nav_msgs.msg.MapMetaData(map_load_time=builtin_interfaces.msg.Time(sec=${loaded.sec}, nanosec=${loaded.nanosec}), resolution=${format_parameter_double(info.resolution.to_f64())}, width=${info.width}, height=${info.height}, ")
-    output.push("origin=geometry_msgs.msg.Pose(position=geometry_msgs.msg.Point(x=${format_parameter_double(position.x)}, y=${format_parameter_double(position.y)}, z=${format_parameter_double(position.z)}), ")
-    output.push("orientation=geometry_msgs.msg.Quaternion(x=${format_parameter_double(orientation.x)}, y=${format_parameter_double(orientation.y)}, z=${format_parameter_double(orientation.z)}, w=${format_parameter_double(orientation.w)}))), data=[")
+    output.push("header=${format_service_header(map.header)}, ")
+    output.push("info=nav_msgs.msg.MapMetaData(map_load_time=${format_service_time(info.map_load_time)}, resolution=${format_parameter_double(info.resolution.to_f64())}, width=${info.width}, height=${info.height}, ")
+    output.push("origin=${format_service_pose(info.origin)}), data=[")
     for index in 0..map.data.len() {
         if index > 0 { output.push(", ") }
         std.text.push_i64(mut output, map.data[index].to_i64())
@@ -139,15 +147,47 @@ priv fn format_get_map_response(map: bros.nav_msgs.msg.OccupancyGrid) -> str {
     output
 }
 
+priv fn format_get_plan_response(path: bros.nav_msgs.msg.Path) -> str {
+    let output = "nav_msgs.srv.GetPlan_Response(plan=nav_msgs.msg.Path(header=${format_service_header(path.header)}, poses=["
+    for index in 0..path.poses.len() {
+        if index > 0 { output.push(", ") }
+        output.push(format_service_pose_stamped(path.poses[index]))
+    }
+    output.push("]))")
+    output
+}
+
+priv fn format_service_pose_stamped(message: bros.geometry_msgs.msg.PoseStamped) -> str {
+    "geometry_msgs.msg.PoseStamped(header=${format_service_header(message.header)}, pose=${format_service_pose(message.pose)})"
+}
+
+priv fn format_service_pose(pose: bros.geometry_msgs.msg.Pose) -> str {
+    let position = pose.position
+    let orientation = pose.orientation
+    let point = "geometry_msgs.msg.Point(x=${format_parameter_double(position.x)}, y=${format_parameter_double(position.y)}, z=${format_parameter_double(position.z)})"
+    let quaternion = "geometry_msgs.msg.Quaternion(x=${format_parameter_double(orientation.x)}, y=${format_parameter_double(orientation.y)}, z=${format_parameter_double(orientation.z)}, w=${format_parameter_double(orientation.w)})"
+    "geometry_msgs.msg.Pose(position=$point, orientation=$quaternion)"
+}
+
+priv fn format_service_header(header: bros.std_msgs.msg.Header) -> str {
+    "std_msgs.msg.Header(stamp=${format_service_time(header.stamp)}, frame_id=${format_parameter_string(header.frame_id)})"
+}
+
+priv fn format_service_time(stamp: bros.builtin_interfaces.msg.Time) -> str {
+    "builtin_interfaces.msg.Time(sec=${stamp.sec}, nanosec=${stamp.nanosec})"
+}
+
 priv fn query_service(domain: u32, command: ServiceCommand) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError, ServiceCallError } {
+    let request = service_request_payload(command.request) catch {
+        _ => fail ServiceCallError { message: "invalid service request (${command.name})" },
+    }
     let timer = std.time.Timer.start()
     let peer = command.peer_request_slot
     let (local, peer_reply) = if peer == 0 { (1u64, 0u64) } else { (13u64, peer + 1) }
     let client = bros.services.SerializedClient.open(domain, local, peer, peer_reply, command.name, command.type_name, 1)?
     defer client.close()
 
-    let request = service_request_payload(command.request)
     let reply = call_cli_service(mut client, timer, request) catch {
         _ => fail ServiceCallError { message: "service call failed (${command.name})" },
     }

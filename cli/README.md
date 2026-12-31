@@ -431,6 +431,8 @@ sequentially because they share the client slots.
 .blood/bros service call /trigger std_srvs/srv/Trigger '{}'
 .blood/bros service call /enabled std_srvs/srv/SetBool '{data: true}'
 .blood/bros service call /map nav_msgs/srv/GetMap
+.blood/bros service call /make_plan nav_msgs/srv/GetPlan \
+  '{start: {header: {frame_id: odom}}, goal: {header: {frame_id: odom}, pose: {position: {x: 0.50}}}}'
 ```
 
 `NAME` can be absolute or relative to the root namespace. Pass `REQUEST`
@@ -438,22 +440,30 @@ as one YAML mapping argument. `Empty`, `Trigger`, and `GetMap` take an empty
 mapping; omitting it is equivalent to `{}`. `SetBool` accepts a `data`
 boolean (for example, `true`, `false`, `on`, or `off`) and defaults to
 `false` when omitted. A quoted string is not a boolean.
+`GetPlan` takes `start` and `goal` pose mappings and a float32 `tolerance`
+in meters. Omitted fields use ROS message defaults: empty frame IDs,
+zero timestamps and positions, identity orientations, and zero tolerance.
+Use the planner's frame (for example, `odom`) in both headers. The request
+is limited to 8 KiB and accepts flow or block mappings with no duplicate
+or unknown fields.
 
 `call` sends one request and prints the request and response in the format
 used by `ros2 service call`, including the full occupancy grid for
-`GetMap`. A valid reply with `success=False` is still a completed call.
+`GetMap` and all returned poses for `GetPlan`. A valid reply with
+`success=False` or an empty path is still a completed call.
 Discovery and the reply share a five-second deadline. Invalid arguments
 exit 2; a timeout, transport failure, or invalid reply exits 1.
 
 The client uses UDPv4 loopback in `ROS_DOMAIN_ID`. By default it uses
 slots 1 and 2 and expects a stock ROS peer on slot 0. With `--blood-peer`,
 the client uses slots 13 and 14, and the Blood server uses slots 1 and 2
-for `Empty` or `GetMap`, 3 and 4 for `SetBool`, and 5 and 6 for `Trigger`.
+for `Empty`, `GetMap`, or `GetPlan`, 3 and 4 for `SetBool`, and 5 and 6 for `Trigger`.
 The server must be configured to reply to the same client slots. For example,
 start the [map server](../examples/map_server/README.md) with `--blood-peer`
-and append `--blood-peer` to the `GetMap` command above. Run calls
+or [plan server](../examples/plan_server/README.md) with `--blood-peer`
+and append the flag to the corresponding command above. Run calls
 sequentially because they share the client slots. Service samples must fit in a
-single UDP datagram; this limits the size of `GetMap` responses.
+single UDP datagram; this limits the size of `GetMap` and `GetPlan` responses.
 
 ## Read and change a node's lifecycle state
 
