@@ -243,7 +243,7 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut events: TopicEvents)
                         let endpoints = if matches is .Some(staged) {
                             staged.endpoints.view_of()
                         } else { peer.matches.endpoints.view_of() }
-                        for endpoint in endpoints {
+                        for endpoint in endpoints[..std.num.min(endpoints.len(), PEER_MAX_ENDPOINTS)] {
                             if endpoint.unicast.is_empty() {
                                 record_topic_match(mut status, allows_implicit_route, allowed)
                             }
@@ -309,7 +309,10 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut events: TopicEvents)
     if default_unicast is .Some(locators) { peer.default_unicast = move locators }
     peer.reader = reader
     peer.announcement = announcement
-    if matches is .Some(updated) { peer.matches = move updated }
+    if matches is .Some(updated) {
+        if peer.track_topic_events { updated.endpoints.truncate(PEER_MAX_ENDPOINTS) }
+        peer.matches = move updated
+    }
     if refresh_routes {
         peer.routable_endpoints = resolve_endpoint_routes(peer.matches.endpoints, peer.default_unicast, peer.metadata)
     }
@@ -439,11 +442,14 @@ priv fn apply_endpoint_change(
     let existing = matches.endpoints.find_index { matched => matched.endpoint_guid == guid }
     let metadata = peer.metadata
     let joined = joins_node_endpoints(metadata)
-    if !joined && existing.is_none() && endpoint.is_some() {
+    if !peer.track_topic_events && !joined && existing.is_none() && endpoint.is_some() {
         let limit = if metadata is .Nodes { PEER_MAX_ENDPOINTS } else { PEER_MAX_TOPIC_ENDPOINTS }
         if matches.endpoints.len() >= limit { return .AtCapacity }
     }
-    if peer.track_topic_events {
+    // The first 32 entries own slots. A new announcement can wait in the
+    // datagram's staged tail in case a later change frees a slot.
+    let admitted = (existing ?? matches.endpoints.len()) < PEER_MAX_ENDPOINTS
+    if peer.track_topic_events && admitted {
         let was_matched = if existing is .Some(i) {
             allows_implicit_route || !matches.endpoints[i].unicast.is_empty()
         } else { false }
@@ -455,6 +461,10 @@ priv fn apply_endpoint_change(
     let .Some(alive) = move endpoint else {
         let .Some(i) = existing else { return .Accepted }
         let _ = matches.endpoints.try_remove(i)
+        if peer.track_topic_events && admitted && matches.endpoints.len() >= PEER_MAX_ENDPOINTS {
+            let promoted = matches.endpoints[PEER_MAX_ENDPOINTS - 1]
+            record_topic_match(mut events, false, allows_implicit_route || !promoted.unicast.is_empty())
+        }
         return .Retired
     }
     let graph = alive.topic_name == GRAPH_TOPIC
