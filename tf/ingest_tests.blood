@@ -1,7 +1,7 @@
 namespace bros.tf
 
-test "TF ingestion keeps the preceding entries when a rotation is invalid" {
-    let first = bros.geometry_msgs.msg.TransformStamped {
+priv fn sample_stamped_transform() -> bros.geometry_msgs.msg.TransformStamped {
+    bros.geometry_msgs.msg.TransformStamped {
         header: bros.std_msgs.msg.Header {
             frame_id: "map",
             stamp: bros.builtin_interfaces.msg.Time { sec: -1, nanosec: 750_000_000 },
@@ -12,6 +12,10 @@ test "TF ingestion keeps the preceding entries when a rotation is invalid" {
             rotation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
         },
     }
+}
+
+test "TF ingestion keeps the preceding entries when a rotation is invalid" {
+    let first = sample_stamped_transform()
     let invalid = first.clone()
     invalid.child_frame_id = "invalid"
     invalid.transform.rotation.w = 0.0
@@ -30,4 +34,38 @@ test "TF ingestion keeps the preceding entries when a rotation is invalid" {
     assert buffer.lookup_transform_latest("map", "base")?.stamp_ns == .Some(-250_000_000)
     assert (try buffer.lookup_transform("map", "invalid")) is .Err(.UnknownFrame { frame_id: "invalid" })
     assert (try buffer.lookup_transform("map", "unprocessed")) is .Err(.UnknownFrame { frame_id: "unprocessed" })
+}
+
+test "static and dynamic TF ingestion reject NaN translations before inserting frames" {
+    let translations: [[f64; 3]; 3] = [
+        [std.f64.NAN, 0.0, 0.0],
+        [0.0, std.f64.NAN, 0.0],
+        [0.0, 0.0, std.f64.NAN],
+    ]
+    for translation in translations {
+        let entry = sample_stamped_transform()
+        entry.transform.translation = bros.geometry_msgs.msg.Vector3 {
+            x: translation[0], y: translation[1], z: translation[2],
+        }
+        let message = bros.tf2_msgs.msg.TFMessage { transforms: [move entry] }
+        let buffer = Buffer.new()
+        let static_rejected = try {
+            buffer.ingest_static(message)?
+            false
+        } catch {
+            IngestError.NaNTranslation => true,
+            _ => ?,
+        }
+        assert static_rejected
+        let dynamic_rejected = try {
+            buffer.ingest_dynamic(message)?
+            false
+        } catch {
+            IngestError.NaNTranslation => true,
+            _ => ?,
+        }
+        assert dynamic_rejected
+        assert (try buffer.lookup_transform("map", "map")) is .Err(.UnknownFrame { frame_id: "map" })
+        assert (try buffer.lookup_transform("base", "base")) is .Err(.UnknownFrame { frame_id: "base" })
+    }
 }
