@@ -1,0 +1,74 @@
+namespace bros.dds
+
+priv const LAST_USER_ENTITY_KEY: u32 = 0xff_ff_ff
+priv const USER_WRITER_KIND: u8 = 0x03
+priv const USER_READER_KIND: u8 = 0x04
+
+priv struct OwnedGraphEndpoint {
+    entity_id: [u8; 4]
+    owner: bros.EndpointOwner
+}
+
+/// Allocates user entity IDs and tracks ROS graph membership for one DDS participant.
+pub struct ParticipantGraph {
+    priv local: [u8; 12]
+    priv next_key: u32
+    priv endpoints: Vec<OwnedGraphEndpoint>
+}
+
+pub fn ParticipantGraph.new(local: [u8; 12]) -> ParticipantGraph {
+    // Key 1 belongs to the participant and key 2 to the graph endpoint.
+    ParticipantGraph { local, next_key: 3, endpoints: [] }
+}
+
+pub fn ParticipantGraph.add(mut graph: ParticipantGraph, owner: Option<bros.EndpointOwner>, publisher: bool)
+    -> [u8; 4] fails { std.Overflow } {
+    let key = graph.next_key
+    if key > LAST_USER_ENTITY_KEY { fail std.Overflow {} }
+    let kind = if publisher { USER_WRITER_KIND } else { USER_READER_KIND }
+    let entity_id: [u8; 4] = [(key >> 16).to_u8(), ((key >> 8) & 0xff).to_u8(), (key & 0xff).to_u8(), kind]
+    graph.next_key += 1
+    if owner is .Some(node) {
+        graph.endpoints.push(OwnedGraphEndpoint { entity_id, owner: node.clone() })
+    }
+    entity_id
+}
+
+pub fn ParticipantGraph.remove(mut graph: ParticipantGraph, entity_id: [u8; 4]) {
+    for i in 0..graph.endpoints.len() {
+        if graph.endpoints[i].entity_id == entity_id {
+            let _ = graph.endpoints.try_remove(i)
+            return
+        }
+    }
+}
+
+pub fn ParticipantGraph.snapshot(graph: ParticipantGraph) -> bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+    let nodes: Vec<bros.rmw_dds_common.msg.NodeEntitiesInfo> = []
+    for endpoint in graph.endpoints {
+        let index: u64 = 0
+        while index < nodes.len() {
+            let node = nodes[index]
+            if node.node_name == endpoint.owner.name && node.node_namespace == endpoint.owner.node_namespace { break }
+            index += 1
+        }
+        if index == nodes.len() {
+            nodes.push(bros.rmw_dds_common.msg.NodeEntitiesInfo {
+                node_name: endpoint.owner.name.clone(),
+                node_namespace: endpoint.owner.node_namespace.clone(),
+                reader_gid_seq: [],
+                writer_gid_seq: [],
+            })
+        }
+        let gid = bros.rmw_dds_common.msg.Gid { data: packet_guid(graph.local, endpoint.entity_id) }
+        if endpoint.entity_id[3] == USER_WRITER_KIND {
+            nodes[index].writer_gid_seq.push(gid)
+        } else {
+            nodes[index].reader_gid_seq.push(gid)
+        }
+    }
+    bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: bros.rmw_dds_common.msg.Gid { data: packet_guid(graph.local, [0, 0, 1, 0xc1]) },
+        node_entities_info_seq: nodes,
+    }
+}

@@ -1,0 +1,88 @@
+namespace bros.dds
+
+test "participant graph groups all nine Burger endpoints under one ROS node" {
+    let local: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let graph = ParticipantGraph.new(local)
+    let owner = bros.EndpointOwner { name: "burger", node_namespace: "/" }
+    // cmd_vel is a reader; odom, tf, tf_static, scan, imu, joint_states, clock and robot_description are writers.
+    let reader = graph.add(.Some(owner.clone()), false)?
+    assert reader == [0, 0, 3, 0x04]
+    for key in 4..12 {
+        assert graph.add(.Some(owner.clone()), true)? == [0, 0, key.to_u8(), 0x03]
+    }
+
+    let snapshot = graph.snapshot()
+    assert snapshot.gid.data == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 1, 0xc1]
+    assert snapshot.node_entities_info_seq.len() == 1
+    let burger = snapshot.node_entities_info_seq[0]
+    assert burger.node_name == "burger"
+    assert burger.node_namespace == "/"
+    assert burger.reader_gid_seq.len() == 1
+    assert burger.reader_gid_seq[0].data == packet_guid(local, reader)
+    assert burger.writer_gid_seq.len() == 8
+    for i in 0..8 {
+        assert burger.writer_gid_seq[i].data == packet_guid(local, [0, 0, (i + 4).to_u8(), 0x03])
+    }
+}
+
+test "participant graph separates mixed owners and retires only the matching entity" {
+    let local: [u8; 12] = [7; 12]
+    let graph = ParticipantGraph.new(local)
+    let burger = bros.EndpointOwner { name: "burger", node_namespace: "/" }
+    let other_burger = bros.EndpointOwner { name: "burger", node_namespace: "/other" }
+    let monitor = bros.EndpointOwner { name: "monitor", node_namespace: "/" }
+    let anonymous = graph.add(.None, true)?
+    let writer = graph.add(.Some(burger.clone()), true)?
+    let other_reader = graph.add(.Some(other_burger), false)?
+    let reader = graph.add(.Some(burger.clone()), false)?
+    let monitor_writer = graph.add(.Some(monitor), true)?
+    assert anonymous == [0, 0, 3, 0x03]
+    assert writer == [0, 0, 4, 0x03]
+
+    let before = graph.snapshot()
+    assert before.node_entities_info_seq.len() == 3
+    let first = before.node_entities_info_seq[0]
+    assert first.node_name == "burger" && first.node_namespace == "/"
+    assert first.writer_gid_seq.len() == 1 && first.writer_gid_seq[0].data == packet_guid(local, writer)
+    assert first.reader_gid_seq.len() == 1 && first.reader_gid_seq[0].data == packet_guid(local, reader)
+    let second = before.node_entities_info_seq[1]
+    assert second.node_name == "burger" && second.node_namespace == "/other"
+    assert second.writer_gid_seq.is_empty()
+    assert second.reader_gid_seq.len() == 1 && second.reader_gid_seq[0].data == packet_guid(local, other_reader)
+    let third = before.node_entities_info_seq[2]
+    assert third.node_name == "monitor" && third.node_namespace == "/"
+    assert third.reader_gid_seq.is_empty()
+    assert third.writer_gid_seq.len() == 1 && third.writer_gid_seq[0].data == packet_guid(local, monitor_writer)
+
+    graph.remove(anonymous)
+    graph.remove([0, 0, 6, 0x03]) // Same key as the Burger reader, wrong kind.
+    graph.remove(writer)
+    graph.remove(other_reader)
+    graph.remove(writer)
+    let after = graph.snapshot()
+    assert after.gid.data == before.gid.data
+    assert after.node_entities_info_seq.len() == 2
+    assert after.node_entities_info_seq[0].writer_gid_seq.is_empty()
+    assert after.node_entities_info_seq[0].reader_gid_seq.len() == 1
+    assert after.node_entities_info_seq[0].reader_gid_seq[0].data == packet_guid(local, reader)
+    assert after.node_entities_info_seq[1].writer_gid_seq[0].data == packet_guid(local, monitor_writer)
+
+    graph.remove(reader)
+    graph.remove(monitor_writer)
+    assert graph.snapshot().node_entities_info_seq.is_empty()
+    assert graph.add(.Some(burger), true)? == [0, 0, 8, 0x03]
+}
+
+test "participant graph exhausts its 24-bit entity keys without wrapping" {
+    let graph = ParticipantGraph.new([0; 12])
+    let owner = bros.EndpointOwner { name: "burger", node_namespace: "/" }
+    graph.next_key = 0xff_ff_fe
+    assert graph.add(.None, false)? == [0xff, 0xff, 0xfe, 0x04]
+    let last = graph.add(.Some(owner.clone()), true)?
+    assert last == [0xff, 0xff, 0xff, 0x03]
+    assert (try graph.add(.Some(owner), true)).is_err()
+    assert graph.snapshot().node_entities_info_seq[0].writer_gid_seq.len() == 1
+    graph.remove(last)
+    assert (try graph.add(.None, false)).is_err()
+    assert graph.snapshot().node_entities_info_seq.is_empty()
+}
