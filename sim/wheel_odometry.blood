@@ -69,20 +69,28 @@ pub fn WheelOdometry.reset_baseline(mut odom: WheelOdometry) {
 /// Covariances are zero for this ideal model.
 pub fn WheelOdometry.update(mut odom: WheelOdometry, joints: bros.sensor_msgs.msg.JointState)
     -> Option<bros.nav_msgs.msg.Odometry> fails { WheelOdometryError } {
-    integrate_wheels(mut odom, joints, .None)?
+    integrate_wheels(mut odom, joints, .None, .None)?
 }
 
-/// Keep the distance from the two wheel positions and integrate heading with
-/// a synchronized, base-aligned gyro rate (rad/s) for the interval ending at
-/// the joint stamp. The caller must match the sensor timestamps.
+/// Integrate heading with a synchronized, base-aligned gyro rate (rad/s) for
+/// the interval ending at the joint stamp. The caller must match the sensor
+/// timestamps. By default forward distance is the mean of both wheel distances.
+/// Stop-turn-go callers may opt into zero translation during a pivot by
+/// supplying a fractional tolerance in [0, 1). Both wheel distances must agree
+/// with the opposite signed distances predicted by an in-place gyro turn.
 pub fn WheelOdometry.update_with_gyro(mut odom: WheelOdometry, joints: bros.sensor_msgs.msg.JointState,
-    yaw_rate: f64) -> Option<bros.nav_msgs.msg.Odometry> fails { WheelOdometryError } {
+    yaw_rate: f64, pivot_tolerance: Option<f64> = .None)
+    -> Option<bros.nav_msgs.msg.Odometry> fails { WheelOdometryError } {
     if !yaw_rate.is_finite() { fail .NonFiniteMotion }
-    integrate_wheels(mut odom, joints, .Some(yaw_rate))?
+    if pivot_tolerance is .Some(tolerance) {
+        if !tolerance.is_finite() || tolerance < 0.0 || tolerance >= 1.0 { fail .InvalidConfig }
+    }
+    integrate_wheels(mut odom, joints, .Some(yaw_rate), pivot_tolerance)?
 }
 
 priv fn integrate_wheels(mut odom: WheelOdometry, joints: bros.sensor_msgs.msg.JointState,
-    yaw_rate: Option<f64>) -> Option<bros.nav_msgs.msg.Odometry> fails { WheelOdometryError } {
+    yaw_rate: Option<f64>, pivot_tolerance: Option<f64>)
+    -> Option<bros.nav_msgs.msg.Odometry> fails { WheelOdometryError } {
     let stamp = joints.header.stamp
     let stamp_ns = stamp.to_ns() catch { _ => fail .InvalidTimestamp }
     let (left, right) = wheel_positions(odom.config, joints)?
@@ -105,6 +113,17 @@ priv fn integrate_wheels(mut odom: WheelOdometry, joints: bros.sensor_msgs.msg.J
     let angular = yaw_rate ?? wheel_angular
     if !yaw.is_finite() || !linear.is_finite() || !wheel_angular.is_finite() {
         fail .NonFiniteMotion
+    }
+
+    if pivot_tolerance is .Some(tolerance) {
+        let pivot_distance = turn * (odom.config.wheel_separation * 0.5)
+        let allowance = pivot_distance.abs() * tolerance
+        if pivot_distance.is_finite() && pivot_distance != 0.0 &&
+            (left_distance + pivot_distance).abs() <= allowance &&
+            (right_distance - pivot_distance).abs() <= allowance {
+            distance = 0.0
+            linear = 0.0
+        }
     }
 
     // The exact circular arc's chord points along the midpoint heading.

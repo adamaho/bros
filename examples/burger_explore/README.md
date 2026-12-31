@@ -102,18 +102,31 @@ is aligned with the drive's yaw axis, and its angular velocity is the
 constant rate for the just-ended interval, without bias, noise, or latency.
 The gyro reading must have the same timestamp as the wheel reading; a
 missing, mismatched, or nonfinite reading stops the run. From the fixed
-odometry origin, the estimator integrates that rate into heading. It still
-takes the signed forward distance from the mean of the two wheel increments
-and projects it along the arc defined by the gyro turn. Encoder errors can
-therefore still affect translation, including false travel during a turn.
-The estimator uses neither the IMU's orientation or accelerometer nor
-simulator poses or encoder calibration factors to correct the estimate.
+odometry origin, the estimator integrates that rate into heading. Gyro
+heading alone left both biased cases at `TickLimit`: during the final
+in-place turn, unequal encoder scales made the wheel mean report forward
+or backward travel. Once the estimated position moved outside the waypoint
+tolerance, the controller steered back toward the waypoint instead of
+finishing the turn to face the frontier.
+
+This controller either pivots in place or drives straight. For a nonzero
+gyro turn, the estimator predicts opposite wheel distances of magnitude
+`half the wheel separation × absolute turn angle`. If each signed wheel
+increment is within 2% of its prediction, the estimator keeps the gyro
+turn and sets forward travel for that interval to zero. The 2% band
+allows the fixture's small encoder errors and rounding. Otherwise the
+estimator projects the signed wheel mean along the gyro arc as before,
+so translation can still drift. This rule assumes synchronized,
+low-noise, no-slip motion and can mistake a sufficiently tight moving arc
+for a pivot; it is opt-in for the stop-turn-go example. It uses neither
+commands, IMU orientation or acceleration, simulator poses, nor encoder
+calibration factors to correct the estimate.
 
 | Encoder error (left/right) | IMU comparison outcome | Ticks | Scans | Position error | Yaw error | Free IoU | Occupied IoU |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| +1% / −1% | `TickLimit` | 1200 | 10 | 1.56 mm | < 10⁻¹² rad | 1.000 | 1.000 |
-| −1% / +1% | `TickLimit` | 1200 | 10 | 0.00284 mm | < 10⁻¹² rad | 1.000 | 1.000 |
+| +1% / −1% | Completed | 316 | 11 | < 10⁻¹² m | < 10⁻¹² rad | 1.000 | 1.000 |
+| −1% / +1% | Completed | 316 | 11 | < 10⁻¹² m | < 10⁻¹² rad | 1.000 | 1.000 |
 
-The ideal gyro improved pose and map scores for both encoder biases.
-Neither corrected run completed exploration, and both stopped at zero
-twist.
+Both corrected runs reached one frontier, increased free and occupied
+coverage, and stopped at zero twist. In this fixture the opposite scale
+errors cancel in the wheel mean during straight travel.
