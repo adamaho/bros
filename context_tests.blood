@@ -12,6 +12,105 @@ test "context initialization reports the parser's original argument index" {
     assert rejected
 }
 
+test "context loads Lyrical scoped YAML fixtures through the injected filesystem" {
+    let context = provide { std.sys.MemFs } {
+        // Scoped subset of correct_config.yaml and root_ns.yaml from Lyrical rcl_yaml_param_parser.
+        std.sys.write_text("/correct config.yaml", """
+            ---
+            lidar_ns:
+              lidar_1:
+                ros__parameters:
+                  id: 10
+                  ports: [2438, 2439, 2440]
+                  driver1:
+                    bk_sensor_specs: [12.1, -2.3, 5.2, 9.0]
+              lidar_2:
+                ros__parameters:
+                  id: 992147483647
+            """)?
+        std.sys.write_text("/root_ns.yaml", "/:\n  my_node:\n    ros__parameters:\n      param_name: 'value'\n")?
+        Context.init_with_files([
+            "app", "--params-file", "app-only.yaml",
+            "--ros-args", "--params-file", "/correct config.yaml",
+            "-r", "sensor:__node:=lidar_1", "-r", "lidar_1:__ns:=/lidar_ns",
+            "--", "--ros-args", "--params-file", "/root_ns.yaml", "--", "tail",
+        ])?
+    }
+    defer context.close()
+    assert context.non_ros_arguments() == ["app", "--params-file", "app-only.yaml", "tail"]
+
+    // Creating and declaring nodes after the filesystem layer exits uses the loaded snapshot.
+    let lidar = context.create_node("sensor", "/initial")?
+    assert lidar.name == "lidar_1" && lidar.node_namespace == "/lidar_ns"
+    let undeclared = try lidar.get_parameter("id")
+    assert undeclared.err() is .Some(.NotDeclared { .. })
+    let descriptor = parameters.Descriptor {}
+    assert lidar.declare_parameter("id", .Integer(0), descriptor)? is .Integer(10)
+    let .IntegerArray(ports) = lidar.declare_parameter("ports", .IntegerArray([]), descriptor)?
+        else { assert false; return }
+    assert ports == [2438, 2439, 2440]
+    let .DoubleArray(specs) = lidar.declare_parameter("driver1.bk_sensor_specs", .DoubleArray([]), descriptor)?
+        else { assert false; return }
+    assert specs == [12.1, -2.3, 5.2, 9.0]
+
+    let other_lidar = context.create_node("lidar_2", "/lidar_ns")?
+    assert other_lidar.declare_parameter("id", .Integer(0), descriptor)? is .Integer(992147483647)
+    let same_basename = context.create_node("lidar_2", "/other")?
+    assert same_basename.declare_parameter("id", .Integer(0), descriptor)? is .Integer(0)
+    let root = context.create_node("my_node", "/")?
+    assert root.declare_parameter("param_name", .String(""), descriptor)? is .String("value")
+}
+
+test "context applies repeated parameter files and command-line declarations in argument order" {
+    let context = provide { std.sys.MemFs } {
+        std.sys.write_text("/first.yaml", """
+            node:
+              ros__parameters:
+                rate: 10
+                first_only: true
+                cli_last: 11
+            """)?
+        std.sys.write_text("/last.yaml", """
+            /node:
+              ros__parameters:
+                rate: 20
+                cli_last: 21
+            """)?
+        Context.init_with_files([
+            "--ros-args", "-p", "node:rate:=1", "--params-file", "/first.yaml",
+            "--", "--ros-args", "-p", "node:rate:=2", "--params-file", "/last.yaml",
+            "--param", "node:cli_last:=3",
+        ])?
+    }
+    defer context.close()
+    let node = context.create_node("node", "/")?
+    let descriptor = parameters.Descriptor {}
+    assert node.declare_parameter("rate", .Integer(0), descriptor)? is .Integer(20)
+    assert node.declare_parameter("cli_last", .Integer(0), descriptor)? is .Integer(3)
+    assert node.declare_parameter("first_only", .Bool(false), descriptor)? is .Bool(true)
+}
+
+test "context initialization reports unreadable and invalid parameter files before creating nodes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/encoding.yaml", [255])?
+        std.sys.write_text("/invalid.yaml", "unrelated:\n  ros__parameters:\n    value: [true, 1]\n")?
+        let rejected = try {
+            let context = Context.init_with_files(["app", "--ros-args", "--params-file", "/missing.yaml"])?
+            context.close()
+            false
+        } catch {
+            RosArgumentError.UnreadableParameterFile { index } => index == 3,
+            _ => ?,
+        }
+        assert rejected
+
+        let bad_encoding = try parse_ros_arguments_with_files(["--ros-args", "--params-file", "/encoding.yaml"])
+        assert bad_encoding.err() is .Some(.InvalidParameterFileEncoding { index: 2, at: 0 })
+        let bad_yaml = try parse_ros_arguments_with_files(["--ros-args", "--params-file", "/invalid.yaml"])
+        assert bad_yaml.err() is .Some(.InvalidParameterFile { index: 2, line: 3 })
+    }
+}
+
 test "contexts apply independent remaps and shutdown cancels only their own executor" {
     provide { Transport.Memory, std.sys.Clock.Test } {
         let first = Context.init([

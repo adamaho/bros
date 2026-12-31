@@ -1,6 +1,7 @@
 namespace bros
 
-/// Indices are zero-based positions in the input to parse_ros_arguments.
+/// Indices are zero-based argv positions. Missing operands point to their flag;
+/// parameter file loading errors point to the path operand. YAML lines start at one.
 @derive(Copy)
 pub enum RosArgumentError {
     UnsupportedArgument { index: u64 },
@@ -9,6 +10,11 @@ pub enum RosArgumentError {
     UnsupportedRemapRule { index: u64 },
     MissingParameterRule { index: u64 },
     InvalidParameterRule { index: u64 },
+    MissingParameterFile { index: u64 },
+    ParameterFileRequiresFs { index: u64 },
+    UnreadableParameterFile { index: u64 },
+    InvalidParameterFileEncoding { index: u64, at: u64 },
+    InvalidParameterFile { index: u64, line: u64 },
 }
 
 priv enum ArgumentRemapKind {
@@ -24,10 +30,34 @@ priv struct ArgumentRemap {
     priv target: str
 }
 
-priv struct ArgumentParameter {
-    priv scope: str
-    priv name: str
-    priv value: parameters.Value
+priv enum ArgumentParameter {
+    Rule { scope: str, name: str, value: parameters.Value },
+    File { nodes: Map<str, Vec<parameters.Parameter>> },
+}
+
+priv service ParameterFileReader {
+    fn load(path: str, index: u64) -> ArgumentParameter fails { RosArgumentError }
+}
+
+priv layer RejectParameterFiles: ParameterFileReader {
+    fn load(_path: str, index: u64) -> ArgumentParameter fails { RosArgumentError } {
+        fail .ParameterFileRequiresFs { index }
+    }
+}
+
+priv layer ReadParameterFiles: ParameterFileReader needs { std.sys.Fs } {
+    fn load(path: str, index: u64) -> ArgumentParameter fails { RosArgumentError } {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .UnreadableParameterFile { index },
+            std.Malformed { at } => fail .InvalidParameterFileEncoding { index, at },
+        }
+        let nodes = parameters.yaml.parse_document(text) catch {
+            parameters.yaml.Error.InvalidFile { line, .. } => fail .InvalidParameterFile { index, line },
+            // parse_document does not take a selector.
+            parameters.yaml.Error.InvalidSelector => fail .InvalidParameterFile { index, line: 1 },
+        }
+        ArgumentParameter.File { nodes: move nodes }
+    }
 }
 
 pub struct RosArguments {
@@ -39,8 +69,18 @@ pub struct RosArguments {
 
 /// Parse explicit ROS blocks, accepting -r/--remap and -p/--param.
 /// A block ends at `--` or at the end of the input. Rules outside the blocks
-/// are application arguments.
+/// are application arguments. Use parse_ros_arguments_with_files to load YAML.
 pub fn parse_ros_arguments(args: [str]) -> RosArguments fails { RosArgumentError } {
+    provide { RejectParameterFiles } { parse_argument_blocks(args)? }
+}
+
+/// Also accept `--params-file PATH`, loading each file through the supplied
+/// filesystem at its position among the ROS arguments.
+pub fn parse_ros_arguments_with_files(args: [str]) -> RosArguments needs { std.sys.Fs } fails { RosArgumentError } {
+    provide { ReadParameterFiles } { parse_argument_blocks(args)? }
+}
+
+priv fn parse_argument_blocks(args: [str]) -> RosArguments needs { ParameterFileReader } fails { RosArgumentError } {
     let parsed = RosArguments { non_ros: [], remaps: [], parameter_rules: [] }
     let in_ros = false
     let index: u64 = 0
@@ -52,19 +92,23 @@ pub fn parse_ros_arguments(args: [str]) -> RosArguments fails { RosArgumentError
             parsed.non_ros.push(arg.clone())
         } else if arg == "--" {
             in_ros = false
-        } else if arg == "-r" || arg == "--remap" || arg == "-p" || arg == "--param" {
+        } else if arg == "-r" || arg == "--remap" || arg == "-p" || arg == "--param" || arg == "--params-file" {
             let remap = arg == "-r" || arg == "--remap"
             let flag = index
             index += 1
             if index == args.len() || args[index] == "--" || args[index] == "--ros-args" ||
                 args[index] == "-r" || args[index] == "--remap" ||
-                args[index] == "-p" || args[index] == "--param" {
+                args[index] == "-p" || args[index] == "--param" || args[index] == "--params-file" {
                 if remap { fail .MissingRemapRule { index: flag } }
+                if arg == "--params-file" { fail .MissingParameterFile { index: flag } }
                 fail .MissingParameterRule { index: flag }
             }
             if remap {
                 let rule = parse_argument_remap(args[index], index)?
                 parsed.remaps.push(move rule)
+            } else if arg == "--params-file" {
+                let file = ParameterFileReader.load(args[index], index)?
+                parsed.parameter_rules.push(move file)
             } else {
                 let rule = parse_argument_parameter(args[index], index)?
                 parsed.parameter_rules.push(move rule)
@@ -102,7 +146,7 @@ priv fn parse_argument_parameter(rule: str, index: u64) -> ArgumentParameter fai
     let value = parameters.yaml.parse_argument_value(rule[(separator + 2)..rule.len()]) catch {
         _ => fail .InvalidParameterRule { index }
     }
-    ArgumentParameter { scope: move scope, name: move name, value: move value }
+    ArgumentParameter.Rule { scope: move scope, name: move name, value: move value }
 }
 
 priv fn parse_argument_remap(rule: str, index: u64) -> ArgumentRemap fails { RosArgumentError } {
@@ -162,8 +206,9 @@ priv fn argument_remap_applies(rule: ArgumentRemap, name: str) -> bool {
 /// Construct a node using the first eligible remap of each kind. Match node
 /// renames against the original name, then match namespace and exact topic
 /// rules against the renamed node. The input namespace must be absolute.
-/// Parameter rules supply defaults at declaration; the last applicable rule
-/// wins. As in Lyrical, a `node:` selector matches `/node` after remapping.
+/// CLI rules and file overrides supply defaults at declaration; the last
+/// applicable argument wins. Match exact selectors against the remapped full
+/// name. As in Lyrical, a CLI `node:` selector matches `/node`.
 pub fn Node.with_ros_arguments(name: str, node_namespace: str, arguments: RosArguments) -> Node
     fails { NameError, RosArgumentError } {
     validate_node_name(name)?
@@ -193,9 +238,21 @@ pub fn Node.with_ros_arguments(name: str, node_namespace: str, arguments: RosArg
         }
     }
     let overrides = Map.new<str, parameters.Value>()
+    let selector = if final_namespace == "/" { "/$final_name" } else { "$final_namespace/$final_name" }
     for rule in arguments.parameter_rules {
-        if rule.scope.is_empty() || (final_namespace == "/" && rule.scope == final_name) {
-            overrides.insert(rule.name.clone(), rule.value.clone())
+        match rule {
+            .Rule { scope, name: parameter_name, value } => {
+                if scope.is_empty() || (final_namespace == "/" && scope == final_name) {
+                    overrides.insert(parameter_name.clone(), value.clone())
+                }
+            }
+            .File { nodes } => {
+                if nodes.get_view(selector) is .Some(entries) {
+                    for parameter in entries {
+                        overrides.insert(parameter.name.clone(), parameter.value.clone())
+                    }
+                }
+            }
         }
     }
     node.parameter_store = parameters.Store.with_overrides(move overrides)

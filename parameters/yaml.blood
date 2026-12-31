@@ -35,15 +35,20 @@ priv struct Document {
 pub fn parse(text: str, selector: str) -> Vec<bros.parameters.Parameter> fails { Error } {
     let full_selector = if selector.starts_with("/") { selector.clone() } else { "/$selector" }
     if !is_node_path(full_selector) { fail .InvalidSelector }
+    let nodes = parse_document(text)?
+    nodes.remove(full_selector) ?? []
+}
+
+/// Read and validate the file once, retaining all exact, absolute node selectors.
+pub fn parse_document(text: str) -> Map<str, Vec<bros.parameters.Parameter>> fails { Error } {
     let doc = Document { lines: read_lines(text)? }
-    let result: Vec<bros.parameters.Parameter> = []
-    if doc.lines.is_empty() { return result }
+    let nodes = Map.new<str, Vec<bros.parameters.Parameter>>()
+    if doc.lines.is_empty() { return nodes }
     if doc.lines[0].indent != 0 {
         fail .InvalidFile { line: doc.lines[0].number, reason: "expected a top-level node mapping" }
     }
-    let nodes = Set.new<str>()
-    read_nodes(mut doc, "", full_selector, mut nodes, mut result, 0)?
-    result
+    read_nodes(mut doc, "", mut nodes, 0)?
+    nodes
 }
 
 priv fn read_lines(text: str) -> Vec<Line> fails { Error } {
@@ -143,8 +148,8 @@ priv fn has_child(doc: Document, row: Line) -> bool {
     doc.cursor < doc.lines.len() && doc.lines[doc.cursor].indent > row.indent
 }
 
-priv fn read_nodes(mut doc: Document, prefix: str, selector: str, mut nodes: Set<str>,
-    mut result: Vec<bros.parameters.Parameter>, depth: u64) fails { Error } {
+priv fn read_nodes(mut doc: Document, prefix: str, mut nodes: Map<str, Vec<bros.parameters.Parameter>>,
+    depth: u64) fails { Error } {
     let indent = doc.lines[doc.cursor].indent
     let keys = Set.new<str>()
     while doc.cursor < doc.lines.len() && doc.lines[doc.cursor].indent >= indent {
@@ -156,15 +161,18 @@ priv fn read_nodes(mut doc: Document, prefix: str, selector: str, mut nodes: Set
             fail .InvalidFile { line: row.number, reason: "duplicate mapping key" }
         }
         if entry.key == "ros__parameters" {
-            if prefix.is_empty() || !nodes.insert(prefix.clone()) {
+            if prefix.is_empty() || nodes.contains(prefix) {
                 fail .InvalidFile { line: row.number, reason: "expected a unique node path before ros__parameters" }
             }
-            if entry.value == "{}" { continue }
-            if !entry.value.is_empty() || !has_child(doc, row) {
-                fail .InvalidFile { line: row.number, reason: "expected a ros__parameters mapping" }
+            let result: Vec<bros.parameters.Parameter> = []
+            if entry.value != "{}" {
+                if !entry.value.is_empty() || !has_child(doc, row) {
+                    fail .InvalidFile { line: row.number, reason: "expected a ros__parameters mapping" }
+                }
+                let names = Set.new<str>()
+                read_parameters(mut doc, "", mut names, mut result, depth + 1)?
             }
-            let names = Set.new<str>()
-            read_parameters(mut doc, "", prefix == selector, mut names, mut result, depth + 1)?
+            nodes.insert(prefix.clone(), move result)
         } else {
             let path = if depth == 0 && entry.key.starts_with("/") {
                 entry.key.clone()
@@ -178,7 +186,7 @@ priv fn read_nodes(mut doc: Document, prefix: str, selector: str, mut nodes: Set
                 fail .InvalidFile { line: row.number, reason: "expected a nested node or ros__parameters mapping" }
             }
             let next_prefix = if path == "/" { "" } else { path.clone() }
-            read_nodes(mut doc, next_prefix, selector, mut nodes, mut result, depth + 1)?
+            read_nodes(mut doc, next_prefix, mut nodes, depth + 1)?
         }
     }
 }
@@ -192,7 +200,7 @@ priv fn check_mapping_row(row: Line, indent: u64, depth: u64) fails { Error } {
     }
 }
 
-priv fn read_parameters(mut doc: Document, prefix: str, selected: bool, mut names: Set<str>,
+priv fn read_parameters(mut doc: Document, prefix: str, mut names: Set<str>,
     mut result: Vec<bros.parameters.Parameter>, depth: u64) fails { Error } {
     let indent = doc.lines[doc.cursor].indent
     let keys = Set.new<str>()
@@ -208,7 +216,7 @@ priv fn read_parameters(mut doc: Document, prefix: str, selected: bool, mut name
         let block_array = entry.value.is_empty() && doc.cursor < doc.lines.len() &&
             doc.lines[doc.cursor].indent >= indent && is_array_item(doc.lines[doc.cursor].text)
         if entry.value.is_empty() && !block_array && has_child(doc, row) {
-            read_parameters(mut doc, name, selected, mut names, mut result, depth + 1)?
+            read_parameters(mut doc, name, mut names, mut result, depth + 1)?
             continue
         }
         let value = if block_array {
@@ -221,7 +229,7 @@ priv fn read_parameters(mut doc: Document, prefix: str, selected: bool, mut name
         if !names.insert(name.clone()) {
             fail .InvalidFile { line: row.number, reason: "duplicate flattened parameter name" }
         }
-        if selected { result.push(bros.parameters.Parameter { name: move name, value: move value }) }
+        result.push(bros.parameters.Parameter { name: move name, value: move value })
     }
 }
 
