@@ -1,0 +1,86 @@
+namespace bros.rtps
+
+@derive(Copy)
+pub struct Udpv4Locator {
+    pub address: [u8; 4]
+    pub port: u16
+}
+
+pub struct SpdpParticipant {
+    pub participant_guid: [u8; 16]
+    pub builtin_endpoint_set: u32
+    pub metatraffic_unicast: Vec<Udpv4Locator>
+}
+
+/// Decode a PL_CDR_LE SPDP announcement from its encapsulation through its final
+/// sentinel. The participant GUID and endpoint set are required.
+/// UDPv4 metatraffic unicast locators are returned in wire order; other kinds
+/// are skipped. Malformed offsets are relative to the payload.
+pub fn decode_spdp(raw: [u8]) -> SpdpParticipant fails { std.Malformed } {
+    if raw.len() < 4 { fail std.Malformed { at: raw.len() } }
+    // DDSI-RTPS §10.3: receivers ignore the two representation options bytes.
+    if std.bytes.load_u16_be(raw, 0) != 0x0003 { fail std.Malformed { at: 0 } }
+
+    let guid: Option<[u8; 16]> = .None
+    let endpoints: Option<u32> = .None
+    let locators: Vec<Udpv4Locator> = []
+    let at: u64 = 4
+    while raw.len() - at >= 4 {
+        let pid = std.bytes.load_u16_le(raw, at)
+        if pid == 0x0001 { // PID_SENTINEL: the length field is ignored.
+            if raw.len() - at != 4 { fail std.Malformed { at: at + 4 } }
+            let .Some(participant_guid) = guid else { fail std.Malformed { at: at } }
+            let .Some(builtin_endpoint_set) = endpoints else { fail std.Malformed { at: at } }
+            return SpdpParticipant {
+                participant_guid,
+                builtin_endpoint_set,
+                metatraffic_unicast: move locators,
+            }
+        }
+
+        let size = std.bytes.load_u16_le(raw, at + 2).to_u64()
+        let value = at + 4
+        if size % 4 != 0 || size > raw.len() - value {
+            fail std.Malformed { at: at + 2 }
+        }
+        match pid {
+            0x0050 => { // PID_PARTICIPANT_GUID
+                if size != 16 || guid.is_some() { fail std.Malformed { at: at } }
+                if std.bytes.load_u32_be(raw, value + 12) != 0x000001c1 {
+                    fail std.Malformed { at: value + 12 }
+                }
+                let bytes: [u8; 16] = [0; 16]
+                for i in 0..16 {
+                    bytes[i] = raw[value + i]
+                }
+                guid = .Some(bytes)
+            },
+            0x0058 => { // PID_BUILTIN_ENDPOINT_SET
+                if size != 4 || endpoints.is_some() { fail std.Malformed { at: at } }
+                endpoints = .Some(std.bytes.load_u32_le(raw, value))
+            },
+            0x0032 => { // PID_METATRAFFIC_UNICAST_LOCATOR
+                if size != 24 { fail std.Malformed { at: at } }
+                if std.bytes.load_u32_le(raw, value) == 1 { // LOCATOR_KIND_UDPv4
+                    let port = std.bytes.load_u32_le(raw, value + 4)
+                    if port == 0 || port > std.u16.MAX.to_u32() {
+                        fail std.Malformed { at: value + 4 }
+                    }
+                    for i in 8..20 {
+                        if raw[value + i] != 0 { fail std.Malformed { at: value + i } }
+                    }
+                    locators.push(Udpv4Locator {
+                        address: [raw[value + 20], raw[value + 21], raw[value + 22], raw[value + 23]],
+                        port: port.to_u16(),
+                    })
+                }
+            },
+            _ => {
+                // Unknown incompatible parameters make the announcement unusable.
+                if (pid & 0x4000) != 0 { fail std.Malformed { at: at } }
+            },
+        }
+        at = value + size
+    }
+    fail std.Malformed { at: at }
+}

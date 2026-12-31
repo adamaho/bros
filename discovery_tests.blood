@@ -1,0 +1,133 @@
+namespace bros.rtps
+
+test "SPDP decodes an anonymized Fast DDS 3.3.0 participant announcement" {
+    // Captured on loopback in Ubuntu 26.04 (fastdds-tools 3.3.0+ds-3ubuntu1):
+    // ROS_DISCOVERY_SERVER=127.0.0.1:17413 fastdds discovery -i 0 -l 127.0.0.1 -p 17412
+    // SPDP DATA serialized payload only; RTPS headers and inline QoS removed.
+    // Same-length replacements: machine ID (both copies), SHM host ID,
+    // persistence GUID prefix, server ID and name suffix, advertised IPv4
+    // addresses (TEST-NET), username, and process ID.
+    let hex = std.text.join([
+        "0003",
+        "0000150004000203000016000400010f",
+        "000000800400030300000f0004000000",
+        "0000500010004453075f4550524f5349",
+        "4d41000001c107800400010000000380",
+        "28002100000030303131323233333434",
+        "35353636373738383939616162626363",
+        "64646565666600000000320018000100",
+        "00000444000000000000000000000000",
+        "0000c000022a3100180013000000f31c",
+        "00005511220000000000000000000000",
+        "00003100180001000000f31c00000000",
+        "00000000000000000000c633642a0200",
+        "08001400000000000000580004003ffc",
+        "000062002000190000006550726f7369",
+        "6d612044656661756c74205365727665",
+        "72370000000059003001060000001500",
+        "00005049445f50455253495354454e43",
+        "455f47554944000000002d0000003031",
+        "2e30662e31312e32322e33332e34342e",
+        "35352e36362e30302e30302e30302e30",
+        "307c302e302e312e6331000000001100",
+        "00005041525449434950414e545f5459",
+        "50450000000007000000534552564552",
+        "00001b000000666173746464732e7068",
+        "79736963616c5f646174612e686f7374",
+        "00002100000030303131323233333434",
+        "35353636373738383939616162626363",
+        "646465656666000000001b0000006661",
+        "73746464732e706879736963616c5f64",
+        "6174612e757365720000050000006465",
+        "6d6f000000001e000000666173746464",
+        "732e706879736963616c5f646174612e",
+        "70726f63657373000000040000003132",
+        "33000b00000044535f56455253494f4e",
+        "000004000000322e300001000000",
+    ], "")
+    let participant = decode_spdp(std.enc.hex_decode_vec(hex)?)?
+    let guid: [u8; 16] = b"DS\x07_EPROSIMA\x00\x00\x01\xc1"
+    assert participant.participant_guid == guid
+    assert participant.builtin_endpoint_set == 0x0000fc3f
+    assert participant.metatraffic_unicast.len() == 1
+    assert participant.metatraffic_unicast[0].address == [192, 0, 2, 42]
+    assert participant.metatraffic_unicast[0].port == 17412
+}
+
+priv fn participant_fields() -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(b"\x00\x03\x00\x00")
+    bytes.push_bytes(b"\x50\x00\x10\x00\x01\x0f\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x00\x00\x01\xc1")
+    bytes.push_bytes(b"\x58\x00\x04\x00\x00\x00\x00\x80")
+    bytes
+}
+
+test "SPDP collects UDPv4 metatraffic unicast locators in wire order" {
+    let bytes = participant_fields()
+    let options = bytes.slice_mut(2, 4)
+    options[0] = 0xab // Discovery readers ignore the encapsulation options.
+    bytes.push_bytes(b"\xee\x80\x04\x00\xff\x00\x00\x00") // Unknown optional vendor parameter
+    bytes.push_bytes(b"\x33\x00\x18\x00\x01\x00\x00\x00\xec\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xef\xff\x00\x01")
+    bytes.push_bytes(b"\x32\x00\x18\x00\x02\x00\x00\x00\xec\x1c\x00\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")
+    bytes.push_bytes(b"\x32\x00\x18\x00\x01\x00\x00\x00\xf2\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01")
+    bytes.push_bytes(b"\x32\x00\x18\x00\x01\x00\x00\x00\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc6\x33\x64\x02")
+    bytes.push_bytes(b"\x01\x00\xff\xff") // The sentinel's length is ignored.
+
+    let participant = decode_spdp(bytes)?
+    assert participant.builtin_endpoint_set == 0x80000000
+    assert participant.metatraffic_unicast.len() == 2
+    assert participant.metatraffic_unicast[0].address == [192, 0, 2, 1]
+    assert participant.metatraffic_unicast[0].port == 7410
+    assert participant.metatraffic_unicast[1].address == [198, 51, 100, 2]
+    assert participant.metatraffic_unicast[1].port == 65535
+}
+
+test "SPDP rejects bad encapsulation, truncated fields, and trailing bytes" {
+    let bytes = participant_fields()
+    bytes.push_bytes(b"\x01\x00\x00\x00")
+    assert decode_spdp(bytes)?.metatraffic_unicast.is_empty()
+    for end in 0..bytes.len() {
+        assert (try decode_spdp(bytes.view_range(0, end))).is_err()
+    }
+    let representation = bytes.slice_mut(1, 2)
+    representation[0] = 2
+    assert (try decode_spdp(bytes)).is_err()
+    let representation = bytes.slice_mut(1, 2)
+    representation[0] = 3
+    bytes.push_u32_le(0)
+    assert (try decode_spdp(bytes)).is_err()
+}
+
+test "SPDP rejects absent and duplicate singleton parameters" {
+    let bytes = participant_fields()
+    let no_endpoints = std.bytes.Bytes.new()
+    no_endpoints.push_bytes(bytes.view_range(0, 24))
+    no_endpoints.push_bytes(b"\x01\x00\x00\x00")
+    assert (try decode_spdp(no_endpoints)).is_err()
+
+    let no_guid = std.bytes.Bytes.new()
+    no_guid.push_bytes(bytes.view_range(0, 4))
+    no_guid.push_bytes(bytes.view_range(24, bytes.len()))
+    no_guid.push_bytes(b"\x01\x00\x00\x00")
+    assert (try decode_spdp(no_guid)).is_err()
+
+    bytes.push_bytes(b"\x58\x00\x04\x00\xff\x00\x00\x00\x01\x00\x00\x00")
+    assert (try decode_spdp(bytes)).is_err()
+}
+
+test "SPDP rejects invalid parameter lengths, incompatible PIDs and invalid UDPv4 locators" {
+    let tails: Vec<Vec<u8>> = [
+        b"\xee\x80\xfc\xff", // Unknown parameter's length exceeds the payload.
+        b"\xee\x80\x01\x00\xff\x00\x00\x00", // A non-sentinel length must be aligned.
+        b"\xee\xc0\x00\x00", // Unknown parameter marked must-understand.
+        b"\x32\x00\x04\x00\x01\x00\x00\x00", // A locator must be 24 bytes.
+        b"\x32\x00\x18\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01",
+        b"\x32\x00\x18\x00\x01\x00\x00\x00\xf2\x1c\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xc0\x00\x02\x01",
+    ]
+    for tail in tails {
+        let bytes = participant_fields()
+        bytes.push_bytes(tail)
+        bytes.push_bytes(b"\x01\x00\x00\x00")
+        assert (try decode_spdp(bytes)).is_err()
+    }
+}
