@@ -1,0 +1,197 @@
+namespace liveliness_loopback
+
+priv const TOPIC: str = "/liveliness_chatter"
+priv const RECOVERY: str = "recovered by write"
+priv const LEASE_NS: u64 = 1_000_000_000
+priv const TIMEOUT_MS: u64 = 8_000
+priv const MATCH: bros.MatchedStatus = bros.MatchedStatus {
+    total_count: 1, total_count_change: 1, current_count: 1, current_count_change: 1,
+}
+priv const QOS: bros.QoS = bros.QoS {
+    liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(LEASE_NS), ..bros.QoS.default()
+}
+
+priv fn write()
+    needs { bros.Transport, bros.MatchedEvents, bros.LivelinessEvents, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let node = bros.Node.new("liveliness_writer", "/")?
+    let publisher = node.create_publisher<bros.std_msgs.msg.String>(TOPIC, QOS)?
+    defer publisher.destroy()?
+
+    let discovery = std.time.Timer.start()
+    loop {
+        if discovery.elapsed_ms() >= TIMEOUT_MS {
+            fail std.sys.IoError { kind: .TimedOut, path: "writer discovery" }
+        }
+        bros.Transport.poll()?
+        if publisher.take_publication_matched()? is .Some(status) {
+            if status != MATCH {
+                fail bros.TransportError.Backend { message: "writer expected exactly one reader match" }
+            }
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.write_out("writer: matched one reader\n")?
+
+    // Give the peer time to process discovery before sending the one assertion.
+    let quiet = std.time.Timer.start()
+    while quiet.elapsed_ms() < 500 {
+        bros.Transport.poll()?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if publisher.take_liveliness_lost()?.is_some() {
+        fail bros.TransportError.Backend { message: "writer lost liveliness before the first assertion" }
+    }
+    let assertion = std.time.Timer.start()
+    publisher.assert_liveliness()?
+    std.sys.Stdio.write_out("writer: asserted without publishing\n")?
+
+    loop {
+        if assertion.elapsed_ms() >= TIMEOUT_MS {
+            fail std.sys.IoError { kind: .TimedOut, path: "writer lease expiry" }
+        }
+        bros.Transport.poll()?
+        if publisher.take_liveliness_lost()? is .Some(status) {
+            if assertion.elapsed_ns() < LEASE_NS {
+                fail bros.TransportError.Backend { message: "writer reported loss before the lease expired" }
+            }
+            if status != (bros.LivelinessLostStatus { total_count: 1, total_count_change: 1 }) {
+                fail bros.TransportError.Backend { message: "writer expected exactly one liveliness loss" }
+            }
+            std.sys.Stdio.write_out("writer: lost liveliness (total=1, change=1)\n")?
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+
+    // Leave the writer silent past its own expiry so the reader can observe
+    // its lease expiring before DATA restores liveliness.
+    let expired = std.time.Timer.start()
+    while expired.elapsed_ms() < 500 {
+        bros.Transport.poll()?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if publisher.take_liveliness_lost()?.is_some() {
+        fail bros.TransportError.Backend { message: "writer reported the same loss again" }
+    }
+    if publisher.take_publication_matched()?.is_some() {
+        fail bros.TransportError.Backend { message: "writer match changed during the lapse" }
+    }
+    publisher.publish(bros.std_msgs.msg.String { data: RECOVERY })?
+    if publisher.take_publication_matched()?.is_some() {
+        fail bros.TransportError.Backend { message: "writer match changed during the recovery write" }
+    }
+    std.sys.Stdio.write_out("writer: published recovery sample on the original match\n")?
+
+    // Keep pumping briefly so the reliable writer can service repairs.
+    let delivery = std.time.Timer.start()
+    while delivery.elapsed_ms() < 500 {
+        bros.Transport.poll()?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn read()
+    needs { bros.Transport, bros.MatchedEvents, bros.LivelinessEvents, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("liveliness_reader", "/")?
+    let subscription = node.create_subscription<bros.std_msgs.msg.String>(TOPIC, QOS)?
+    defer subscription.destroy()?
+
+    let timer = std.time.Timer.start()
+    loop {
+        if timer.elapsed_ms() >= TIMEOUT_MS {
+            fail std.sys.IoError { kind: .TimedOut, path: "reader discovery" }
+        }
+        let sample = subscription.take()?
+        if sample.is_some() || subscription.take_liveliness_changed()?.is_some() {
+            fail bros.TransportError.Backend { message: "reader saw data or liveliness before the assertion" }
+        }
+        if subscription.take_subscription_matched()? is .Some(status) {
+            if status != MATCH {
+                fail bros.TransportError.Backend { message: "reader expected exactly one writer match" }
+            }
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    std.sys.Stdio.write_out("reader: matched one writer with no data or liveliness event\n")?
+
+    let phases = [
+        ("assertion without data", false, bros.LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+        }),
+        ("lease expiry", false, bros.LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 1, alive_count_change: -1, not_alive_count_change: 1,
+        }),
+        ("recovery by write", true, bros.LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: -1,
+        }),
+    ]
+    for (phase, expects_sample, expected) in phases {
+        loop {
+            if timer.elapsed_ms() >= TIMEOUT_MS {
+                fail std.sys.IoError { kind: .TimedOut, path: phase.clone() }
+            }
+            let sample = subscription.take()?
+            if subscription.take_subscription_matched()?.is_some() {
+                fail bros.TransportError.Backend { message: "reader match changed during $phase" }
+            }
+            let status = subscription.take_liveliness_changed()?
+            if sample.is_some() && (!expects_sample || status.is_none()) {
+                fail bros.TransportError.Backend { message: "reader saw an unexpected sample during $phase" }
+            }
+            if status is .Some(change) {
+                if change != expected {
+                    fail bros.TransportError.Backend { message: "reader saw unexpected liveliness counts during $phase" }
+                }
+                if expects_sample {
+                    let .Some(message) = sample else {
+                        fail bros.TransportError.Backend { message: "reader recovered without receiving the write" }
+                    }
+                    if message.data != RECOVERY {
+                        fail bros.TransportError.Backend { message: "reader received the wrong recovery sample" }
+                    }
+                }
+                std.sys.Stdio.write_out(
+                    "reader: $phase (alive=${change.alive_count}, not_alive=${change.not_alive_count}, alive_change=${change.alive_count_change}, not_alive_change=${change.not_alive_count_change})\n",
+                )?
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    std.sys.Stdio.write_out("reader: received \"$RECOVERY\" on the original match\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.len() != 1 || (args[0] != "writer" && args[0] != "reader") {
+            std.sys.Stdio.eprintln("Usage: liveliness-loopback writer|reader")
+            return 2
+        }
+        let writer = args[0] == "writer"
+        let slot: u64 = if writer { 0 } else { 1 }
+        try {
+            provide { bros.dds.Loopback(0, slot, 1 - slot) } {
+                if writer { write()? } else { read()? }
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("liveliness-loopback: $message")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("liveliness-loopback: ${kind.message()} ($path)")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("liveliness-loopback: endpoint or message error")
+                1
+            },
+        }
+    }
+}

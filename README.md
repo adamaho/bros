@@ -690,6 +690,10 @@ with a finite lease tracks each matched manual writer from its first accepted
 sample or liveliness HEARTBEAT. Automatic participant heartbeats and
 `.ManualByParticipant` assertions are still unsupported.
 
+The [DDS liveliness loopback example](examples/liveliness_loopback/README.md)
+uses `LivelinessEvents` on two live UDP peers to check an assertion without
+data, lease expiry, and recovery by writing on the existing match.
+
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `IncompatibleQoSEvents`. For a publisher
 and subscription with the same topic and type, an incompatible pair raises
