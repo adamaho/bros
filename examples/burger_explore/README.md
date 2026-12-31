@@ -409,3 +409,23 @@ The other six moved-obstacle timeouts remained. All 96 runs ended at zero twist
 and none reported a collision veto. The command still exits 1 because the
 added controller did not finish every trial. These deterministic room trials
 do not establish hardware clearance or exploration reliability in other maps.
+
+### Six additional calibration seeds
+
+For a separate validation run, the only change to the benchmark above was
+replacing `HELD_OUT_STATIONARY_SEEDS` in `drift.blood` with `[u64; 6]` values
+`[1103, 4001, 7331, 16001, 32003, 65537]`. Motion seed 541, encoder profiles,
+obstacle placements, controller settings and safety limits stayed fixed.
+
+| Placement | Replanning | Final-waypoint deadbands |
+| --- | ---: | ---: |
+| Original | 23/24 | 24/24 |
+| Moved | 10/24 | 10/24 |
+
+The additional completion took 384 ticks with seed 1103 and left/right
+encoder errors of −0.5%/−1.5%. Of the 33 cases both completed, the
+final-waypoint controller used fewer ticks in 31 and more in two. Both
+timed out at 1,200 ticks in the remaining 14 cases, all with the moved
+obstacle. The benchmark exited 1. All 192 runs including the two other
+controllers stopped at zero twist. Varying calibration alone gave little
+evidence of improvement for the moved obstacle.
