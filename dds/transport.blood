@@ -150,27 +150,32 @@ priv fn close_loopback_state(move state: std.sync.Shared<std.sync.Mutex<Vec<Opti
     })
 }
 
-priv fn pump_loopback_others(mut active: Vec<Option<LoopbackEndpoint>>, selected: u64, primary: LoopbackSockets)
-    needs { std.sys.Net, std.sys.Clock } {
+priv fn poll_loopback_endpoints(mut active: Vec<Option<LoopbackEndpoint>>, skip: Option<u64>, primary: LoopbackSockets)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    let first_error: Option<bros.TransportError> = .None
     for offset in 0..active.len() {
-        if offset == selected { continue }
+        if skip == .Some(offset) { continue }
         let .Some(endpoint) = move std.mem.take(mut active[offset]) else { continue }
         defer put_loopback_slot(mut active[offset], move endpoint)
-        // Poll without popping a subscription sample or advancing a writer's
-        // sequence. A background poll error belongs to that endpoint.
-        if endpoint.extra is .Some(sockets) {
-            pump(mut endpoint.session, sockets.meta, sockets.user) ?? ()
-        } else {
-            pump(mut endpoint.session, primary.meta, primary.user) ?? ()
+        try {
+            if endpoint.extra is .Some(sockets) {
+                endpoint.session.poll(sockets.meta, sockets.user)?
+            } else {
+                endpoint.session.poll(primary.meta, primary.user)?
+            }
+        } catch {
+            err => if first_error.is_none() { first_error = .Some(move err) },
         }
     }
+    if move first_error is .Some(err) { fail err }
 }
 
 /// Scoped UDPv4 transport for volatile KeepLast endpoints. Each
 /// endpoint uses its own participant and addresses the same configured peer.
 /// The primary slot is reserved for the scope; additional endpoints use free
 /// slots in the next 15 positions, skipping the peer and busy socket pairs.
-/// Publish and take poll all live endpoints; unmatched publications are dropped.
+/// Publish and take also poll other live endpoints opportunistically. An
+/// explicit poll attempts every live endpoint and returns the first error.
 pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
@@ -215,7 +220,7 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
         std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
             try {
                 let .Some(offset) = find_loopback_endpoint(active, id.value, true) else { fail bros.TransportError.UnknownPublisher }
-                pump_loopback_others(mut active, offset, primary)
+                poll_loopback_endpoints(mut active, .Some(offset), primary) ?? ()
                 let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownPublisher }
                 defer put_loopback_slot(mut active[offset], move endpoint)
                 if endpoint.extra is .Some(sockets) {
@@ -227,11 +232,17 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
         })?
     }
 
+    fn poll() fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+            try poll_loopback_endpoints(mut active, .None, primary)
+        })?
+    }
+
     fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
         std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
             try {
                 let .Some(offset) = find_loopback_endpoint(active, id.value, false) else { fail bros.TransportError.UnknownSubscription }
-                pump_loopback_others(mut active, offset, primary)
+                poll_loopback_endpoints(mut active, .Some(offset), primary) ?? ()
                 let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownSubscription }
                 defer put_loopback_slot(mut active[offset], move endpoint)
                 if endpoint.extra is .Some(sockets) {

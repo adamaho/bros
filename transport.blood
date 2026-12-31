@@ -30,6 +30,8 @@ pub service Transport {
     fn subscribe(config: EndpointConfig) -> SubscriptionId fails { TransportError }
     fn unsubscribe(id: SubscriptionId) fails { TransportError }
     fn publish(id: PublisherId, payload: [u8]) fails { TransportError }
+    /// Advance pending transport work without publishing or consuming a sample.
+    fn poll() fails { TransportError }
     /// Poll for the oldest retained payload; None means the reader queue is empty.
     fn take(id: SubscriptionId) -> Option<Vec<u8>> fails { TransportError }
 }
@@ -191,6 +193,8 @@ pub layer Transport.Memory(): Transport {
         if !found { fail .UnknownPublisher }
     }
 
+    fn poll() fails { TransportError } {}
+
     fn take(id: SubscriptionId) -> Option<Vec<u8>> fails { TransportError } {
         let result = std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| -> Option<Option<Vec<u8>>> {
             let .Some(index) = memory.subscriptions.index_of_opt(id.value) else { return .None }
@@ -207,6 +211,21 @@ priv fn test_endpoint(topic: str, qos: QoS) -> EndpointConfig {
         topic: topic.clone(),
         type_name: "std_msgs/msg/String",
         qos,
+    }
+}
+
+test "memory transport poll leaves queued samples untouched" {
+    provide { Transport.Memory } {
+        Transport.poll()?
+        let config = test_endpoint("/chatter", QoS.keep_last(2))
+        let publisher = Transport.advertise(config)?
+        let subscriber = Transport.subscribe(config)?
+        Transport.publish(publisher, [1])?
+        Transport.publish(publisher, [2])?
+        Transport.poll()?
+        assert Transport.take(subscriber)? == .Some([1])
+        assert Transport.take(subscriber)? == .Some([2])
+        assert Transport.take(subscriber)?.is_none()
     }
 }
 
