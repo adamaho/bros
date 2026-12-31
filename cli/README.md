@@ -349,9 +349,11 @@ To compare against stock ROS 2 Lyrical, run both commands in a fresh
 `/bros`, and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`:
 
 ```sh
+export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 ros2 run tf2_ros buffer_server &
-/bros node info /tf_buffer --include-hidden
-ros2 node info /tf_buffer --no-daemon --include-hidden
+ros2 node list --no-daemon --spin-time 2 | grep -Fx /tf_buffer
+/bros node info /tf_buffer --include-hidden --peer-slot 0 --peer-slot 1 --local-slot 2 --spin-time 3
+ros2 node info /tf_buffer --no-daemon --include-hidden --spin-time 3
 ```
 
 Both report the `/tf2_buffer_server` action, and `--include-hidden` exposes
