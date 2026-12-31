@@ -39,23 +39,48 @@ priv fn lookup(buffer: bros.tf.Buffer, options: Options) -> bros.tf.TimedTransfo
     buffer.lookup_transform_latest(options.source, options.target)?
 }
 
-priv fn roll_pitch_yaw(q: [f64; 4]) -> [f64; 3] {
+priv fn rotation_matrix(q: [f64; 4]) -> [f64; 9] {
     let x = q[0]
     let y = q[1]
     let z = q[2]
     let w = q[3]
     let scale = 2.0 / (x * x + y * y + z * z + w * w)
-    let matrix_zx = x * (z * scale) - w * (y * scale)
-    let matrix_zy = y * (z * scale) + w * (x * scale)
-    let matrix_zz = 1.0 - (x * (x * scale) + y * (y * scale))
-    let roll = std.f64.atan2(matrix_zy, matrix_zz)
+    let xs = x * scale
+    let ys = y * scale
+    let zs = z * scale
+    [
+        1.0 - (y * ys + z * zs), x * ys - w * zs, x * zs + w * ys,
+        x * ys + w * zs, 1.0 - (x * xs + z * zs), y * zs - w * xs,
+        x * zs - w * ys, y * zs + w * xs, 1.0 - (x * xs + y * ys),
+    ]
+}
+
+priv fn roll_pitch_yaw(matrix: [f64; 9]) -> [f64; 3] {
+    let matrix_zx = matrix[6]
+    let roll = std.f64.atan2(matrix[7], matrix[8])
     if matrix_zx.abs() >= 1.0 {
         // Stock tf2's first Euler solution fixes yaw to zero at gimbal lock.
         return [roll, std.f64.copysign(std.f64.HALF_PI, -matrix_zx), 0.0]
     }
-    let matrix_yx = x * (y * scale) + w * (z * scale)
-    let matrix_xx = 1.0 - (y * (y * scale) + z * (z * scale))
-    [roll, -std.f64.asin(matrix_zx), std.f64.atan2(matrix_yx, matrix_xx)]
+    [roll, -std.f64.asin(matrix_zx), std.f64.atan2(matrix[3], matrix[0])]
+}
+
+priv fn append_matrix(mut out: str, matrix: [f64; 9], translation: [f64; 3]) {
+    out.push("- Matrix:\n")
+    for row in 0..3 {
+        for column in 0..4 {
+            let value = if column == 3 { translation[row] } else { matrix[row * 3 + column] }
+            let text = ""
+            text.push_f64_ties_even(value, 3)
+            out.push(" ")
+            if text.len() < 6 {
+                for _ in text.len()..6 { out.push(" ") }
+            }
+            out.push(text)
+        }
+        out.push("\n")
+    }
+    out.push("  0.000  0.000  0.000  1.000\n")
 }
 
 priv fn append_values(mut out: str, label: str, values: [f64]) {
@@ -79,13 +104,15 @@ priv fn format_transform(timed: bros.tf.TimedTransform) -> str {
     let out = "At time $seconds.$nanoseconds\n"
     let translation = timed.transform.translation()
     let rotation = timed.transform.rotation_xyzw()
-    let radians = roll_pitch_yaw(rotation)
+    let matrix = rotation_matrix(rotation)
+    let radians = roll_pitch_yaw(matrix)
     let to_degrees = 180.0 / std.f64.PI
     let degrees: [f64; 3] = [radians[0] * to_degrees, radians[1] * to_degrees, radians[2] * to_degrees]
     append_values(mut out, "- Translation: ", translation)
     append_values(mut out, "- Rotation: in Quaternion (xyzw) ", rotation)
     append_values(mut out, "- Rotation: in RPY (radian) ", radians)
     append_values(mut out, "- Rotation: in RPY (degree) ", degrees)
+    append_matrix(mut out, matrix, translation)
     out
 }
 
