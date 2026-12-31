@@ -64,18 +64,18 @@ priv fn service_test_client(domain: u32, slot: u64, server_slot: u64, phase: std
 
         let a = client.send_request(AddTwoIntsRequest { a: 10, b: 20 })?
         let b = client.send_request(AddTwoIntsRequest { a: 1, b: 2 })?
-        wait_for_service_phase(phase, 2)?
         assert client.remove_pending_request(b)?
         assert !client.remove_pending_request(b)?
         let c = client.send_request(AddTwoIntsRequest { a: 3, b: -8 })?
-        phase.store(3, .Release)
+        // All three requests have been sent before the server resumes polling.
+        phase.store(2, .Release)
         // Let the peer send A, B and C while no client operation pumps UDP.
-        wait_for_service_phase(phase, 4)?
+        wait_for_service_phase(phase, 3)?
         assert service_test_response(client, a)?.sum == 30
         assert service_test_response(client, c)?.sum == -5
         client.destroy()?
         assert (try client.server_is_ready()) is .Err(.UnknownClient)
-        phase.store(5, .Release)
+        phase.store(4, .Release)
     }
 }
 
@@ -92,18 +92,18 @@ priv fn service_test_server(domain: u32, slot: u64, client_slot: u64, phase: std
         assert first.message.a == -3 && second.message.a == 19
         server.send_response(second.id, AddTwoIntsResponse { sum: second.message.a + second.message.b })?
         server.send_response(first.id, AddTwoIntsResponse { sum: first.message.a + first.message.b })?
+        wait_for_service_phase(phase, 2)?
         let a = service_test_request(server)?
         let b = service_test_request(server)?
-        phase.store(2, .Release)
-        wait_for_service_phase(phase, 3)?
+        assert a.message.a == 10 && b.message.a == 1
         server.send_response(a.id, AddTwoIntsResponse { sum: a.message.a + a.message.b })?
         server.send_response(b.id, AddTwoIntsResponse { sum: b.message.a + b.message.b })?
         let c = service_test_request(server)?
         server.send_response(c.id, AddTwoIntsResponse { sum: c.message.a + c.message.b })?
-        phase.store(4, .Release)
+        phase.store(3, .Release)
 
         let finish = std.time.Timer.start()
-        while phase.load(.Acquire) != 5 {
+        while phase.load(.Acquire) != 4 {
             if finish.elapsed_ms() >= SERVICE_DEADLINE_MS {
                 fail bros.TransportError.Backend { message: "service loopback timed out waiting for client completion" }
             }
@@ -134,7 +134,7 @@ test "AddTwoInts loopback correlates out-of-order replies over reliable UDP" {
                 bros.TransportError.Backend { message } if attempt < 3 && message.starts_with("service loopback bind ") => continue,
                 err => fail err,
             }
-            assert phase.load(.Acquire) == 5
+            assert phase.load(.Acquire) == 4
             // All four sockets from the client scope can be rebound.
             provide { bros.services.AddTwoIntsTransport.Loopback(domain, client_slot, server_slot, server_slot + 1, .Client, 2) } {
                 let fresh = bros.services.AddTwoIntsTransport.create_client("/service_udp/add")
@@ -145,12 +145,13 @@ test "AddTwoInts loopback correlates out-of-order replies over reliable UDP" {
     }
 }
 
-test "AddTwoInts loopback holds requests until the response writer matches" {
+test "AddTwoInts loopback holds an out-of-order burst until the response writer matches" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
         let domain: u32 = 183
         let server_slot: u64 = 100
         let request_slot = server_slot + 2
         let reply_slot = request_slot + 1
+        let server_ports = bros.addressing.unicast_ports(domain.to_u64(), server_slot)?
         let request_ports = bros.addressing.unicast_ports(domain.to_u64(), request_slot)?
         let reply_ports = bros.addressing.unicast_ports(domain.to_u64(), reply_slot)?
         let request_meta = bros.udp.bind(std.sys.SocketAddr.localhost(request_ports.discovery))?
@@ -166,7 +167,8 @@ test "AddTwoInts loopback holds requests until the response writer matches" {
             type_name: "example_interfaces/srv/AddTwoInts",
             qos: bros.QoS.keep_last(2),
         }
-        let request_writer = bros.dds.Session.new_service([19; 12], domain, request_slot, server_slot, config, true, .Request)?
+        let request_prefix: [u8; 12] = [19; 12]
+        let request_writer = bros.dds.Session.new_service(request_prefix, domain, request_slot, server_slot, config, true, .Request)?
         let reply_reader = bros.dds.Session.new_service([20; 12], domain, reply_slot, server_slot + 1, config, false, .Response)?
         provide { bros.services.AddTwoIntsTransport.Loopback(domain, server_slot, request_slot, reply_slot, .Server, 2) } {
             let server = bros.services.AddTwoIntsTransport.create_server(config.topic)?
@@ -178,17 +180,32 @@ test "AddTwoInts loopback holds requests until the response writer matches" {
             }
             assert request_writer.matched()
             let related = bros.services.request_related_identity(reply_reader.endpoint_guid())
-            let payload = AddTwoIntsRequest { a: 7, b: 8 }.encode()
-            let _ = request_writer.publish_related(request_meta, request_user, payload, related)?
+            let qos = bros.rtps.encode_related_sample_identity(related, true, [0; 2])?
+            let writer = request_writer.endpoint_guid()
+            let writer_id: [u8; 4] = [writer[12], writer[13], writer[14], writer[15]]
+            let packet = std.bytes.Bytes.new()
+            packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header { minor: 3, vendor_id: [0; 2], guid_prefix: request_prefix }))
+            let order: [i64; 3] = [2, 3, 1]
+            for sequence in order {
+                let payload = AddTwoIntsRequest { a: sequence, b: 8 }.encode()
+                packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+                    reader_id: [0; 4], writer_id, writer_sn: sequence, inline_qos: .Some(qos.view_of()), payload: payload.view_of(),
+                }, true)?)
+            }
+            // One datagram releases three samples into a depth-two reader
+            // when DATA 1 closes the gap left by DATA 2 and 3.
+            bros.udp.send(request_user, std.sys.SocketAddr.localhost(server_ports.user), packet)?
             // The request leg is matched and sent DATA, but the reply reader
             // has not announced itself, so the server cannot yet reply.
             assert server.take_request()?.is_none()
+            let next: i64 = 1
             for _ in 0..8 {
                 reply_reader.poll(reply_meta, reply_user)?
                 if server.take_request()? is .Some(request) {
-                    assert request.message.a == 7 && request.message.b == 8
-                    server.send_response(request.id, AddTwoIntsResponse { sum: 15 })?
-                    return
+                    assert request.message.a == next && request.message.b == 8
+                    server.send_response(request.id, AddTwoIntsResponse { sum: next + 8 })?
+                    next += 1
+                    if next == 4 { return }
                 }
                 std.sys.Clock.Test.advance(std.time.millis(250))
             }

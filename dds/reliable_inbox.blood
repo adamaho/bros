@@ -32,6 +32,7 @@ priv struct ReliableWriter {
 pub struct ReliableInbox {
     priv depth: u64,
     priv string_type: bool,
+    priv request_backpressure: bool,
     priv writers: Vec<ReliableWriter>,
     priv samples: std.VecDeque<ReceivedSample>,
     priv expected_replies: Option<Vec<ExpectedReply>>,
@@ -41,6 +42,7 @@ pub fn ReliableInbox.new(depth: u64, type_name: str) -> ReliableInbox {
     ReliableInbox {
         depth,
         string_type: type_name == "std_msgs/msg/String",
+        request_backpressure: false,
         writers: [],
         samples: std.VecDeque.new(),
         expected_replies: .None,
@@ -66,6 +68,10 @@ pub fn ReliableInbox.take(mut inbox: ReliableInbox) -> Option<Vec<u8>> {
 /// Consumes the same KeepLast history as `take`, including the RTPS identities.
 pub fn ReliableInbox.take_sample(mut inbox: ReliableInbox) -> Option<ReceivedSample> {
     inbox.samples.pop_front()
+}
+
+priv fn request_inbox_full(inbox: ReliableInbox) -> bool {
+    inbox.request_backpressure && inbox.samples.len() >= inbox.depth
 }
 
 /// Ingest one user datagram and return at most one directed reply per matched writer.
@@ -182,7 +188,10 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
 
 priv fn enqueue_reliable_sample(mut inbox: ReliableInbox, move sample: ReceivedSample) {
     if inbox.expected_replies.is_none() {
-        if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
+        if !inbox.request_backpressure && inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
+        // Request readers preserve the entire batch from the last admitted
+        // datagram, including any changes it releases from the RTPS reorder
+        // windows. Session won't read another datagram until there's room.
         inbox.samples.push_back(move sample)
         return
     }
