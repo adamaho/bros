@@ -479,64 +479,74 @@ test "DDS joined graph discovery reserves writer capacity for snapshots after th
 
 test "DDS joined graph retries an overflow after a later peer frees cache capacity" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let domain: u32 = 203
-        let first_ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
-        let second_ports = bros.addressing.unicast_ports(domain.to_u64(), 2)?
-        let first_fd = bros.udp.bind(std.sys.SocketAddr.localhost(first_ports.discovery))?
-        defer std.sys.Net.close_quiet(move first_fd)
-        let second_fd = bros.udp.bind(std.sys.SocketAddr.localhost(second_ports.discovery))?
-        defer std.sys.Net.close_quiet(move second_fd)
-        let cache = bros.graph.Cache.new()
-        let reader = GraphReader.open_node_topics(domain, 1, [0, 2])?
-        defer reader.close(mut cache)
-        let meta = std.sys.SocketAddr.localhost(reader.slots.local.discovery)
-        let wire_type = "std_msgs::msg::dds_::String_"
-        let first = SharedSedp.new(GRAPH_TEST_LOCAL, first_ports.user)?
-        let second = SharedSedp.new(GRAPH_TEST_REMOTE, second_ports.user)?
-        bros.udp.send(first_fd, meta, first.participant_packet(domain, 0, 1)?)?
-        bros.udp.send(second_fd, meta, second.participant_packet(domain, 2, 1)?)?
-
-        let arriving = graph_test_snapshot("arriving")
-        let retiring = graph_test_snapshot("retiring")
-        retiring.gid = graph_participant_gid(GRAPH_TEST_REMOTE)
-        retiring.node_entities_info_seq[0].writer_gid_seq[0].data = packet_guid(GRAPH_TEST_REMOTE, SAMPLE_WRITER_ID)
-        cache.update_participant(arriving)?
-        cache.update_participant(retiring)?
-        let old = second.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rt/old", wire_type.clone())?
-        for packet in second.packets(reader.local, [old], .None, .None, 8192)? {
-            bros.udp.send(second_fd, meta, packet)?
-        }
-        reader.poll(mut cache)?
-        assert cache.publishers("retiring", "/robot").len() == 1
-
-        // Fill the rest of the shared cache with endpoints owned by another participant.
-        let filler_prefix: [u8; 12] = [9; 12]
-        let filler = loopback_sedp_endpoint_with_id(filler_prefix, SAMPLE_WRITER_ID, first_ports.user,
-            GRAPH_QOS, "rt/filler", wire_type.clone())
-        for key in 0..65_536 {
-            filler.endpoint_guid = packet_guid(filler_prefix, [0, (key / 256).to_u8(), (key % 256).to_u8(), 3])
-            if (try cache.update_endpoint(.Publication, filler)).is_err() { break }
-        }
-
-        let next = first.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rt/next", wire_type)?
-        let disposed = second.dispose(SAMPLE_WRITER_ID)?
-        for packet in first.packets(reader.local, [next], .None, .None, 8192)? {
-            bros.udp.send(first_fd, meta, packet)?
-        }
-        for packet in second.packets(reader.local, [disposed], .None, .None, 8192)? {
-            bros.udp.send(second_fd, meta, packet)?
-        }
-        let .Err(.Backend { message }) = try reader.poll(mut cache) else {
-            assert false
-            return
-        }
-        assert message == "DDS graph cache endpoint capacity exhausted"
-        assert cache.publishers("retiring", "/robot").is_empty()
-        assert cache.publishers("arriving", "/robot").is_empty()
-
-        // No more SEDP packets are needed to retry the first peer's update.
-        reader.poll(mut cache)?
-        let publishers = cache.publishers("arriving", "/robot")
-        assert publishers.len() == 1 && publishers[0].topic_name == "/next"
+        test_joined_graph_overflow(false)?
+        test_joined_graph_overflow(true)?
     }
+}
+
+priv fn test_joined_graph_overflow(services: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, bros.TransportError, bros.NameError } {
+    let domain: u32 = 203
+    let first_ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+    let second_ports = bros.addressing.unicast_ports(domain.to_u64(), 2)?
+    let first_fd = bros.udp.bind(std.sys.SocketAddr.localhost(first_ports.discovery))?
+    defer std.sys.Net.close_quiet(move first_fd)
+    let second_fd = bros.udp.bind(std.sys.SocketAddr.localhost(second_ports.discovery))?
+    defer std.sys.Net.close_quiet(move second_fd)
+    let cache = bros.graph.Cache.new()
+    let reader = if services { GraphReader.open_node_endpoints(domain, 1, [0, 2])? }
+        else { GraphReader.open_node_topics(domain, 1, [0, 2])? }
+    defer reader.close(mut cache)
+    let meta = std.sys.SocketAddr.localhost(reader.slots.local.discovery)
+    let wire_type = "std_msgs::msg::dds_::String_"
+    let first = SharedSedp.new(GRAPH_TEST_LOCAL, first_ports.user)?
+    let second = SharedSedp.new(GRAPH_TEST_REMOTE, second_ports.user)?
+    bros.udp.send(first_fd, meta, first.participant_packet(domain, 0, 1)?)?
+    bros.udp.send(second_fd, meta, second.participant_packet(domain, 2, 1)?)?
+
+    let arriving = graph_test_snapshot("arriving")
+    let retiring = graph_test_snapshot("retiring")
+    retiring.gid = graph_participant_gid(GRAPH_TEST_REMOTE)
+    retiring.node_entities_info_seq[0].writer_gid_seq[0].data = packet_guid(GRAPH_TEST_REMOTE, SAMPLE_WRITER_ID)
+    cache.update_participant(arriving)?
+    cache.update_participant(retiring)?
+    let old = second.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rt/old", wire_type.clone())?
+    for packet in second.packets(reader.local, [old], .None, .None, 8192)? {
+        bros.udp.send(second_fd, meta, packet)?
+    }
+    reader.poll(mut cache)?
+    assert cache.publishers("retiring", "/robot").len() == 1
+
+    // Fill the rest of the shared cache with endpoints owned by another participant.
+    let filler_prefix: [u8; 12] = [9; 12]
+    let filler = loopback_sedp_endpoint_with_id(filler_prefix, SAMPLE_WRITER_ID, first_ports.user,
+        GRAPH_QOS, "rt/filler", wire_type.clone())
+    for key in 0..65_536 {
+        filler.endpoint_guid = packet_guid(filler_prefix, [0, (key / 256).to_u8(), (key % 256).to_u8(), 3])
+        if (try cache.update_endpoint(.Publication, filler)).is_err() { break }
+    }
+
+    let next = first.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rt/next", wire_type)?
+    let disposed = second.dispose(SAMPLE_WRITER_ID)?
+    for packet in first.packets(reader.local, [next], .None, .None, 8192)? {
+        bros.udp.send(first_fd, meta, packet)?
+    }
+    for packet in second.packets(reader.local, [disposed], .None, .None, 8192)? {
+        bros.udp.send(second_fd, meta, packet)?
+    }
+    let .Err(.Backend { message }) = try reader.poll(mut cache) else {
+        assert false
+        return
+    }
+    assert message == "DDS graph cache endpoint capacity exhausted"
+    assert reader.peers[0].endpoints_dirty && !reader.peers[1].endpoints_dirty
+    assert cache.publishers("retiring", "/robot").is_empty()
+    assert cache.publishers("arriving", "/robot").is_empty()
+
+    // No more SEDP packets are needed to retry the first peer's update.
+    reader.poll(mut cache)?
+    assert !reader.peers[0].endpoints_dirty
+    let publishers = cache.publishers("arriving", "/robot")
+    assert publishers.len() == 1 && publishers[0].topic_name == "/next"
 }
