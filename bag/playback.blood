@@ -1,6 +1,8 @@
 namespace bros.bag.playback
 
 priv const MAX_SLEEP_NS: u64 = 1_000_000
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000
+priv const MAX_CLOCK_NS: u64 = (std.i32.MAX.to_u64() + 1) * NANOS_PER_SECOND - 1
 
 pub enum Error {
     EmptySelection,
@@ -17,6 +19,7 @@ pub enum Error {
     StartOffsetOutOfRange,
     InvalidRate,
     ScaledSpanOutOfRange,
+    ClockTimestampOutOfRange { log_time_ns: u64 },
 }
 
 priv struct Sample {
@@ -37,6 +40,7 @@ pub struct Plan {
     priv first_sample: u64,
     priv start_log_time_ns: u64,
     priv rate: f64,
+    priv clock_topics_all: bool,
 }
 
 @derive(Copy)
@@ -48,6 +52,9 @@ pub struct Options {
     playback_duration_ns: Option<u64> = .None,
     /// Inclusive absolute log timestamp. When both limits are set, the later wins.
     playback_until_ns: Option<u64> = .None,
+    /// Publish the player position to `/clock` immediately before each replayed
+    /// sample. A recorded `/clock` stream still follows the topic allowlist.
+    clock_topics_all: bool = false,
 }
 
 /// Validate an explicit set of fully qualified topic names before any transport
@@ -142,7 +149,9 @@ pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Op
     }
     let start_log_time_ns: u64 = 0
     let first_sample: u64 = 0
-    if options.start_offset_ns.is_some() {
+    if options.start_offset_ns.is_some() || options.clock_topics_all {
+        // Lyrical's generated clock starts at the bag origin, even if the
+        // allowlist omits the first stream.
         start_log_time_ns = bag_cutoff_ns
         while first_sample < samples.len() && samples[first_sample].log_time_ns < start_log_time_ns {
             first_sample += 1
@@ -164,9 +173,16 @@ pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Op
         }
     }
     if first_sample < samples.len() {
-        let _ = scale_delay(samples[samples.len() - 1].log_time_ns - start_log_time_ns, rate)?
+        let last_log_time_ns = samples[samples.len() - 1].log_time_ns
+        if options.clock_topics_all && last_log_time_ns > MAX_CLOCK_NS {
+            fail .ClockTimestampOutOfRange { log_time_ns: last_log_time_ns }
+        }
+        let _ = scale_delay(last_log_time_ns - start_log_time_ns, rate)?
     }
-    Plan { topics: move endpoints, samples: move samples, first_sample, start_log_time_ns, rate }
+    Plan {
+        topics: move endpoints, samples: move samples, first_sample, start_log_time_ns, rate,
+        clock_topics_all: options.clock_topics_all,
+    }
 }
 
 priv fn scale_delay(elapsed_ns: u64, rate: f64) -> u64 fails { Error } {
@@ -276,6 +292,15 @@ priv fn open_publishers(move plan: Plan, qos: bros.QoS, recorded: bool) -> Curso
         }
         cursor.publishers.push(.Some(bros.Transport.advertise(config)?))
     }
+    if cursor.plan.clock_topics_all {
+        // Keep the generated clock in the same cleanup list, after all bag publishers.
+        let config = bros.EndpointConfig {
+            topic: "/clock",
+            type_name: bros.rosgraph_msgs.msg.Clock.type_name(),
+            qos: bros.QoS { reliability: .BestEffort, ..bros.QoS.keep_last(1) },
+        }
+        cursor.publishers.push(.Some(bros.Transport.advertise(config)?))
+    }
     cursor
 }
 
@@ -334,8 +359,7 @@ pub fn Cursor.set_rate(mut cursor: Cursor, rate: f64) -> bool needs { std.sys.Cl
         elapsed_ns = elapsed_ns.saturating_add(now - previous)
         last_clock_ns = .Some(now)
     }
-    let (reference_log_time_ns, reference_elapsed_ns) = cursor.stepped_at ?? (cursor.anchor_log_time_ns, 0)
-    let position = reference_log_time_ns.saturating_add(bag_elapsed(elapsed_ns - reference_elapsed_ns, cursor.rate))
+    let position = cursor.position(elapsed_ns)
     if cursor.next > cursor.plan.first_sample {
         // Scaled deadlines round down; do not rebase behind a sample already published.
         position = std.num.max(position, cursor.plan.samples[cursor.next - 1].log_time_ns)
@@ -423,12 +447,33 @@ priv fn Cursor.advance_clock(mut cursor: Cursor) needs { std.sys.Clock } {
     cursor.last_clock_ns = .Some(std.num.max(now, previous))
 }
 
+priv fn Cursor.position(cursor: Cursor, elapsed_ns: u64) -> u64 {
+    let (log_time_ns, reference_elapsed_ns) = cursor.stepped_at ?? (cursor.anchor_log_time_ns, 0)
+    log_time_ns.saturating_add(bag_elapsed(elapsed_ns - reference_elapsed_ns, cursor.rate))
+}
+
 priv fn Cursor.publish_next(mut cursor: Cursor) needs { bros.Transport } fails { bros.TransportError } {
     errdefer {
         let _ = try cursor.release()
     }
     let sample = cursor.plan.samples[cursor.next]
     let .Some(publisher) = cursor.publishers[sample.topic_index] else { fail bros.TransportError.UnknownPublisher }
+    if cursor.plan.clock_topics_all {
+        let .Some(clock) = cursor.publishers[cursor.plan.topics.len()] else { fail bros.TransportError.UnknownPublisher }
+        // Lyrical publishes the current player position, before PlayNext steps
+        // the clock. Running playback can already be past the sample timestamp.
+        let position_ns = cursor.position(cursor.elapsed_ns)
+        if position_ns > MAX_CLOCK_NS {
+            fail bros.TransportError.Backend { message: "playback clock timestamp $position_ns is out of range for ROS Time" }
+        }
+        let stamp = bros.builtin_interfaces.msg.Time {
+            sec: (position_ns / NANOS_PER_SECOND).to_i32(),
+            nanosec: (position_ns % NANOS_PER_SECOND).to_u32(),
+        }
+        let writer = bros.cdr.Writer.with_capacity(12)
+        stamp.write_cdr(mut writer)
+        bros.Transport.publish(clock, writer.finish())?
+    }
     bros.Transport.publish(publisher, sample.data)?
     cursor.next += 1
 }

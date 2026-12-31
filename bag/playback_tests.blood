@@ -120,6 +120,87 @@ priv fn clock_bag() -> bros.bag.mcap.Bag {
     }
 }
 
+test "MCAP clock topics all pairs clock updates with paused steps and running samples" {
+    let bag = clock_bag()
+    let log_time_ns: u64 = 1_000_000_007
+    let data = b"\0\x01\0\0\x2a\0\0\0\x0c\0\0\0"
+    bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/other_clock", message_encoding: "cdr" })
+    bag.messages.push(sample(2, log_time_ns - 10, data))
+    for offset in [60u64, 0, 20, 40] {
+        let message = sample(1, log_time_ns + offset, data)
+        message.publish_time_ns = 999_000_000 + offset
+        bag.messages.push(move message)
+    }
+    let plan = Plan.with_options(move bag, ["/clock"], Options {
+        clock_topics_all: true, playback_until_ns: .Some(log_time_ns + 40),
+    })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let qos = bros.QoS { reliability: .BestEffort, ..bros.QoS.default() }
+        let sub = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?
+        let cursor = plan.open_recorded_after(bros.QoS.default(), 10)?
+        cursor.pause()
+        assert !cursor.play_next()?
+        assert cursor.step()? is .Pending { wait_ns: 10 }
+        assert bros.Transport.take(sub)?.is_none()
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        assert cursor.step()? is .Pending { wait_ns: 10 }
+        assert bros.Transport.take(sub)?.is_none()
+        assert cursor.play_next()?
+        let first = bros.Transport.take(sub)?.get()?
+        assert bros.rosgraph_msgs.msg.Clock.decode(first)?.to_ns()? == (log_time_ns - 10).to_i64()
+        assert bros.Transport.take(sub)? == .Some(data.to_vec())
+        assert cursor.play_next()?
+        let second = bros.Transport.take(sub)?.get()?
+        assert bros.rosgraph_msgs.msg.Clock.decode(second)?.to_ns()? == log_time_ns.to_i64()
+        assert bros.Transport.take(sub)? == .Some(data.to_vec())
+
+        assert cursor.set_rate(2.0)
+        cursor.resume()
+        assert cursor.step()? is .Pending { wait_ns: 10 }
+        assert bros.Transport.take(sub)?.is_none()
+        // A late running step publishes the rate-scaled player position.
+        std.sys.Clock.Test.advance(std.time.nanos(11))
+        assert cursor.step()? is .Published
+        let third = bros.Transport.take(sub)?.get()?
+        assert bros.rosgraph_msgs.msg.Clock.decode(third)?.to_ns()? == (log_time_ns + 42).to_i64()
+        assert bros.Transport.take(sub)? == .Some(data.to_vec())
+        assert cursor.step()? is .Finished
+        assert bros.Transport.take(sub)?.is_none()
+        let _ = cursor.close()?
+    }
+}
+
+test "MCAP clock topics all validates only scheduled log timestamps and leaves recorded clock unselected" {
+    let bag = clock_bag()
+    let limit_ns: u64 = 2_147_483_647_999_999_999
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/other_clock", message_encoding: "cdr" })
+    bag.messages.push(sample(1, limit_ns - 1, b"\0"))
+    bag.messages.push(sample(2, limit_ns, data))
+    bag.messages.push(sample(2, limit_ns + 1, data))
+    let options = Options { clock_topics_all: true }
+    assert (try Plan.with_options(bag.clone(), ["/other_clock"], options))
+        is .Err(Error.ClockTimestampOutOfRange { log_time_ns }) && log_time_ns == limit_ns + 1
+    assert (try Plan.new(bag.clone(), ["/other_clock"])).is_ok()
+    let plan = Plan.with_options(move bag, ["/other_clock"], Options {
+        start_offset_ns: .Some(1), playback_until_ns: .Some(limit_ns), ..options
+    })?
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let clock = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.sensor_data())?
+        let reliable_clock = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.default())?
+        let other = subscribe<bros.rosgraph_msgs.msg.Clock>("/other_clock", bros.QoS.default())?
+        let cursor = plan.open(bros.QoS.default())?
+        assert cursor.step()? is .Published
+        let tick = bros.Transport.take(clock)?.get()?
+        assert bros.rosgraph_msgs.msg.Clock.decode(tick)?.to_ns()? == limit_ns.to_i64()
+        assert bros.Transport.take(reliable_clock)?.is_none()
+        assert bros.Transport.take(other)? == .Some(data.to_vec())
+        assert cursor.step()? is .Finished
+        assert bros.Transport.take(clock)?.is_none()
+        let _ = cursor.close()?
+    }
+}
+
 priv const DURABLE_PROFILE: str = "{history: unknown, depth: 0, reliability: reliable, durability: transient_local, deadline: {sec: 9223372036, nsec: 854775807}, lifespan: {sec: 0, nsec: 0}, liveliness: unknown, liveliness_lease_duration: {sec: 0, nsec: 0}, avoid_ros_namespace_conventions: false}"
 
 priv const SENSOR_PROFILE: str = """
@@ -796,6 +877,9 @@ test "MCAP runtime rates account for stepping backward to an overdue sample" {
 priv enum PlaybackFault {
     Advertisement,
     Poll,
+    ClockAdvertisement,
+    ClockPublish,
+    DataPublish,
 }
 
 priv layer PlaybackFaultTransport(
@@ -807,6 +891,9 @@ priv layer PlaybackFaultTransport(
         if fault is .Advertisement && config.topic == "/clock_backup" {
             fail .InvalidDepth
         }
+        if fault is .ClockAdvertisement && config.topic == "/clock" && config.qos.reliability is .BestEffort {
+            fail .InvalidDepth
+        }
         let id = bros.Transport.advertise(config, owner)?
         std.sync.Shared.with_mutex(acquired, |mut ids: Vec<bros.PublisherId>| { ids.push(id) })
         id
@@ -815,6 +902,16 @@ priv layer PlaybackFaultTransport(
     fn poll() fails { bros.TransportError } {
         if fault is .Poll { fail .Backend { message: "injected poll failure" } }
         bros.Transport.poll()?
+    }
+
+    fn publish(id: bros.PublisherId, payload: [u8]) fails { bros.TransportError } {
+        if fault is .ClockPublish || fault is .DataPublish {
+            let clock = std.sync.Shared.with_mutex(acquired, |mut ids: Vec<bros.PublisherId>| { ids[ids.len() - 1] })
+            if (id.value == clock.value && fault is .ClockPublish) || (id.value != clock.value && fault is .DataPublish) {
+                fail .Backend { message: "injected publish failure" }
+            }
+        }
+        bros.Transport.publish(id, payload)?
     }
 
     ..
@@ -867,5 +964,71 @@ test "MCAP playback polls while paused and removes every acquired publisher on f
             assert !cursor.play_next()?
         }
         assert_publishers_removed(acquired, 3)
+    }
+}
+
+test "MCAP clock topics all cleans up when advertising the generated clock fails" {
+    let acquired = std.sync.Shared.new_mutex<Vec<bros.PublisherId>>([])
+    defer std.sync.Shared.release_mutex(move acquired)
+    let plan = Plan.with_options(clock_bag(), ["/clock"], Options { clock_topics_all: true })?
+    provide { bros.Transport.Memory } {
+        provide { PlaybackFaultTransport(.ClockAdvertisement, acquired.share()) } {
+            assert (try plan.open(bros.QoS.default())) is .Err(bros.TransportError.InvalidDepth)
+        }
+        assert_publishers_removed(acquired, 1)
+    }
+}
+
+test "MCAP clock topics all stops and releases both publishers on either publish failure" {
+    for fault in [PlaybackFault.ClockPublish, PlaybackFault.DataPublish] {
+        let acquired = std.sync.Shared.new_mutex<Vec<bros.PublisherId>>([])
+        defer std.sync.Shared.release_mutex(move acquired)
+        let bag = clock_bag()
+        let data = b"\0\x01\0\0\x2a\0\0\0\0\0\0\0"
+        bag.messages.push(sample(1, 1, data))
+        let plan = Plan.with_options(move bag, ["/clock"], Options { clock_topics_all: true })?
+        provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+            provide { PlaybackFaultTransport(fault, acquired.share()) } {
+                let sub = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.sensor_data())?
+                let cursor = plan.open(bros.QoS.default())?
+                cursor.pause()
+                assert (try cursor.play_next()) is .Err(bros.TransportError.Backend { message: "injected publish failure" })
+                assert cursor.step()? is .Finished
+                assert !cursor.play_next()?
+                if fault is .DataPublish {
+                    let tick = bros.Transport.take(sub)?.get()?
+                    assert bros.rosgraph_msgs.msg.Clock.decode(tick)?.to_ns()? == 1
+                }
+                assert bros.Transport.take(sub)?.is_none()
+                let _ = cursor.close()?
+            }
+            assert_publishers_removed(acquired, 2)
+        }
+    }
+}
+
+test "MCAP clock topics all stops before publishing when a late step exceeds the clock range" {
+    let acquired = std.sync.Shared.new_mutex<Vec<bros.PublisherId>>([])
+    defer std.sync.Shared.release_mutex(move acquired)
+    let bag = clock_bag()
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    bag.messages.push(sample(1, MAX_CLOCK_NS - 1, data))
+    bag.messages.push(sample(1, MAX_CLOCK_NS, data))
+    let plan = Plan.with_options(move bag, ["/clock"], Options { clock_topics_all: true })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        provide { PlaybackFaultTransport(.Poll, acquired.share()) } {
+            let sub = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.sensor_data())?
+            let cursor = plan.open(bros.QoS.default())?
+            assert cursor.step()? is .Published
+            assert bros.Transport.take(sub)?.is_some()
+            assert bros.Transport.take(sub)?.is_some()
+            std.sys.Clock.Test.advance(std.time.nanos(2))
+            assert (try cursor.step()) is .Err(bros.TransportError.Backend { message })
+                && message.contains("out of range for ROS Time")
+            assert cursor.step()? is .Finished
+            assert bros.Transport.take(sub)?.is_none()
+            let _ = cursor.close()?
+        }
+        assert_publishers_removed(acquired, 2)
     }
 }
