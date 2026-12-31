@@ -1,0 +1,69 @@
+namespace burger_launch
+
+priv const TIMEOUT_NS: u64 = 15_000_000_000
+priv const POLL_NS: u64 = 20_000_000
+
+priv fn parse_plans(args: [str]) -> Option<Vec<bros.launch.Plan>> {
+    if args.len() < 2 || args.len() > 3 { return .None }
+    if !args[0].contains("/") || !args[1].contains("/") { return .None }
+    let drive_args: Vec<str> = [args[1].clone()]
+    if args.len() == 3 {
+        if args[2] != "--simulate" { return .None }
+        drive_args.push("--simulate")
+    }
+    .Some([
+        bros.launch.Plan { argv: [args[0].clone(), "--multi-peer"] },
+        bros.launch.Plan { argv: move drive_args },
+    ])
+}
+
+priv fn supervise(plans: [bros.launch.Plan]) -> bool
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { bros.launch.StartError, std.sys.IoError }
+{
+    let timer = std.time.Timer.start()
+    let supervisor = bros.launch.Supervisor.start(plans)?
+    defer supervisor.shutdown()
+    loop {
+        let statuses = supervisor.poll()?
+        for index in 0..statuses.len() {
+            let .Some(status) = statuses[index] else { continue }
+            if status == (std.sys.Exit.Code { code: 0 }) { continue }
+            let reason = match status {
+                .Code { code } => "exited with code $code",
+                .Signal { number } => "terminated by signal $number",
+                .Unknown => "exited with unknown status",
+            }
+            std.sys.Stdio.eprintln("${plans[index].argv[0]}: $reason")
+            return false
+        }
+        if statuses[0].is_some() && statuses[1].is_some() { return true }
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= TIMEOUT_NS {
+            std.sys.Stdio.eprintln("burger_launch: timed out after 15 seconds")
+            return false
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, TIMEOUT_NS - elapsed)))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let .Some(plans) = parse_plans(std.os.args()) else {
+            std.sys.Stdio.eprintln("Usage: burger_launch /path/to/burger_udp /path/to/burger_drive [--simulate]")
+            return 2
+        }
+        try {
+            if supervise(plans)? { 0 } else { 1 }
+        } catch {
+            bros.launch.StartError { index, .. } => {
+                std.sys.Stdio.eprintln("burger_launch: could not start ${plans[index].argv[0]}")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("burger_launch: could not poll child process: $path")
+                1
+            },
+        }
+    }
+}
