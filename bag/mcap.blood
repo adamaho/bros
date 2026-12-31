@@ -49,8 +49,9 @@ pub enum Error {
 /// Decompressed output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
 /// message bytes. Schema definitions, channel metadata, and attachments are
 /// checked while reading and are not returned. Nonzero chunk, attachment, data
-/// section, and summary CRCs are checked. Indexes are skipped. Malformed offsets are
-/// relative to the start of the file. CRC mismatches point to the CRC field;
+/// section, and summary CRCs are checked. Summary offsets are validated;
+/// other indexes are skipped. Malformed offsets are relative to the start of the file.
+/// CRC mismatches point to the CRC field;
 /// errors within decompressed records point to the start of the compressed payload.
 pub fn read(bytes: [u8]) -> Bag fails { Error } {
     read_with_decompression_budget(bytes, MAX_DECOMPRESSED_FILE_BYTES)?
@@ -97,33 +98,121 @@ priv fn read_with_decompression_budget(bytes: [u8], budget: u64) -> Bag fails { 
             _ => read_data_record(mut state, record, .Data)?,
         }
     }
+    read_summary(mut state, cursor)?
+    state.bag
+}
+
+@derive(Copy)
+priv struct SummaryGroup {
+    start: u64,
+    length: u64,
+    indexed: bool,
+}
+
+priv fn read_summary(mut state: ReadState, records: Cursor) fails { Error } {
+    let cursor = records
     let summary_start = cursor.pos()
-    let in_summary_offsets = false
+    let summary_offset_start: u64 = 0
+    let groups: [SummaryGroup; 256] = [SummaryGroup { start: 0, length: 0, indexed: false }; 256]
     loop {
+        let at = cursor.pos()
         let record = cursor.record()?
+        let body = record.body
         match record.opcode {
             0x02 => {
-                let body = record.body
                 if body.bytes.remaining() != 20 || !cursor.bytes.is_empty() {
                     fail .Malformed { at: body.offset }
                 }
-                // Start after DataEnd even if the summary is empty. Include the Footer
-                // opcode, length and both offsets, without trusting those offsets for slicing.
-                let crc_offset = body.offset + 16
-                let crc = std.bytes.load_u32_le(bytes, crc_offset)
-                if crc != 0 && std.hash.crc32(bytes[summary_start..crc_offset]) != crc {
-                    fail .Malformed { at: crc_offset }
+                let bytes = state.bytes
+                let summary_end = if summary_offset_start == 0 { at } else { summary_offset_start }
+                validate_footer(body, bytes, summary_start, summary_end, summary_offset_start, at)?
+                if summary_offset_start != 0 {
+                    let offsets = Cursor.new(bytes[summary_offset_start..at], summary_offset_start)
+                    validate_summary_offsets(offsets, summary_end, mut groups)?
                 }
-                return state.bag
+                return
             },
-            0x03 | 0x04 | 0x08 | 0x0a | 0x0b | 0x0d => {
-                if in_summary_offsets { fail .Malformed { at: record.body.offset - 9 } }
-                read_data_record(mut state, record, .Summary)?
+            0x0e => {
+                if summary_offset_start == 0 { summary_offset_start = at }
+                continue
             },
-            0x0e => in_summary_offsets = true,
-            0x01 | 0x05 | 0x06 | 0x07 | 0x09 | 0x0c | 0x0f => fail .Malformed { at: record.body.offset - 9 },
+            0x01 | 0x05 | 0x06 | 0x07 | 0x09 | 0x0c | 0x0f => fail .Malformed { at },
+            0x03 | 0x04 | 0x08 | 0x0a | 0x0b | 0x0d if summary_offset_start != 0 => fail .Malformed { at },
             _ => (),
         }
+        if summary_offset_start != 0 { continue }
+
+        let opcode = record.opcode.to_u64()
+        let group = groups[opcode]
+        let start = if group.start == 0 { at } else { group.start }
+        if group.length != at - start { fail .Malformed { at } }
+        groups[opcode] = SummaryGroup { start, length: cursor.pos() - start, indexed: false }
+        read_data_record(mut state, record, .Summary)?
+    }
+}
+
+priv fn validate_footer(
+    footer: Cursor, bytes: [u8], summary_start: u64, summary_end: u64, summary_offset_start: u64, footer_start: u64,
+) fails { Error } {
+    let body = footer
+    let declared_summary = body.u64_le()?
+    let declared_offsets = body.u64_le()?
+    let crc_offset = body.pos()
+    let crc = body.u32_le()?
+    // Start after DataEnd even for an empty summary, and include the Footer
+    // opcode, length and both offsets without trusting them for slicing.
+    if crc != 0 && std.hash.crc32(bytes[summary_start..crc_offset]) != crc {
+        fail .Malformed { at: crc_offset }
+    }
+
+    // Stock writers can use a shared start for empty sections. The empty
+    // summary can point to its offset section, or both can point to the Footer.
+    let empty_sections_at_footer = summary_start == footer_start && declared_offsets == footer_start
+    let valid_summary = if summary_start != summary_end {
+        declared_summary == summary_start
+    } else {
+        declared_summary == 0 ||
+            (declared_summary == summary_start && (summary_offset_start != 0 || empty_sections_at_footer))
+    }
+    if !valid_summary { fail .Malformed { at: footer.offset } }
+    if declared_offsets != summary_offset_start && !empty_sections_at_footer {
+        fail .Malformed { at: footer.offset + 8 }
+    }
+}
+
+priv fn validate_summary_offsets(
+    records: Cursor, summary_end: u64, mut groups: [SummaryGroup; 256],
+) fails { Error } {
+    let cursor = records
+    while !cursor.bytes.is_empty() {
+        let record = cursor.record()?
+        if record.opcode != 0x0e { continue }
+        let body = record.body
+        let opcode = body.take(1)?[0].to_u64()
+        let start = body.u64_le()?
+        let length = body.u64_le()?
+        let group = groups[opcode]
+        if group.indexed { fail .Malformed { at: body.offset } }
+        if group.start == 0 {
+            // Stock writers may emit placeholders for absent types. An empty
+            // group must still point to a boundary between groups.
+            match opcode {
+                0x03 | 0x04 | 0x08 | 0x0a | 0x0b | 0x0d => (),
+                _ => fail .Malformed { at: body.offset },
+            }
+            let boundary = start == summary_end
+            for candidate in groups {
+                if candidate.start != 0 && candidate.start == start {
+                    boundary = true
+                    break
+                }
+            }
+            if !boundary { fail .Malformed { at: body.offset + 1 } }
+        } else if start != group.start {
+            fail .Malformed { at: body.offset + 1 }
+        }
+        if length != group.length { fail .Malformed { at: body.offset + 9 } }
+        groups[opcode] = SummaryGroup { start: group.start, length: group.length, indexed: true }
     }
 }
 

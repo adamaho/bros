@@ -23,12 +23,24 @@ priv fn file_header() -> std.bytes.Bytes {
 
 priv fn finish_file(mut bytes: std.bytes.Bytes) {
     append_record(mut bytes, 0x0f, [0; 4])
-    append_footer(mut bytes)
+    append_footer(mut bytes, 0, 0)
 }
 
-priv fn append_footer(mut bytes: std.bytes.Bytes) {
-    append_record(mut bytes, 0x02, [0; 20])
+priv fn append_footer(mut bytes: std.bytes.Bytes, summary: u64, offsets: u64) {
+    bytes.push_byte(0x02)
+    bytes.push_u64_le(20)
+    bytes.push_u64_le(summary)
+    bytes.push_u64_le(offsets)
+    bytes.push_u32_le(0)
     bytes.push_bytes(b"\x89MCAP0\r\n")
+}
+
+priv fn append_summary_offset(mut bytes: std.bytes.Bytes, opcode: u8, start: u64, length: u64) {
+    bytes.push_byte(0x0e)
+    bytes.push_u64_le(17)
+    bytes.push_byte(opcode)
+    bytes.push_u64_le(start)
+    bytes.push_u64_le(length)
 }
 
 priv fn append_schema(mut bytes: std.bytes.Bytes, definition: str) {
@@ -204,9 +216,10 @@ test "MCAP reads Zstandard chunk records and compares them with file records" {
     append_chunk(mut bytes, "zstd", chunk.len(), compressed)
     append_message(mut bytes, 200, [44])
     append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
     append_schema(mut bytes, "string data\n")
     append_channel(mut bytes, 2)
-    append_footer(mut bytes)
+    append_footer(mut bytes, summary, 0)
 
     let bag = read(bytes)?
     assert bag.schemas.len() == 1
@@ -220,8 +233,9 @@ test "MCAP reads Zstandard chunk records and compares them with file records" {
     let conflicting = file_header()
     append_chunk(mut conflicting, "zstd", chunk.len(), compressed)
     append_record(mut conflicting, 0x0f, [0; 4])
+    let summary = conflicting.len()
     append_schema(mut conflicting, "string text\n")
-    append_footer(mut conflicting)
+    append_footer(mut conflicting, summary, 0)
     assert (try read(conflicting)).is_err()
 }
 
@@ -383,11 +397,7 @@ test "MCAP validates data and summary CRCs over their serialized byte ranges" {
     let summary_start = bytes.len()
     append_channel(mut bytes, 0)
     let summary_offsets_start = bytes.len()
-    let summary_offset = std.bytes.Bytes.new()
-    summary_offset.push_byte(0x04)
-    summary_offset.push_u64_le(summary_start)
-    summary_offset.push_u64_le(summary_offsets_start - summary_start)
-    append_record(mut bytes, 0x0e, summary_offset)
+    append_summary_offset(mut bytes, 0x04, summary_start, summary_offsets_start - summary_start)
     bytes.push_byte(0x02)
     bytes.push_u64_le(20)
     bytes.push_u64_le(summary_start)
@@ -407,7 +417,7 @@ test "MCAP validates data and summary CRCs over their serialized byte ranges" {
     }
     assert read(altered_data)?.messages[0].data == [43]
 
-    // Change a skipped Summary Offset field and each offset in the Footer prefix.
+    // Change a Summary Offset field and each offset in the Footer prefix.
     for offset in [summary_offsets_start + 10, summary_crc_offset - 16, summary_crc_offset - 8] {
         let altered_summary = bytes.view_of().to_vec()
         altered_summary[offset] ^= 1
@@ -447,6 +457,100 @@ test "MCAP validates the Footer prefix when there is no summary" {
     let altered = bytes.view_of().to_vec()
     altered[crc_offset] ^= 1
     assert malformed_at(altered, crc_offset)
+}
+
+test "MCAP validates Footer offsets against present and absent sections without a CRC" {
+    let bytes = file_header()
+    append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
+    let empty = bytes.clone()
+    append_footer(mut empty, 0, 0)
+    assert read(empty)?.messages.is_empty()
+    let stock_empty = bytes.clone()
+    append_footer(mut stock_empty, summary, summary)
+    assert read(stock_empty)?.messages.is_empty()
+    let bad_empty = bytes.clone()
+    append_footer(mut bad_empty, summary, 0)
+    assert malformed_at(bad_empty, summary + 9)
+
+    append_record(mut bytes, 0x0b, [])
+    let offsets = bytes.len()
+    let unindexed = bytes.clone()
+    append_footer(mut unindexed, summary, 0)
+    assert read(unindexed)?.messages.is_empty()
+    let bad_unindexed = bytes.clone()
+    append_footer(mut bad_unindexed, summary, offsets)
+    assert malformed_at(bad_unindexed, offsets + 17)
+
+    append_summary_offset(mut bytes, 0x0b, summary, offsets - summary)
+    let footer = bytes.len()
+    for bad in [summary - 1, summary + 1, offsets, footer, std.u64.MAX, 0] {
+        let wrong_summary = bytes.clone()
+        append_footer(mut wrong_summary, bad, offsets)
+        assert malformed_at(wrong_summary, footer + 9)
+    }
+    for bad in [summary, offsets + 1, footer, std.u64.MAX, 0] {
+        let wrong_offsets = bytes.clone()
+        append_footer(mut wrong_offsets, summary, bad)
+        assert malformed_at(wrong_offsets, footer + 17)
+    }
+}
+
+test "MCAP validates Summary Offset opcodes and complete group spans" {
+    let bytes = file_header()
+    append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
+    append_record(mut bytes, 0x0a, [])
+    let middle = bytes.len()
+    append_record(mut bytes, 0x0a, [1])
+    let stats = bytes.len()
+    append_record(mut bytes, 0x0b, [])
+    let offsets = bytes.len()
+    let valid = bytes.clone()
+    // Offsets may be in a different order than the groups they describe.
+    append_summary_offset(mut valid, 0x0b, stats, offsets - stats)
+    append_summary_offset(mut valid, 0x03, stats, 0)
+    append_summary_offset(mut valid, 0x0a, summary, stats - summary)
+    append_footer(mut valid, summary, offsets)
+    assert read(valid)?.messages.is_empty()
+
+    for start in [summary + 1, middle, stats, offsets, std.u64.MAX, 0] {
+        let wrong_start = bytes.clone()
+        append_summary_offset(mut wrong_start, 0x0a, start, stats - summary)
+        append_footer(mut wrong_start, summary, offsets)
+        assert malformed_at(wrong_start, offsets + 10)
+    }
+    for length in [middle - summary, stats - summary - 1, offsets - summary, std.u64.MAX, 0] {
+        let wrong_length = bytes.clone()
+        append_summary_offset(mut wrong_length, 0x0a, summary, length)
+        append_footer(mut wrong_length, summary, offsets)
+        assert malformed_at(wrong_length, offsets + 18)
+    }
+    let empty_in_group = bytes.clone()
+    append_summary_offset(mut empty_in_group, 0x03, middle, 0)
+    append_footer(mut empty_in_group, summary, offsets)
+    assert malformed_at(empty_in_group, offsets + 10)
+
+    let bad_opcode = bytes.clone()
+    append_summary_offset(mut bad_opcode, 0x05, summary, stats - summary)
+    append_footer(mut bad_opcode, summary, offsets)
+    assert malformed_at(bad_opcode, offsets + 9)
+
+    let duplicate = bytes.clone()
+    append_summary_offset(mut duplicate, 0x0a, summary, stats - summary)
+    let duplicate_body = duplicate.len() + 9
+    append_summary_offset(mut duplicate, 0x0a, summary, stats - summary)
+    append_footer(mut duplicate, summary, offsets)
+    assert malformed_at(duplicate, duplicate_body)
+
+    let truncated = bytes.clone()
+    append_record(mut truncated, 0x0e, [0x0a])
+    append_footer(mut truncated, summary, offsets)
+    assert malformed_at(truncated, offsets + 10)
+
+    append_record(mut bytes, 0x0a, [])
+    append_footer(mut bytes, summary, 0)
+    assert malformed_at(bytes, offsets)
 }
 
 test "MCAP reads nonzero data and summary CRCs written by stock ROS 2" {
@@ -531,14 +635,14 @@ test "MCAP rejects known opcodes outside their sections and skips future and pri
     let bytes = file_header()
     append_record(mut bytes, 0x0f, [0; 4])
     append_record(mut bytes, 0x09, [])
-    append_footer(mut bytes)
+    append_footer(mut bytes, 0, 0)
     assert (try read(bytes)).is_err()
 
     let bytes = file_header()
     append_record(mut bytes, 0x0f, [0; 4])
     append_record(mut bytes, 0x0e, [0; 17])
     append_record(mut bytes, 0x0b, [])
-    append_footer(mut bytes)
+    append_footer(mut bytes, 0, 0)
     assert (try read(bytes)).is_err()
 
     let bytes = file_header()
@@ -548,8 +652,9 @@ test "MCAP rejects known opcodes outside their sections and skips future and pri
     append_chunk(mut bytes, "", chunk.len(), chunk)
     append_record(mut bytes, 0x80, [3])
     append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
     append_record(mut bytes, 0x10, [4])
-    append_footer(mut bytes)
+    append_footer(mut bytes, summary, 0)
     assert read(bytes)?.messages.is_empty()
 }
 
@@ -578,9 +683,10 @@ test "MCAP compares repeated schema definitions and unordered channel metadata" 
     append_channel_with_metadata(mut chunk, 2, reordered_metadata)
     append_chunk(mut bytes, "", chunk.len(), chunk)
     append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
     append_schema(mut bytes, "string data\n")
     append_channel_with_metadata(mut bytes, 2, reordered_metadata)
-    append_footer(mut bytes)
+    append_footer(mut bytes, summary, 0)
     let bag = read(bytes)?
     assert bag.schemas.len() == 1
     assert bag.channels.len() == 1
@@ -602,8 +708,9 @@ test "MCAP compares repeated schema definitions and unordered channel metadata" 
     let bytes = file_header()
     append_channel_with_metadata(mut bytes, 0, metadata)
     append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
     append_channel_with_metadata(mut bytes, 0, conflicting_metadata)
-    append_footer(mut bytes)
+    append_footer(mut bytes, summary, 0)
     assert (try read(bytes)).is_err()
 }
 
@@ -625,8 +732,9 @@ test "MCAP rejects duplicate metadata keys even when their values match" {
     let bytes = file_header()
     append_channel_with_metadata(mut bytes, 0, metadata)
     append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
     append_channel_with_metadata(mut bytes, 0, duplicate_keys)
-    append_footer(mut bytes)
+    append_footer(mut bytes, summary, 0)
     assert (try read(bytes)).is_err()
 }
 
