@@ -19,11 +19,27 @@ pub struct ServiceTypeHashes {
     pub event: str,
 }
 
+pub struct ActionTypeHashes {
+    pub action: str,
+    pub goal: str,
+    pub result: str,
+    pub feedback: str,
+    pub send_goal: ServiceTypeHashes,
+    pub get_result: ServiceTypeHashes,
+    pub feedback_message: str,
+}
+
+priv struct IndividualDescription {
+    json: std.bytes.Bytes,
+    references: Vec<str>,
+}
+
 priv const SERVICE_EVENT_INFO: str = "service_msgs/msg/ServiceEventInfo"
 
 /// Compute the REP-2011 RIHS01 identifier for a `parse_message` schema.
 /// Supply all transitive `.msg` dependencies with unique names. Only reachable
-/// schemas contribute to the hash. Use `service_type_hashes` for `.srv` files.
+/// schemas contribute to the hash. Use `service_type_hashes` for `.srv` or
+/// `action_type_hashes` for `.action`.
 pub fn message_type_hash(message: Message, dependencies: [Message]) -> str
     fails { TypeDescriptionError } {
     let root_name = description_type_name(message.name)
@@ -31,9 +47,9 @@ pub fn message_type_hash(message: Message, dependencies: [Message]) -> str
     if message.kind is .Payload {
         fail .UnsupportedType { type_name: move root_name }
     }
-    let references = description_references(message, root_name, dependencies, indices)?
-    let root = individual_description(message, root_name)
-    hash_description(root, move references, dependencies, indices, Map.new())?
+    let local: Map<str, IndividualDescription> = Map.new()
+    local.insert(root_name.clone(), individual_description(message, root_name, ""))
+    hash_description(root_name, dependencies, indices, local)?
 }
 
 /// Compute the Lyrical REP-2011 identifiers for a `.srv` and its request,
@@ -43,55 +59,85 @@ pub fn message_type_hash(message: Message, dependencies: [Message]) -> str
 pub fn service_type_hashes(service: Service, dependencies: [Message]) -> ServiceTypeHashes
     fails { TypeDescriptionError } {
     let service_name = "${service.name.package_name}/srv/${service.name.name}"
+    let indices = description_indices(service_name, dependencies)?
+    let local: Map<str, IndividualDescription> = Map.new()
+    insert_service_descriptions(mut local, service_name, service.request, "", service.response, "")
+    hash_service(service_name, dependencies, indices, local)?
+}
+
+/// Compute the Lyrical REP-2011 identifiers for an `.action`, its three
+/// payloads, its send-goal and get-result services (including events), and its
+/// feedback message. Supply all transitive `.msg` dependencies, with unique
+/// names, including `unique_identifier_msgs/UUID`, `builtin_interfaces/Time`,
+/// and `service_msgs/ServiceEventInfo`.
+pub fn action_type_hashes(action: Action, dependencies: [Message]) -> ActionTypeHashes
+    fails { TypeDescriptionError } {
+    let action_name = "${action.name.package_name}/action/${action.name.name}"
+    let indices = description_indices(action_name, dependencies)?
+    let goal = "${action_name}_Goal"
+    let result = "${action_name}_Result"
+    let feedback = "${action_name}_Feedback"
+    let send_goal = "${action_name}_SendGoal"
+    let get_result = "${action_name}_GetResult"
+    let feedback_message = "${action_name}_FeedbackMessage"
+    let envelopes = action_envelopes(action)
+
+    let local: Map<str, IndividualDescription> = Map.new()
+    local.insert(goal.clone(), individual_description(action.goal, goal, ""))
+    local.insert(result.clone(), individual_description(action.result, result, ""))
+    local.insert(feedback.clone(), individual_description(action.feedback, feedback, ""))
+    local.insert(feedback_message.clone(), individual_description(envelopes.feedback_message, feedback_message, feedback))
+    insert_service_descriptions(mut local, send_goal, envelopes.send_goal_request, goal, envelopes.send_goal_response, "")
+    insert_service_descriptions(mut local, get_result, envelopes.get_result_request, "", envelopes.get_result_response, result)
+    local.insert(action_name.clone(), nested_description(action_name, [
+        ("goal", 1u64, 0u64, goal.clone()),
+        ("result", 1u64, 0u64, result.clone()),
+        ("feedback", 1u64, 0u64, feedback.clone()),
+        ("send_goal_service", 1u64, 0u64, send_goal.clone()),
+        ("get_result_service", 1u64, 0u64, get_result.clone()),
+        ("feedback_message", 1u64, 0u64, feedback_message.clone()),
+    ]))
+
+    ActionTypeHashes {
+        action: hash_description(action_name, dependencies, indices, local)?,
+        goal: hash_description(goal, dependencies, indices, local)?,
+        result: hash_description(result, dependencies, indices, local)?,
+        feedback: hash_description(feedback, dependencies, indices, local)?,
+        send_goal: hash_service(send_goal, dependencies, indices, local)?,
+        get_result: hash_service(get_result, dependencies, indices, local)?,
+        feedback_message: hash_description(feedback_message, dependencies, indices, local)?,
+    }
+}
+
+priv fn insert_service_descriptions(mut local: Map<str, IndividualDescription>, service_name: str,
+    request: Message, request_payload: str, response: Message, response_payload: str) {
     let request_name = "${service_name}_Request"
     let response_name = "${service_name}_Response"
     let event_name = "${service_name}_Event"
-    let indices = description_indices(service_name, dependencies)?
 
-    let request_refs = description_references(service.request, request_name, dependencies, indices)?
-    let response_refs = description_references(service.response, response_name, dependencies, indices)?
-    let info = description_dependency(SERVICE_EVENT_INFO, dependencies, indices)?
-    let info_refs = description_references(info, SERVICE_EVENT_INFO, dependencies, indices)?
-
-    let request = individual_description(service.request, request_name)
-    let response = individual_description(service.response, response_name)
-    let local: Map<str, std.bytes.Bytes> = Map.new()
-    let request_hash = hash_description(request, request_refs.clone(), dependencies, indices, local)?
-    let response_hash = hash_description(response, response_refs.clone(), dependencies, indices, local)?
-    let event_refs: Set<str> = Set.new()
-    for refs in [move request_refs, move response_refs, move info_refs] {
-        for name in refs {
-            let _ = event_refs.insert(name.clone())
-        }
-    }
-    let _ = event_refs.insert(SERVICE_EVENT_INFO.clone())
-    let _ = event_refs.insert(request_name.clone())
-    let _ = event_refs.insert(response_name.clone())
-
+    local.insert(request_name.clone(), individual_description(request, request_name, request_payload))
+    local.insert(response_name.clone(), individual_description(response, response_name, response_payload))
     // Lyrical's generated event uses sequence<T, 1> for each service half.
-    let event = begin_description(event_name)
-    append_description_field(mut event, "info", 1, 0, SERVICE_EVENT_INFO)
-    event.push_str(", ")
-    append_description_field(mut event, "request", 97, 1, request_name)
-    event.push_str(", ")
-    append_description_field(mut event, "response", 97, 1, response_name)
-    event.push_str("]}")
-    local.insert(request_name.clone(), move request)
-    local.insert(response_name.clone(), move response)
-    let event_hash = hash_description(event, event_refs.items_view().to_vec(), dependencies, indices, local)?
-    let _ = event_refs.insert(event_name.clone())
-    local.insert(event_name.clone(), move event)
+    local.insert(event_name.clone(), nested_description(event_name, [
+        ("info", 1u64, 0u64, SERVICE_EVENT_INFO),
+        ("request", 97u64, 1u64, request_name.clone()),
+        ("response", 97u64, 1u64, response_name.clone()),
+    ]))
+    local.insert(service_name.clone(), nested_description(service_name, [
+        ("request_message", 1u64, 0u64, move request_name),
+        ("response_message", 1u64, 0u64, move response_name),
+        ("event_message", 1u64, 0u64, move event_name),
+    ]))
+}
 
-    let root = begin_description(service_name)
-    append_description_field(mut root, "request_message", 1, 0, request_name)
-    root.push_str(", ")
-    append_description_field(mut root, "response_message", 1, 0, response_name)
-    root.push_str(", ")
-    append_description_field(mut root, "event_message", 1, 0, event_name)
-    root.push_str("]}")
-    let service_hash = hash_description(root, event_refs.items_view().to_vec(), dependencies, indices, local)?
-    ServiceTypeHashes { service: move service_hash, request: move request_hash,
-        response: move response_hash, event: move event_hash }
+priv fn hash_service(service_name: str, dependencies: [Message], indices: Map<str, u64>,
+    local: Map<str, IndividualDescription>) -> ServiceTypeHashes fails { TypeDescriptionError } {
+    ServiceTypeHashes {
+        request: hash_description("${service_name}_Request", dependencies, indices, local)?,
+        response: hash_description("${service_name}_Response", dependencies, indices, local)?,
+        event: hash_description("${service_name}_Event", dependencies, indices, local)?,
+        service: hash_description(service_name, dependencies, indices, local)?,
+    }
 }
 
 priv fn description_indices(root_name: str, dependencies: [Message]) -> Map<str, u64>
@@ -107,25 +153,27 @@ priv fn description_indices(root_name: str, dependencies: [Message]) -> Map<str,
     indices
 }
 
-priv fn hash_description(root: std.bytes.Bytes, move references: Vec<str>, dependencies: [Message],
-    indices: Map<str, u64>, local: Map<str, std.bytes.Bytes>) -> str fails { TypeDescriptionError } {
+priv fn hash_description(root_name: str, dependencies: [Message], indices: Map<str, u64>,
+    local: Map<str, IndividualDescription>) -> str fails { TypeDescriptionError } {
+    let references = description_references(root_name, dependencies, indices, local)?
     references.sort()
 
+    let root = local.get_view(root_name) ?? fail .MissingDependency { type_name: root_name.clone() }
     // Match rosidl_generator_type_description's JSON key order and separators.
     // RIHS01 omits default_value from every field before hashing.
     let json = std.bytes.Bytes.new()
     json.push_str("{\"type_description\": ")
-    json.push_bytes(root.view_of())
+    json.push_bytes(root.json.view_of())
     json.push_str(", \"referenced_type_descriptions\": [")
     for index in 0..references.len() {
         if index != 0 { json.push_str(", ") }
         let type_name = references[index]
         if local.get_view(type_name) is .Some(description) {
-            json.push_bytes(description.view_of())
+            json.push_bytes(description.json.view_of())
         } else {
             let dependency = description_dependency(type_name, dependencies, indices)?
-            let description = individual_description(dependency, type_name)
-            json.push_bytes(description.view_of())
+            let description = individual_description(dependency, type_name, "")
+            json.push_bytes(description.json.view_of())
         }
     }
     json.push_str("]}")
@@ -148,13 +196,11 @@ priv fn description_dependency(type_name: str, dependencies: [Message], indices:
     dependencies[index]
 }
 
-priv fn description_references(message: Message, root_name: str, dependencies: [Message],
-    indices: Map<str, u64>) -> Vec<str> fails { TypeDescriptionError } {
-    let pending: Vec<DescriptionVisit> = []
-    queue_description(message, root_name, mut pending)?
+priv fn description_references(root_name: str, dependencies: [Message], indices: Map<str, u64>,
+    local: Map<str, IndividualDescription>) -> Vec<str> fails { TypeDescriptionError } {
+    let pending: Vec<DescriptionVisit> = [.Enter { type_name: root_name.clone() }]
     // A visited entry is false while on the DFS path and true once complete.
     let visited: Map<str, bool> = Map.new()
-    visited.insert(root_name.clone(), false)
     loop {
         let next = pending.pop() catch { NotFound {} => break }
         match move next {
@@ -164,8 +210,19 @@ priv fn description_references(message: Message, root_name: str, dependencies: [
                         fail .CyclicDependency { type_name: move type_name }
                     }
                 } else {
-                    let dependency = description_dependency(type_name, dependencies, indices)?
-                    queue_description(dependency, type_name, mut pending)?
+                    if type_name.len() > 255 {
+                        fail .UnsupportedType { type_name: move type_name }
+                    }
+                    pending.push(.Exit { type_name: type_name.clone() })
+                    if local.get_view(type_name) is .Some(description) {
+                        let references = description.references
+                        for offset in 0..references.len() {
+                            pending.push(.Enter { type_name: references[references.len() - 1 - offset].clone() })
+                        }
+                    } else {
+                        let dependency = description_dependency(type_name, dependencies, indices)?
+                        queue_message_dependencies(dependency, mut pending)
+                    }
                     visited.insert(move type_name, false)
                 }
             },
@@ -176,12 +233,7 @@ priv fn description_references(message: Message, root_name: str, dependencies: [
     visited.keys_view().to_vec()
 }
 
-priv fn queue_description(message: Message, type_name: str, mut pending: Vec<DescriptionVisit>)
-    fails { TypeDescriptionError } {
-    if type_name.len() > 255 {
-        fail .UnsupportedType { type_name: type_name.clone() }
-    }
-    pending.push(.Exit { type_name: type_name.clone() })
+priv fn queue_message_dependencies(message: Message, mut pending: Vec<DescriptionVisit>) {
     // Push in reverse so missing/cyclic dependencies are reported in field order.
     let fields = message.fields()
     for offset in 0..fields.len() {
@@ -199,8 +251,22 @@ priv fn begin_description(type_name: str) -> std.bytes.Bytes {
     json
 }
 
-priv fn individual_description(message: Message, type_name: str) -> std.bytes.Bytes {
+priv fn nested_description(type_name: str, fields: [(str, u64, u64, str)]) -> IndividualDescription {
     let json = begin_description(type_name)
+    let references: Vec<str> = []
+    for index in 0..fields.len() {
+        if index != 0 { json.push_str(", ") }
+        let (name, type_id, capacity, nested) = fields[index]
+        append_description_field(mut json, name, type_id, capacity, nested)
+        references.push(nested.clone())
+    }
+    json.push_str("]}")
+    IndividualDescription { json: move json, references: move references }
+}
+
+priv fn individual_description(message: Message, type_name: str, action_payload: str) -> IndividualDescription {
+    let json = begin_description(type_name)
+    let references: Vec<str> = []
     let fields = message.fields()
     if fields.len() == 0 {
         // The .msg adapter inserts this uint8 into empty IDL structs.
@@ -211,7 +277,15 @@ priv fn individual_description(message: Message, type_name: str) -> std.bytes.By
         let field = fields[index]
         let (base_id, nested) = match field.element {
             .Primitive { kind } => (description_primitive_id(kind), ""),
-            .Nested { name } => (1u64, description_type_name(name)),
+            .Nested { name } => {
+                let nested = if message.action_payload_field is .Some(payload_field) && payload_field == field.name {
+                    action_payload.clone()
+                } else {
+                    description_type_name(name)
+                }
+                references.push(nested.clone())
+                (1u64, move nested)
+            },
         }
         let (offset, capacity) = match field.cardinality {
             .Scalar => (0u64, 0u64),
@@ -221,7 +295,7 @@ priv fn individual_description(message: Message, type_name: str) -> std.bytes.By
         append_description_field(mut json, field.name, base_id + offset, capacity, nested)
     }
     json.push_str("]}")
-    json
+    IndividualDescription { json: move json, references: move references }
 }
 
 priv fn append_description_field(mut json: std.bytes.Bytes, name: str, type_id: u64,
