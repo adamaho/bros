@@ -99,6 +99,12 @@ Typed codecs include `Time`, `Header`, `Image`, `LaserScan`, `Imu`,
 apply `/clock` samples to a ROS clock and its timers. The one-shot user
 message probe exchanges `String`.
 
+The [standard message bindings](std_msgs/) include `Bool`, `Byte`, `Char`,
+`Empty`, `Float32`, `Float64`, and signed `Int` and unsigned `UInt` messages
+at 8, 16, 32 and 64 bits. Their DDS discovery hashes match the corresponding
+Lyrical `std_msgs` 5.9.4 definitions. The [scalar tests](std_msgs/scalar_tests.blood)
+exercise their CDR encodings.
+
 [Subscription topic statistics](topic_statistics/README.md) collect message
 age and period and return typed `statistics_msgs/msg/MetricsMessage` reports
 for publication. `Subscription.take_with_info()` consumes from the same queue
