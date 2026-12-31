@@ -151,6 +151,40 @@ priv fn stamped_transform(child: str, seconds: i32, rotation_w: f64)
     }
 }
 
+priv layer DelayFirstEcho(start_ns: u64, delay: std.time.Duration): std.sys.Stdio
+    needs { std.sys.Clock.TestControl, std.sys.Stdio } {
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Clock.Test.reading() > start_ns { fail std.sys.io_of(std.os.EIO, "<second echo>") }
+        std.sys.Clock.Test.advance(delay)
+    }
+    ..
+}
+
+test "tf2_echo does not sleep through a deadline reached while writing output" {
+    let cases: Vec<(i64, u64)> = [(4, 10), (14, 14)]
+    for (delay_ms, expected_ms) in cases {
+        provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let node = bros.Node.new("publisher", "/")?
+            let broadcaster = bros.tf.StaticTransformBroadcaster.new(node)?
+            defer broadcaster.destroy()?
+            broadcaster.send_transforms([stamped_transform("child", 0, 1.0)])?
+
+            let start_ns = std.sys.Clock.Test.reading()
+            provide { DelayFirstEcho(start_ns, std.time.millis(delay_ms)) } {
+                let stopped = try {
+                    echo(parse_options(["parent", "child", "-r", "100"])?)?
+                    false
+                } catch {
+                    std.sys.IoError { path, .. } => path == "<second echo>",
+                    _ => ?,
+                }
+                assert stopped
+            }
+            assert std.sys.Clock.Test.reading() - start_ns == expected_ms * 1_000_000
+        }
+    }
+}
+
 test "tf2_echo reports rejected static entries and prints a later pose from the same message" {
     provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
         let node = bros.Node.new("publisher", "/")?
