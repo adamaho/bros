@@ -16,11 +16,16 @@ test "multi loopback fans out one history and expires only the idle slot" {
         let state = new_multi_participant([71; 12], domain, 0, move slots)?
         let first = new_shared_participant([72; 12], domain, 1, 0, first_ports.user)?
         let second = new_shared_participant([73; 12], domain, 2, 0, second_ports.user)?
-        let config = shared_string_config("/multiplex", bros.QoS { depth: 3, reliability: .Reliable, durability: .TransientLocal })
+        let config = shared_string_config("/multiplex", bros.QoS {
+            depth: 3, reliability: .Reliable, durability: .TransientLocal, lifespan_ns: .Some(2_000_000_000),
+        })
         let publisher = add_multi_endpoint(mut state, config, true, .None)?
         let _ = add_shared_participant_endpoint(mut first, config, false, .None)?
         let later = bros.std_msgs.msg.String { data: "live on both" }.encode()?
         let retained = bros.std_msgs.msg.String { data: "before the late peer" }.encode()?
+        let expired = bros.std_msgs.msg.String { data: "expired before any peer matched" }.encode()?
+        publish_multi_writer(mut state.endpoints[0].session, sockets.user, expired, state.endpoints[0].matches)?
+        std.sys.Clock.Test.advance(std.time.millis(2_000))
 
         for _ in 0..80 {
             poll_multi_sockets(mut state, sockets)?
@@ -34,6 +39,7 @@ test "multi loopback fans out one history and expires only the idle slot" {
         publish_multi_writer(mut state.endpoints[0].session, sockets.user, retained, state.endpoints[0].matches)?
         poll_shared_sockets(mut first, first_sockets)?
         assert first.endpoints[0].session.reliable_inbox.take() == .Some(retained.clone())
+        assert first.endpoints[0].session.peer.endpoints()[0].lifespan_ns == config.qos.lifespan_ns
 
         let _ = add_shared_participant_endpoint(mut second, config, false, .None)?
         for _ in 0..60 {
@@ -53,7 +59,7 @@ test "multi loopback fans out one history and expires only the idle slot" {
         let .Some(a) = first_sample else { return }
         let .Some(b) = second_sample else { return }
         assert a.payload == later && b.payload == later
-        assert a.identity.sequence_number == 2 && b.identity.sequence_number == 2
+        assert a.identity.sequence_number == 3 && b.identity.sequence_number == 3
         assert a.identity.writer_guid == state.endpoints[0].session.endpoint_guid() && a.identity.writer_guid == b.identity.writer_guid
 
         // Keep peer 2 alive while peer 1 misses a full lease.
@@ -75,7 +81,7 @@ test "multi loopback fans out one history and expires only the idle slot" {
         let third_sample = second.endpoints[0].session.reliable_inbox.take_sample()
         assert third_sample.is_some()
         let .Some(c) = third_sample else { return }
-        assert c.identity.sequence_number == 3
+        assert c.identity.sequence_number == 4
 
         // Only the observer that ACKs the disposal loses its obligation.
         remove_multi_endpoint(mut state, publisher, true)?

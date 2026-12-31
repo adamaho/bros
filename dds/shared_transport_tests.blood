@@ -12,6 +12,35 @@ priv fn pump_shared_test_pair(mut a: SharedParticipant, a_sockets: LoopbackSocke
     std.sys.Clock.sleep(std.time.millis(5))
 }
 
+test "shared loopback expires reliable history before publish and on poll" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let sockets = bind_loopback_primary(loopback_ports(177, 0, 1)?)?
+        defer close_loopback_sockets(move sockets)
+        let user_port = std.sys.Net.local_port(sockets.user)?
+        let state = new_shared_participant([31; 12], 177, 0, 1, user_port)?
+        let config = session_config()
+        config.qos = bros.QoS { lifespan_ns: .Some(10_000_000), ..bros.QoS.keep_last(3) }
+        let _ = add_shared_participant_endpoint(mut state, config, true, .None)?
+
+        publish_session_user(mut state.endpoints[0].session, sockets.user, [0, 1, 0, 0, 1])?
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        publish_session_user(mut state.endpoints[0].session, sockets.user, [0, 1, 0, 0, 2])?
+        let .Some(writer) = state.endpoints[0].session.writer else { fail std.Malformed { at: 0 } }
+        assert writer.history.history.len() == 1 && writer_history_first(writer.history) == 2
+
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        poll_shared_sockets(mut state, sockets)?
+        let .Some(writer) = state.endpoints[0].session.writer else { fail std.Malformed { at: 0 } }
+        assert writer.history.history.is_empty() && writer.history.last_sn == 2
+
+        config.qos.lifespan_ns = .Some(0)
+        let _ = add_shared_participant_endpoint(mut state, config, true, .None)?
+        publish_session_user(mut state.endpoints[1].session, sockets.user, [0, 1, 0, 0, 3])?
+        let .Some(writer) = state.endpoints[1].session.writer else { fail std.Malformed { at: 0 } }
+        assert writer.history.history.is_empty() && writer.history.last_sn == 1
+    }
+}
+
 test "shared loopback routes multiple topics and disposes one endpoint without disturbing its siblings" {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let domain = (216 + std.rand.below(16)?).to_u32()

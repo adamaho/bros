@@ -17,6 +17,10 @@ test "DDS session rejects unsupported configuration" {
     config.qos.depth = 1001
     assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.Backend { .. })
     assert (try Session.new(local, 100, 0, 1, config, false)).is_ok()
+    config.qos = bros.QoS.default()
+    config.qos.lifespan_ns = .Some((std.i32.MAX.to_u64() + 1) * 1_000_000_000)
+    assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.Backend { .. })
+    assert (try Session.new(local, 100, 0, 1, config, false)).is_ok()
     config.qos = bros.QoS.sensor_data()
     config.qos.depth = std.i32.MAX.to_u64() + 1
     assert (try Session.new(local, 100, 0, 1, config, false)) is .Err(bros.TransportError.Backend { .. })
@@ -423,6 +427,47 @@ priv fn session_test_ack(packet: [u8], source: [u8; 12], dest: [u8; 12]) -> bros
     assert destination.id == SAMPLE_INFO_DST && std.bytes.eq(destination.body, dest)
     let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
     bros.rtps.parse_acknack(sub)?
+}
+
+test "DDS reliable session repairs a live sample and GAPs an expired sample at the lifespan boundary" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_user)
+        let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_user)
+        let local: [u8; 12] = [1; 12]
+        let remote: [u8; 12] = [2; 12]
+        let reader = packet_guid(remote, SAMPLE_READER_ID)
+        let config = session_config()
+        config.qos = bros.QoS { lifespan_ns: .Some(100_000_000), ..bros.QoS.default() }
+        let writer = Session.new(local, 100, 0, 1, config, true)?
+        session_test_match(mut writer, remote, [
+            session_test_endpoint(reader, std.sys.Net.local_port(sub_user)?, .Reliable),
+        ])?
+        writer.poll(meta, pub_user)?
+        let _ = session_test_datagram(sub_user)? // Initial HEARTBEAT.
+
+        writer.publish(meta, pub_user, [0, 1, 0, 0, 1])?
+        let _ = session_test_datagram(sub_user)? // Drop DATA 1.
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        writer.publish(meta, pub_user, [0, 1, 0, 0, 2])?
+        let live = session_test_datagram(sub_user)?
+
+        let ack = writer_test_ack(SAMPLE_READER_ID, 1, [1, 2], 1, false)?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(pub_user)?)
+        bros.udp.send(sub_user, addr, ack_packet(remote, local, ack))?
+        std.sys.Clock.Test.advance(std.time.millis(99))
+        writer.poll(meta, pub_user)?
+        let gap_packet = session_test_datagram(sub_user)?
+        let gap = bros.rtps.parse_gap(writer_test_sub(gap_packet, reader)?)?
+        assert gap.start == 1 && gap.list.requests(1) && !gap.list.requests(2)
+        assert session_test_datagram(sub_user)? == live
+        let heartbeat = session_test_datagram(sub_user)?
+        let beat = bros.rtps.parse_heartbeat(writer_test_sub(heartbeat, reader)?)?
+        assert beat.first_sn == 2 && beat.last_sn == 2
+    }
 }
 
 test "DDS session polls both sockets within a fixed budget when unmatched" {

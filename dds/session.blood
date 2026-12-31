@@ -112,6 +112,9 @@ priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, con
     if depth > std.i32.MAX.to_u64() {
         fail .Backend { message: "DDS loopback history depth exceeds the DDS signed long limit" }
     }
+    if publisher && config.qos.lifespan_ns is .Some(lifespan_ns) && lifespan_ns / 1_000_000_000 > std.i32.MAX.to_u64() {
+        fail .Backend { message: "DDS loopback lifespan exceeds the DDS duration limit" }
+    }
     let writer: Option<SessionWriter> = if publisher && config.qos.reliability is .Reliable {
         if service_direction.is_some() && depth > SERVICE_MAX_DEPTH {
             fail .Backend { message: "DDS loopback service writer depth exceeds $SERVICE_MAX_DEPTH" }
@@ -204,7 +207,7 @@ priv fn publish_session_sample(mut session: Session, meta: std.os.Fd, user: std.
 }
 
 priv fn publish_session_user(mut session: Session, user: std.os.Fd, payload: [u8], peers: Option<[Peer]> = .None)
-    needs { std.sys.Net } fails { bros.TransportError } {
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     if !session.publisher { fail .UnknownPublisher }
     if session.service_direction.is_some() {
         fail .Backend { message: "DDS loopback service writes require a related sample identity" }
@@ -227,12 +230,13 @@ priv fn validate_session_sample(session: Session, size: u64, related: bool) fail
 
 priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
     peers: Option<[Peer]> = .None)
-    -> i64 needs { std.sys.Net } fails { bros.TransportError } {
+    -> i64 needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     try {
         if related.is_some() && !session.matched() {
             fail bros.TransportError.Backend { message: "DDS loopback service publish requires a matched reader" }
         }
         let remaining = WRITER_MAX_READERS
+        let lifespan = session.config.qos.lifespan_ns
         let sn = if move std.mem.take(mut session.writer) is .Some(writer) {
             defer { session.writer = .Some(move writer) }
             let destination: Option<[u8; 16]> = .None
@@ -248,7 +252,12 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
                     destination = .Some(guid)
                 }
             }
-            let sn = writer_record(mut writer.history, payload, related, destination)?
+            let sn = if lifespan is .Some(lifespan_ns) {
+                writer_record_at(mut writer.history, payload, related, destination, std.sys.Clock.now(), lifespan_ns)?
+            } else {
+                writer_record(mut writer.history, payload, related, destination)?
+            }
+            if lifespan == .Some(0) { return sn }
             for reader in writer.readers {
                 if peers is .Some(active) && !multi_writer_has_peer(active, reader.guid) { continue }
                 let addr = std.sys.SocketAddr.localhost(reader.port)
@@ -264,7 +273,7 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
             session.user_sn += 1
             session.user_sn
         }
-        if related.is_some() { return sn }
+        if related.is_some() || lifespan == .Some(0) { return sn }
         if peers is .Some(active) {
             if remaining > 0 && !active.is_empty() {
                 session.next_best_effort = send_multi_best_effort(session, active, user, sn, payload, remaining)?
@@ -406,6 +415,7 @@ priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12
 priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let now = std.sys.Clock.now()
+    expire_session_history(mut session, now)
     let graph = move std.mem.take(mut session.graph)
     defer { session.graph = move graph }
     if session.last_peer_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
@@ -484,6 +494,15 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         defer { graph = .Some(move graph_writer) }
         graph_writer.progress(user, now)?
     }
+}
+
+// Prune before discovery establishes a late reader's window and before
+// processing ACKNACK/NACK_FRAG or sending repairs and heartbeats in this poll.
+priv fn expire_session_history(mut session: Session, now: u64) {
+    let .Some(lifespan) = session.config.qos.lifespan_ns else { return }
+    let .Some(writer) = move std.mem.take(mut session.writer) else { return }
+    writer.history.expire(now, lifespan)
+    session.writer = .Some(move writer)
 }
 
 priv fn Session.observe_user(mut session: Session, user: std.os.Fd, raw: [u8])
