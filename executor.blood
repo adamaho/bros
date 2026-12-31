@@ -12,7 +12,8 @@ pub enum SpinResult {
 }
 
 /// Keep one order per subscription/timer pair across calls. The subscription
-/// goes first initially; after either source dispatches the other gets first choice.
+/// goes first initially; after either source consumes work the other gets first
+/// choice. A malformed sample still counts as consumed work.
 @derive(Copy)
 pub struct SpinOrder {
     priv timer_first: bool,
@@ -136,15 +137,8 @@ pub fn spin_once_with_timer<M: Message>(
                     }
                 }
             } else {
-                let sample = subscription.take() catch {
-                    TransportError.UnknownSubscription => return .Destroyed,
-                    _ => ?,
-                }
-                if sample is .Some(message) {
-                    order.timer_first = true
-                    on_message(message)?
-                    return .Dispatched
-                }
+                let result = dispatch_ordered_sample(subscription, mut order, on_message)?
+                if !(result is .Idle) { return result }
             }
         }
         if pause_before_poll(deadline, pause_ns, cancellation) is .Some(result) {
@@ -219,10 +213,7 @@ pub fn spin_once_with_guard_and_timer<M: Message>(
                     }
                 }
             } else if !ready.subscriptions.is_empty() {
-                let result = dispatch_sample(subscription) { message =>
-                    order.timer_first = true
-                    on_message(message)?
-                }?
+                let result = dispatch_ordered_sample(subscription, mut order, on_message)?
                 if !(result is .Idle) { return result }
             }
         }
@@ -239,6 +230,27 @@ pub fn spin_once_with_guard_and_timer<M: Message>(
             final_scan = true
         }
     }
+}
+
+priv fn dispatch_ordered_sample<M: Message>(
+    subscription: Subscription<M>,
+    mut order: SpinOrder,
+    callback: (M) -> () fails E,
+) -> SpinResult needs { Transport } fails { TransportError, std.Malformed, E } {
+    let sample = subscription.take() catch {
+        TransportError.UnknownSubscription => return .Destroyed,
+        std.Malformed { at } => {
+            order.timer_first = true
+            fail std.Malformed { at }
+        },
+        _ => ?,
+    }
+    if sample is .Some(message) {
+        order.timer_first = true
+        callback(message)?
+        return .Dispatched
+    }
+    .Idle
 }
 
 priv fn spin_deadline(timeout: std.time.Duration) -> Option<u64> needs { std.sys.Clock } {

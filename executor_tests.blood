@@ -213,6 +213,41 @@ test "executor alternates a queued subscription with an always-ready timer and p
     }
 }
 
+test "executor with timer alternates malformed samples with a ready timer" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let publisher = Transport.advertise(EndpointConfig {
+            topic: "/input", type_name: "std_msgs/msg/String", qos: QoS.default(),
+        })?
+        defer Transport.unadvertise(publisher)?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer incoming.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 0, true)?
+        let order = SpinOrder.new()
+        let timer_calls: u64 = 0
+
+        Transport.publish(publisher, [0])?
+        Transport.publish(publisher, [0, 1])?
+        for step in 0..4 {
+            try {
+                let result = spin_once_with_timer(
+                    incoming, mut timer, clock, mut order, std.time.nanos(0), cancellation,
+                    { _ => assert false }, { _ => timer_calls += 1 },
+                )?
+                assert step % 2 == 1 && result is .Dispatched
+            } catch {
+                std.Malformed { at } => assert step % 2 == 0 && at == 1 + step / 2,
+                _ => ?,
+            }
+            assert timer_calls == (step + 1) / 2
+        }
+        assert incoming.take()?.is_none()
+    }
+}
+
 test "executor wakes at a steady timer deadline, including on the final poll" {
     provide { Transport.Memory, std.sys.Clock.Test } {
         let node = Node.new("node", "/")?
@@ -429,6 +464,43 @@ test "executor wakes at zero on an advancing clock when the timer deadline is ne
         }
         assert result is .Dispatched
         assert std.sys.Clock.Test.reading() == 250_000
+    }
+}
+
+test "combined executor alternates malformed samples with a ready timer" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let node = context.create_node("node", "/")?
+        let publisher = Transport.advertise(EndpointConfig {
+            topic: "/input", type_name: "std_msgs/msg/String", qos: QoS.default(),
+        })?
+        defer Transport.unadvertise(publisher)?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer incoming.destroy()?
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 0, true)?
+        let order = SpinOrder.new()
+        let timer_calls: u64 = 0
+
+        Transport.publish(publisher, [0])?
+        Transport.publish(publisher, [0, 1])?
+        for step in 0..4 {
+            try {
+                let result = spin_once_with_guard_and_timer(
+                    incoming, guard, mut timer, clock, mut order, std.time.nanos(0),
+                    { _ => assert false }, { => assert false }, { _ => timer_calls += 1 },
+                )?
+                assert step % 2 == 1 && result is .Dispatched
+            } catch {
+                std.Malformed { at } => assert step % 2 == 0 && at == 1 + step / 2,
+                _ => ?,
+            }
+            assert timer_calls == (step + 1) / 2
+        }
+        assert incoming.take()?.is_none()
     }
 }
 
