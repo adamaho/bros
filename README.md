@@ -172,6 +172,15 @@ The [Burger route example](examples/burger_route/README.md) plans around a
 solid obstacle in the room map, follows the detour using odometry, and
 verifies that the simulated drive stops at the goal.
 
+### Build an occupancy grid from laser scans
+
+The [known-pose mapper](mapping/README.md) starts with an unknown grid.
+For each `LaserScan`, supply the sensor's position and yaw in the map frame
+at the scan timestamp. A valid return marks the hit cell occupied and clears
+the observed part of the ray. Space behind a hit stays unknown until another
+ray observes it. The mapper requires an external pose estimate; it does not
+localize the robot or correct odometry drift.
+
 ### Drive the simulator over DDS without ROS
 
 For a live detour, the [route follower](examples/burger_follow/README.md)
