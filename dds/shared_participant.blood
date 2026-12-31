@@ -36,6 +36,8 @@ priv struct SharedParticipant {
     subscription_count: u32
     ack_counts: [u32; 2]
     participant_message_ack_count: u32 = 0
+    participant_messages: ParticipantMessageWriter
+    participant_message_writer_announced: bool = false
     replay: bool
     bytes: std.bytes.Bytes
 }
@@ -56,6 +58,7 @@ priv fn new_shared_participant(local: [u8; 12], domain: u32, slot: u64, peer_slo
         remote: new_shared_remote(local, ports.discovery), retired_prefixes: [], last_peer_prefix: .None,
         last_spdp: .None, spdp_multicast: .None, spdp_sn: 0,
         next_spdp: 0, next_sedp: 0, publication_count: 0, subscription_count: 0, ack_counts: [0; 2], replay: true,
+        participant_messages: new_participant_message_writer(local)?,
         bytes: std.bytes.Bytes.new(),
     }
 }
@@ -83,6 +86,7 @@ priv fn add_shared_participant_endpoint(mut state: SharedParticipant, config: br
     state.graph.record(ownership.snapshot())?
     let id = std.sync.next_unique_id()
     state.endpoints.push(SharedEndpoint { id, entity, session, announcement, advertised: false })
+    refresh_shared_participant_message_lease(mut state)
     state.ownership = move ownership
     state.sedp = move sedp
     state.replay = true
@@ -110,6 +114,7 @@ priv fn remove_shared_participant_endpoint(mut state: SharedParticipant, id: u64
     let disposal = sedp.dispose(entity)?
     state.graph.record(ownership.snapshot())?
     let _ = state.endpoints.try_remove(i)
+    refresh_shared_participant_message_lease(mut state)
     state.ownership = move ownership
     state.sedp = move sedp
     if advertised { state.disposals.push(disposal) }
@@ -117,8 +122,27 @@ priv fn remove_shared_participant_endpoint(mut state: SharedParticipant, id: u64
     state.next_sedp = 0
 }
 
+priv fn refresh_shared_participant_message_lease(mut state: SharedParticipant) {
+    let shortest: Option<u64> = .None
+    for endpoint in state.endpoints {
+        let qos = endpoint.session.config.qos
+        if endpoint.session.publisher && qos.liveliness is .Automatic && qos.liveliness_lease_duration_ns is .Some(lease) {
+            shortest = .Some(std.num.min(lease, shortest ?? lease))
+        }
+    }
+    if shortest.is_some() != state.participant_messages.interval.is_some() { state.next_spdp = 0 }
+    set_participant_message_lease(mut state.participant_messages, shortest)
+    reconcile_shared_participant_message_writer(mut state)
+}
+
+priv fn reconcile_shared_participant_message_writer(mut state: SharedParticipant) {
+    reconcile_participant_message_writer(mut state.participant_messages, shared_remote_prefix(state.remote),
+        state.remote.participant_message_reader, state.peer_meta.port())
+}
+
 priv fn reset_shared_peer(mut state: SharedParticipant) fails { std.Malformed, std.Overflow } {
     state.remote = new_shared_remote(state.local, state.peer_meta.port())
+    reconcile_shared_participant_message_writer(mut state)
     state.last_spdp = .None
     state.next_spdp = 0
     state.next_sedp = 0
@@ -172,6 +196,10 @@ priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: 
     }
     let .Some((pub_ack, sub_ack, repairs)) = observation else { return }
     let .Some(remote) = shared_remote_prefix(state.remote) else { return }
+    reconcile_shared_participant_message_writer(mut state)
+    if state.participant_message_writer_announced && state.participant_messages.reliable {
+        state.participant_messages.writer.history.receive(raw) ?? ()
+    }
     state.last_peer_prefix = .Some(remote)
     if refresh || shared_remote_spdp_sn(state.remote) > last_sn {
         state.last_spdp = .Some(now)
@@ -252,11 +280,14 @@ priv fn poll_shared_sockets(mut state: SharedParticipant, sockets: LoopbackSocke
     if now >= state.next_spdp {
         if state.spdp_sn == std.i64.MAX { fail std.Overflow {} }
         let sn = state.spdp_sn + 1
-        // The participant reader remains matched across local endpoint churn.
+        let writer_enabled = state.participant_messages.interval.is_some()
+        let writer_bit = if writer_enabled { bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT } else { 0 }
+        // The reader remains available across local endpoint churn.
         let packet = shared_sedp_participant_packet(state.sedp, state.domain, state.slot, sn,
-            bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?
+            bros.rtps.PARTICIPANT_MESSAGE_READER_BIT | writer_bit)?
         if send_session_packet(sockets.meta, state.peer_meta, packet)? {
             state.spdp_sn = sn
+            state.participant_message_writer_announced = writer_enabled
             state.next_spdp = now.saturating_add(ANNOUNCE_NS)
             if state.spdp_multicast is .Some(group) {
                 let _ = send_session_packet(sockets.meta, group, packet)?
@@ -264,6 +295,9 @@ priv fn poll_shared_sockets(mut state: SharedParticipant, sockets: LoopbackSocke
         }
     }
     announce_shared_sedp(mut state, sockets.meta, now)?
+    if state.participant_message_writer_announced {
+        progress_participant_message_writer(mut state.participant_messages, sockets.meta, now)?
+    }
     for _ in 0..SESSION_POLL_BUDGET {
         bytes.clear()
         let .Some(packet) = bros.udp.receive(sockets.user, mut bytes, SESSION_MAX_DATAGRAM)? else { break }

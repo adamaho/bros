@@ -730,14 +730,15 @@ accepts loopback datagrams from ephemeral UDP source ports and checks the RTPS
 prefix against the discovered participant.
 That prefix check does not authenticate the sender.
 
-A configured `dds.Loopback` topic publisher with a finite `.Automatic` lease
-advertises the built-in participant-message writer. Poll it more frequently
-than half the offered lease to send automatic assertions on the discovery
-socket, even when the publisher sends no topic samples. The built-in writer
-uses one retained assertion for reliable repair and has its own sequence
-numbers independent of topic DATA. A zero lease cannot keep a reader live.
-Automatic participant-message sending is limited to the configured single
-peer; it does not provide automatic publisher liveliness-loss events.
+`dds.Loopback` and `dds.SharedLoopback` advertise the built-in
+participant-message writer while they have a topic publisher with a finite
+`.Automatic` lease. Poll more frequently than half the shortest such lease
+to send automatic assertions on the discovery socket, even when no topic
+samples are published. Publishers on a shared participant use one built-in
+writer and one sequence independent of topic DATA. The writer retains one
+assertion for reliable repair. A zero lease cannot keep a reader live.
+Assertions go to the configured peer and do not produce automatic publisher
+liveliness-loss events.
 
 The [DDS liveliness loopback example](examples/liveliness_loopback/README.md)
 uses `LivelinessEvents` on two live UDP peers to check an assertion without

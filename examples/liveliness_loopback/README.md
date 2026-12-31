@@ -106,8 +106,9 @@ SH
 
 ## Automatic writer with stock Fast DDS
 
-The Blood writer uses configured `Loopback` (domain 0, slot 1) with a one-second
-automatic lease. It matches a stock Fast DDS subscription on slot 0 and polls
+The Blood writer uses `SharedLoopback` (domain 0, slot 1) with a one-second
+automatic lease. Use `writer-automatic` to run the same check with configured
+`Loopback`. The writer matches a stock Fast DDS subscription on slot 0 and polls
 for another three seconds without calling `publish()` or `assert_liveliness()`.
 The loopback capture checks for automatic participant messages and advancing
 built-in ACKNACK bases from the stock reader. This checks DDS wire receipt;
@@ -135,7 +136,7 @@ until grep -q '^ready$' /tmp/wire.log; do
   kill -0 "$capture" "$reader"
   sleep 0.05
 done
-/live writer-automatic
+/live writer-automatic-shared
 kill -0 "$reader"
 grep -q '^WLP .*000000010000000000000000$' /tmp/wire.log
 awk '$1 == "WLP_ACK" && $2 > 1 && $2 > latest { latest = $2; ++advances }

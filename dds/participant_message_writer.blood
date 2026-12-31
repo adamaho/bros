@@ -3,30 +3,31 @@ namespace bros.dds
 priv struct ParticipantMessageWriter {
     writer: SessionWriter
     reliable: bool = false
-    interval: u64
-    next_assertion: u64 = 0
+    interval: Option<u64> = .None
+    last_assertion: Option<u64> = .None
     assertion_pending: bool = false
 }
 
-priv fn new_participant_message_writer(local: [u8; 12], lease: u64)
-    -> ParticipantMessageWriter fails { bros.TransportError } {
+priv fn new_participant_message_writer(local: [u8; 12])
+    -> ParticipantMessageWriter fails { std.Malformed, std.Overflow } {
     // Every assertion supersedes the last. The generic writer repairs only
     // the retained change and answers requests for evicted changes with GAP.
-    let history = writer_with_entity(local, bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID, 1) catch {
-        std.Malformed { .. } => fail .Backend { message: "DDS loopback requires a nonzero GUID prefix" },
-        std.Overflow { .. } => fail .Backend { message: "DDS participant message history depth is out of range" },
-    }
+    let history = writer_with_entity(local, bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID, 1)?
     ParticipantMessageWriter {
         writer: SessionWriter { history: move history, readers: [], next_repair: 0 },
-        interval: std.num.max(1, lease / 2),
     }
 }
 
-priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWriter, peer: Peer) {
-    let reader: Option<[u8; 16]> = if peer.remote() is .Some(prefix) && peer.participant_message_reader.is_some() {
+priv fn set_participant_message_lease(mut messages: ParticipantMessageWriter, lease: Option<u64>) {
+    messages.interval = if lease is .Some(duration) { .Some(std.num.max(1, duration / 2)) } else { .None }
+}
+
+priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWriter, remote: Option<[u8; 12]>,
+    reliability: Option<bros.Reliability>, port: u16) {
+    let reader: Option<[u8; 16]> = if messages.interval.is_some() && remote is .Some(prefix) && reliability.is_some() {
         .Some(packet_guid(prefix, bros.rtps.PARTICIPANT_MESSAGE_READER_ID))
     } else { .None }
-    let reliable = peer.participant_message_reader is .Some(.Reliable)
+    let reliable = reader.is_some() && reliability is .Some(.Reliable)
     if messages.writer.readers.get_cloned(0) is .Some(current) {
         if reader == .Some(current.guid) && reliable == messages.reliable { return }
         messages.writer.history.unmatch_reader(current.guid)
@@ -34,19 +35,21 @@ priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWri
     }
     messages.reliable = reliable
     messages.assertion_pending = false
+    messages.last_assertion = .None
     let .Some(guid) = reader else { return }
     if messages.writer.history.match_reader(guid) {
         messages.writer.readers.push(SessionReaderRoute {
-            guid, port: peer.peer_port, next_heartbeat: 0, prefer_whole_repair: false,
+            guid, port, next_heartbeat: 0, prefer_whole_repair: false,
         })
-        messages.next_assertion = 0
     }
 }
 
 priv fn progress_participant_message_writer(mut messages: ParticipantMessageWriter, meta: std.os.Fd, now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let .Some(interval) = messages.interval else { return }
     let .Some(reader) = messages.writer.readers.get_cloned(0) else { return }
-    if !messages.assertion_pending && now >= messages.next_assertion {
+    let due = messages.last_assertion.is_none() || now.saturating_sub(messages.last_assertion ?? now) >= interval
+    if !messages.assertion_pending && due {
         let payload = bros.rtps.participant_liveliness_payload(messages.writer.history.local, .Automatic)?
         let _ = messages.writer.history.record(payload)?
         messages.assertion_pending = true
@@ -57,7 +60,7 @@ priv fn progress_participant_message_writer(mut messages: ParticipantMessageWrit
         let .Some(packet) = messages.writer.history.data(reader.guid, messages.writer.history.last_sn)? else { return }
         if !send_session_packet(meta, std.sys.SocketAddr.localhost(reader.port), packet)? { return }
         messages.assertion_pending = false
-        messages.next_assertion = now.saturating_add(messages.interval)
+        messages.last_assertion = .Some(now)
         messages.writer.readers[0].next_heartbeat = 0
     }
     if messages.reliable { progress_session_writer(mut messages.writer, meta, now)? }
