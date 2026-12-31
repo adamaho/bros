@@ -119,6 +119,42 @@ test "topic echo accepts positive fractional timeouts in either syntax" {
     assert (try parse_topic_command(["topic", "pub", "/chatter", "std_msgs/msg/Int32", "--once", "--timeout", "1"])).is_err()
 }
 
+priv layer RejectExpiredEcho: bros.Transport needs { bros.Transport } {
+    fn subscribe(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.SubscriptionId fails { bros.TransportError } {
+        fail .Backend { message: "expired echo attempted a subscription" }
+    }
+    ..
+}
+
+test "topic echo skips subscription when discovery consumes the explicit timeout" {
+    provide { bros.Transport.Memory, RejectExpiredEcho, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let timer = std.time.Timer.start()
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        let wait = EchoWait { timer, timeout_ns: .Some(10) }
+        echo<bros.std_msgs.msg.String>("/chatter", bros.QoS.default(), wait, fixed_echo_peers) { message => message.data.clone() }?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+priv layer RejectExpiredTake: bros.Transport needs { bros.Transport } {
+    fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
+        fail .Backend { message: "expired echo attempted a take" }
+    }
+    ..
+}
+
+test "topic echo skips take when polling peers consumes the remaining time" {
+    provide { bros.Transport.Memory, RejectExpiredTake, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let wait = EchoWait { timer: std.time.Timer.start(), timeout_ns: .Some(10) }
+        echo<bros.std_msgs.msg.String>("/chatter", bros.QoS.default(), wait, || {
+            std.sys.Clock.Test.advance(std.time.nanos(10))
+            .Ok(())
+        }) { message => message.data.clone() }?
+        assert wait.timer.elapsed_ns() == 10
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
 test "topic echo discovers peers only for an explicit type without a peer slot" {
     let typed = parse_topic_command(["topic", "echo", "/probe", "std_msgs/msg/Int32",
         "--discover-peers", "--field", "data", "--timeout", "4"])?
