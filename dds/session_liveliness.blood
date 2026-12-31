@@ -26,7 +26,7 @@ priv fn record_session_write(mut session: Session) needs { std.sys.Clock } {
     if !session.deadline.is_periodic() && session.writer_liveliness.lease.is_none() { return }
     let now = std.sys.Clock.now()
     session.deadline.record_activity(now)
-    if session.config.qos.liveliness == .ManualByTopic { session.writer_liveliness.record_assertion(now) }
+    session.writer_liveliness.record_assertion(now)
 }
 
 priv fn take_session_liveliness_lost(mut session: Session) -> Option<bros.LivelinessLostStatus>
@@ -53,21 +53,27 @@ priv fn assert_loopback_liveliness(mut session: Session, meta: std.os.Fd, user: 
         return
     }
     let now = std.sys.Clock.now()
-    if move std.mem.take(mut session.participant_message_writer) is .Some(messages) {
-        defer { session.participant_message_writer = .Some(move messages) }
-        if !messages.writer.readers.is_empty() {
-            try {
-                record_participant_message(mut messages.writer.history, .ManualByParticipant)?
-                messages.assertion_pending = true
-                if session.spdp_sn > 0 { progress_participant_message_writer(mut messages, meta, now)? }
-            } catch {
-                std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback assert participant liveliness: ${kind.message()} ($path)" },
-                std.Malformed { at } => fail .Backend { message: "DDS loopback assert participant liveliness: invalid packet at byte $at" },
-                std.Overflow { .. } => fail .Backend { message: "DDS loopback assert participant liveliness: packet or sequence out of range" },
-            }
-        }
-    }
+    send_session_participant_assertion(mut session, meta, now, false)?
     session.writer_liveliness.record_assertion(now)
+}
+
+priv fn send_session_participant_assertion(mut session: Session, meta: std.os.Fd, now: u64, accepted_write: bool)
+    needs { std.sys.Net } fails { bros.TransportError } {
+    let .Some(messages) = move std.mem.take(mut session.participant_message_writer) else { return }
+    defer { session.participant_message_writer = .Some(move messages) }
+    if accepted_write { messages.manual_pending = false }
+    let sent = send_manual_participant_assertion(mut messages, meta, session.spdp_sn > 0, now) catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback assert participant liveliness: ${kind.message()} ($path)" },
+        std.Malformed { at } => fail .Backend { message: "DDS loopback assert participant liveliness: invalid packet at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback assert participant liveliness: packet or sequence out of range" },
+    }
+    if !sent {
+        if !accepted_write { fail .Backend { message: "DDS loopback assert participant liveliness: metatraffic would block" } }
+        messages.manual_pending = true
+        return
+    }
+    // Once DATA was sent, retry any control traffic through the normal poll.
+    if messages.reliable { progress_session_writer(mut messages.writer, meta, now) ?? () }
 }
 
 /// Assert this topic writer's liveliness over its established user routes.

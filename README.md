@@ -792,10 +792,14 @@ local lease. Some readers may already have received the assertion.
 In `dds.Loopback`, an explicit `.ManualByParticipant` assertion renews
 the local publisher lease and sends a manual participant message to a
 discovered peer's built-in participant-message reader. It sends no topic
-DATA and is never scheduled periodically. Each Loopback endpoint has its
-own DDS participant and GUID prefix, so the assertion does not renew other
-Loopback publishers. Stock Lyrical Fast DDS supports this DDS policy via
-XML QoS profiles; the ROS 2 RMW QoS enum does not expose it directly.
+DATA, works locally without a reader, and fails without renewing the
+lease if the assertion DATA cannot be sent to a matched built-in reader.
+A successful write also renews a finite manual-by-participant lease and
+sends a participant message. If the metatraffic socket would block, poll
+retries the write's assertion. Loopback does not generate periodic manual
+assertions. Each Loopback endpoint has its own DDS participant and GUID
+prefix. Stock Lyrical Fast DDS supports this policy via XML QoS profiles;
+the ROS 2 RMW QoS enum does not expose it directly.
 
 Call `Transport.poll()` to process incoming assertions and discovery changes.
 Taking a status checks elapsed time without reading sockets. A subscription

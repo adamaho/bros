@@ -101,6 +101,114 @@ test "Loopback publisher asserts manual participant liveliness without user DATA
     }
 }
 
+test "Loopback successful writes renew a participant lease and send or queue its assertion" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let sockets = bind_loopback_primary(loopback_ports(0, 0, 1)?)?
+        defer close_loopback_sockets(move sockets)
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(7412))?
+        defer std.sys.Net.close_quiet(move peer)
+        let config = session_config()
+        config.qos.liveliness = .ManualByParticipant
+        config.qos.liveliness_lease_duration_ns = .Some(100)
+        let writer = Session.new(WLP_LOCAL, 0, 0, 1, config, true)?
+        let sample: [u8; 5] = [0, 1, 0, 0, 42]
+
+        writer.user_sn = std.i64.MAX
+        assert (try writer.publish(sockets.meta, sockets.user, sample)).is_err()
+        let _ = session_test_datagram(peer)? // SPDP only.
+        std.sim.ClockCtrl.advance(100)
+        assert take_session_liveliness_lost(mut writer)?.is_none()
+        writer.user_sn = 0
+        writer.publish(sockets.meta, sockets.user, sample)?
+        std.sim.ClockCtrl.advance(100)
+        assert take_session_liveliness_lost(mut writer)? == .Some(bros.LivelinessLostStatus {
+            total_count: 1, total_count_change: 1,
+        })
+
+        let spdp = topic_participant_packet(WLP_REMOTE, 0, 1, false, 1, bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?
+        bros.udp.send(peer, std.sys.SocketAddr.localhost(7410), spdp)?
+        writer.poll(sockets.meta, sockets.user)?
+        let _ = session_test_datagram(peer)? // SPDP reply.
+        let _ = session_test_datagram(peer)? // SEDP.
+        let bytes = std.bytes.Bytes.new()
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+        provide { FailSpdpSend(writer.peer_meta, .WouldBlock, false) } {
+            writer.publish(sockets.meta, sockets.user, sample)?
+        }
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        writer.poll(sockets.meta, sockets.user)?
+        test_assertion_packet(session_test_datagram(peer)?, 1, WLP_LOCAL, .ManualByParticipant)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 1, false)?
+        std.sim.ClockCtrl.advance(50)
+        writer.publish(sockets.meta, sockets.user, sample)?
+        test_assertion_packet(session_test_datagram(peer)?, 2, WLP_LOCAL, .ManualByParticipant)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 2, false)?
+        std.sim.ClockCtrl.advance(50)
+        provide { FailSpdpSend(writer.peer_meta, .WouldBlock, false) } {
+            writer.publish(sockets.meta, sockets.user, sample)?
+        }
+        provide { FailSpdpSend(writer.peer_meta, .Other { code: std.os.EINVAL }, false) } {
+            writer.poll(sockets.meta, sockets.user)?
+        }
+        writer.poll(sockets.meta, sockets.user)?
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        std.sim.ClockCtrl.advance(99)
+        assert take_session_liveliness_lost(mut writer)?.is_none()
+        std.sim.ClockCtrl.advance(1)
+        assert take_session_liveliness_lost(mut writer)? == .Some(bros.LivelinessLostStatus {
+            total_count: 2, total_count_change: 1,
+        })
+    }
+}
+
+test "Loopback failed manual assertions neither renew the lease nor allocate repairable DATA" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let sockets = bind_loopback_primary(loopback_ports(0, 0, 1)?)?
+        defer close_loopback_sockets(move sockets)
+        let peer = bros.udp.bind(std.sys.SocketAddr.localhost(7412))?
+        defer std.sys.Net.close_quiet(move peer)
+        let config = session_config()
+        config.qos.liveliness = .ManualByParticipant
+        config.qos.liveliness_lease_duration_ns = .Some(100)
+        let writer = Session.new(WLP_LOCAL, 0, 0, 1, config, true)?
+        let spdp = topic_participant_packet(WLP_REMOTE, 0, 1, false, 1, bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?
+        let target = std.sys.SocketAddr.localhost(7410)
+        bros.udp.send(peer, target, spdp)?
+        assert_loopback_liveliness(mut writer, sockets.meta, sockets.user)?
+        let _ = session_test_datagram(peer)? // SPDP.
+        let _ = session_test_datagram(peer)? // SEDP.
+        test_assertion_packet(session_test_datagram(peer)?, 1, WLP_LOCAL, .ManualByParticipant)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 1, false)?
+        std.sim.ClockCtrl.advance(99)
+
+        let failures: [std.sys.IoKind; 2] = [.WouldBlock, .Other { code: std.os.EINVAL }]
+        for kind in failures {
+            provide { FailSpdpSend(writer.peer_meta, kind, false) } {
+                assert (try assert_loopback_liveliness(mut writer, sockets.meta, sockets.user)) is .Err(.Backend { .. })
+            }
+            writer.poll(sockets.meta, sockets.user)?
+        }
+        let bytes = std.bytes.Bytes.new()
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        let nack = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        nack.push_bytes(match_ack(WLP_READER, WLP_WRITER, 1, [1, 2])?)
+        bros.udp.send(peer, target, nack)?
+        writer.poll(sockets.meta, sockets.user)?
+        test_assertion_packet(session_test_datagram(peer)?, 1, WLP_LOCAL, .ManualByParticipant)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 1, false)?
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+        std.sim.ClockCtrl.advance(1)
+        assert take_session_liveliness_lost(mut writer)? == .Some(bros.LivelinessLostStatus {
+            total_count: 1, total_count_change: 1,
+        })
+        assert_loopback_liveliness(mut writer, sockets.meta, sockets.user)?
+        test_assertion_packet(session_test_datagram(peer)?, 2, WLP_LOCAL, .ManualByParticipant)?
+        test_assertion_heartbeat(session_test_datagram(peer)?, 2, false)?
+    }
+}
+
 test "Configured automatic DDS writer asserts on metatraffic and repairs one retained participant message" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?

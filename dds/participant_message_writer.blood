@@ -6,6 +6,7 @@ priv struct ParticipantMessageWriter {
     interval: Option<u64> = .None
     last_assertion: Option<u64> = .None
     assertion_pending: bool = false
+    manual_pending: bool = false
 }
 
 priv fn new_participant_message_writer(local: [u8; 12])
@@ -42,9 +43,8 @@ priv fn participant_message_endpoint_bits(writer_enabled: bool) -> u32 {
     bros.rtps.PARTICIPANT_MESSAGE_READER_BIT | writer_bit
 }
 
-priv fn record_participant_message(mut history: Writer, kind: bros.rtps.ParticipantLivelinessKind = .Automatic)
-    fails { std.Malformed, std.Overflow } {
-    let payload = bros.rtps.participant_liveliness_payload(history.local, kind)?
+priv fn record_participant_message(mut history: Writer) fails { std.Malformed, std.Overflow } {
+    let payload = bros.rtps.participant_liveliness_payload(history.local, .Automatic)?
     let _ = history.record(payload)?
 }
 
@@ -61,6 +61,7 @@ priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWri
     }
     messages.reliable = reliable
     messages.assertion_pending = false
+    messages.manual_pending = false
     messages.last_assertion = .None
     let .Some(guid) = reader else { return }
     if messages.writer.history.match_reader(guid) {
@@ -70,9 +71,35 @@ priv fn reconcile_participant_message_writer(mut messages: ParticipantMessageWri
     }
 }
 
+priv fn send_manual_participant_assertion(mut messages: ParticipantMessageWriter, meta: std.os.Fd,
+    announced: bool, now: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let .Some(reader) = messages.writer.readers.get_cloned(0) else { return true }
+    if !announced { return false }
+    let local = messages.writer.history.local
+    let payload = bros.rtps.participant_liveliness_payload(local, .ManualByParticipant)?
+    writer_validate_record(messages.writer.history, payload, .None)?
+    let sn = messages.writer.history.last_sn + 1
+    let packet = writer_data_packet(local, reader.guid, bros.rtps.PARTICIPANT_MESSAGE_WRITER_ID, sn, payload)?
+    // NACK repair can see the sequence only once DATA has been sent.
+    if !send_session_packet(meta, std.sys.SocketAddr.localhost(reader.port), packet)? { return false }
+    let _ = writer_retain(mut messages.writer.history, payload, .None, .None, .None, [])
+    messages.manual_pending = false
+    messages.last_assertion = .Some(now)
+    messages.writer.readers[0].next_heartbeat = 0
+    true
+}
+
 priv fn progress_participant_message_writer(mut messages: ParticipantMessageWriter, meta: std.os.Fd, now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let .Some(reader) = messages.writer.readers.get_cloned(0) else { return }
+    if messages.manual_pending {
+        // Only accepted writes queue an assertion. A hard error drops it.
+        messages.manual_pending = false
+        if !(send_manual_participant_assertion(mut messages, meta, true, now) ?? true) {
+            messages.manual_pending = true
+            return
+        }
+    }
     if !messages.assertion_pending && messages.interval is .Some(interval) {
         if messages.last_assertion.is_none() || now.saturating_sub(messages.last_assertion ?? now) >= interval {
             record_participant_message(mut messages.writer.history)?
