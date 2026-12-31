@@ -1,0 +1,104 @@
+namespace bros.time
+
+@derive(Copy)
+pub enum TimerError {
+    NegativePeriod,
+    NegativeTime,
+    Canceled,
+}
+
+@derive(Copy)
+pub struct TimerCall {
+    pub expected_call_ns: i64,
+    pub actual_call_ns: i64,
+    pub since_last_call_ns: i64,
+}
+
+/// A timer schedule driven by samples from the same clock. The caller owns
+/// dispatch and delivers active ROS time jumps before observing the schedule.
+/// Source switches between system and simulated time are not rebased here.
+@derive(Copy)
+pub struct Timer {
+    priv period_ns: i64,
+    priv last_call_ns: i64,
+    priv next_call_ns: i64,
+    priv canceled: bool,
+}
+
+pub fn Timer.new(now_ns: i64, period_ns: i64, autostart: bool) -> Timer
+    fails { TimerError, std.Overflow } {
+    if period_ns < 0 {
+        fail .NegativePeriod
+    }
+    Timer {
+        period_ns: period_ns,
+        last_call_ns: now_ns,
+        next_call_ns: std.i64.checked_add(now_ns, period_ns)?,
+        canceled: !autostart,
+    }
+}
+
+pub fn Timer.is_canceled(timer: Timer) -> bool {
+    timer.canceled
+}
+
+pub fn Timer.next_call_ns(timer: Timer) -> Option<i64> {
+    if timer.canceled {
+        return .None
+    }
+    .Some(timer.next_call_ns)
+}
+
+pub fn Timer.ready(timer: Timer, now_ns: i64) -> bool {
+    !timer.canceled && timer.next_call_ns <= now_ns
+}
+
+pub fn Timer.cancel(mut timer: Timer) {
+    timer.canceled = true
+}
+
+/// Rearms the timer for one period from now, preserving its last call time.
+pub fn Timer.reset(mut timer: Timer, now_ns: i64) fails { std.Overflow } {
+    timer.next_call_ns = std.i64.checked_add(now_ns, timer.period_ns)?
+    timer.canceled = false
+}
+
+/// Applies the Lyrical rcl timer rule for a jump within the active ROS override.
+/// A rewind before the last call starts a new period; a smaller rewind or a
+/// forward jump leaves the deadline in place. This never rearms a canceled timer.
+pub fn Timer.on_ros_time_jump(mut timer: Timer, now_ns: i64) fails { std.Overflow } {
+    if timer.next_call_ns > now_ns && now_ns < timer.last_call_ns {
+        timer.next_call_ns = std.i64.checked_add(now_ns, timer.period_ns)?
+        timer.last_call_ns = now_ns
+    }
+}
+
+/// Records one call and returns its timing for the caller to dispatch. Like
+/// rcl, this allows an early call and skips missed periods without phase drift.
+pub fn Timer.call(mut timer: Timer, now_ns: i64) -> TimerCall
+    fails { TimerError, std.Overflow } {
+    if timer.canceled {
+        fail .Canceled
+    }
+    if now_ns < 0 {
+        fail .NegativeTime
+    }
+
+    let expected_ns = timer.next_call_ns
+    let period_ns = timer.period_ns
+    let elapsed_ns = std.i64.checked_sub(now_ns, timer.last_call_ns)?
+    let next_ns = std.i64.checked_add(expected_ns, period_ns)?
+    if next_ns <= now_ns {
+        next_ns = now_ns
+        if period_ns > 0 {
+            // The nonnegative distance can be wider than i64 across the epoch.
+            let overdue_ns = now_ns.wrapping_sub(expected_ns).cast_unsigned()
+            let remainder_ns = (overdue_ns % period_ns.to_u64()).to_i64()
+            next_ns = std.i64.checked_add(now_ns, period_ns - remainder_ns)?
+        }
+    }
+
+    timer.last_call_ns = now_ns
+    timer.next_call_ns = next_ns
+    TimerCall { expected_call_ns: expected_ns, actual_call_ns: now_ns, since_last_call_ns: elapsed_ns }
+}

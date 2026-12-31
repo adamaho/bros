@@ -1,0 +1,127 @@
+namespace bros.time
+
+test "timer skips missed periods without moving the schedule off phase" {
+    let timer = Timer.new(100, 10, true)?
+    assert !timer.ready(109)
+    assert timer.ready(110)
+    let late = timer.call(135)?
+    assert late.expected_call_ns == 110
+    assert late.actual_call_ns == 135
+    assert late.since_last_call_ns == 35
+    assert !timer.ready(139)
+    assert timer.ready(140)
+    let on_time = timer.call(140)?
+    assert on_time.expected_call_ns == 140
+    assert on_time.since_last_call_ns == 5
+    let missed_boundary = timer.call(160)?
+    assert missed_boundary.expected_call_ns == 150
+    assert timer.next_call_ns() is .Some(170)
+}
+
+test "timer reset rearms canceled and non-autostarted timers without changing the last call" {
+    let timer = Timer.new(100, 10, false)?
+    assert timer.is_canceled()
+    assert !timer.ready(150)
+    assert timer.next_call_ns() is .None
+    assert try {
+        let _ = timer.call(150)?
+        false
+    } catch {
+        TimerError.Canceled => true,
+        _ => ?,
+    }
+
+    timer.reset(150)?
+    assert !timer.is_canceled()
+    assert !timer.ready(159)
+    let early = timer.call(159)?
+    assert early.expected_call_ns == 160
+    assert early.since_last_call_ns == 59
+    assert timer.next_call_ns() is .Some(170)
+    timer.cancel()
+    assert !timer.ready(200)
+    timer.reset(200)?
+    assert timer.ready(210)
+}
+
+test "zero-period timer remains ready after a call" {
+    let timer = Timer.new(100, 0, true)?
+    assert timer.ready(100)
+    let tick = timer.call(150)?
+    assert tick.expected_call_ns == 100
+    assert timer.ready(150)
+    assert timer.next_call_ns() is .Some(150)
+}
+
+test "ROS timer keeps its deadline until a rewind crosses the last call" {
+    provide { std.sys.Clock.Fixed } {
+        let clock = Clock.new(.Ros)
+        clock.set_ros_time_override(100)?
+        clock.enable_ros_time_override(true)?
+        let timer = Timer.new(clock.now_ns()?, 10, true)?
+
+        clock.set_ros_time_override(114)?
+        timer.on_ros_time_jump(clock.now_ns()?)?
+        assert timer.ready(clock.now_ns()?)
+        let _ = timer.call(clock.now_ns()?)?
+        clock.set_ros_time_override(118)?
+        timer.on_ros_time_jump(clock.now_ns()?)?
+        clock.set_ros_time_override(114)?
+        timer.on_ros_time_jump(clock.now_ns()?)?
+        assert timer.next_call_ns() is .Some(120)
+
+        clock.set_ros_time_override(113)?
+        timer.on_ros_time_jump(clock.now_ns()?)?
+        assert timer.next_call_ns() is .Some(123)
+        assert !timer.ready(122)
+        let tick = timer.call(123)?
+        assert tick.since_last_call_ns == 10
+    }
+}
+
+test "invalid timer input and arithmetic overflow leave the schedule intact" {
+    assert try {
+        let _ = Timer.new(0, -1, true)?
+        false
+    } catch {
+        TimerError.NegativePeriod => true,
+        _ => ?,
+    }
+
+    let start_ns = std.i64.MAX - 3
+    let timer = Timer.new(start_ns, 2, true)?
+    assert try {
+        let _ = timer.call(-1)?
+        false
+    } catch {
+        TimerError.NegativeTime => true,
+        _ => ?,
+    }
+    assert try {
+        let _ = timer.call(std.i64.MAX)?
+        false
+    } catch {
+        std.Overflow {} => true,
+        _ => ?,
+    }
+    assert timer.next_call_ns() == .Some(start_ns + 2)
+    timer.reset(start_ns - 3)?
+    let tick = timer.call(start_ns)?
+    assert tick.since_last_call_ns == 0
+    timer.cancel()
+    assert try {
+        timer.reset(std.i64.MAX)?
+        false
+    } catch {
+        std.Overflow {} => true,
+    }
+    assert timer.is_canceled()
+}
+
+test "missed periods handle a deadline more than i64 max nanoseconds behind" {
+    let timer = Timer.new(0, 3, true)?
+    timer.reset(std.i64.MIN)?
+    let tick = timer.call(4)?
+    assert tick.expected_call_ns == std.i64.MIN + 3
+    assert timer.next_call_ns() is .Some(7)
+}
