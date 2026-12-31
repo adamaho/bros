@@ -170,6 +170,10 @@ With the [remote planner](examples/burger_follow/README.md#request-a-path-from-a
 running as a fourth Blood process, the follower obtained its path via
 `/make_plan` and stopped at the same pose. The observer matched 390 wheel
 and odometry samples and verified clearance and 200 ms of rest.
+In a separate isolated run, a temporary Blood server returned a valid
+route with its path header changed to `wrong_frame`. The follower rejected
+the response with exit code 1 despite `--simulate`. After 500 steps the
+simulator reported zero displacement, yaw and velocity.
 
 In an empty room, the [Blood GetPlan probe](examples/plan_client/README.md)
 received 16 waypoints for a reachable goal and an empty path
