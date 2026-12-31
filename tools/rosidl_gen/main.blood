@@ -1,0 +1,176 @@
+namespace rosidl_gen
+
+priv const USAGE: str = "Usage: rosidl_gen PACKAGE FILE.msg|FILE.srv|FILE.action [FILE ...]\nGenerate Blood bindings for the listed interfaces and write one source file to stdout.\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run() }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return write_output(USAGE)
+    }
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln(USAGE.trim())
+        return 2
+    }
+    let source = generate(args[0], args.view_of()[1..args.len()]) catch {
+        InputError { path, line, detail } => {
+            std.sys.Stdio.eprintln("$path:$line: $detail")
+            return 1
+        },
+    }
+    write_output(source)
+}
+
+priv fn write_output(source: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(source) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("stdout: ${kind.message()}")
+            return 1
+        },
+    }
+    0
+}
+
+priv struct InputError {
+    path: str,
+    line: u64,
+    detail: str,
+}
+
+priv struct InterfaceFile {
+    path: str,
+    name: str,
+    source: str,
+}
+
+priv fn generate(package_name: str, paths: [str]) -> str needs { std.sys.Fs } fails { InputError } {
+    let result = ""
+    let seen: Set<str> = Set.new()
+    for path in paths {
+        let filename = std.path.file_name_in(std.path.host_flavor(), path) catch {
+            std.NotFound { .. } => fail InputError { path: path.clone(), line: 1, detail: "expected an interface filename" },
+        }
+        let extension = std.path.extension_in(std.path.host_flavor(), filename) ?? ""
+        if extension != "msg" && extension != "srv" && extension != "action" {
+            fail InputError { path: path.clone(), line: 1, detail: "expected a .msg, .srv, or .action file" }
+        }
+        if !seen.insert(filename.clone()) {
+            fail InputError { path: path.clone(), line: 1, detail: "duplicate interface '$filename'" }
+        }
+        let file = InterfaceFile {
+            path: path.clone(),
+            name: filename[0..filename.len() - extension.len() - 1].clone(),
+            source: read_source(path)?,
+        }
+        let generated = match extension {
+            "msg" => generate_msg(package_name, file)?,
+            "srv" => generate_srv(package_name, file)?,
+            _ => generate_action(package_name, file)?,
+        }
+        if !result.is_empty() { result.push("\n") }
+        result.push(generated)
+    }
+    result
+}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { InputError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } =>
+            fail InputError { path: path.clone(), line: 1, detail: "cannot read interface: ${kind.message()}" },
+    }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { at } => {
+            let line: u64 = 1
+            for index in 0..at {
+                if bytes[index] == '\n' { line += 1 }
+            }
+            fail InputError { path: path.clone(), line, detail: "interface is not valid UTF-8" }
+        },
+    }
+}
+
+priv fn generate_msg(package_name: str, file: InterfaceFile) -> str fails { InputError } {
+    let message = bros.rosidl.parse_message(package_name, file.name, file.source) catch {
+        bros.rosidl.MsgError.InvalidPackageName { name } =>
+            fail InputError { path: file.path.clone(), line: 1, detail: "invalid ROS package name '$name'" },
+        bros.rosidl.MsgError.InvalidMessageName { name } =>
+            fail InputError { path: file.path.clone(), line: 1, detail: "invalid ROS message name '$name'" },
+        bros.rosidl.MsgError.InvalidField { line, detail } =>
+            fail InputError { path: file.path.clone(), line, detail: move detail },
+    }
+    bros.rosidl.generate_message(message) catch {
+        bros.rosidl.GenerateError.UnsupportedField { field, detail } =>
+            fail generation_error(file, 0, field, detail),
+    }
+}
+
+priv fn generate_srv(package_name: str, file: InterfaceFile) -> str fails { InputError } {
+    let service = bros.rosidl.parse_service(package_name, file.name, file.source) catch {
+        bros.rosidl.ServiceError.InvalidPackageName { name } =>
+            fail InputError { path: file.path.clone(), line: 1, detail: "invalid ROS package name '$name'" },
+        bros.rosidl.ServiceError.InvalidServiceName { name } =>
+            fail InputError { path: file.path.clone(), line: 1, detail: "invalid ROS service name '$name'" },
+        bros.rosidl.ServiceError.InvalidField { line, detail } =>
+            fail InputError { path: file.path.clone(), line, detail: move detail },
+        bros.rosidl.ServiceError.MissingSeparator =>
+            fail InputError { path: file.path.clone(), line: file.source.lines().len() + 1, detail: "expected one '---' separator" },
+        bros.rosidl.ServiceError.DuplicateSeparator { line } =>
+            fail InputError { path: file.path.clone(), line, detail: "unexpected second '---' separator" },
+    }
+    bros.rosidl.generate_service(service) catch {
+        bros.rosidl.GenerateError.UnsupportedField { field, detail } => {
+            let section: u64 = if (try bros.rosidl.generate_message(service.request())).is_err() { 0 } else { 1 }
+            fail generation_error(file, section, field, detail)
+        },
+    }
+}
+
+priv fn generate_action(package_name: str, file: InterfaceFile) -> str fails { InputError } {
+    let action = bros.rosidl.parse_action(package_name, file.name, file.source) catch {
+        bros.rosidl.ActionError.InvalidPackageName { name } =>
+            fail InputError { path: file.path.clone(), line: 1, detail: "invalid ROS package name '$name'" },
+        bros.rosidl.ActionError.InvalidActionName { name } =>
+            fail InputError { path: file.path.clone(), line: 1, detail: "invalid ROS action name '$name'" },
+        bros.rosidl.ActionError.InvalidField { line, detail } =>
+            fail InputError { path: file.path.clone(), line, detail: move detail },
+        bros.rosidl.ActionError.MissingSeparator =>
+            fail InputError { path: file.path.clone(), line: file.source.lines().len() + 1, detail: "expected two '---' separators" },
+        bros.rosidl.ActionError.ExtraSeparator { line } =>
+            fail InputError { path: file.path.clone(), line, detail: "unexpected third '---' separator" },
+    }
+    bros.rosidl.generate_action(action) catch {
+        bros.rosidl.GenerateError.UnsupportedField { field, detail } => {
+            let section: u64 = if (try bros.rosidl.generate_message(action.goal())).is_err() {
+                0
+            } else if (try bros.rosidl.generate_message(action.result())).is_err() {
+                1
+            } else {
+                2
+            }
+            fail generation_error(file, section, field, detail)
+        },
+    }
+}
+
+// The parser retains field names but no spans. Look up the rejected field in
+// its parsed section, since the same name may occur in several sections.
+priv fn generation_error(file: InterfaceFile, section: u64, field: str, detail: str) -> InputError {
+    let current_section: u64 = 0
+    let line: u64 = 0
+    for raw in file.source.lines() {
+        line += 1
+        if raw == "---" || raw == "---\r" {
+            current_section += 1
+        } else if current_section == section {
+            let comment = raw.find("#") ?? raw.len()
+            let words = std.text.split_whitespace(raw[0..comment])
+            if words.len() == 2 && words[1] == field {
+                return InputError { path: file.path.clone(), line, detail: "field '$field': $detail" }
+            }
+        }
+    }
+    InputError { path: file.path.clone(), line: 1, detail: "field '$field': $detail" }
+}
