@@ -1,0 +1,112 @@
+namespace bros.dds
+
+priv const STATIC_TF_DEADLINE_MS: u64 = 5_000
+
+priv fn static_tf_edge(parent: str, child: str, sec: i32, x: f64) -> bros.geometry_msgs.msg.TransformStamped {
+    bros.geometry_msgs.msg.TransformStamped {
+        header: bros.std_msgs.msg.Header {
+            frame_id: parent.clone(),
+            stamp: bros.builtin_interfaces.msg.Time { sec, nanosec: 0 },
+        },
+        child_frame_id: child.clone(),
+        transform: bros.geometry_msgs.msg.Transform {
+            translation: bros.geometry_msgs.msg.Vector3 { x, y: 0.0, z: 0.0 },
+            rotation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+}
+
+priv fn publish_static_tf(domain: u32, writer_slot: u64, reader_slot: u64,
+    published: std.sync.Atomic<bool>, delivered: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, std.Overflow, std.Malformed } {
+    provide { Loopback(domain, writer_slot, reader_slot) } {
+        let node = bros.Node.new("static_source", "/robot")?
+        // The dynamic broadcaster's ROS default is KeepLast(100).
+        let dynamic = bros.tf.TransformBroadcaster.new(node)?
+        dynamic.destroy()?
+
+        let broadcaster = bros.tf.StaticTransformBroadcaster.new(node)?
+        defer broadcaster.destroy()?
+        broadcaster.send_transforms([
+            static_tf_edge("map", "base", 1, 1.0),
+            static_tf_edge("base", "sensor", 1, 2.0),
+        ])?
+        broadcaster.send_transforms([static_tf_edge("map", "base", 2, 4.0)])?
+        published.store(true, .Release)
+
+        // Discovery and retained delivery must progress with no further publish.
+        let timer = std.time.Timer.start()
+        while !delivered.load(.Acquire) && timer.elapsed_ms() < STATIC_TF_DEADLINE_MS {
+            bros.Transport.poll()?
+            std.tasks.sleep(std.time.millis(5)) ?? return
+        }
+        if !delivered.load(.Acquire) {
+            fail bros.TransportError.Backend { message: "static TF publisher timed out waiting for delivery" }
+        }
+    }
+}
+
+priv fn receive_static_tf(domain: u32, writer_slot: u64, reader_slot: u64,
+    published: std.sync.Atomic<bool>, delivered: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, std.Malformed } {
+    let wait = std.time.Timer.start()
+    while !published.load(.Acquire) && wait.elapsed_ms() < STATIC_TF_DEADLINE_MS {
+        std.tasks.sleep(std.time.millis(5)) ?? return
+    }
+    if !published.load(.Acquire) {
+        fail bros.TransportError.Backend { message: "static TF subscriber timed out waiting for publication" }
+    }
+
+    provide { Loopback(domain, reader_slot, writer_slot) } {
+        let node = bros.Node.new("static_sink", "/observer")?
+        let qos = bros.QoS { reliability: .Reliable, durability: .TransientLocal, ..bros.QoS.keep_last(2) }
+        let subscription = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf_static", qos)?
+        defer subscription.destroy()?
+        let timer = std.time.Timer.start()
+        while timer.elapsed_ms() < STATIC_TF_DEADLINE_MS {
+            bros.Transport.poll()?
+            if subscription.take()? is .Some(message) {
+                assert message.transforms.len() == 2
+                let base = message.transforms.filter { edge => edge.child_frame_id == "base" }
+                let sensor = message.transforms.filter { edge => edge.child_frame_id == "sensor" }
+                assert base.len() == 1 && sensor.len() == 1
+                assert base[0].header.frame_id == "map" && base[0].header.stamp.sec == 2
+                assert base[0].transform.translation.x == 4.0
+                assert sensor[0].header.frame_id == "base" && sensor[0].header.stamp.sec == 1
+                assert sensor[0].transform.translation.x == 2.0
+                assert subscription.take()?.is_none()
+                delivered.store(true, .Release)
+                return
+            }
+            std.tasks.sleep(std.time.millis(5)) ?? return
+        }
+        fail bros.TransportError.Backend { message: "late static TF subscriber did not receive the retained tree" }
+    }
+}
+
+test "late reliable transient-local TF subscriber receives the latest full static tree over UDP" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Pick adjacent participant slots in one domain; retry only on bind failures.
+        for attempt in 0..4 {
+            let pair = std.rand.below(960)?
+            let domain = (216 + pair / 60).to_u32()
+            let writer_slot = (pair % 60) * 2
+            let reader_slot = writer_slot + 1
+            let published = std.sync.Atomic.new(false)
+            let delivered = std.sync.Atomic.new(false)
+            try {
+                let _ = all {
+                    receive_static_tf(domain, writer_slot, reader_slot, published, delivered)?,
+                    publish_static_tf(domain, writer_slot, reader_slot, published, delivered)?,
+                }
+            } catch {
+                bros.TransportError.Backend { message } if attempt < 3 && message.starts_with("loopback bind on port ") => continue,
+                err => fail err,
+            }
+            assert delivered.load(.Acquire)
+            return
+        }
+    }
+}
