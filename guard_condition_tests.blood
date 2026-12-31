@@ -1,0 +1,166 @@
+namespace bros
+
+test "guard condition starts clear and coalesces triggers across shared handles" {
+    let context = Context.init([])?
+    defer context.close()
+    let guard = context.create_guard_condition()?
+    defer guard.close()
+    let independent = context.create_guard_condition()?
+    defer independent.close()
+
+    assert !guard.reset()
+    {
+        let producer = guard.share()
+        defer producer.close()
+        producer.trigger()?
+        producer.trigger()?
+    }
+    assert !independent.reset()
+    assert guard.reset()
+    assert !guard.reset()
+    guard.trigger()?
+    assert guard.reset()
+    assert !guard.reset()
+    assert context.ok()
+}
+
+test "guard conditions reject creation and triggers after context cancellation" {
+    let context = Context.init([])?
+    defer context.close()
+    let guard = context.create_guard_condition()?
+    defer guard.close()
+    let source = context.cancellation()
+    defer source.close()
+    source.cancel()
+
+    let rejected = try {
+        let unexpected = context.create_guard_condition()?
+        unexpected.close()
+        false
+    } catch {
+        ContextError.Shutdown => true,
+    }
+    assert rejected
+    assert (try guard.trigger()).err() is .Some(.Shutdown)
+    assert !guard.reset()
+}
+
+@derive(Copy)
+priv enum GuardCallbackError { Failed }
+
+test "executor consumes a guard before its callback and leaves the queued sample" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let node = context.create_node("node", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer publisher.destroy()?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+
+        publisher.publish(bros.std_msgs.msg.String { data: "queued" })?
+        guard.trigger()?
+        guard.trigger()?
+        let failed = try {
+            spin_once_with_guard(
+                subscription, guard, std.time.millis(0),
+                { _ => assert false },
+                { =>
+                    assert !guard.reset()
+                    fail GuardCallbackError.Failed
+                },
+            )?
+            false
+        } catch {
+            GuardCallbackError.Failed => true,
+            _ => ?,
+        }
+        assert failed
+
+        let sample = spin_once_with_guard(
+            subscription, guard, std.time.millis(0),
+            { message => assert message.data == "queued" },
+            { => assert false },
+        )?
+        assert sample is .Dispatched
+        let idle = spin_once_with_guard(
+            subscription, guard, std.time.millis(-1), { _ => assert false }, { => assert false },
+        )?
+        assert idle is .Idle
+        assert std.sys.Clock.Test.reading() == 0
+        let expired = spin_once_with_guard(
+            subscription, guard, std.time.millis(2), { _ => assert false }, { => assert false },
+        )?
+        assert expired is .TimedOut
+        assert std.sys.Clock.Test.reading() == 2_000_000
+    }
+}
+
+priv layer TriggerGuardOnSleep(guard: GuardCondition, context: Context, shutdown: bool): std.sys.Clock
+    needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        std.sys.Clock.Test.advance(duration)
+        guard.trigger() catch { ContextError.Shutdown => assert false }
+        if shutdown { context.shutdown() }
+    }
+}
+
+test "executor dispatches a guard triggered during its final sleep" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let producer = guard.share()
+        defer producer.close()
+        let node = context.create_node("node", "/")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+        let calls: u64 = 0
+        let result = provide { TriggerGuardOnSleep(producer, context, false) } {
+            spin_once_with_guard(
+                subscription, guard, std.time.Duration { ns: 500_000 },
+                { _ => assert false }, { => calls += 1 },
+            )?
+        }
+        assert result is .Dispatched
+        assert calls == 1
+        assert !guard.reset()
+        assert std.sys.Clock.Test.reading() == 500_000
+    }
+}
+
+test "context shutdown during a guard spin wins over pending work" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+        let guard = {
+            let context = Context.init([])?
+            defer context.close()
+            let active_guard = context.create_guard_condition()?
+            errdefer active_guard.close()
+            let result = provide { TriggerGuardOnSleep(active_guard, context, true) } {
+                spin_once_with_guard(
+                    subscription, active_guard, std.time.millis(10),
+                    { _ => assert false }, { => assert false },
+                )?
+            }
+            assert result is .Cancelled
+            assert std.sys.Clock.Test.reading() == 1_000_000
+            move active_guard
+        }
+        defer guard.close()
+
+        let after_close = spin_once_with_guard(
+            subscription, guard, std.time.millis(0), { _ => assert false }, { => assert false },
+        )?
+        assert after_close is .Cancelled
+        assert guard.reset()
+    }
+}

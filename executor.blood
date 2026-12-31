@@ -36,19 +36,58 @@ pub fn spin_once<M: Message>(
     cancellation: std.tasks.CancelSource,
     callback: (M) -> () fails E,
 ) -> SpinResult needs { Transport, std.sys.Clock } fails { TransportError, std.Malformed, E } {
+    spin_poll(timeout, cancellation) {
+        dispatch_sample(subscription, callback)?
+    }?
+}
+
+/// Dispatch one guard callback or subscription sample using the guard's context
+/// for cancellation. At each poll a pending guard takes precedence, and its
+/// readiness is consumed before the callback, even if that callback fails.
+/// The guard is observed on the same bounded polling interval as a sample.
+pub fn spin_once_with_guard<M: Message>(
+    subscription: Subscription<M>,
+    guard: GuardCondition,
+    timeout: std.time.Duration,
+    on_message: (M) -> () fails E,
+    on_guard: () -> () fails E,
+) -> SpinResult needs { Transport, std.sys.Clock } fails { TransportError, std.Malformed, E } {
+    spin_poll(timeout, guard.cancellation) {
+        if guard.reset() {
+            on_guard()?
+            return .Dispatched
+        }
+        dispatch_sample(subscription, on_message)?
+    }?
+}
+
+priv fn dispatch_sample<M: Message>(
+    subscription: Subscription<M>,
+    callback: (M) -> () fails E,
+) -> SpinResult needs { Transport } fails { TransportError, std.Malformed, E } {
+    let sample = subscription.take() catch {
+        TransportError.UnknownSubscription => return .Destroyed,
+        _ => ?,
+    }
+    if sample is .Some(message) {
+        callback(message)?
+        return .Dispatched
+    }
+    .Idle
+}
+
+priv fn spin_poll(
+    timeout: std.time.Duration,
+    cancellation: std.tasks.CancelSource,
+    poll: () -> SpinResult fails E,
+) -> SpinResult needs { std.sys.Clock } fails E {
     if cancellation.is_cancelled() { return .Cancelled }
     let deadline = spin_deadline(timeout)
     loop {
-        let sample = subscription.take() catch {
-            TransportError.UnknownSubscription => return .Destroyed,
-            _ => ?,
-        }
-        if sample is .Some(message) {
-            callback(message)?
-            return .Dispatched
-        }
-        if pause_before_poll(deadline, SPIN_POLL_NS, cancellation) is .Some(result) {
-            return result
+        let result = poll()?
+        if !(result is .Idle) { return result }
+        if pause_before_poll(deadline, SPIN_POLL_NS, cancellation) is .Some(wait_result) {
+            return wait_result
         }
     }
 }

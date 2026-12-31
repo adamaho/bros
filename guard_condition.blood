@@ -1,0 +1,43 @@
+namespace bros
+
+/// A local, context-bound readiness flag. Triggers coalesce until one reset
+/// consumes them. Each owning handle must be closed.
+pub struct GuardCondition {
+    priv pending: std.sync.Shared<std.sync.Mutex<bool>>
+    priv cancellation: std.tasks.CancelSource
+}
+
+/// Create an initially clear guard associated with this context's shutdown.
+pub fn Context.create_guard_condition(context: Context) -> GuardCondition fails { ContextError } {
+    if !context.ok() { fail ContextError.Shutdown }
+    GuardCondition {
+        pending: std.sync.Shared.new_mutex(false),
+        cancellation: context.cancellation(),
+    }
+}
+
+/// Return another owning handle to the same guard for use by a producer.
+pub fn GuardCondition.share(guard: GuardCondition) -> GuardCondition {
+    GuardCondition { pending: guard.pending.share(), cancellation: guard.cancellation.share() }
+}
+
+/// Mark the condition ready. Repeated triggers before a reset are one event.
+pub fn GuardCondition.trigger(guard: GuardCondition) fails { ContextError } {
+    if guard.cancellation.is_cancelled() { fail ContextError.Shutdown }
+    std.sync.Shared.with_mutex(guard.pending, |mut pending: bool| { pending = true })
+}
+
+/// Clear readiness and report whether it was set. Concurrent triggers that
+/// acquire the flag after the reset remain pending for the next poll.
+pub fn GuardCondition.reset(guard: GuardCondition) -> bool {
+    std.sync.Shared.with_mutex(guard.pending, |mut pending: bool| {
+        std.mem.replace(mut pending, false)
+    })
+}
+
+/// Release this handle without cancelling the context or clearing other handles.
+pub fn GuardCondition.close(move guard: GuardCondition) {
+    let GuardCondition { pending, cancellation } = move guard
+    std.sync.Shared.release_mutex(move pending)
+    cancellation.close()
+}

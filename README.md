@@ -43,8 +43,17 @@ processes, `bros.dds.MultiLoopback(0, 1, [0, 2])` shares one participant
 across local endpoints and talks to slots 0 and 2 in domain 0. Configure
 one to eight distinct remote slots. Discovery uses loopback unicast.
 
-`spin_once_with_timer` dispatches a single subscription or timer. Local
-`AddTwoInts` clients and servers can use an injected memory layer or
+`spin_once_with_timer` dispatches a single subscription or timer.
+`Context.create_guard_condition` creates a shared local wakeup flag.
+`spin_once_with_guard` polls one subscription and one guard using the injected
+clock and transport. A ready guard takes precedence over a sample. Repeated
+triggers coalesce until dispatch or an explicit `reset`. Shutdown observed
+before a poll returns `Cancelled` and leaves pending work alone. Close each
+owning guard handle, including handles made with `share`. Guard readiness is
+polled on the existing interval of up to 1 ms. There are no RMW wait sets,
+OS wakeups for the executor, or combined subscription/timer/guard spins.
+
+Local `AddTwoInts` clients and servers can use an injected memory layer or
 [reliable UDP](services/loopback.blood). TF lookups
 compose static and timestamped edges at a common time. `bros.rosidl` can
 generate Blood structs and CDR1 codecs for a subset of `.msg` definitions,
