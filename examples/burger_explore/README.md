@@ -532,3 +532,27 @@ waypoints and finished in 674 ticks. Seed 101 skipped 57 and stopped at
 737 ticks when a scan invalidated the third route (`UnsafeMotion`).
 The other 46 pairs had identical reports. All 240 runs ended at zero
 twist without a reported collision veto or drive error.
+
+### What a completed route measures
+
+Completion means the robot reached a previously selected target, achieved
+the requested heading and increased both free and occupied cell counts.
+Scans along the route can reveal the unknown cells that made the target
+a frontier in the first place.
+
+We checked the target on the current planning grid immediately before
+the final approach of each successful run in the two `--route-shortcuts`
+commands (72 paired cases, motion seed 541). Starting the frontier planner
+at that target would return a one-pose route if the footprint cleared the
+map and a cardinal ray reached unknown space within five cells through
+free space. No target still qualified at this point.
+
+| Controller | Completions | Both growth thresholds met before final approach | Final scan observed previously unknown cells |
+| --- | ---: | ---: | ---: |
+| Final waypoint deadbands | 51 | 51 | 29 |
+| With shortcuts | 56 | 54 | 33 |
+
+The scanner covers 360°, so a final scan can still reveal cells outside
+those four rays. In two shortcut runs the final scan supplied the occupied
+cell growth needed to complete. Net growth also includes reclassifying
+known cells. These counts alone cannot establish map accuracy.
