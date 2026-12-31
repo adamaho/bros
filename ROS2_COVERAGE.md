@@ -42,16 +42,23 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" \
     rosidl/action_type_description_tests.blood --show-output
 ```
 
-### Installed message binding generation
+### Installed message and LookupTransform action binding generation
 
 The [generator test](rosidl/installed_generator_tests.blood) uses the same
 extracted share to generate all 172 installed `.msg` bindings across 21
-packages. It builds them together in a temporary Blood package with the
-production `bros.Message` trait and CDR runtime, then runs the executable
-to check each generated type name and decode and re-encode one CDR sample
-per message byte for byte. A separate Blood test helper builds these samples
-from stock JSON. This checks nested dependencies and codec round trips.
-Live stock exchanges and generated services and actions require separate tests.
+packages and the `tf2_msgs/action/LookupTransform` binding from its installed
+`.action` file. It builds them together in a temporary Blood package with the
+production `bros.Message` trait and CDR runtime, then checks each generated
+message type name. The executable decodes and re-encodes one canonical
+little-endian CDR1 sample byte for byte per message, per action payload (goal,
+result and empty feedback), and per generated action envelope (feedback message
+and both SendGoal and GetResult requests and responses). An independent Blood
+test helper builds the samples from stock JSON type descriptions.
+
+This verifies generated codec round trips and nested dependencies. Samples
+are schema-derived, not captures from a live peer. The action check does not
+cover reserved Fast DDS tail padding, service introspection events, cancellation,
+status routing or live action behavior.
 
 ```sh
 BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \

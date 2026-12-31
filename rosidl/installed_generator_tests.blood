@@ -6,7 +6,7 @@ priv enum InstalledGeneratorError {
     InventoryCount,
 }
 
-test "installed Lyrical message bindings compile together and round-trip stock schemas" {
+test "installed Lyrical message and LookupTransform action bindings compile and round-trip stock schemas" {
     provide { std.sys.Host } {
         let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
             std.r#test.skip("BROS_LYRICAL_SHARE is not set")
@@ -53,6 +53,28 @@ test "installed Lyrical message bindings compile together and round-trip stock s
             std.sys.Stdio.eprintln("Expected 172 messages across 21 packages; found ${names.len()} messages across $packages packages.")
             fail InstalledGeneratorError.InventoryCount
         }
+
+        let lookup = "tf2_msgs/action/LookupTransform"
+        let action = parse_action("tf2_msgs", "LookupTransform", std.sys.Fs.read_text("$share/$lookup.action")?)?
+        std.sys.write_text("$dir/lookup_transform.blood", generate_action(action)?)?
+        let action_json = std.sys.Fs.read("$share/$lookup.json")?
+        // The three generated Blood payload names omit the underscore used in stock JSON.
+        for (stock, binding) in [
+            ("_Goal", "Goal"),
+            ("_Result", "Result"),
+            ("_Feedback", "Feedback"),
+            ("_FeedbackMessage", "_FeedbackMessage"),
+            ("_SendGoal_Request", "_SendGoal_Request"),
+            ("_SendGoal_Response", "_SendGoal_Response"),
+            ("_GetResult_Request", "_GetResult_Request"),
+            ("_GetResult_Response", "_GetResult_Response"),
+        ] {
+            let qualified = "$lookup$stock"
+            errdefer dbg(qualified)
+            let payload = installed_cdr_sample(action_json, qualified)?
+            let kind = "bros.tf2_msgs.action.LookupTransform$binding"
+            calls.push("    verify_action_codec(\"${std.enc.hex_str(payload)}\", \"$qualified\") { payload =>\n        $kind.encode($kind.decode(payload)?)?\n    }?\n")
+        }
         calls.sort()
         let main = """
 namespace verify
@@ -63,6 +85,17 @@ priv fn verify_codec<T: bros.Message>(hex: str, name: str) fails { std.Malformed
     let payload = std.enc.hex_decode_vec(hex)?
     let message = T.decode(payload)?
     let encoded = T.encode(message)?
+    assert_cdr_sample(payload, encoded)?
+}
+
+priv fn verify_action_codec(hex: str, name: str, round_trip: ([u8]) -> Vec<u8> fails E)
+    fails { std.Malformed, E } {
+    errdefer dbg(name.clone())
+    let payload = std.enc.hex_decode_vec(hex)?
+    assert_cdr_sample(payload, round_trip(payload)?)?
+}
+
+priv fn assert_cdr_sample(payload: Vec<u8>, encoded: Vec<u8>) fails { std.Malformed } {
     if encoded.view_of() != payload.view_of() {
         dbg("Re-encoded CDR differs from the schema-derived sample")
         fail std.Malformed { at: 0 }
