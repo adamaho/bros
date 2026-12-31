@@ -374,3 +374,38 @@ a different route, again timing out during final-waypoint corrections.
 All 96 runs stopped at zero twist, none reported a collision veto, and the
 command exited 1. The deadbands are an experiment: less time spent on
 corrections did not reliably improve end-to-end completion.
+
+### Deadbands only at the final waypoint
+
+```sh
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-held-out --replan --final-waypoint-deadbands
+```
+
+This adds a fourth controller to each trial. It uses the 0.25 mm position and
+1 mrad heading deadbands only at the final waypoint of each route. Intermediate
+waypoints retain the `--replan` tolerances. The controller uses estimated
+odometry, and scans use that pose without snapping to a waypoint. Motion limits,
+map clearance checks, the simulator collision guard, the cumulative 1,200-tick
+limit, the three-route budget, and the map growth requirement are unchanged.
+
+The table shows motion ticks as `--replan → --final-waypoint-deadbands` for
+all 24 trials, grouped by left/right wheel scale error. Numbers are
+completions; `limit` means `TickLimit` at 1,200 ticks.
+
+| Obstacle placement | Stationary seed | +0.5% / +1.5% | −0.5% / −1.5% | +3.0% / −1.0% | −1.0% / +3.0% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 101 | 386 → 349 | 657 → 386 | 656 → 618 | 379 → 382 |
+| Original | 2027 | 386 → 349 | 959 → 384 | 657 → 615 | 375 → 352 |
+| Original | 8191 | 386 → 349 | limit → 384 | 656 → 613 | 375 → 352 |
+| Moved | 101 | limit → limit | 441 → 434 | 535 → 533 | limit → limit |
+| Moved | 2027 | limit → limit | 439 → 432 | limit → limit | limit → limit |
+| Moved | 8191 | limit → limit | 439 → 432 | 534 → 533 | limit → limit |
+
+Completion improved from 11/12 to 12/12 with the original obstacle and stayed
+at 5/12 with the moved obstacle, for 16/24 → 17/24 overall. The original
+0.154 mm stall recovered in 384 ticks. The moved-obstacle 0.091 mm stall still
+timed out, ending 0.181 mm from its final waypoint with 0.697 rad left to turn.
+The other six moved-obstacle timeouts remained. All 96 runs ended at zero twist
+and none reported a collision veto. The command still exits 1 because the
+added controller did not finish every trial. These deterministic room trials
+do not establish hardware clearance or exploration reliability in other maps.
