@@ -1248,7 +1248,8 @@ for 360 ranges, `56000537939456` for 1,080 ranges, and `915456` for the image.
 Run the integrated benchmark from the repository root:
 
 ```sh
-export TMPDIR=/home/adam/github.com/adamaho/bros/.blood/tmp BLOOD_JOBS=1
+export TMPDIR="$PWD/.blood/tmp" BLOOD_JOBS=1
+mkdir -p "$TMPDIR"
 blood run --release burger_sim.sensor_benchmark.main
 ```
 
