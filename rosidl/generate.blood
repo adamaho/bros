@@ -1,21 +1,27 @@
 namespace bros.rosidl
 
+priv const INLINE_ARRAY_BUDGET: u64 = 65536
+
+pub enum GenerateError {
+    UnsupportedField { field: str, detail: str },
+}
+
 /// Emit one Blood struct in `bros.<package>.msg` with public fields in ROS
 /// declaration order. Generate and compile nested definitions alongside it.
-pub fn generate_struct(message: Message) -> str {
+/// Direct fixed primitive arrays may occupy at most 64 KiB total per schema,
+/// measured in Blood inline storage bytes.
+pub fn generate_struct(message: Message) -> str fails { GenerateError } {
+    let fields = message.fields()
+    validate_inline_arrays(fields)?
     let name = message.name()
     let namespace_name = message_namespace(name.package_name)
-    let fields = message.fields()
     if fields.len() == 0 {
         return "namespace $namespace_name\n\npub struct ${name.name} {}\n"
     }
     let source = "namespace $namespace_name\n\npub struct ${name.name} {\n"
     for field in fields {
         let field_name = blood_identifier(field.name)
-        let element = match field.element {
-            .Primitive { kind } => blood_primitive(kind),
-            .Nested { name } => "${message_namespace(name.package_name)}.${name.name}",
-        }
+        let element = blood_element(field.element)
         let field_type = match field.cardinality {
             .Scalar => element.clone(),
             .Array { length } => "[$element; $length]",
@@ -25,6 +31,153 @@ pub fn generate_struct(message: Message) -> str {
     }
     source.push("}\n")
     source
+}
+
+/// Emit a struct, cursor codecs, and `bros.Message` for a parsed ROS message.
+/// Generated codecs use little-endian CDR1. Nested types must be present with
+/// cursor codecs; the bundled `std_msgs/msg/String` is also supported.
+/// Wide strings and fixed arrays of strings or nested messages are unsupported.
+/// The same 64 KiB aggregate inline array cap as `generate_struct` applies.
+pub fn generate_message(message: Message) -> str fails { GenerateError } {
+    let source = generate_struct(message)?
+    let name = message.name()
+    let full_type = blood_message_type(name)
+    let fields = message.fields()
+
+    let writes = ""
+    let reads = ""
+    let members = ""
+    if fields.len() == 0 {
+        // rosidl_adapter inserts one uint8 member into an otherwise empty struct.
+        writes.push("    writer.write_u8(0)\n")
+        reads.push("    let _ = reader.read_u8()?\n")
+    }
+    for index in 0..fields.len() {
+        let field = fields[index]
+        if field.element is .Primitive { kind: .WString } {
+            fail .UnsupportedField { field: field.name.clone(), detail: "wstring CDR encoding is unsupported" }
+        }
+        let member = blood_identifier(field.name)
+        let value = "message.$member"
+        let local = "value_$index"
+        match field.cardinality {
+            .Scalar => {
+                writes.push("    ${write_element(field.element, value)}\n")
+                reads.push("    let $local = ${read_element(field.element)}\n")
+            },
+            .Sequence => {
+                let count = "count_$index"
+                writes.push("    if $value.len() > std.u32.MAX.to_u64() { fail std.Overflow {} }\n")
+                writes.push("    writer.write_u32($value.len().to_u32())\n")
+                writes.push("    for item in $value {\n        ${write_element(field.element, "item")}\n    }\n")
+
+                reads.push("    let $count = reader.read_u32()?.to_u64()\n")
+                // Each supported sequence element occupies at least one byte.
+                // Check that lower bound without advancing the real cursor.
+                reads.push("    let bounds = reader\n    let _ = bounds.read_bytes($count)?\n")
+                reads.push("    let $local: std.Vec<${blood_element(field.element)}> = []\n")
+                reads.push("    for _ in 0..$count {\n        $local.push(${read_element(field.element)})\n    }\n")
+            },
+            .Array { length } => {
+                let .Primitive { kind } = field.element else {
+                    fail .UnsupportedField { field: field.name.clone(), detail: "fixed arrays of nested messages are unsupported" }
+                }
+                let zero = match kind {
+                    .Bool => "false",
+                    .Float32 | .Float64 => "0.0",
+                    .String => fail .UnsupportedField { field: field.name.clone(), detail: "fixed arrays of strings are unsupported" },
+                    _ => "0",
+                }
+                writes.push("    for item in $value {\n        ${write_element(field.element, "item")}\n    }\n")
+                reads.push("    let $local: [${blood_element(field.element)}; $length] = [$zero; $length]\n")
+                reads.push("    for index in 0..$length {\n        $local[index] = ${read_element(field.element)}\n    }\n")
+            },
+        }
+        members.push("        $member: $local,\n")
+    }
+
+    source.push("\npub fn ${name.name}.write_cdr(message: $full_type, mut writer: bros.cdr.Writer) fails { std.Overflow, std.Malformed } {\n")
+    source.push(writes)
+    source.push("}\n\npub fn ${name.name}.read_cdr(mut reader: bros.cdr.Reader) -> $full_type fails { std.Malformed } {\n")
+    source.push(reads)
+    if fields.len() == 0 {
+        source.push("    $full_type {}\n")
+    } else {
+        source.push("    $full_type {\n$members    }\n")
+    }
+    source.push("}\n\nimpl bros.Message for $full_type {\n")
+    source.push("    fn type_name() -> str { \"${name.package_name}/msg/${name.name}\" }\n\n")
+    source.push("    fn encode(message: $full_type) -> std.Vec<u8> fails { std.Overflow, std.Malformed } {\n")
+    source.push("        let writer = bros.cdr.Writer.new()\n        message.write_cdr(mut writer)?\n        writer.finish()\n    }\n\n")
+    source.push("    fn decode(payload: [u8]) -> $full_type fails { std.Malformed } {\n")
+    source.push("        let reader = bros.cdr.Reader.new(payload)?\n        let message = $full_type.read_cdr(mut reader)?\n        reader.finish()?\n        message\n    }\n}\n")
+    source
+}
+
+priv fn validate_inline_arrays(fields: [Field]) fails { GenerateError } {
+    let remaining = INLINE_ARRAY_BUDGET
+    for field in fields {
+        if field.cardinality is .Array { length } && field.element is .Primitive { kind } {
+            let bytes = length.to_u64() * inline_primitive_size(kind)
+            if bytes > remaining {
+                fail .UnsupportedField {
+                    field: field.name.clone(),
+                    detail: "fixed primitive arrays exceed the $INLINE_ARRAY_BUDGET-byte per-message inline budget",
+                }
+            }
+            remaining -= bytes
+        }
+    }
+}
+
+priv fn inline_primitive_size(kind: Primitive) -> u64 {
+    match kind {
+        .Bool | .Byte | .Char | .Int8 | .UInt8 => 1,
+        .Int16 | .UInt16 => 2,
+        .Int32 | .UInt32 | .Float32 => 4,
+        .Int64 | .UInt64 | .Float64 => 8,
+        .String | .WString => 24, // Both map to Blood str storage in generate_struct.
+    }
+}
+
+/// Adapt handwritten infallible and generated fallible cursor writers to the
+/// same nested call. Generated code uses this with the enclosing CDR cursor.
+pub fn write_nested_cdr<T>(value: T, mut writer: bros.cdr.Writer,
+    write: (T, mut bros.cdr.Writer) -> () fails E) fails { std.Overflow, std.Malformed, E } {
+    write(value, mut writer)?
+}
+
+priv fn write_element(element: ElementType, value: str) -> str {
+    match element {
+        .Primitive { kind: .String } => "writer.write_string($value)?",
+        .Primitive { kind } => "writer.write_${blood_primitive(kind)}($value)",
+        .Nested { name } if is_std_string(name) => "writer.write_string($value.data)?",
+        .Nested { name } => "bros.rosidl.write_nested_cdr($value, mut writer, ${blood_message_type(name)}.write_cdr)?",
+    }
+}
+
+priv fn read_element(element: ElementType) -> str {
+    match element {
+        .Primitive { kind: .String } => "reader.read_string()?",
+        .Primitive { kind } => "reader.read_${blood_primitive(kind)}()?",
+        .Nested { name } if is_std_string(name) => "bros.std_msgs.msg.String { data: reader.read_string()? }",
+        .Nested { name } => "${blood_message_type(name)}.read_cdr(mut reader)?",
+    }
+}
+
+priv fn is_std_string(name: MessageName) -> bool {
+    name.package_name == "std_msgs" && name.name == "String"
+}
+
+priv fn blood_element(element: ElementType) -> str {
+    match element {
+        .Primitive { kind } => blood_primitive(kind),
+        .Nested { name } => blood_message_type(name),
+    }
+}
+
+priv fn blood_message_type(name: MessageName) -> str {
+    "${message_namespace(name.package_name)}.${name.name}"
 }
 
 priv fn message_namespace(package_name: str) -> str {

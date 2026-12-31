@@ -3,11 +3,11 @@ namespace bros.rosidl
 test "ROS Vector3 and Twist generate deterministic Blood structs" {
     let vector = parse_message("geometry_msgs", "Vector3", "# A vector in free space.\r\n\r\nfloat64 x\r\nfloat64\ty # µm\r\nfloat64 z")?
     let vector_source = "namespace bros.geometry_msgs.msg\n\npub struct Vector3 {\n    pub x: f64,\n    pub y: f64,\n    pub z: f64,\n}\n"
-    assert generate_struct(vector) == vector_source
+    assert generate_struct(vector)? == vector_source
 
     let twist = parse_message("geometry_msgs", "Twist", "# Velocity in free space.\n\nVector3  linear\nVector3  angular\n")?
     let twist_source = "namespace bros.geometry_msgs.msg\n\npub struct Twist {\n    pub linear: bros.geometry_msgs.msg.Vector3,\n    pub angular: bros.geometry_msgs.msg.Vector3,\n}\n"
-    assert generate_struct(twist) == twist_source
+    assert generate_struct(twist)? == twist_source
     let fields = twist.fields()
     assert fields.len() == 2
     assert fields[0].name == "linear"
@@ -63,7 +63,7 @@ pub struct Probe {
 }
 
 """
-    assert generate_struct(message) == expected
+    assert generate_struct(message)? == expected
     let fields = message.fields()
     assert fields[1].element is .Primitive { kind: .Byte }
     assert fields[2].element is .Primitive { kind: .Char }
@@ -73,9 +73,9 @@ pub struct Probe {
 test "generation escapes Blood keywords and represents an empty message" {
     let message = parse_message("match", "Empty", "  # no user fields\n")?
     assert message.fields().len() == 0
-    assert generate_struct(message) == "namespace bros.r#match.msg\n\npub struct Empty {}\n"
+    assert generate_struct(message)? == "namespace bros.r#match.msg\n\npub struct Empty {}\n"
     let keyword = parse_message("match", "Word", "Empty mut\nbool if")?
-    assert generate_struct(keyword) == "namespace bros.r#match.msg\n\npub struct Word {\n    pub r#mut: bros.r#match.msg.Empty,\n    pub r#if: bool,\n}\n"
+    assert generate_struct(keyword)? == "namespace bros.r#match.msg\n\npub struct Word {\n    pub r#mut: bros.r#match.msg.Empty,\n    pub r#if: bool,\n}\n"
 }
 
 priv fn assert_invalid_field(source: str, expected_line: u64, reason: str) {
@@ -128,4 +128,50 @@ test "message and package names cannot inject Blood source" {
         MsgError.InvalidPackageName { .. } | MsgError.InvalidField { .. } => false,
     }
     assert invalid_name
+}
+
+test "typed ROS message generation uses shared CDR cursors" {
+    let message = parse_message("geometry_msgs", "Twist", "Vector3 linear\nVector3 angular")?
+    let source = generate_message(message)?
+    assert source.starts_with(generate_struct(message)?)
+    assert source.contains("\"geometry_msgs/msg/Twist\"")
+    assert source.contains("write_nested_cdr(message.linear, mut writer, bros.geometry_msgs.msg.Vector3.write_cdr)?")
+    assert source.contains("bros.geometry_msgs.msg.Vector3.read_cdr(mut reader)?")
+    assert source.contains("reader.finish()?")
+}
+
+test "typed ROS generation rejects field types without a CDR implementation" {
+    let wide = parse_message("test_msgs", "Probe", "wstring label")?
+    assert (try generate_message(wide)) is .Err(GenerateError.UnsupportedField { field: "label", detail: "wstring CDR encoding is unsupported" })
+    let strings = parse_message("test_msgs", "Probe", "string[2] labels")?
+    assert (try generate_message(strings)) is .Err(GenerateError.UnsupportedField { field: "labels", detail: "fixed arrays of strings are unsupported" })
+    let nested = parse_message("test_msgs", "Probe", "geometry_msgs/Vector3[2] axes")?
+    assert (try generate_message(nested)) is .Err(GenerateError.UnsupportedField { field: "axes", detail: "fixed arrays of nested messages are unsupported" })
+}
+
+priv fn assert_inline_budget_error(message: Message, expected_field: str) {
+    let structure = try generate_struct(message)
+    let typed = try generate_message(message)
+    assert structure is .Err(GenerateError.UnsupportedField { field, detail }) &&
+        field == expected_field && detail.contains("65536-byte per-message inline budget")
+    assert typed is .Err(GenerateError.UnsupportedField { field, detail }) &&
+        field == expected_field && detail.contains("65536-byte per-message inline budget")
+}
+
+test "both generators bound fixed primitive arrays by aggregate inline bytes" {
+    let single = parse_message("test_msgs", "Probe", "float64[8192] data")?
+    assert generate_struct(single)?.contains("[f64; 8192]")
+    assert generate_message(single)?.contains("[0.0; 8192]")
+
+    let aggregate = parse_message("test_msgs", "Probe", "float64[8191] data\nuint16[4] indices\nuint8[] payload")?
+    assert generate_struct(aggregate)?.contains("[u16; 4]")
+    assert generate_message(aggregate)?.contains("[0; 4]")
+
+    assert_inline_budget_error(parse_message("test_msgs", "Probe", "float64[8193] data")?, "data")
+    assert_inline_budget_error(parse_message("test_msgs", "Probe", "float64[4294967295] data")?, "data")
+    assert_inline_budget_error(parse_message("test_msgs", "Probe", "float64[8191] data\nuint16[4] indices\nbool[1] flags")?, "flags")
+
+    let string_array = parse_message("test_msgs", "Probe", "string[2731] labels")?
+    assert (try generate_struct(string_array)) is .Err(GenerateError.UnsupportedField { field: "labels", detail }) &&
+        detail.contains("65536-byte per-message inline budget")
 }
