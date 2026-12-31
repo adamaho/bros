@@ -22,7 +22,6 @@ pub enum Error {
 priv struct Sample {
     topic_index: u64,
     log_time_ns: u64,
-    due_ns: u64 = 0,
     data: Vec<u8>,
 }
 
@@ -36,6 +35,8 @@ pub struct Plan {
     priv topics: Vec<Topic>,
     priv samples: Vec<Sample>,
     priv first_sample: u64,
+    priv start_log_time_ns: u64,
+    priv rate: f64,
 }
 
 @derive(Copy)
@@ -161,10 +162,11 @@ pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Op
             samples.truncate(index)
             break
         }
-        let elapsed_ns = samples[index].log_time_ns - start_log_time_ns
-        samples[index].due_ns = scale_delay(elapsed_ns, rate)?
     }
-    Plan { topics: move endpoints, samples: move samples, first_sample }
+    if first_sample < samples.len() {
+        let _ = scale_delay(samples[samples.len() - 1].log_time_ns - start_log_time_ns, rate)?
+    }
+    Plan { topics: move endpoints, samples: move samples, first_sample, start_log_time_ns, rate }
 }
 
 priv fn scale_delay(elapsed_ns: u64, rate: f64) -> u64 fails { Error } {
@@ -191,6 +193,25 @@ priv fn scale_delay(elapsed_ns: u64, rate: f64) -> u64 fails { Error } {
     due_ns
 }
 
+// Convert elapsed steady time to whole bag nanoseconds, saturating past the
+// timestamp range. Like scale_delay, use the exact binary64 significand.
+priv fn bag_elapsed(elapsed_ns: u64, rate: f64) -> u64 {
+    if elapsed_ns == 0 || rate == 1.0 { return elapsed_ns }
+    if rate >= 18_446_744_073_709_551_616.0 { return std.u64.MAX }
+    if rate >= 4_503_599_627_370_496.0 {
+        let product = std.u64.mul_wide(elapsed_ns, rate.to_u64())
+        return if product.hi == 0 { product.lo } else { std.u64.MAX }
+    }
+    let bits = rate.to_bits()
+    let shift = 1075 - (bits >> 52)
+    if shift >= 128 { return 0 }
+    let significand = (bits & 0x000F_FFFF_FFFF_FFFF) | (1u64 << 52)
+    let product = std.u64.mul_wide(elapsed_ns, significand)
+    if shift >= 64 { return product.hi >> (shift - 64) }
+    if product.hi >> shift != 0 { return std.u64.MAX }
+    (product.hi << (64 - shift)) | (product.lo >> shift)
+}
+
 @derive(Copy)
 pub enum Progress {
     Published,
@@ -206,6 +227,8 @@ pub struct Cursor {
     priv closed: bool,
     priv next: u64,
     priv paused: bool = false,
+    priv rate: f64,
+    priv anchor_log_time_ns: u64,
     priv elapsed_ns: u64 = 0,
     priv last_clock_ns: Option<u64> = .None,
 }
@@ -226,7 +249,9 @@ pub fn Plan.open_recorded(move plan: Plan, fallback: bros.QoS) -> Cursor
 priv fn open_publishers(move plan: Plan, qos: bros.QoS, recorded: bool) -> Cursor
     needs { bros.Transport } fails { bros.TransportError } {
     let next = plan.first_sample
-    let cursor = Cursor { plan: move plan, publishers: [], closed: false, next }
+    let rate = plan.rate
+    let anchor_log_time_ns = plan.start_log_time_ns
+    let cursor = Cursor { plan: move plan, publishers: [], closed: false, next, rate, anchor_log_time_ns }
     errdefer {
         let _ = try cursor.release()
     }
@@ -270,13 +295,52 @@ pub fn Cursor.is_paused(cursor: Cursor) -> bool {
     cursor.paused
 }
 
+pub fn Cursor.get_rate(cursor: Cursor) -> f64 {
+    cursor.rate
+}
+
+/// Change the rate from the current bag-time position without changing the
+/// pause state, sample order, or playback window. Return false without
+/// changing the cursor if the rate is invalid or the remaining span overflows.
+/// Reopening the plan recovered by `close` starts at its configured rate.
+pub fn Cursor.set_rate(mut cursor: Cursor, rate: f64) -> bool needs { std.sys.Clock } {
+    if cursor.closed || !rate.is_finite() || rate <= 0.0 { return false }
+    if cursor.rate == rate { return true }
+
+    let elapsed_ns = cursor.elapsed_ns
+    let last_clock_ns = cursor.last_clock_ns
+    if !cursor.paused && last_clock_ns is .Some(previous) {
+        let now = std.num.max(previous, std.sys.Clock.now())
+        elapsed_ns = elapsed_ns.saturating_add(now - previous)
+        last_clock_ns = .Some(now)
+    }
+    let position = cursor.anchor_log_time_ns.saturating_add(bag_elapsed(elapsed_ns, cursor.rate))
+    if cursor.next > cursor.plan.first_sample {
+        // Scaled deadlines round down; do not rebase behind a sample already published.
+        position = std.num.max(position, cursor.plan.samples[cursor.next - 1].log_time_ns)
+    }
+    if cursor.next < cursor.plan.samples.len() {
+        // PlayNext can jump backward to the next sample if it is already overdue.
+        let earliest_anchor = std.num.min(position, cursor.plan.samples[cursor.next].log_time_ns)
+        let remaining = cursor.plan.samples[cursor.plan.samples.len() - 1].log_time_ns - earliest_anchor
+        if (try scale_delay(remaining, rate)).is_err() { return false }
+    }
+
+    cursor.rate = rate
+    cursor.anchor_log_time_ns = position
+    cursor.elapsed_ns = 0
+    cursor.last_clock_ns = last_clock_ns
+    true
+}
+
 /// Publish exactly one sample and move the paused timeline to its scheduled
 /// position. Return false if running, stopped, or out of samples.
 pub fn Cursor.play_next(mut cursor: Cursor) -> bool needs { bros.Transport } fails { bros.TransportError } {
     if !cursor.paused || cursor.next == cursor.plan.samples.len() { return false }
-    let due_ns = cursor.plan.samples[cursor.next].due_ns
+    let log_time_ns = cursor.plan.samples[cursor.next].log_time_ns
     cursor.publish_next()?
-    cursor.elapsed_ns = due_ns
+    cursor.anchor_log_time_ns = log_time_ns
+    cursor.elapsed_ns = 0
     true
 }
 
@@ -289,7 +353,9 @@ pub fn Cursor.play_next(mut cursor: Cursor) -> bool needs { bros.Transport } fai
 pub fn Cursor.step(mut cursor: Cursor) -> Progress needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
     if cursor.closed || cursor.next == cursor.plan.samples.len() { return .Finished }
     if !cursor.paused { cursor.advance_clock() }
-    let due_ns = cursor.plan.samples[cursor.next].due_ns
+    let remaining = cursor.plan.samples[cursor.next].log_time_ns.saturating_sub(cursor.anchor_log_time_ns)
+    // Planning and rate changes bound delays even after a PlayNext jump.
+    let due_ns = scale_delay(remaining, cursor.rate) ?? std.u64.MAX
     let wait_ns = due_ns.saturating_sub(cursor.elapsed_ns)
     if cursor.paused || wait_ns > 0 { return .Pending { wait_ns } }
     cursor.publish_next()?

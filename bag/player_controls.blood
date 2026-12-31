@@ -7,6 +7,8 @@ priv enum PlayerService {
     TogglePaused,
     Resume,
     PlayNext,
+    GetRate,
+    SetRate,
 }
 
 priv linear struct ControlEndpoint {
@@ -35,6 +37,7 @@ pub linear struct PlayerControls {
     priv toggle_paused: ControlEndpoint
     priv resume: ControlEndpoint
     priv play_next: ControlEndpoint
+    priv rates: Vec<ControlEndpoint>
 }
 
 /// Advertise services under the given node. The five services use consecutive
@@ -43,7 +46,21 @@ pub linear struct PlayerControls {
 /// service legs. Keep the cursor's topic participant on a separate slot.
 pub fn PlayerControls.open(owner: bros.EndpointOwner, domain: u32, first_slot: u64, peer_slot: u64, depth: u64)
     -> PlayerControls from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
-    let last_slot = std.u64.checked_add(first_slot, 4) catch {
+    open_player_controls(owner, domain, first_slot, peer_slot, depth, false)?
+}
+
+/// Advertise the five controls from `open` plus GetRate and SetRate on
+/// `first_slot + 5` and `first_slot + 6`, respectively. Keep the client and
+/// the cursor's topic participants off all seven service slots.
+pub fn PlayerControls.open_with_rate(owner: bros.EndpointOwner, domain: u32, first_slot: u64, peer_slot: u64, depth: u64)
+    -> PlayerControls from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    open_player_controls(owner, domain, first_slot, peer_slot, depth, true)?
+}
+
+priv fn open_player_controls(owner: bros.EndpointOwner, domain: u32, first_slot: u64, peer_slot: u64, depth: u64,
+    with_rate: bool,
+) -> PlayerControls from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let last_slot = std.u64.checked_add(first_slot, if with_rate { 6 } else { 4 }) catch {
         std.Overflow { .. } => fail .Backend { message: "player service slots out of range" },
     }
     if peer_slot >= first_slot && peer_slot <= last_slot {
@@ -57,13 +74,23 @@ pub fn PlayerControls.open(owner: bros.EndpointOwner, domain: u32, first_slot: u
     errdefer toggle_paused.close()
     let resume = ControlEndpoint.open(owner, domain, first_slot + 3, peer_slot, depth, "resume", "Resume")?
     errdefer resume.close()
-    let play_next = ControlEndpoint.open(owner, domain, last_slot, peer_slot, depth, "play_next", "PlayNext")?
+    let play_next = ControlEndpoint.open(owner, domain, first_slot + 4, peer_slot, depth, "play_next", "PlayNext")?
+    errdefer play_next.close()
+    let rates = Vec.new_linear<ControlEndpoint>()
+    errdefer rates.drain_with { move endpoint => endpoint.close() }
+    if with_rate {
+        let get_rate = ControlEndpoint.open(owner, domain, first_slot + 5, peer_slot, depth, "get_rate", "GetRate")?
+        rates.push_linear(move get_rate)
+        let set_rate = ControlEndpoint.open(owner, domain, last_slot, peer_slot, depth, "set_rate", "SetRate")?
+        rates.push_linear(move set_rate)
+    }
     PlayerControls { pause: move pause, is_paused: move is_paused, toggle_paused: move toggle_paused,
-        resume: move resume, play_next: move play_next }
+        resume: move resume, play_next: move play_next, rates: move rates }
 }
 
 pub fn PlayerControls.close(move controls: PlayerControls) needs { std.sys.Net } {
-    let PlayerControls { pause, is_paused, toggle_paused, resume, play_next } = move controls
+    let PlayerControls { pause, is_paused, toggle_paused, resume, play_next, rates } = move controls
+    rates.drain_with { move endpoint => endpoint.close() }
     play_next.close()
     resume.close()
     toggle_paused.close()
@@ -117,6 +144,14 @@ priv fn player_control_response(service: PlayerService, mut cursor: Cursor, payl
             let _ = bros.rosbag2_interfaces.srv.PlayNextRequest.decode(payload)?
             bros.rosbag2_interfaces.srv.PlayNextResponse { success: cursor.play_next()? }.encode()
         },
+        .GetRate => {
+            let _ = bros.rosbag2_interfaces.srv.GetRateRequest.decode(payload)?
+            bros.rosbag2_interfaces.srv.GetRateResponse { rate: cursor.get_rate() }.encode()
+        },
+        .SetRate => {
+            let request = bros.rosbag2_interfaces.srv.SetRateRequest.decode(payload)?
+            bros.rosbag2_interfaces.srv.SetRateResponse { success: cursor.set_rate(request.rate) }.encode()
+        },
     }
 }
 
@@ -150,5 +185,9 @@ pub fn PlayerControls.poll(mut controls: PlayerControls, mut cursor: Cursor) -> 
     let toggle_paused = controls.toggle_paused.serve(mut cursor, .TogglePaused)?
     let resume = controls.resume.serve(mut cursor, .Resume)?
     let play_next = controls.play_next.serve(mut cursor, .PlayNext)?
-    pause + is_paused + toggle_paused + resume + play_next
+    let replies = pause + is_paused + toggle_paused + resume + play_next
+    if controls.rates.len_linear() == 0 { return replies }
+    let get_rate = controls.rates[0].serve(mut cursor, .GetRate)?
+    let set_rate = controls.rates[1].serve(mut cursor, .SetRate)?
+    replies + get_rate + set_rate
 }

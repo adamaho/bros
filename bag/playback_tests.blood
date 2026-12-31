@@ -402,8 +402,14 @@ test "MCAP playback uses the later inclusive cutoff in bag time before rate scal
                 start_offset_ns: .Some(50), playback_duration_ns: .Some(duration), playback_until_ns: .Some(until), rate,
             })?
             assert plan.samples.len() == 3
-            assert plan.samples[1].log_time_ns == 200 && plan.samples[1].due_ns == wait
-            assert plan.samples[2].log_time_ns == 200 && plan.samples[2].due_ns == wait
+            assert plan.samples[1].log_time_ns == 200
+            assert plan.samples[2].log_time_ns == 200
+            provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+                let cursor = plan.open(bros.QoS.default())?
+                assert cursor.step()? is .Published
+                assert cursor.step()? is .Pending { wait_ns } && wait_ns == wait
+                let _ = cursor.close()?
+            }
         }
     }
 }
@@ -418,7 +424,7 @@ test "MCAP playback stop bounds avoid overflow but still validate excluded sampl
     let stopped = Plan.with_options(bag.clone(), ["/clock"], Options { playback_duration_ns: .Some(0) })?
     assert stopped.samples.is_empty()
     let bounded = Plan.with_options(bag.clone(), ["/clock"], Options { playback_until_ns: .Some(1), rate: 0.5 })?
-    assert bounded.samples.len() == 1 && bounded.samples[0].due_ns == 0
+    assert bounded.samples.len() == 1 && bounded.samples[0].log_time_ns == bounded.start_log_time_ns
     let near_end = Plan.with_options(bag.clone(), ["/clock"], Options {
         start_offset_ns: .Some(std.u64.MAX), playback_duration_ns: .Some(1),
     })?
@@ -446,11 +452,17 @@ test "MCAP playback rejects unrepresentable scaled delays during planning" {
     bag.messages.push(sample(1, half_max + 1, data))
     assert (try Plan.with_options(bag.clone(), ["/clock"], slow)) is .Err(Error.ScaledSpanOutOfRange)
     let offset = Plan.with_options(bag.clone(), ["/clock"], Options { start_offset_ns: .Some(1), rate: 0.5 })?
-    assert offset.samples[2].due_ns == std.u64.MAX - 1
+    assert scale_delay(offset.samples[2].log_time_ns - offset.start_log_time_ns, offset.rate)? == std.u64.MAX - 1
     let tiny = Options { rate: std.f64.from_bits(1) }
     assert (try Plan.with_options(bag.clone(), ["/clock"], tiny)) is .Err(Error.ScaledSpanOutOfRange)
     let fast = Plan.with_options(bag, ["/clock"], Options { rate: std.f64.MAX })?
-    assert fast.samples[2].due_ns == 0
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let cursor = fast.open(bros.QoS.default())?
+        assert cursor.step()? is .Published
+        assert cursor.step()? is .Published
+        assert cursor.step()? is .Published
+        let _ = cursor.close()?
+    }
     for rate in [0.0f64, -1.0f64, std.f64.NAN, std.f64.INFINITY] {
         assert (try Plan.with_options(clock_bag(), ["/clock"], Options { rate })) is .Err(Error.InvalidRate)
     }
@@ -568,12 +580,122 @@ test "MCAP playback keeps delays near the unsigned limit after single stepping" 
         let cursor = plan.open(bros.QoS.default())?
         cursor.pause()
         assert cursor.play_next()?
+        assert !cursor.set_rate(0.5)
         assert cursor.play_next()?
+        assert cursor.set_rate(0.5)
         cursor.resume()
-        assert cursor.step()? is .Pending { wait_ns: 4 }
+        assert cursor.step()? is .Pending { wait_ns: 8 }
         std.sys.Clock.Test.advance(std.time.nanos(10))
         assert cursor.step()? is .Published
         assert cursor.step()? is .Finished
+        let _ = cursor.close()?
+    }
+}
+
+test "MCAP runtime rate changes preserve the running and paused bag position and playback window" {
+    let bag = clock_bag()
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    for timestamp in [0u64, 20, 120, 199, 201] {
+        bag.messages.push(sample(1, timestamp, data))
+    }
+    let plan = Plan.with_options(move bag, ["/clock"], Options {
+        start_offset_ns: .Some(10), rate: 0.5, playback_duration_ns: .Some(190),
+    })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let qos = bros.QoS.default()
+        let cursor = plan.open(qos)?
+        assert cursor.get_rate() == 0.5
+        assert cursor.step()? is .Pending { wait_ns: 20 }
+        std.sys.Clock.Test.advance(std.time.nanos(40))
+        assert cursor.set_rate(2.0)
+        assert cursor.get_rate() == 2.0
+        assert cursor.step()? is .Published
+        assert cursor.step()? is .Pending { wait_ns: 45 }
+        std.sys.Clock.Test.advance(std.time.nanos(15))
+        cursor.pause()
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        assert cursor.set_rate(1.5)
+        assert cursor.is_paused()
+        assert cursor.step()? is .Pending { wait_ns: 40 }
+        assert cursor.play_next()?
+        assert cursor.is_paused()
+        assert cursor.set_rate(4.0)
+        assert cursor.step()? is .Pending { wait_ns: 19 }
+        cursor.resume()
+        std.sys.Clock.Test.advance(std.time.nanos(18))
+        assert cursor.step()? is .Pending { wait_ns: 1 }
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert cursor.step()? is .Published
+        assert cursor.step()? is .Finished
+        let replay = cursor.close()?
+
+        let restarted = replay.open(qos)?
+        assert restarted.get_rate() == 0.5
+        assert restarted.set_rate(2.0)
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        assert restarted.step()? is .Pending { wait_ns: 5 }
+        let _ = restarted.close()?
+    }
+}
+
+test "MCAP runtime rates reject invalid or overflowing updates without rebasing the cursor" {
+    let bag = clock_bag()
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    bag.messages.push(sample(1, 0, data))
+    bag.messages.push(sample(1, 4, data))
+    bag.messages.push(sample(1, std.u64.MAX - 2, data))
+    let plan = Plan.with_options(move bag, ["/clock"], Options { rate: 1.5 })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let cursor = plan.open(bros.QoS.default())?
+        assert cursor.step()? is .Published
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        for rate in [0.0f64, -0.0, -1.0, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, 0.5, std.f64.from_bits(1)] {
+            assert !cursor.set_rate(rate)
+            assert cursor.get_rate() == 1.5
+        }
+        assert cursor.set_rate(1.5)
+        assert cursor.step()? is .Pending { wait_ns: 1 }
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert cursor.step()? is .Published
+        assert cursor.set_rate(std.f64.MAX)
+        assert cursor.step()? is .Published
+        assert cursor.step()? is .Finished
+        let _ = cursor.close()?
+    }
+}
+
+test "MCAP runtime rate rebases exactly beyond binary64 timestamp precision" {
+    let bag = clock_bag()
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    bag.messages.push(sample(1, 0, data))
+    bag.messages.push(sample(1, std.u64.MAX, data))
+    let plan = Plan.with_options(move bag, ["/clock"], Options { rate: 1.5 })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let cursor = plan.open(bros.QoS.default())?
+        assert cursor.step()? is .Published
+        std.sys.Clock.Test.advance(std.time.nanos(9_007_199_254_740_993))
+        assert cursor.set_rate(1.0)
+        assert cursor.step()? is .Pending { wait_ns: 18_433_233_274_827_440_126 }
+        let _ = cursor.close()?
+    }
+}
+
+test "MCAP runtime rates account for stepping backward to an overdue sample" {
+    let bag = clock_bag()
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    for timestamp in [0u64, 10, 20] {
+        bag.messages.push(sample(1, timestamp, data))
+    }
+    let plan = Plan.new(move bag, ["/clock"])?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let cursor = plan.open(bros.QoS.default())?
+        assert cursor.step()? is .Published
+        std.sys.Clock.Test.advance(std.time.nanos(25))
+        cursor.pause()
+        assert !cursor.set_rate(std.f64.from_bits(1))
+        assert cursor.get_rate() == 1.0
+        assert cursor.play_next()?
+        assert cursor.step()? is .Pending { wait_ns: 10 }
         let _ = cursor.close()?
     }
 }
