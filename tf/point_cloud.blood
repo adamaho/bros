@@ -1,0 +1,160 @@
+namespace bros.tf
+
+@derive(Copy)
+pub enum PointCloudLayoutError {
+    RowTooShort,
+    DataSizeMismatch,
+    InvalidField { index: u64 },
+    OverlappingField { index: u64 },
+    MissingCoordinates,
+    IncompleteNormals,
+}
+
+@derive(Copy)
+priv struct CloudComponent {
+    offset: u64,
+    size: u64,
+}
+
+/// Transforms XYZ and rotates normals, following tf2_sensor_msgs. Accepts scalar
+/// FLOAT32 or FLOAT64 components in either byte order. Other fields and padding
+/// are copied. Zero requests the latest common time; the output header uses
+/// the resolved time (zero for a timeless path).
+pub fn Buffer.transform_point_cloud(buffer: Buffer, target_frame: str, input: bros.sensor_msgs.msg.PointCloud2)
+    -> bros.sensor_msgs.msg.PointCloud2
+    fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError, std.Overflow, PointCloudLayoutError } {
+    let requested = input.header.stamp.to_ns()?
+    let (pose, stamp) = if requested == 0 {
+        let latest = buffer.lookup_transform_latest(target_frame, input.header.frame_id)?
+        (latest.transform, bros.builtin_interfaces.msg.Time.from_ns(latest.stamp_ns ?? 0)?)
+    } else {
+        (buffer.lookup_transform_at(target_frame, input.header.frame_id, requested)?, input.header.stamp)
+    }
+    let (xyz, normals) = point_cloud_layout(input)?
+    let output = input.clone()
+    output.header = bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp }
+    if input.width == 0 || input.height == 0 { return move output }
+
+    let bytes = output.data.items.slice_mut(0, output.data.len())
+    for row in 0..input.height.to_u64() {
+        for column in 0..input.width.to_u64() {
+            let at = row * input.row_step.to_u64() + column * input.point_step.to_u64()
+            let point = read_cloud_vector(input.data, at, xyz, input.is_bigendian)
+            write_cloud_vector(mut bytes, at, xyz, input.is_bigendian, pose.apply_point(point))
+            if normals is .Some(components) {
+                let normal = read_cloud_vector(input.data, at, components, input.is_bigendian)
+                let rotated = rotate(pose.rotation_xyzw(), normal)
+                write_cloud_vector(mut bytes, at, components, input.is_bigendian, rotated)
+            }
+        }
+    }
+    move output
+}
+
+priv fn point_cloud_layout(input: bros.sensor_msgs.msg.PointCloud2)
+    -> ([CloudComponent; 3], Option<[CloudComponent; 3]>) fails { PointCloudLayoutError } {
+    let point_step = input.point_step.to_u64()
+    let row_step = input.row_step.to_u64()
+    // Products of two uint32 message fields fit in u64.
+    if input.width.to_u64() * point_step > row_step { fail .RowTooShort }
+    if input.height.to_u64() * row_step != input.data.len() { fail .DataSizeMismatch }
+
+    let components: [Option<CloudComponent>; 6] = [.None; 6]
+    for index in 0..input.fields.len() {
+        let field = input.fields[index]
+        let offset = field.offset.to_u64()
+        let size = point_field_size(field.datatype)
+        if size == 0 || field.count == 0 || offset + size * field.count.to_u64() > point_step {
+            fail .InvalidField { index }
+        }
+        if cloud_component_index(field.name) is .Some(axis) {
+            if components[axis].is_some() || field.count != 1 ||
+                (field.datatype != bros.sensor_msgs.msg.POINT_FIELD_FLOAT32 &&
+                 field.datatype != bros.sensor_msgs.msg.POINT_FIELD_FLOAT64) {
+                fail .InvalidField { index }
+            }
+            components[axis] = .Some(CloudComponent { offset, size })
+        }
+    }
+    // An unrelated field may alias another unrelated field. A field we write
+    // must not alias any other field, or transforming it would change that field.
+    for index in 0..input.fields.len() {
+        let field = input.fields[index]
+        let start = field.offset.to_u64()
+        let end = start + point_field_size(field.datatype) * field.count.to_u64()
+        let field_axis = cloud_component_index(field.name)
+        for axis in 0..6 {
+            if field_axis == .Some(axis) { continue }
+            if components[axis] is .Some(component) {
+                if start < component.offset + component.size && component.offset < end {
+                    fail .OverlappingField { index }
+                }
+            }
+        }
+    }
+
+    let (.Some(x), .Some(y), .Some(z)) = (components[0], components[1], components[2]) else {
+        fail .MissingCoordinates
+    }
+    let normals: Option<[CloudComponent; 3]> = match (components[3], components[4], components[5]) {
+        (.None, .None, .None) => .None,
+        (.Some(nx), .Some(ny), .Some(nz)) => .Some([nx, ny, nz]),
+        _ => fail .IncompleteNormals,
+    }
+    ([x, y, z], normals)
+}
+
+priv fn cloud_component_index(name: str) -> Option<u64> {
+    match name {
+        "x" => .Some(0),
+        "y" => .Some(1),
+        "z" => .Some(2),
+        "normal_x" => .Some(3),
+        "normal_y" => .Some(4),
+        "normal_z" => .Some(5),
+        _ => .None,
+    }
+}
+
+priv fn point_field_size(datatype: u8) -> u64 {
+    match datatype {
+        bros.sensor_msgs.msg.POINT_FIELD_INT8 | bros.sensor_msgs.msg.POINT_FIELD_UINT8 |
+        bros.sensor_msgs.msg.POINT_FIELD_BOOL => 1,
+        bros.sensor_msgs.msg.POINT_FIELD_INT16 | bros.sensor_msgs.msg.POINT_FIELD_UINT16 => 2,
+        bros.sensor_msgs.msg.POINT_FIELD_INT32 | bros.sensor_msgs.msg.POINT_FIELD_UINT32 |
+        bros.sensor_msgs.msg.POINT_FIELD_FLOAT32 => 4,
+        bros.sensor_msgs.msg.POINT_FIELD_INT64 | bros.sensor_msgs.msg.POINT_FIELD_UINT64 |
+        bros.sensor_msgs.msg.POINT_FIELD_FLOAT64 => 8,
+        _ => 0,
+    }
+}
+
+priv fn read_cloud_vector(data: [u8], at: u64, components: [CloudComponent; 3], big_endian: bool) -> [f64; 3] {
+    let result: [f64; 3] = [0.0; 3]
+    for axis in 0..3 {
+        let offset = at + components[axis].offset
+        result[axis] = if components[axis].size == 4 {
+            let bits = if big_endian { std.bytes.load_u32_be(data, offset) } else { std.bytes.load_u32_le(data, offset) }
+            std.f32.from_bits(bits).to_f64()
+        } else {
+            let bits = if big_endian { std.bytes.load_u64_be(data, offset) } else { std.bytes.load_u64_le(data, offset) }
+            std.f64.from_bits(bits)
+        }
+    }
+    result
+}
+
+priv fn write_cloud_vector(mut data: [u8], at: u64, components: [CloudComponent; 3], big_endian: bool, value: [f64; 3]) {
+    for axis in 0..3 {
+        let offset = at + components[axis].offset
+        if components[axis].size == 4 {
+            let bits = value[axis].to_f32().to_bits()
+            if big_endian { std.bytes.store_u32_be_slice(mut data, offset, bits) }
+            else { std.bytes.store_u32_le_slice(mut data, offset, bits) }
+        } else {
+            let bits = value[axis].to_bits()
+            if big_endian { std.bytes.store_u64_be_slice(mut data, offset, bits) }
+            else { std.bytes.store_u64_le_slice(mut data, offset, bits) }
+        }
+    }
+}

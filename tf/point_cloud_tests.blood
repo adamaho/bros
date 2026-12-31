@@ -1,0 +1,189 @@
+namespace bros.tf
+
+priv fn test_cloud_field(name: str, offset: u32, datatype: u8 = bros.sensor_msgs.msg.POINT_FIELD_FLOAT32)
+    -> bros.sensor_msgs.msg.PointField {
+    bros.sensor_msgs.msg.PointField { name: name.clone(), offset, datatype, count: 1 }
+}
+
+priv fn test_xyz_cloud() -> bros.sensor_msgs.msg.PointCloud2 {
+    bros.sensor_msgs.msg.PointCloud2 {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+            frame_id: "sensor",
+        },
+        height: 1, width: 1,
+        fields: [test_cloud_field("x", 0), test_cloud_field("y", 4), test_cloud_field("z", 8)],
+        is_bigendian: false, point_step: 12, row_step: 12, data: Vec.filled(12, 0), is_dense: false,
+    }
+}
+
+test "point cloud transform rotates and translates organized points but only rotates normals" {
+    let buffer = Buffer.new()
+    let half = std.f64.sqrt(0.5)
+    buffer.set_transform_static("map", "sensor", Transform.new([10.0, 20.0, 30.0], [0.0, 0.0, half, half])?)?
+    for big_endian in [false, true] {
+        let cloud = test_xyz_cloud()
+        cloud.height = 2
+        cloud.width = 2
+        cloud.point_step = 29
+        cloud.row_step = 61
+        cloud.is_bigendian = big_endian
+        cloud.is_dense = true
+        cloud.fields = [
+            test_cloud_field("normal_y", 17), test_cloud_field("z", 9), test_cloud_field("y", 5),
+            test_cloud_field("normal_z", 21), test_cloud_field("x", 1), test_cloud_field("normal_x", 13),
+            bros.sensor_msgs.msg.PointField {
+                name: "intensity", offset: 25, datatype: bros.sensor_msgs.msg.POINT_FIELD_UINT16, count: 2,
+            },
+        ]
+        let data = std.bytes.Bytes.new()
+        for row in 0..2 {
+            for column in 0..2 {
+                data.push_byte(0xa5)
+                let x = (1 + row * 2 + column).to_f32()
+                let values: [f32; 6] = [x, 2.0, 3.0, 1.0, 0.0, -2.0]
+                for value in values {
+                    if big_endian { data.push_u32_be(value.to_bits()) }
+                    else { data.push_u32_le(value.to_bits()) }
+                }
+                data.push_bytes([0xde, 0xad, 0xbe, 0xef])
+            }
+            data.push_bytes([0x12, 0x34, 0x56])
+        }
+        cloud.data = std.bytes.Bytes.into_vec(move data)
+
+        let transformed = buffer.transform_point_cloud("map", cloud)?
+        assert transformed.header.frame_id == "map" && transformed.header.stamp.to_ns()? == 0
+        assert transformed.height == 2 && transformed.width == 2 && transformed.is_dense
+        assert transformed.point_step == 29 && transformed.row_step == 61
+        assert transformed.is_bigendian == big_endian
+        assert transformed.fields.len() == cloud.fields.len()
+        for index in 0..cloud.fields.len() {
+            let a = cloud.fields[index]
+            let b = transformed.fields[index]
+            assert a.name == b.name
+            assert (a.datatype, a.offset, a.count) == (b.datatype, b.offset, b.count)
+        }
+        for row in 0..2 {
+            for column in 0..2 {
+                let at = row * 61 + column * 29
+                let x = (1 + row * 2 + column).to_f32()
+                let expected: [f32; 6] = [8.0, 20.0 + x, 33.0, 0.0, 1.0, -2.0]
+                for axis in 0..6 {
+                    let offset = at + 1 + axis * 4
+                    let bits = if big_endian { std.bytes.load_u32_be(transformed.data, offset) }
+                        else { std.bytes.load_u32_le(transformed.data, offset) }
+                    assert (std.f32.from_bits(bits) - expected[axis]).abs() < 0.000_001
+                }
+                assert transformed.data[at] == 0xa5
+                assert transformed.data[at + 25..at + 29] == [0xde, 0xad, 0xbe, 0xef]
+            }
+            let padding = row * 61 + 58
+            assert transformed.data[padding..padding + 3] == [0x12, 0x34, 0x56]
+        }
+    }
+}
+
+test "point cloud transform selects exact stamped time or latest common time and preserves float64 precision" {
+    let cloud = test_xyz_cloud()
+    cloud.fields[0] = test_cloud_field("x", 0, bros.sensor_msgs.msg.POINT_FIELD_FLOAT64)
+    cloud.fields[1].offset = 8
+    cloud.fields[2].offset = 12
+    cloud.point_step = 16
+    cloud.row_step = 16
+    cloud.is_bigendian = true
+    let data = std.bytes.Bytes.new()
+    let x: f64 = 1.000_000_000_001
+    data.push_u64_be(x.to_bits())
+    data.push_u64_be(0)
+    cloud.data = std.bytes.Bytes.into_vec(move data)
+
+    let buffer = Buffer.new()
+    let identity: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    buffer.set_transform_dynamic("map", "base", 10, Transform.new([1.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("map", "base", 30, Transform.new([3.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("base", "sensor", 10, Transform.new([0.0; 3], identity)?)?
+    buffer.set_transform_dynamic("base", "sensor", 20, Transform.new([2.0, 0.0, 0.0], identity)?)?
+
+    let latest = buffer.transform_point_cloud("map", cloud)?
+    assert latest.header.stamp.to_ns()? == 20
+    assert std.f64.from_bits(std.bytes.load_u64_be(latest.data, 0)) == x + 4.0
+    cloud.header.stamp = bros.builtin_interfaces.msg.Time.from_ns(15)?
+    let exact = buffer.transform_point_cloud("map", cloud)?
+    assert exact.header.stamp.to_ns()? == 15
+    assert std.f64.from_bits(std.bytes.load_u64_be(exact.data, 0)) == x + 2.5
+    cloud.header.stamp = bros.builtin_interfaces.msg.Time.from_ns(21)?
+    let extrapolation = try {
+        let _ = buffer.transform_point_cloud("map", cloud)?
+        false
+    } catch { BufferError.CacheError { cause: .FutureExtrapolation { .. } } => true, _ => ? }
+    assert extrapolation
+    cloud.header.stamp.nanosec = 1_000_000_000
+    let bad_stamp = try {
+        let _ = buffer.transform_point_cloud("map", cloud)?
+        false
+    } catch { bros.builtin_interfaces.msg.NanosecondsError.InvalidNanosec => true, _ => ? }
+    assert bad_stamp
+
+    let far_future = Buffer.new()
+    far_future.set_transform_dynamic("map", "sensor", std.i64.MAX, Transform.new([0.0; 3], identity)?)?
+    cloud.header.stamp = bros.builtin_interfaces.msg.Time.from_ns(0)?
+    let overflow = try {
+        let _ = far_future.transform_point_cloud("map", cloud)?
+        false
+    } catch { std.Overflow {} => true, _ => ? }
+    assert overflow
+}
+
+test "point cloud transform validates strides, length, and coordinates before accessing data" {
+    let cloud = test_xyz_cloud()
+    cloud.width = std.u32.MAX
+    assert (try point_cloud_layout(cloud)) is .Err(.RowTooShort)
+    cloud.width = 1
+    cloud.height = std.u32.MAX
+    assert (try point_cloud_layout(cloud)) is .Err(.DataSizeMismatch)
+    cloud.height = 1
+    cloud.data.push(0)
+    assert (try point_cloud_layout(cloud)) is .Err(.DataSizeMismatch)
+    let _ = cloud.data.pop()?
+    cloud.fields[2].offset = std.u32.MAX
+    assert (try point_cloud_layout(cloud)) is .Err(.InvalidField { index: 2 })
+    cloud.fields[2].offset = 7
+    assert (try point_cloud_layout(cloud)) is .Err(.OverlappingField { .. })
+    cloud.fields[2].offset = 8
+    cloud.fields[2].datatype = bros.sensor_msgs.msg.POINT_FIELD_UINT32
+    assert (try point_cloud_layout(cloud)) is .Err(.InvalidField { index: 2 })
+    cloud.fields[2].datatype = bros.sensor_msgs.msg.POINT_FIELD_FLOAT32
+    cloud.fields[2].name = "x"
+    assert (try point_cloud_layout(cloud)) is .Err(.InvalidField { index: 2 })
+    cloud.fields[2].name = "intensity"
+    assert (try point_cloud_layout(cloud)) is .Err(.MissingCoordinates)
+    cloud.fields[2].name = "z"
+    cloud.fields.push(test_cloud_field("intensity", 0))
+    assert (try point_cloud_layout(cloud)) is .Err(.OverlappingField { .. })
+    cloud.fields[3] = test_cloud_field("normal_y", 12)
+    cloud.point_step = 16
+    cloud.row_step = 16
+    cloud.data = Vec.filled(16, 0)
+    assert (try point_cloud_layout(cloud)) is .Err(.IncompleteNormals)
+}
+
+test "point cloud transform accepts an empty cloud and retains non-finite points in a non-dense cloud" {
+    let buffer = Buffer.new()
+    buffer.register_frame("sensor")?
+    let empty = test_xyz_cloud()
+    empty.width = 0
+    empty.height = std.u32.MAX
+    empty.row_step = 0
+    empty.data.clear()
+    let result = buffer.transform_point_cloud("sensor", empty)?
+    assert result.width == 0 && result.data.is_empty()
+    let input = test_xyz_cloud()
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(std.f32.NAN.to_bits())
+    data.push_u64_le(0)
+    input.data = std.bytes.Bytes.into_vec(move data)
+    let result = buffer.transform_point_cloud("sensor", input)?
+    assert !result.is_dense && result.width == 1
+    assert std.f32.from_bits(std.bytes.load_u32_le(result.data, 0)).is_nan()
+}

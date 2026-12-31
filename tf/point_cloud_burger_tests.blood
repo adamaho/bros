@@ -1,0 +1,74 @@
+namespace bros.tf
+
+// Opt in with a live burger_udp --points recording that includes /tf and /tf_static.
+test "point cloud transform agrees with recorded Burger pose and sensor height" {
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("BROS_BURGER_MCAP") else {
+            std.r#test.skip("set BROS_BURGER_MCAP to a live Burger recording")
+            return
+        }
+        let recording = bros.bag.mcap.read(std.sys.Fs.read(path)?)?
+        let buffer = Buffer.with_cache_window(std.u64.MAX)
+        let odometry = Map.new<i64, bros.nav_msgs.msg.Odometry>()
+        let tf_times = std.Set.new<i64>()
+        for message in recording.messages {
+            let channel = recording.channels.get(message.channel_id)?
+            match channel.topic {
+                "/tf_static" => {
+                    let tf: bros.tf2_msgs.msg.TFMessage = bros.Message.decode(message.data)?
+                    buffer.ingest_static(tf)?
+                },
+                "/tf" => {
+                    let tf: bros.tf2_msgs.msg.TFMessage = bros.Message.decode(message.data)?
+                    buffer.ingest_dynamic(tf)?
+                    for entry in tf.transforms {
+                        if entry.header.frame_id == "odom" && entry.child_frame_id == "base_footprint" {
+                            let _ = tf_times.insert(entry.header.stamp.to_ns()?)
+                        }
+                    }
+                },
+                "/odom" => {
+                    let odom: bros.nav_msgs.msg.Odometry = bros.Message.decode(message.data)?
+                    odometry.insert(odom.header.stamp.to_ns()?, move odom)
+                },
+                _ => (),
+            }
+        }
+
+        for message in recording.messages {
+            let channel = recording.channels.get(message.channel_id)?
+            if channel.topic != "/points" { continue }
+            let cloud: bros.sensor_msgs.msg.PointCloud2 = bros.Message.decode(message.data)?
+            let stamp = cloud.header.stamp.to_ns()?
+            if !tf_times.contains(stamp) { continue }
+            let .Some(odom) = odometry.get_view(stamp) else { continue }
+            assert stamp != 0 && cloud.header.frame_id == "base_scan"
+            assert cloud.width > 0 && cloud.height == 1 && cloud.point_step == 12 && !cloud.is_bigendian
+            let transformed = buffer.transform_point_cloud("odom", cloud)?
+            assert transformed.header.frame_id == "odom" && transformed.header.stamp.to_ns()? == stamp
+            assert transformed.width == cloud.width && transformed.row_step == cloud.row_step
+            let q = odom.pose.pose.orientation
+            let p = odom.pose.pose.position
+            let cos = 1.0 - 2.0 * q.z * q.z
+            let sin = 2.0 * q.z * q.w
+            for i in 0..cloud.width.to_u64() {
+                let at = i * 12
+                let x = burger_cloud_float(cloud.data, at)
+                let y = burger_cloud_float(cloud.data, at + 4)
+                let tx = burger_cloud_float(transformed.data, at)
+                let ty = burger_cloud_float(transformed.data, at + 4)
+                let tz = burger_cloud_float(transformed.data, at + 8)
+                assert (tx - (p.x + cos * x - sin * y)).abs() < 0.000_01
+                assert (ty - (p.y + sin * x + cos * y)).abs() < 0.000_01
+                // base_footprint -> base_link -> base_scan: 0.033 m + 0.110 m.
+                assert (tz - 0.143).abs() < 0.000_01
+            }
+            return
+        }
+        assert false
+    }
+}
+
+priv fn burger_cloud_float(data: [u8], at: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at)).to_f64()
+}
