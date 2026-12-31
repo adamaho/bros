@@ -1502,6 +1502,14 @@ exclude service endpoints. `node.count_publishers(cache, "scan")?` and
 names without applying remaps. None of these calls polls DDS. To count
 compatible writers for one subscription, use `subscription.publisher_count()`.
 
+Use `GraphReader.open_node_endpoints` to include services in the cache.
+`cache.count_services("/map")` counts request readers and
+`cache.count_clients("/map")` counts reply readers. Each count spans
+service types and does not require a node snapshot. The corresponding
+`node.count_services(cache, "map")?` and `node.count_clients(cache, "map")?`
+expand names without remapping. A reader count alone cannot confirm that
+both directions of a service call are available.
+
 For service ownership, use `GraphReader.open_node_endpoints` with the
 same arguments. `Cache.service_servers(name, namespace)` matches request
 readers and `Cache.service_clients(name, namespace)` matches response
