@@ -59,3 +59,11 @@ Expect frame `odom` and a nonzero scan stamp. The cell at column 45, row 41
 (index 3537) is unknown (`-1`). The focused Blood tests check these values
 from scan and odometry inputs and exercise frame rejection, exact matching,
 both arrival orders, and bounded queues.
+
+For dynamic discovery on Linux, start `burger_udp --discover-peers --obstacle`,
+then start `burger_mapper --discover-peers` while the simulator is running.
+The mapper keeps slot 2 but discovers peers over loopback multicast instead
+of configuring slots 1 and 0. Keep Docker's `--network none` and omit
+`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` so stock Fast DDS announces over
+multicast. Run the same `ros2 topic echo` after the simulator exits to read
+the retained map.
