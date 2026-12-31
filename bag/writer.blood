@@ -102,6 +102,7 @@ pub struct Writer {
 priv struct Index {
     priv max_chunk_bytes: u64,
     priv compression: ChunkCompression,
+    priv compressed_expansion_bytes: u64 = 0,
     priv records: std.bytes.Bytes,
     priv message_indexes: Map<u16, std.bytes.Bytes>,
     priv summary: std.bytes.Bytes,
@@ -129,7 +130,8 @@ pub fn Writer.open_indexed(schemas: [Schema], channels: [Channel], limits: Limit
 
 /// Start an indexed file with optional Zstandard compression. File limits are
 /// enforced against the uncompressed layout. Use a Zstandard frame only if it
-/// saves space after accounting for the compression fields.
+/// saves space after accounting for the compression fields and fits the MCAP
+/// reader's per-chunk and cumulative decompression limits.
 pub fn Writer.open_indexed_with_compression(
     schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_bytes: u64, compression: ChunkCompression,
 ) -> Writer needs { Sink } fails { Error } {
@@ -283,10 +285,16 @@ priv fn append_indexed(mut writer: Writer, message: bros.bag.mcap.Message, size:
     writer.file_size += size + extra
 }
 
+priv fn can_compress(index: Index, size: u64) -> bool {
+    index.compression is .Zstd
+        && size <= bros.bag.mcap.MAX_DECOMPRESSED_CHUNK_BYTES
+        && size <= bros.bag.mcap.MAX_DECOMPRESSED_FILE_BYTES - index.compressed_expansion_bytes
+}
+
 priv fn flush_chunk(mut writer: Writer) needs { Sink } fails { Error } {
     let size = writer.index.records.len()
     if size == 0 { return }
-    let compressed: Vec<u8> = if writer.index.compression is .Zstd {
+    let compressed: Vec<u8> = if can_compress(writer.index, size) {
         std.compress.zstd.compress(writer.index.records)
     } else {
         []
@@ -340,6 +348,7 @@ priv fn flush_chunk(mut writer: Writer) needs { Sink } fails { Error } {
     end_record(mut writer.index.summary, summary)
 
     writer.offset = offset
+    if use_zstd { writer.index.compressed_expansion_bytes += size }
     writer.index.records.clear()
     writer.index.message_indexes.clear()
     writer.index.start_time = std.u64.MAX

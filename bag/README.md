@@ -47,10 +47,11 @@ Use `Writer.open_indexed_with_compression(schemas, channels, limits,
 max_chunk_bytes, .Zstd)` to compress chunks with Blood's Zstandard encoder.
 The writer uses one temporary frame buffer and codec workspace per chunk. It
 stores a Zstandard frame and an uncompressed-record CRC when the frame saves
-space after including both compression tags; otherwise it writes the original
-chunk. Message offsets still refer to the decoded records. The file limit
-uses the uncompressed layout, so compression does not increase how much data
-the writer accepts. `finish` returns the actual bytes written.
+space after including both compression tags and stays within the reader's
+64 MiB per-chunk and 256 MiB cumulative decompression limits; otherwise it
+writes the original chunk. Message offsets still refer to the decoded records.
+The file limit uses the uncompressed layout, so compression does not increase
+how much data the writer accepts. `finish` returns the actual bytes written.
 
 ## Check stock Lyrical interoperability
 

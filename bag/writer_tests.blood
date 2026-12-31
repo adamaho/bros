@@ -296,6 +296,7 @@ test "MCAP Zstd chunks preserve physical index positions, decoded offsets and CR
             publish_time_ns: 0x9876543210fedcba, data: [],
         })?
         let third_chunk = writer.offset
+        assert writer.index.compressed_expansion_bytes == 4 * msg_size
         let size = Writer.finish(move writer)?
         let bytes = MemoryOutput.take()
         assert size == bytes.len()
@@ -322,6 +323,40 @@ test "MCAP Zstd chunks preserve physical index positions, decoded offsets and CR
         assert std.bytes.load_u32_le(bytes, crc_at) != 0
         bytes[crc_at] = bytes[crc_at] ^ 1
         assert (try bros.bag.mcap.read(bytes)) is .Err(bros.bag.mcap.Error.Malformed { at }) && at == crc_at
+    }
+}
+
+test "MCAP Zstd writer falls back when a reader decompression limit would be exceeded" {
+    let schemas = [string_schema()]
+    let channels = [Channel { id: 24, schema_id: 11, topic: "/mcap_string" }]
+    let message = bros.bag.mcap.Message {
+        channel_id: 24, sequence: 1, log_time_ns: 20, publish_time_ns: 15, data: Vec.filled(256, 42),
+    }
+    let msg_size = MESSAGE_HEADER_BYTES + message.data.len()
+    let chunk_limit = bros.bag.mcap.MAX_DECOMPRESSED_CHUNK_BYTES
+    let file_limit = bros.bag.mcap.MAX_DECOMPRESSED_FILE_BYTES
+    provide { MemorySink } {
+        let writer = Writer.open_indexed_with_compression(schemas, channels, Limits.default(), msg_size, .Zstd)?
+        assert can_compress(writer.index, chunk_limit)
+        assert !can_compress(writer.index, chunk_limit + 1)
+        // Start near the cumulative limit without generating hundreds of MiB.
+        writer.index.compressed_expansion_bytes = file_limit - msg_size
+        assert can_compress(writer.index, msg_size)
+        assert !can_compress(writer.index, msg_size + 1)
+        let compressed_chunk = writer.offset
+        writer.append(message)?
+        writer.append(message)?
+        assert writer.index.compressed_expansion_bytes == file_limit
+        let raw_chunk = writer.offset
+        let size = Writer.finish(move writer)?
+        let bytes = MemoryOutput.take()
+        assert size == bytes.len()
+        assert bytes.view_of()[compressed_chunk + 41..compressed_chunk + 45] == b"zstd"
+        assert std.bytes.load_u32_le(bytes, raw_chunk + 37) == 0
+        assert std.bytes.load_u64_le(bytes, raw_chunk + 41) == msg_size
+        let decoded = bros.bag.mcap.read(bytes)?
+        assert decoded.messages.len() == 2
+        assert decoded.messages[1].data == message.data
     }
 }
 
