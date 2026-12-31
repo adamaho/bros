@@ -33,11 +33,13 @@ if no type is discovered, the type is unsupported, or endpoints advertise
 multiple types. Pass an explicit type with a fully qualified name to skip type
 discovery or select a type on an ambiguous topic.
 
-By default, `pub` and explicit-type `echo` use volatile, best-effort
-KeepLast QoS with depth 5. Inferred-type `echo` requests reliable delivery
+By default, `pub` uses reliable, volatile KeepLast QoS with depth 10,
+matching Lyrical. To request the earlier publisher behavior, pass
+`--qos-reliability best_effort --qos-depth 5`. Explicit-type `echo` uses
+volatile, best-effort KeepLast QoS with depth 5. Inferred-type `echo` requests reliable delivery
 and transient-local durability only when all discovered publishers offer
-the respective policy. Passing any QoS flag selects the same defaults and
-overrides as explicit-type `echo`:
+the respective policy. Passing any QoS flag to inferred-type `echo` selects
+the same defaults and overrides as explicit-type `echo`:
 
 - `--qos-reliability reliable|best_effort`
 - `--qos-durability volatile|transient_local`
