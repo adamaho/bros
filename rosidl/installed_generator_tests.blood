@@ -1,5 +1,11 @@
 namespace bros.rosidl
 
+@derive(Copy)
+priv enum InstalledGeneratorError {
+    DuplicateMessage,
+    InventoryCount,
+}
+
 test "installed Lyrical message bindings compile together" {
     provide { std.sys.Host } {
         let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
@@ -19,23 +25,32 @@ test "installed Lyrical message bindings compile together" {
 
         let index = "$share/ament_index/resource_index/rosidl_interfaces"
         let names: Set<str> = Set.new()
+        let packages: u64 = 0
         let calls: Vec<str> = []
         for entry in std.sys.Fs.list(index)? {
             let package_name = entry.name
             let marker = std.sys.Fs.read_text("$index/$package_name")?
+            let before = names.len()
             for line in marker.lines() {
                 if !line.starts_with("msg/") || !line.ends_with(".idl") { continue }
                 let name = line[4..line.len() - 4].clone()
                 let qualified = "$package_name/msg/$name"
-                assert names.insert(qualified.clone())
+                if !names.insert(qualified.clone()) {
+                    std.sys.Stdio.eprintln("Duplicate installed message: $qualified")
+                    fail InstalledGeneratorError.DuplicateMessage
+                }
                 errdefer dbg(qualified)
                 let source = std.sys.Fs.read_text("$share/$qualified.msg")?
                 let message = parse_message(package_name, name, source)?
                 std.sys.write_text("$dir/${package_name}_$name.blood", generate_message(message)?)?
                 calls.push("        verify_codec<bros.$package_name.msg.$name>(payload, \"$qualified\")?\n")
             }
+            if names.len() > before { packages += 1 }
         }
-        assert names.len() == 172
+        if names.len() != 172 || packages != 21 {
+            std.sys.Stdio.eprintln("Expected 172 messages across 21 packages; found ${names.len()} messages across $packages packages.")
+            fail InstalledGeneratorError.InventoryCount
+        }
         calls.sort()
         let main = """
 namespace verify
@@ -63,9 +78,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
         std.sys.arg(mut command, "$dir/verify")
         let output = std.sys.Process.run_status(command)?
         if !(output.status is .Code { code: 0 }) {
-            dbg(output.stdout)
-            dbg(output.stderr)
-            assert false
+            dbg(output.stdout.clone())
+            dbg(output.stderr.clone())
+            fail std.sys.Nonzero { output }
         }
         let _ = std.sys.Process.run(std.sys.command("$dir/verify"))?
     }
