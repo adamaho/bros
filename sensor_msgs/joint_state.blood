@@ -1,0 +1,102 @@
+namespace bros.sensor_msgs.msg
+
+/// The ROS message `sensor_msgs/msg/JointState`.
+/// Each measurement array may be empty or give one value per joint.
+pub struct JointState {
+    pub header: bros.std_msgs.msg.Header
+    pub name: Vec<str>
+    pub position: Vec<f64>
+    pub velocity: Vec<f64>
+    pub effort: Vec<f64>
+}
+
+priv fn joint_state_sequence_count(count: u64) -> u32 fails { std.Overflow } {
+    if count > std.u32.MAX.to_u64() { fail std.Overflow {} }
+    count.to_u32()
+}
+
+priv fn write_joint_measurements(mut writer: bros.cdr.Writer, values: [f64]) fails { std.Overflow } {
+    writer.write_u32(joint_state_sequence_count(values.len())?)
+    for value in values {
+        writer.write_f64(value)
+    }
+}
+
+priv fn read_joint_names(mut reader: bros.cdr.Reader) -> Vec<str> fails { std.Malformed } {
+    let count = reader.read_u32()?.to_u64()
+    if count == 0 { return [] }
+    // Even empty strings need an aligned u32 length and a terminator.
+    let probe = reader
+    let _ = probe.read_bytes((count - 1) * 8 + 5)?
+    let names = Vec.new<str>()
+    for _ in 0..count {
+        names.push(reader.read_string()?)
+    }
+    names
+}
+
+priv fn read_joint_measurements(mut reader: bros.cdr.Reader) -> Vec<f64> fails { std.Malformed } {
+    let count = reader.read_u32()?.to_u64()
+    if count == 0 { return [] }
+    // Read the first element with CDR alignment and bound the rest before allocating.
+    let first = reader.read_f64()?
+    let rest = reader.read_bytes((count - 1) * 8)?
+    let values = Vec.with_capacity<f64>(count)
+    values.push(first)
+    for i in 0..(count - 1) {
+        values.push(std.f64.from_bits(std.bytes.load_u64_le(rest, i * 8)))
+    }
+    values
+}
+
+pub fn JointState.write_cdr(message: JointState, mut writer: bros.cdr.Writer) fails { std.Overflow, std.Malformed } {
+    message.header.write_cdr(mut writer)?
+    writer.write_u32(joint_state_sequence_count(message.name.len())?)
+    for name in message.name {
+        writer.write_string(name)?
+    }
+    write_joint_measurements(mut writer, message.position)?
+    write_joint_measurements(mut writer, message.velocity)?
+    write_joint_measurements(mut writer, message.effort)?
+}
+
+priv fn read_joint_state(mut reader: bros.cdr.Reader) -> (JointState, u64) fails { std.Malformed } {
+    let header = bros.std_msgs.msg.Header.read_cdr(mut reader)?
+    let name = read_joint_names(mut reader)?
+    let before_measurements = reader.remaining()
+    let position = read_joint_measurements(mut reader)?
+    let velocity = read_joint_measurements(mut reader)?
+    let effort = read_joint_measurements(mut reader)?
+    (JointState { header, name, position, velocity, effort }, before_measurements)
+}
+
+pub fn JointState.read_cdr(mut reader: bros.cdr.Reader) -> JointState fails { std.Malformed } {
+    let (message, _) = read_joint_state(mut reader)?
+    message
+}
+
+impl bros.Message for JointState {
+    fn type_name() -> str { "sensor_msgs/msg/JointState" }
+
+    fn encode(message: JointState) -> Vec<u8> fails { std.Overflow, std.Malformed } {
+        let writer = bros.cdr.Writer.new()
+        message.write_cdr(mut writer)?
+        writer.finish()
+    }
+
+    fn decode(payload: [u8]) -> JointState fails { std.Malformed } {
+        let reader = bros.cdr.Reader.new(payload)?
+        let body_size = reader.remaining()
+        let (message, before_measurements) = read_joint_state(mut reader)?
+        if reader.remaining() != 0 {
+            // Lyrical Fast RTPS sizes empty double sequences as if they also
+            // aligned their elements. The unused bytes can appear at the end.
+            let offset = body_size - before_measurements
+            let first_padding = (8 - (offset + 4) % 8) % 8
+            let value_count = message.position.len() + message.velocity.len() + message.effort.len()
+            let stock_size = 4 + first_padding + 2 * 8 + value_count * 8
+            if before_measurements != stock_size { reader.finish()? }
+        }
+        message
+    }
+}
