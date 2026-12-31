@@ -1,0 +1,143 @@
+namespace standard_services
+
+priv const TEST_DOMAIN: u32 = 194
+
+priv fn match_client(mut server: Server, mut client: bros.services.SerializedClient)
+    needs { Handlers, std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl } fails { bros.services.Error } {
+    for _ in 0..40 {
+        let _ = server.poll()?
+        if client.poll()? { return }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+    }
+    fail .Unavailable
+}
+
+priv fn check_status_reply(mut server: Server, expected: str)
+    needs { Handlers, std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random }
+    fails { bros.TransportError, bros.services.Error, std.Malformed } {
+    let client = open_client(.Status, TEST_DOMAIN)?
+    defer client.close()
+    match_client(mut server, mut client)?
+    let id = client.send_request(bros.std_srvs.srv.TriggerRequest {}.encode())?
+    assert server.poll()? == 1
+    let .Some(payload) = client.take_response(id)? else { fail .Unavailable }
+    let status = bros.std_srvs.srv.TriggerResponse.decode(payload)?
+    assert status.success && status.message == expected
+}
+
+test "standard services update and reset state through the typed loopback services" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test, Handlers.Demo } {
+        let server = Server.open(TEST_DOMAIN, true)?
+        defer server.close()
+        check_status_reply(mut server, "disabled")?
+        {
+            let enable = open_client(.Enable, TEST_DOMAIN)?
+            defer enable.close()
+            match_client(mut server, mut enable)?
+            let bad = enable.send_request([0, 1, 0, 0, 2])?
+            assert server.poll()? == 0
+            assert enable.take_response(bad)?.is_none()
+            assert enable.remove_pending_request(bad)
+
+            let id = enable.send_request(bros.std_srvs.srv.SetBoolRequest { data: true }.encode())?
+            assert server.poll()? == 1
+            let .Some(payload) = enable.take_response(id)? else { fail bros.services.Error.Unavailable }
+            let response = bros.std_srvs.srv.SetBoolResponse.decode(payload)?
+            assert response.success && response.message == "enabled"
+        }
+        check_status_reply(mut server, "enabled")?
+        {
+            let reset = open_client(.Reset, TEST_DOMAIN)?
+            defer reset.close()
+            match_client(mut server, mut reset)?
+            let id = reset.send_request(bros.std_srvs.srv.EmptyRequest {}.encode())?
+            assert server.poll()? == 1
+            let .Some(payload) = reset.take_response(id)? else { fail bros.services.Error.Unavailable }
+            let response = bros.std_srvs.srv.EmptyResponse.decode(payload)?
+            assert response.structure_needs_at_least_one_member == 0
+        }
+        check_status_reply(mut server, "disabled")?
+    }
+}
+
+priv service InvocationCount {
+    fn resets() -> u64
+}
+
+priv layer CountResets: Handlers, InvocationCount {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+
+    fn reset(_request: bros.std_srvs.srv.EmptyRequest) -> bros.std_srvs.srv.EmptyResponse {
+        std.sync.Shared.with_mutex(count, |mut value: u64| { value += 1 })
+        bros.std_srvs.srv.EmptyResponse {}
+    }
+
+    fn enable(_request: bros.std_srvs.srv.SetBoolRequest) -> bros.std_srvs.srv.SetBoolResponse {
+        bros.std_srvs.srv.SetBoolResponse {}
+    }
+
+    fn status(_request: bros.std_srvs.srv.TriggerRequest) -> bros.std_srvs.srv.TriggerResponse {
+        bros.std_srvs.srv.TriggerResponse {}
+    }
+
+    fn resets() -> u64 {
+        std.sync.Shared.with_mutex(count, |mut value: u64| { value })
+    }
+}
+
+priv fn contains_data(bytes: [u8]) -> bool {
+    try {
+        let message = bros.rtps.parse_message(bytes)?
+        while message.next()? is .Some(submessage) {
+            if submessage.id == bros.rtps.DATA { return true }
+        }
+        false
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv layer RejectReply(port: u16): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if addr.port() == port && contains_data(bytes) {
+            fail std.sys.io(.Invalid, "test reply send failure")
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+test "standard services retry and abandon an Empty response without calling reset again" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test, CountResets } {
+        let domain = TEST_DOMAIN + 1
+        let server = Server.open(domain, true)?
+        defer server.close()
+        let reset = open_client(.Reset, domain)?
+        defer reset.close()
+        match_client(mut server, mut reset)?
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), CLIENT_SLOT + 1)?
+        let request = bros.std_srvs.srv.EmptyRequest {}.encode()
+        let id = reset.send_request(request)?
+        provide { RejectReply(ports.user) } {
+            assert server.poll()? == 0
+            assert InvocationCount.resets() == 1
+            assert server.poll()? == 0
+            assert (try server.poll()) is .Err(bros.services.Error.Unavailable)
+        }
+        assert InvocationCount.resets() == 1
+        assert reset.remove_pending_request(id)
+
+        let next = reset.send_request(request)?
+        assert server.poll()? == 1
+        assert InvocationCount.resets() == 2
+        for _ in 0..8 {
+            if reset.take_response(next)? is .Some(payload) {
+                let _ = bros.std_srvs.srv.EmptyResponse.decode(payload)?
+                return
+            }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+            let _ = server.poll()?
+        }
+        fail bros.services.Error.Unavailable
+    }
+}

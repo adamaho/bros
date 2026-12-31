@@ -1,23 +1,15 @@
 namespace bros.lifecycle
 
-priv const LIFECYCLE_REPLY_ATTEMPTS: u64 = 3
-
-priv struct LifecycleReply {
-    id: bros.services.RequestId
-    payload: Vec<u8>
-    attempts: u64 = 0
-}
-
 priv linear struct LifecycleEndpoint {
     wire: bros.services.SerializedServer
-    reply: Option<LifecycleReply> = .None
+    reply: bros.services.ReplyBuffer
 }
 
 priv fn LifecycleEndpoint.open(domain: u32, slot: u64, peers: (u64, u64), name: str, type_name: str, depth: u64)
     -> LifecycleEndpoint from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
     let (request, reply) = peers
     let wire = bros.services.SerializedServer.open(domain, slot, request, reply, name, type_name, depth)?
-    LifecycleEndpoint { wire: move wire }
+    LifecycleEndpoint { wire: move wire, reply: bros.services.ReplyBuffer.new() }
 }
 
 priv fn LifecycleEndpoint.close(move endpoint: LifecycleEndpoint) needs { std.sys.Net } {
@@ -175,26 +167,9 @@ priv fn LifecycleService.respond(service: LifecycleService, mut machine: StateMa
     }
 }
 
-priv fn LifecycleEndpoint.flush_reply(mut endpoint: LifecycleEndpoint) -> u64
-    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
-    let .Some(reply) = move std.mem.take(mut endpoint.reply) else { return 0 }
-    reply.attempts += 1
-    endpoint.wire.send_response(reply.id, reply.payload) catch {
-        bros.services.Error.Unavailable if reply.attempts < LIFECYCLE_REPLY_ATTEMPTS => {
-            endpoint.reply = .Some(move reply)
-            return 0
-        },
-        error => {
-            let _ = endpoint.wire.discard_request(reply.id)
-            fail error
-        },
-    }
-    1
-}
-
 priv fn LifecycleEndpoint.serve(mut endpoint: LifecycleEndpoint, mut machine: StateMachine, service: LifecycleService)
     -> u64 needs { std.sys.Net, std.sys.Clock, TransitionCallbacks, TransitionObserver } fails { bros.services.Error } {
-    if endpoint.reply.is_some() { return endpoint.flush_reply()? }
+    if endpoint.reply.is_pending() { return endpoint.reply.flush(mut endpoint.wire)? }
     let request = endpoint.wire.take_request() catch {
         std.Malformed { .. } => return 0,
         error => fail error,
@@ -206,8 +181,7 @@ priv fn LifecycleEndpoint.serve(mut endpoint: LifecycleEndpoint, mut machine: St
             return 0
         },
     }
-    endpoint.reply = .Some(LifecycleReply { id: call.id, payload: move payload })
-    endpoint.flush_reply()?
+    endpoint.reply.send(mut endpoint.wire, call.id, move payload)?
 }
 
 /// Like `poll_observed`, without reporting transition edges.

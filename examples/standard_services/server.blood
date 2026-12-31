@@ -1,0 +1,127 @@
+namespace standard_services
+
+priv const BASE_NAME: str = "/blood_standard_services"
+priv const RESET_SLOT: u64 = 1
+priv const ENABLE_SLOT: u64 = 3
+priv const STATUS_SLOT: u64 = 5
+priv const CLIENT_SLOT: u64 = 13
+
+pub service Handlers {
+    fn reset(request: bros.std_srvs.srv.EmptyRequest) -> bros.std_srvs.srv.EmptyResponse
+    fn enable(request: bros.std_srvs.srv.SetBoolRequest) -> bros.std_srvs.srv.SetBoolResponse
+    fn status(request: bros.std_srvs.srv.TriggerRequest) -> bros.std_srvs.srv.TriggerResponse
+}
+
+priv fn enabled_message(enabled: bool) -> str {
+    if enabled { "enabled" } else { "disabled" }
+}
+
+pub layer Handlers.Demo: Handlers {
+    let enabled: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+
+    fn reset(_request: bros.std_srvs.srv.EmptyRequest) -> bros.std_srvs.srv.EmptyResponse {
+        std.sync.Shared.with_mutex(enabled, |mut value: bool| { value = false })
+        bros.std_srvs.srv.EmptyResponse {}
+    }
+
+    fn enable(request: bros.std_srvs.srv.SetBoolRequest) -> bros.std_srvs.srv.SetBoolResponse {
+        std.sync.Shared.with_mutex(enabled, |mut value: bool| { value = request.data })
+        bros.std_srvs.srv.SetBoolResponse { success: true, message: enabled_message(request.data) }
+    }
+
+    fn status(_request: bros.std_srvs.srv.TriggerRequest) -> bros.std_srvs.srv.TriggerResponse {
+        let value = std.sync.Shared.with_mutex(enabled, |mut flag: bool| { flag })
+        bros.std_srvs.srv.TriggerResponse { success: true, message: enabled_message(value) }
+    }
+}
+
+@derive(Copy)
+priv enum Service { Reset, Enable, Status }
+
+priv fn service_address(service: Service) -> (u64, str, str) {
+    match service {
+        .Reset => (RESET_SLOT, "$BASE_NAME/reset", "std_srvs/srv/Empty"),
+        .Enable => (ENABLE_SLOT, "$BASE_NAME/enable", "std_srvs/srv/SetBool"),
+        .Status => (STATUS_SLOT, "$BASE_NAME/status", "std_srvs/srv/Trigger"),
+    }
+}
+
+priv fn Service.respond(service: Service, payload: [u8]) -> Vec<u8>
+    needs { Handlers } fails { std.Malformed, std.Overflow } {
+    match service {
+        .Reset => Handlers.reset(bros.std_srvs.srv.EmptyRequest.decode(payload)?).encode(),
+        .Enable => Handlers.enable(bros.std_srvs.srv.SetBoolRequest.decode(payload)?).encode()?,
+        .Status => Handlers.status(bros.std_srvs.srv.TriggerRequest.decode(payload)?).encode()?,
+    }
+}
+
+priv linear struct Endpoint {
+    wire: bros.services.SerializedServer
+    reply: bros.services.ReplyBuffer
+}
+
+priv fn Endpoint.open(service: Service, domain: u32, peers: (u64, u64)) -> Endpoint from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let (slot, name, type_name) = service_address(service)
+    let (request, reply) = peers
+    let wire = bros.services.SerializedServer.open(domain, slot, request, reply, name, type_name, 10)?
+    Endpoint { wire: move wire, reply: bros.services.ReplyBuffer.new() }
+}
+
+priv fn Endpoint.close(move endpoint: Endpoint) needs { std.sys.Net } {
+    let Endpoint { wire, reply: _ } = move endpoint
+    wire.close()
+}
+
+priv fn Endpoint.poll(mut endpoint: Endpoint, service: Service) -> u64
+    needs { std.sys.Net, std.sys.Clock, Handlers } fails { bros.services.Error } {
+    if endpoint.reply.is_pending() { return endpoint.reply.flush(mut endpoint.wire)? }
+    let request = endpoint.wire.take_request() catch {
+        std.Malformed { .. } => return 0,
+        error => fail error,
+    }
+    let .Some(call) = move request else { return 0 }
+    let payload = service.respond(call.payload) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let _ = endpoint.wire.discard_request(call.id)
+            return 0
+        },
+    }
+    if payload.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES {
+        let _ = endpoint.wire.discard_request(call.id)
+        return 0
+    }
+    endpoint.reply.send(mut endpoint.wire, call.id, move payload)?
+}
+
+pub linear struct Server {
+    priv reset: Endpoint
+    priv enable: Endpoint
+    priv status: Endpoint
+}
+
+pub fn Server.open(domain: u32, blood_peer: bool) -> Server from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let peers: (u64, u64) = if blood_peer { (CLIENT_SLOT, CLIENT_SLOT + 1) } else { (0, 0) }
+    let reset = Endpoint.open(.Reset, domain, peers)?
+    errdefer reset.close()
+    let enable = Endpoint.open(.Enable, domain, peers)?
+    errdefer enable.close()
+    let status = Endpoint.open(.Status, domain, peers)?
+    Server { reset: move reset, enable: move enable, status: move status }
+}
+
+pub fn Server.close(move server: Server) needs { std.sys.Net } {
+    let Server { reset, enable, status } = move server
+    status.close()
+    enable.close()
+    reset.close()
+}
+
+pub fn Server.poll(mut server: Server) -> u64
+    needs { std.sys.Net, std.sys.Clock, Handlers } fails { bros.services.Error } {
+    let reset = try server.reset.poll(.Reset)
+    let enable = try server.enable.poll(.Enable)
+    let status = try server.status.poll(.Status)
+    reset? + enable? + status?
+}

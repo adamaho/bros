@@ -1,0 +1,56 @@
+namespace standard_services
+
+priv const WAIT_NS: u64 = 5_000_000_000
+
+priv struct ClientError { message: str }
+
+priv fn open_client(service: Service, domain: u32) -> bros.services.SerializedClient from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let (slot, name, type_name) = service_address(service)
+    bros.services.SerializedClient.open(domain, CLIENT_SLOT, slot, slot + 1, name, type_name, 1)?
+}
+
+priv fn call(service: Service, request: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.TransportError, bros.services.Error, ClientError } {
+    let (_, name, _) = service_address(service)
+    let client = open_client(service, DOMAIN)?
+    defer client.close()
+    let timer = std.time.Timer.start()
+    while !client.poll()? && timer.elapsed_ns() < WAIT_NS {
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    let .Some(id) = client.send_request_before(request, timer, WAIT_NS)? else {
+        fail ClientError { message: "$name: discovery timed out" }
+    }
+    while timer.elapsed_ns() < WAIT_NS {
+        if move client.take_response(id)? is .Some(payload) { return move payload }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    fail ClientError { message: "$name: reply timed out" }
+}
+
+priv fn check_status(expected: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.TransportError, bros.services.Error, std.Malformed, std.sys.IoError, ClientError } {
+    let bytes = call(.Status, bros.std_srvs.srv.TriggerRequest {}.encode())?
+    let status = bros.std_srvs.srv.TriggerResponse.decode(bytes)?
+    if !status.success || status.message != expected {
+        fail ClientError { message: "status: expected $expected, got ${status.message}" }
+    }
+    std.sys.Stdio.write_out("status: ${status.message}\n")?
+}
+
+priv fn run_client() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.TransportError, bros.services.Error, std.Malformed, std.sys.IoError, ClientError } {
+    check_status("disabled")?
+    let bytes = call(.Enable, bros.std_srvs.srv.SetBoolRequest { data: true }.encode())?
+    let enabled = bros.std_srvs.srv.SetBoolResponse.decode(bytes)?
+    if !enabled.success || enabled.message != "enabled" {
+        fail ClientError { message: "enable failed: ${enabled.message}" }
+    }
+    std.sys.Stdio.write_out("enable: ${enabled.message}\n")?
+    check_status("enabled")?
+    let reset = call(.Reset, bros.std_srvs.srv.EmptyRequest {}.encode())?
+    let _ = bros.std_srvs.srv.EmptyResponse.decode(reset)?
+    std.sys.Stdio.write_out("reset: succeeded\n")?
+    check_status("disabled")?
+}

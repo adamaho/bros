@@ -142,7 +142,7 @@ test "parameter server drops repeated large values before caching a reply" {
         assert size > dds.SERVICE_MAX_PAYLOAD_BYTES
         let id = client.send_request(repeated.encode()?)?
         assert server.poll()? == 0
-        assert server.get.reply.is_none()
+        assert !server.get.reply.is_pending()
         assert client.take_response(id)?.is_none()
         assert client.remove_pending_request(id)
         let missing = rcl_interfaces.srv.GetParametersRequest { names: ["text", "text", "absent"] }.encode()?
@@ -173,7 +173,7 @@ test "parameter server discards a cached in-limit reply after retries to a disco
         defer reader.destroy()?
         let server = ParameterServer.open(move node, PARAMETER_TEST_DOMAIN, slot, peer, peer + 1, 1)?
         defer server.close()
-        let request_id = {
+        let (request_id, response) = {
             let client = parameter_test_client(peer, slot + 2, "set_parameters", "SetParameters")?
             defer client.close()
             match_parameter_test_client(mut server, mut client)?
@@ -182,14 +182,13 @@ test "parameter server discards a cached in-limit reply after retries to a disco
             let .Some(call) = server.set.server.take_request()? else { fail services.Error.UnknownRequest }
             let decoded = rcl_interfaces.srv.SetParametersRequest.decode(call.payload)?
             let response = server.node.handle_set_parameters(decoded).encode()?
-            server.set.reply = .Some(PendingParameterReply { id: call.id, payload: move response })
-            call.id
+            (call.id, move response)
         }
         assert server.node.get_parameter("tuning.rate")? is .Integer(2)
         server.node.set_parameters_atomically([parameters.Parameter { name: "tuning.rate", value: .Integer(3) }])?
         std.sys.Clock.Test.advance(std.time.millis(6_000))
         let stamp = ParameterEventTime.Stamp(builtin_interfaces.msg.Time { sec: 1, nanosec: 2 })
-        assert server.poll_with_events(publisher, stamp)? == 0
+        assert server.set.reply.send(mut server.set.server, request_id, move response)? == 0
         assert server.poll_with_events(publisher, stamp)? == 0
         let unavailable = try {
             let _ = server.poll_with_events(publisher, stamp)?
@@ -428,7 +427,7 @@ test "parameter server discards an oversized description reply and serves the ne
         assert size > dds.SERVICE_MAX_PAYLOAD_BYTES
         let oversized = client.send_request(request.encode()?)?
         assert server.poll()? == 0
-        assert server.describe.reply.is_none()
+        assert !server.describe.reply.is_pending()
         assert client.take_response(oversized)?.is_none()
         assert client.remove_pending_request(oversized)
         let repeated_with_missing = rcl_interfaces.srv.DescribeParametersRequest {

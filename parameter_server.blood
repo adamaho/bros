@@ -1,16 +1,8 @@
 namespace bros
 
-priv const PARAMETER_REPLY_ATTEMPTS: u64 = 3
-
-priv struct PendingParameterReply {
-    id: services.RequestId
-    payload: Vec<u8>
-    attempts: u64 = 0
-}
-
 priv linear struct ParameterEndpoint {
     server: services.SerializedServer
-    reply: Option<PendingParameterReply> = .None
+    reply: services.ReplyBuffer
 }
 
 priv fn ParameterEndpoint.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
@@ -18,7 +10,7 @@ priv fn ParameterEndpoint.open(domain: u32, slot: u64, peer_request_slot: u64, p
 ) -> ParameterEndpoint from {} needs { std.sys.Net, std.sys.Random } fails { TransportError } {
     let server = services.SerializedServer.open(domain, slot, peer_request_slot, peer_reply_slot,
         "$base/$service", "rcl_interfaces/srv/$type_name", depth)?
-    ParameterEndpoint { server: move server }
+    ParameterEndpoint { server: move server, reply: services.ReplyBuffer.new() }
 }
 
 priv fn ParameterEndpoint.close(move endpoint: ParameterEndpoint) needs { std.sys.Net } {
@@ -242,27 +234,10 @@ priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node, mut 
     }
 }
 
-priv fn ParameterEndpoint.flush_reply(mut endpoint: ParameterEndpoint) -> u64
-    needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
-    let .Some(reply) = move std.mem.take(mut endpoint.reply) else { return 0 }
-    reply.attempts += 1
-    endpoint.server.send_response(reply.id, reply.payload) catch {
-        services.Error.Unavailable if reply.attempts < PARAMETER_REPLY_ATTEMPTS => {
-            endpoint.reply = .Some(move reply)
-            return 0
-        },
-        error => {
-            let _ = endpoint.server.discard_request(reply.id)
-            fail error
-        },
-    }
-    1
-}
-
 priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node, service: ParameterService,
     mut changes: ParameterChanges)
     -> u64 needs { std.sys.Net, std.sys.Clock } fails { services.Error } {
-    if endpoint.reply.is_some() { return endpoint.flush_reply()? }
+    if endpoint.reply.is_pending() { return endpoint.reply.flush(mut endpoint.server)? }
     let request = endpoint.server.take_request() catch {
         std.Malformed { .. } => return 0,
         error => fail error,
@@ -281,9 +256,7 @@ priv fn ParameterEndpoint.serve(mut endpoint: ParameterEndpoint, mut node: Node,
         let _ = endpoint.server.discard_request(call.id)
         return 0
     }
-    // Keep only the encoded response to retry a send without running the handler again.
-    endpoint.reply = .Some(PendingParameterReply { id: call.id, payload: move payload })
-    endpoint.flush_reply()?
+    endpoint.reply.send(mut endpoint.server, call.id, move payload)?
 }
 
 /// Advance all six services without waiting. Each service handles at most one

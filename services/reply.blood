@@ -1,0 +1,47 @@
+namespace bros.services
+
+priv const RESPONSE_ATTEMPTS: u64 = 3
+
+priv struct PendingReply {
+    id: RequestId
+    payload: Vec<u8>
+    attempts: u64 = 0
+}
+
+/// Retains one encoded response for a SerializedServer so retrying a send
+/// never calls the request handler again.
+pub struct ReplyBuffer {
+    priv pending: Option<PendingReply> = .None
+}
+
+pub fn ReplyBuffer.new() -> ReplyBuffer { ReplyBuffer {} }
+
+pub fn ReplyBuffer.is_pending(buffer: ReplyBuffer) -> bool { buffer.pending.is_some() }
+
+/// Take ownership of a response and attempt delivery. Flush any previous
+/// reply before taking another request on this endpoint.
+pub fn ReplyBuffer.send(mut buffer: ReplyBuffer, mut wire: SerializedServer, id: RequestId, move payload: Vec<u8>)
+    -> u64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    assert !buffer.is_pending()
+    buffer.pending = .Some(PendingReply { id, payload: move payload })
+    buffer.flush(mut wire)?
+}
+
+/// Returns one on send, or zero when no response was sent. Unavailable sends
+/// are retried for up to three total attempts; terminal errors discard the ID.
+pub fn ReplyBuffer.flush(mut buffer: ReplyBuffer, mut wire: SerializedServer) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let .Some(reply) = move std.mem.take(mut buffer.pending) else { return 0 }
+    reply.attempts += 1
+    wire.send_response(reply.id, reply.payload) catch {
+        Error.Unavailable if reply.attempts < RESPONSE_ATTEMPTS => {
+            buffer.pending = .Some(move reply)
+            return 0
+        },
+        error => {
+            let _ = wire.discard_request(reply.id)
+            fail error
+        },
+    }
+    1
+}

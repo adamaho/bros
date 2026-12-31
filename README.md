@@ -552,6 +552,12 @@ The [parameter events example](examples/parameter_events/README.md)
 runs a stock subscriber alongside stock service callers. It demonstrates
 partial success, an ordered atomic update and rejection of a read-only write.
 
+### Serve standard ROS 2 services
+
+The [standard services example](examples/standard_services/README.md) serves
+`Empty`, `SetBool`, and `Trigger` under `/blood_standard_services`, with
+stock ROS 2 and paired Blood clients.
+
 ### Live TF2 buffer server
 
 For two Blood processes without ROS installed, follow the
