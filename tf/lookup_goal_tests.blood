@@ -1,0 +1,123 @@
+namespace bros.tf
+
+priv fn tf_lookup_goal(target: str, source: str) -> bros.tf2_msgs.action.LookupTransformGoal {
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    bros.tf2_msgs.action.LookupTransformGoal {
+        target_frame: target.clone(), source_frame: source.clone(),
+        source_time: zero, target_time: zero, fixed_frame: "", advanced: false,
+        timeout: bros.builtin_interfaces.msg.Duration { sec: 30, nanosec: 0 },
+    }
+}
+
+test "TF lookup goal returns a static pose with ROS frame IDs and stamp" {
+    let buffer = Buffer.new()
+    buffer.set_transform_static("map", "camera", Transform.new([1.0, 2.0, 3.0], [0.0, 0.0, 1.0, 0.0])?)?
+    let goal = tf_lookup_goal("map", "camera")
+    // The simple API uses only source_time, target_frame and source_frame.
+    goal.target_time.nanosec = 1_000_000_000
+    goal.fixed_frame = "/ignored"
+    let latest = buffer.try_lookup_goal(goal)
+    assert latest.error.error == bros.tf2_msgs.msg.NO_ERROR
+    assert latest.error.error_string == ""
+    assert latest.transform.header.frame_id == "map"
+    assert latest.transform.child_frame_id == "camera"
+    assert latest.transform.header.stamp.to_ns()? == 0
+    let t = latest.transform.transform.translation
+    assert_transform_point([t.x, t.y, t.z], [1.0, 2.0, 3.0])
+    assert latest.transform.transform.rotation.z == 1.0
+    assert latest.transform.transform.rotation.w == 0.0
+
+    goal.source_time = bros.builtin_interfaces.msg.Time.from_ns(-20)?
+    let exact = buffer.try_lookup_goal(goal)
+    assert exact.error.error == bros.tf2_msgs.msg.NO_ERROR
+    assert exact.transform.header.stamp.to_ns()? == -20
+}
+
+test "TF lookup goal interpolates two independent times and stamps the target leg" {
+    let buffer = Buffer.new()
+    let identity: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let half_sqrt_two = (2.0f64).sqrt() / 2.0
+    let turn: [f64; 4] = [0.0, 0.0, half_sqrt_two, half_sqrt_two]
+    buffer.set_transform_dynamic("map", "source", 10, Transform.new([10.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("map", "source", 20, Transform.new([20.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("map", "target", 25, Transform.new([0.0, 25.0, 0.0], turn)?)?
+    buffer.set_transform_dynamic("map", "target", 35, Transform.new([0.0, 35.0, 0.0], turn)?)?
+
+    let simple = tf_lookup_goal("map", "source")
+    let latest = buffer.try_lookup_goal(simple)
+    assert latest.error.error == bros.tf2_msgs.msg.NO_ERROR
+    assert latest.transform.header.stamp.to_ns()? == 20
+    assert latest.transform.transform.translation.x == 20.0
+    simple.source_time = bros.builtin_interfaces.msg.Time.from_ns(15)?
+    let exact = buffer.try_lookup_goal(simple)
+    assert exact.error.error == bros.tf2_msgs.msg.NO_ERROR
+    assert exact.transform.header.stamp.to_ns()? == 15
+    assert exact.transform.transform.translation.x == 15.0
+
+    let goal = tf_lookup_goal("target", "source")
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.EXTRAPOLATION_ERROR
+    goal.advanced = true
+    goal.fixed_frame = "map"
+    goal.source_time = simple.source_time
+    goal.target_time = bros.builtin_interfaces.msg.Time.from_ns(30)?
+    let exact_advanced = buffer.try_lookup_goal(goal)
+    assert exact_advanced.error.error == bros.tf2_msgs.msg.NO_ERROR
+    assert exact_advanced.transform.header.frame_id == "target"
+    assert exact_advanced.transform.child_frame_id == "source"
+    assert exact_advanced.transform.header.stamp.to_ns()? == 30
+    let t = exact_advanced.transform.transform.translation
+    assert_transform_point([t.x, t.y, t.z], [-30.0, -15.0, 0.0])
+
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    goal.source_time = zero
+    goal.target_time = zero
+    let latest_advanced = buffer.try_lookup_goal(goal)
+    assert latest_advanced.error.error == bros.tf2_msgs.msg.NO_ERROR
+    assert latest_advanced.transform.header.stamp.to_ns()? == 35
+    let latest_t = latest_advanced.transform.transform.translation
+    assert_transform_point([latest_t.x, latest_t.y, latest_t.z], [-35.0, -20.0, 0.0])
+
+    let same_frame = buffer.try_lookup_goal(tf_lookup_goal("source", "source"))
+    assert same_frame.error.error == bros.tf2_msgs.msg.NO_ERROR
+    assert same_frame.transform.header.stamp.to_ns()? == 20
+    assert same_frame.transform.transform.rotation.w == 1.0
+}
+
+test "TF lookup goal returns immediate ROS errors while timeout is pending" {
+    let buffer = Buffer.new()
+    let pose = Transform.new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.register_frame("other")?
+    buffer.set_transform_dynamic("map", "camera", 10, pose)?
+    buffer.set_transform_dynamic("map", "camera", 20, pose)?
+
+    let goal = tf_lookup_goal("map", "missing")
+    let missing = buffer.try_lookup_goal(goal)
+    assert missing.error.error == bros.tf2_msgs.msg.LOOKUP_ERROR
+    assert missing.error.error_string.contains("missing")
+    assert missing.transform.header.frame_id == ""
+    assert missing.transform.child_frame_id == ""
+    assert missing.transform.transform.rotation.w == 1.0
+    goal.source_frame = "/camera"
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.INVALID_ARGUMENT_ERROR
+    goal.source_frame = "other"
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.CONNECTIVITY_ERROR
+    goal.source_frame = "camera"
+    goal.source_time = bros.builtin_interfaces.msg.Time.from_ns(5)?
+    let past = buffer.try_lookup_goal(goal)
+    assert past.error.error == bros.tf2_msgs.msg.EXTRAPOLATION_ERROR
+    assert past.error.error_string.contains("before")
+    goal.source_time = bros.builtin_interfaces.msg.Time.from_ns(25)?
+    let future = buffer.try_lookup_goal(goal)
+    assert future.error.error == bros.tf2_msgs.msg.EXTRAPOLATION_ERROR
+    assert future.error.error_string.contains("after")
+    goal.source_time.nanosec = 1_000_000_000
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.INVALID_ARGUMENT_ERROR
+
+    goal.source_time = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    goal.advanced = true
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.INVALID_ARGUMENT_ERROR
+    goal.fixed_frame = "missing"
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.LOOKUP_ERROR
+    goal.fixed_frame = "map"
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.NO_ERROR
+}

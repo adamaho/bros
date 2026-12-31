@@ -1,0 +1,126 @@
+namespace bros.tf
+
+/// Attempts the ROS LookupTransform goal immediately against the current buffer.
+/// The action server owns retries, pending goals and the goal's timeout.
+pub fn Buffer.try_lookup_goal(buffer: Buffer, goal: bros.tf2_msgs.action.LookupTransformGoal)
+    -> bros.tf2_msgs.action.LookupTransformResult {
+    let transform = buffer.lookup_goal_transform(goal) catch {
+        BufferError.InvalidFrameId { frame_id } =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.INVALID_ARGUMENT_ERROR, "Invalid TF frame ID \"$frame_id\""),
+        BufferError.UnknownFrame { frame_id } =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.LOOKUP_ERROR, "TF frame \"$frame_id\" does not exist"),
+        BufferError.Disconnected { target_frame, source_frame } =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.CONNECTIVITY_ERROR, "No TF path from \"$source_frame\" to \"$target_frame\""),
+        BufferError.NoCommonTime { oldest_ns, latest_ns } =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.EXTRAPOLATION_ERROR, "No common TF time: oldest ${oldest_ns} ns, latest ${latest_ns} ns"),
+        BufferError.CacheError { cause } => return lookup_goal_cache_failure(cause),
+        bros.builtin_interfaces.msg.NanosecondsError.InvalidNanosec =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.INVALID_ARGUMENT_ERROR, "TF time nanosec must be less than 1000000000"),
+        std.Overflow {} =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.TRANSFORM_ERROR, "TF timestamp is outside the ROS Time range"),
+        BufferError.Cycle { parent_frame, child_frame } =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.TRANSFORM_ERROR, "TF cycle between \"$parent_frame\" and \"$child_frame\""),
+        BufferError.DynamicReparenting { child_frame, .. } =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.TRANSFORM_ERROR, "TF dynamic reparenting of \"$child_frame\""),
+        BufferError.EdgeKindConflict { child_frame } =>
+            return lookup_goal_failure(bros.tf2_msgs.msg.TRANSFORM_ERROR, "Conflicting TF edge kinds for \"$child_frame\""),
+    }
+    bros.tf2_msgs.action.LookupTransformResult {
+        transform: move transform,
+        error: bros.tf2_msgs.msg.TF2Error {
+            error: bros.tf2_msgs.msg.NO_ERROR, error_string: "",
+        },
+    }
+}
+
+priv fn Buffer.lookup_goal_transform(buffer: Buffer, goal: bros.tf2_msgs.action.LookupTransformGoal)
+    -> bros.geometry_msgs.msg.TransformStamped
+    fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError, std.Overflow } {
+    let source_ns = goal.source_time.to_ns()?
+    let timed = if goal.advanced {
+        let target_ns = goal.target_time.to_ns()?
+        buffer.validate_lookup_goal_frame(goal.target_frame)?
+        buffer.validate_lookup_goal_frame(goal.source_frame)?
+        buffer.validate_lookup_goal_frame(goal.fixed_frame)?
+        let fixed_from_source = buffer.lookup_goal_leg(goal.fixed_frame, goal.source_frame, source_ns)?
+        let target_from_fixed = buffer.lookup_goal_leg(goal.target_frame, goal.fixed_frame, target_ns)?
+        TimedTransform {
+            stamp_ns: target_from_fixed.stamp_ns,
+            transform: target_from_fixed.transform.compose(fixed_from_source.transform),
+        }
+    } else {
+        if goal.target_frame != goal.source_frame {
+            buffer.validate_lookup_goal_frame(goal.target_frame)?
+            buffer.validate_lookup_goal_frame(goal.source_frame)?
+        }
+        buffer.lookup_goal_leg(goal.target_frame, goal.source_frame, source_ns)?
+    }
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(timed.stamp_ns ?? 0)?
+    lookup_goal_message(goal.target_frame, goal.source_frame, stamp, timed.transform)
+}
+
+priv fn Buffer.validate_lookup_goal_frame(buffer: Buffer, frame_id: str) fails { BufferError } {
+    validate_frame_id(frame_id)?
+    if !buffer.frames.contains(frame_id) {
+        fail .UnknownFrame { frame_id: frame_id.clone() }
+    }
+}
+
+priv fn Buffer.lookup_goal_leg(buffer: Buffer, target: str, source: str, stamp_ns: i64)
+    -> TimedTransform fails { BufferError } {
+    // Lyrical's lookupTransform short-circuits identity, even for an unknown
+    // frame, and stamps a latest identity with that frame's own newest sample.
+    if target == source {
+        let stamp = stamp_ns
+        if stamp == 0 && buffer.frames.get_view(target) is .Some(.Child { edge: .Dynamic(index), .. }) {
+            if (try buffer.caches[index].latest()) is .Ok(sample) {
+                stamp = sample.stamp_ns
+            }
+        }
+        return TimedTransform { stamp_ns: .Some(stamp), transform: lookup_goal_identity() }
+    }
+    if stamp_ns == 0 {
+        return buffer.lookup_transform_latest(target, source)?
+    }
+    TimedTransform { stamp_ns: .Some(stamp_ns), transform: buffer.lookup_transform_at(target, source, stamp_ns)? }
+}
+
+priv fn lookup_goal_identity() -> Transform {
+    Transform { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0] }
+}
+
+priv fn lookup_goal_message(target: str, source: str, stamp: bros.builtin_interfaces.msg.Time, pose: Transform)
+    -> bros.geometry_msgs.msg.TransformStamped {
+    let t = pose.translation()
+    let q = pose.rotation_xyzw()
+    bros.geometry_msgs.msg.TransformStamped {
+        header: bros.std_msgs.msg.Header { frame_id: target.clone(), stamp: stamp },
+        child_frame_id: source.clone(),
+        transform: bros.geometry_msgs.msg.Transform {
+            translation: bros.geometry_msgs.msg.Vector3 { x: t[0], y: t[1], z: t[2] },
+            rotation: bros.geometry_msgs.msg.Quaternion { x: q[0], y: q[1], z: q[2], w: q[3] },
+        },
+    }
+}
+
+priv fn lookup_goal_cache_failure(cause: TimeCacheError) -> bros.tf2_msgs.action.LookupTransformResult {
+    let message = match cause {
+        .PastExtrapolation { stamp_ns, oldest_ns } =>
+            "TF time ${stamp_ns} ns is before oldest sample ${oldest_ns} ns",
+        .FutureExtrapolation { stamp_ns, latest_ns } =>
+            "TF time ${stamp_ns} ns is after latest sample ${latest_ns} ns",
+        .Empty => "No samples in TF history",
+        .TooOld { stamp_ns, latest_ns } => return lookup_goal_failure(
+            bros.tf2_msgs.msg.TRANSFORM_ERROR, "TF sample ${stamp_ns} ns is too old to insert; newest sample is ${latest_ns} ns",
+        ),
+    }
+    lookup_goal_failure(bros.tf2_msgs.msg.EXTRAPOLATION_ERROR, move message)
+}
+
+priv fn lookup_goal_failure(code: u8, move message: str) -> bros.tf2_msgs.action.LookupTransformResult {
+    let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    bros.tf2_msgs.action.LookupTransformResult {
+        transform: lookup_goal_message("", "", zero, lookup_goal_identity()),
+        error: bros.tf2_msgs.msg.TF2Error { error: code, error_string: move message },
+    }
+}
