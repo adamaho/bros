@@ -11,7 +11,7 @@ priv const LOOPBACK: [u8; 4] = [127, 0, 0, 1]
 priv const SPDP_ENDPOINTS: u32 = 0x00000003
 
 @derive(Copy)
-priv enum Mode { Passive, Active, Endpoints }
+priv enum Mode { Passive, Active, Endpoints, Receive }
 
 priv fn announcement(port: u16, mode: Mode) -> bros.rtps.SpdpAnnouncement needs { std.sys.Random } fails { std.os.Errno } {
     let prefix = std.sys.Random.bytes(12)?
@@ -79,7 +79,8 @@ priv fn discover(mode: Mode) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, 
             if traffic.ack is .Some(ack) {
                 bros.udp.send(fd, peer, publication_ack(local_prefix, remote, ack))?
             }
-            if traffic.endpoint is .Some(endpoint) {
+            if !traffic.endpoints.is_empty() {
+                let endpoint = traffic.endpoints[traffic.endpoints.len() - 1]
                 let guid = std.enc.hex_str(endpoint.endpoint_guid)
                 let topic = endpoint.topic_name
                 let dds_type = endpoint.type_name
@@ -119,31 +120,36 @@ pub fn main() -> u8 {
             .None => Mode.Passive,
             .Some(arg) if arg == "--active" && !extra => Mode.Active,
             .Some(arg) if arg == "--endpoints" && !extra => Mode.Endpoints,
+            .Some(arg) if arg == "--receive" && !extra => Mode.Receive,
             _ => {
-                std.sys.Stdio.eprintln("Usage: discover-once [--active|--endpoints|--send TEXT]")
+                std.sys.Stdio.eprintln("Usage: discover-once [--active|--endpoints|--receive|--send TEXT]")
                 return 2
             },
         }
-        let discovery = if mode is .Endpoints { "SEDP" } else { "SPDP" }
+        let discovery = match mode {
+            .Endpoints => "SEDP discovery",
+            .Receive => "RTPS receive",
+            _ => "SPDP discovery",
+        }
         try {
-            discover(mode)?
+            if mode is .Receive { receive_chatter()? } else { discover(mode)? }
             0
         } catch {
             std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("$discovery discovery: ${kind.message()} ($path)")
+                std.sys.Stdio.eprintln("$discovery: ${kind.message()} ($path)")
                 1
             },
             std.Overflow { .. } => {
-                std.sys.Stdio.eprintln("$discovery discovery: discovery port or announcement out of range")
+                std.sys.Stdio.eprintln("$discovery: discovery port or announcement out of range")
                 1
             },
             std.Malformed { at } => {
                 let codec = if mode is .Passive { "decoder" } else { "encoder" }
-                std.sys.Stdio.eprintln("$discovery discovery: $codec rejected datagram (reported offset $at)")
+                std.sys.Stdio.eprintln("$discovery: $codec rejected datagram (reported offset $at)")
                 1
             },
             std.os.Errno { .. } => {
-                std.sys.Stdio.eprintln("$discovery discovery: could not generate participant GUID")
+                std.sys.Stdio.eprintln("$discovery: could not generate participant GUID")
                 1
             },
         }

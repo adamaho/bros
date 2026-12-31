@@ -114,6 +114,32 @@ pub fn parse_data(sub: Submessage) -> Data fails { std.Malformed } {
     }
 }
 
+/// Parses ordinary DATA and returns None for disposed or unregistered samples.
+/// Error offsets are relative to the body.
+pub fn parse_live_data(sub: Submessage) -> Option<Data> fails { std.Malformed } {
+    let data = parse_data(sub)?
+    let .Some(qos) = data.inline_qos else { return .Some(data) }
+    let start = sub.body.len() - data.payload.len() - qos.len()
+    let little = (sub.flags & 1) != 0
+    // parse_data checked parameter bounds, alignment, and the sentinel.
+    let at: u64 = 0
+    while at < qos.len() {
+        let pid = read_u16(qos, at, little)
+        if pid == 1 { break }
+        let size = read_u16(qos, at + 2, little)
+        let value = at + 4
+        if pid == 0x0071 { // PID_STATUS_INFO
+            if size != 4 { fail std.Malformed { at: start + at + 2 } }
+            // Status is four octets; disposed and unregistered are in the last octet.
+            if (qos[value + 3] & 3) != 0 { return .None }
+        } else if (pid & 0x4000) != 0 {
+            fail std.Malformed { at: start + at }
+        }
+        at = value + size.to_u64()
+    }
+    .Some(data)
+}
+
 /// Encodes a DATA submessage with an explicit 16-bit body length.
 /// If another submessage follows, the supplied payload length must be a multiple of four bytes.
 pub fn encode_data(data: Data, little_endian: bool) -> Vec<u8> fails { std.Malformed, std.Overflow } {

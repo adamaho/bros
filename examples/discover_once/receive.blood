@@ -1,0 +1,153 @@
+namespace discover_once
+
+priv const CHATTER_READER: [u8; 4] = [0, 0, 1, 0x04]
+priv const MAX_CHATTER_WRITERS: u64 = 32
+
+priv fn endpoint_guid(prefix: [u8; 12], entity: [u8; 4]) -> [u8; 16] {
+    [prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], prefix[5],
+        prefix[6], prefix[7], prefix[8], prefix[9], prefix[10], prefix[11],
+        entity[0], entity[1], entity[2], entity[3]]
+}
+
+// One retained subscription announcement. Retry DATA and a fresh HEARTBEAT
+// until the sample arrives or the one-shot probe times out.
+priv fn subscription_packet(local: [u8; 12], remote: [u8; 12], port: u16, count: i32)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let payload = bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
+        endpoint_guid: endpoint_guid(local, CHATTER_READER),
+        topic_name: CHATTER_TOPIC,
+        type_name: CHATTER_TYPE,
+        reliability: .BestEffort,
+        durability: .Volatile,
+        unicast: [bros.rtps.Udpv4Locator { address: LOOPBACK, port }],
+    }, .Subscription)?
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header {
+        minor: 3,
+        vendor_id: [0; 2],
+        guid_prefix: local,
+    }))
+    packet.push_bytes([INFO_DST, 1, 12, 0])
+    packet.push_bytes(remote)
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: SUBSCRIPTIONS_READER,
+        writer_id: SUBSCRIPTIONS_WRITER,
+        writer_sn: 1,
+        inline_qos: .None,
+        payload,
+    }, true)?)
+    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: SUBSCRIPTIONS_READER,
+        writer_id: SUBSCRIPTIONS_WRITER,
+        first_sn: 1,
+        last_sn: 1,
+        count,
+        final_flag: false,
+        liveliness: false,
+    }, true)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn decode_chatter(payload: [u8]) -> str fails { std.Malformed } {
+    // Fast DDS rounds DATA to four octets without setting the CDR padding
+    // option. Remove only that framing padding before using the String codec.
+    if payload.len() >= 9 && payload.len() % 4 == 0 && std.bytes.load_u32_be(payload, 0) == 0x00010000 {
+        let serialized_length = 8 + std.bytes.load_u32_le(payload, 4).to_u64()
+        if serialized_length <= payload.len() && payload.len() - serialized_length <= 3 {
+            return bros.decode_string(payload[..serialized_length])?
+        }
+    }
+    bros.decode_string(payload)?
+}
+
+priv fn read_chatter(raw: [u8], local: [u8; 12], remote: [u8; 12], writers: Vec<[u8; 16]>)
+    -> Option<str> fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    if message.header.guid_prefix != remote { return .None }
+    let addressed_to_us = true
+    while message.next()? is .Some(sub) {
+        // This probe only consumes direct DATA from the header's source.
+        if sub.id == INFO_SRC { break }
+        if sub.id == INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
+            continue
+        }
+        if !addressed_to_us || sub.id != bros.rtps.DATA || (sub.flags & 0x1c) != 4 { continue }
+        let .Some(data) = bros.rtps.parse_live_data(sub) catch { std.Malformed { .. } => continue } else { continue }
+        if !writers.contains(endpoint_guid(remote, data.writer_id)) { continue }
+        if data.reader_id != CHATTER_READER && data.reader_id != [0; 4] { continue }
+        let text = decode_chatter(data.payload) catch { std.Malformed { .. } => continue }
+        return .Some(move text)
+    }
+    .None
+}
+
+priv fn receive_publications(mut reader: bros.rtps.ReaderState, mut writers: Vec<[u8; 16]>,
+    raw: [u8], local: [u8; 12], remote: [u8; 12]) -> Option<bros.rtps.AckNack> fails { std.Malformed } {
+    let traffic = read_publications(mut reader, raw, local, remote)?
+    for endpoint in traffic.endpoints {
+        if writers.len() == MAX_CHATTER_WRITERS { break }
+        let guid = endpoint.endpoint_guid
+        if !writers.contains(guid) { writers.push(guid) }
+    }
+    traffic.ack
+}
+
+priv fn receive_chatter() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, std.Overflow, std.Malformed } {
+    let ports = bros.addressing.unicast_ports(0, 1)?
+    let peer = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(0, 0)?.discovery)
+    let discovery = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+    defer std.sys.Net.close_quiet(move discovery)
+    let address = std.sys.SocketAddr.localhost(ports.user)
+    let user = bros.udp.bind(address)?
+    defer std.sys.Net.close_quiet(move user)
+
+    let own = announcement(ports.discovery, .Endpoints)?
+    own.participant.builtin_endpoint_set |= SUBSCRIPTIONS_ANNOUNCER
+    own.default_unicast = [bros.rtps.Udpv4Locator { address: LOOPBACK, port: ports.user }]
+    let local = guid_prefix(own.participant.participant_guid)
+    let remote: Option<[u8; 12]> = .None
+    let writers = Vec.with_capacity<[u8; 16]>(MAX_CHATTER_WRITERS)
+    let publications = bros.rtps.ReaderState.new()
+    let bytes = std.bytes.Bytes.with_capacity(MAX_UDP_BYTES)
+    let timer = std.time.Timer.start()
+    let next_announcement: u64 = 0
+    let sequence: i64 = 1
+    while timer.elapsed_ms() < WAIT_MS {
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= next_announcement {
+            bros.udp.send(discovery, peer, bros.rtps.encode_spdp_packet(own, sequence)?)?
+            if remote is .Some(prefix) {
+                bros.udp.send(discovery, peer, subscription_packet(local, prefix, ports.user, sequence.to_i32())?)?
+            }
+            sequence += 1
+            next_announcement = elapsed + ANNOUNCE_MS
+        }
+        bytes.clear()
+        let metadata = bros.udp.receive(discovery, mut bytes, MAX_UDP_BYTES)?
+        if metadata is .Some(datagram) && datagram.addr.ip() == peer.ip() {
+            if remote.is_none() {
+                remote = match_peer(bytes, local, peer.port()) ?? .None
+            }
+            if remote is .Some(prefix)
+                && (receive_publications(mut publications, mut writers, bytes, local, prefix) ?? .None) is .Some(ack) {
+                bros.udp.send(discovery, peer, publication_ack(local, prefix, ack))?
+            }
+        }
+        bytes.clear()
+        let data = bros.udp.receive(user, mut bytes, MAX_UDP_BYTES)?
+        if data is .Some(datagram) && datagram.addr.ip() == peer.ip() && remote is .Some(prefix) && !writers.is_empty() {
+            if (read_chatter(bytes, local, prefix, writers) ?? .None) is .Some(text) {
+                std.sys.Stdio.write_out("$text\n")?
+                return
+            }
+        }
+        if metadata.is_none() && data.is_none() {
+            let remaining = WAIT_MS - std.num.min(WAIT_MS, elapsed)
+            std.sys.Clock.sleep(std.time.millis(std.num.min(10, remaining).to_i64()))
+        }
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "waiting for /chatter std_msgs/msg/String on ${address.text()}" }
+}

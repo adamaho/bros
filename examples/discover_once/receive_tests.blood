@@ -1,0 +1,94 @@
+namespace discover_once
+
+priv fn chatter_packet(prefix: [u8; 12], target: [u8; 12], reader_id: [u8; 4], writer_id: [u8; 4],
+    inline_qos: Option<[u8]>)
+    -> std.bytes.Bytes fails { std.Malformed, std.Overflow } {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(test_header(prefix))
+    packet.push_bytes([INFO_DST, 1, 12, 0])
+    packet.push_bytes(target)
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id,
+        writer_id,
+        writer_sn: 5,
+        inline_qos,
+        // Captured from Lyrical Fast DDS: 18 serialized bytes, two RTPS padding bytes.
+        payload: b"\0\x01\0\0\x0a\0\0\0probe-six\0\0\0",
+    }, true)?)
+    packet
+}
+
+test "chatter DATA is accepted only from the matched writer for this reader" {
+    let writer_id: [u8; 4] = [0, 0, 7, 3]
+    let writers: Vec<[u8; 16]> = [TEST_WRITER]
+    let packet = chatter_packet(TEST_REMOTE, TEST_LOCAL, CHATTER_READER, writer_id, .None)?
+    assert read_chatter(packet, TEST_LOCAL, TEST_REMOTE, writers)? is .Some(text) && text == "probe-six"
+    let undirected = chatter_packet(TEST_REMOTE, [0; 12], [0; 4], writer_id, .None)?
+    assert read_chatter(undirected, TEST_LOCAL, TEST_REMOTE, writers)? is .Some(text) && text == "probe-six"
+    let other_participant = chatter_packet([3; 12], TEST_LOCAL, CHATTER_READER, writer_id, .None)?
+    assert read_chatter(other_participant, TEST_LOCAL, TEST_REMOTE, writers)?.is_none()
+    assert read_chatter(packet, [3; 12], TEST_REMOTE, writers)?.is_none()
+    let other_reader = chatter_packet(TEST_REMOTE, TEST_LOCAL, [0, 0, 2, 4], writer_id, .None)?
+    assert read_chatter(other_reader, TEST_LOCAL, TEST_REMOTE, writers)?.is_none()
+    let other_writer = chatter_packet(TEST_REMOTE, TEST_LOCAL, CHATTER_READER, [0, 0, 8, 3], .None)?
+    assert read_chatter(other_writer, TEST_LOCAL, TEST_REMOTE, writers)?.is_none()
+}
+
+test "a later matching publication cannot replace an earlier chatter writer" {
+    let reader = bros.rtps.ReaderState.new()
+    let writers: Vec<[u8; 16]> = []
+    let batch = test_publication("rt/chatter", "std_msgs::msg::dds_::String_", TEST_LOCAL, 1)?
+    let second_id: [u8; 4] = [0, 0, 8, 3]
+    let second = endpoint_guid(TEST_REMOTE, second_id)
+    batch.push_bytes(test_publication_data("rt/chatter", "std_msgs::msg::dds_::String_", second, 2)?)
+    receive_publications(mut reader, mut writers, batch, TEST_LOCAL, TEST_REMOTE)?
+
+    let later = std.bytes.Bytes.new()
+    later.push_bytes(test_header(TEST_REMOTE))
+    // More unique matching writers than the cap; the existing writers stay registered.
+    for index in 0..MAX_CHATTER_WRITERS {
+        let guid = endpoint_guid(TEST_REMOTE, [0, 0, (10 + index).to_u8(), 3])
+        later.push_bytes(test_publication_data("rt/chatter", "std_msgs::msg::dds_::String_", guid, (3 + index).to_i64())?)
+    }
+    receive_publications(mut reader, mut writers, later, TEST_LOCAL, TEST_REMOTE)?
+    assert writers.len() == MAX_CHATTER_WRITERS
+    let first_data = chatter_packet(TEST_REMOTE, TEST_LOCAL, CHATTER_READER, [0, 0, 7, 3], .None)?
+    let second_data = chatter_packet(TEST_REMOTE, TEST_LOCAL, CHATTER_READER, second_id, .None)?
+    assert read_chatter(first_data, TEST_LOCAL, TEST_REMOTE, writers)? is .Some(text) && text == "probe-six"
+    assert read_chatter(second_data, TEST_LOCAL, TEST_REMOTE, writers)? is .Some(text) && text == "probe-six"
+}
+
+test "chatter DATA with live status is accepted but disposal and unregister are ignored" {
+    let writers: Vec<[u8; 16]> = [TEST_WRITER]
+    let writer_id: [u8; 4] = [0, 0, 7, 3]
+    for status in 0..4 {
+        let qos: [u8; 12] = [0x71, 0, 4, 0, 0, 0, 0, status.to_u8(), 1, 0, 0, 0]
+        let packet = chatter_packet(TEST_REMOTE, TEST_LOCAL, CHATTER_READER, writer_id, .Some(qos))?
+        let data = read_chatter(packet, TEST_LOCAL, TEST_REMOTE, writers)?
+        if status == 0 {
+            assert data is .Some(text) && text == "probe-six"
+        } else {
+            assert data.is_none()
+        }
+    }
+}
+
+test "subscription advertises a best-effort volatile reader and retained SEDP sequence 1" {
+    let packet = subscription_packet(TEST_LOCAL, TEST_REMOTE, 7413, 3)?
+    let message = bros.rtps.parse_message(packet)?
+    assert message.header.guid_prefix == TEST_LOCAL
+    assert message.next()? is .Some(dst) && dst.id == INFO_DST && std.bytes.eq(dst.body, TEST_REMOTE)
+    let .Some(data) = message.next()? else { fail std.Malformed { at: 0 } }
+    let .Some(sample) = bros.rtps.decode_sedp_data(data, TEST_LOCAL)? else { fail std.Malformed { at: 0 } }
+    let endpoint = sample.endpoint
+    assert sample.kind is .Subscription && sample.writer_sn == 1
+    assert endpoint.topic_name == "rt/chatter" && endpoint.type_name == "std_msgs::msg::dds_::String_"
+    assert endpoint.reliability is .BestEffort && endpoint.durability is .Volatile
+    assert std.bytes.eq(endpoint.endpoint_guid[12..16], CHATTER_READER)
+    assert endpoint.unicast.len() == 1 && endpoint.unicast[0].address == LOOPBACK && endpoint.unicast[0].port == 7413
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 0 } }
+    let beat = bros.rtps.parse_heartbeat(sub)?
+    assert beat.reader_id == SUBSCRIPTIONS_READER && beat.writer_id == SUBSCRIPTIONS_WRITER
+    assert beat.first_sn == 1 && beat.last_sn == 1 && beat.count == 3
+    assert message.next()?.is_none()
+}

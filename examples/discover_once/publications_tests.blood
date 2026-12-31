@@ -28,37 +28,42 @@ priv fn test_publication(topic_name: str, type_name: str, target: [u8; 12], sn: 
     packet.push_bytes(test_header(TEST_REMOTE))
     packet.push_bytes([INFO_DST, 1, 12, 0])
     packet.push_bytes(target)
+    packet.push_bytes(test_publication_data(topic_name, type_name, TEST_WRITER, sn)?)
+    packet
+}
+
+priv fn test_publication_data(topic_name: str, type_name: str, guid: [u8; 16], sn: i64)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
     let payload = bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
-        endpoint_guid: TEST_WRITER,
+        endpoint_guid: guid,
         topic_name: topic_name.clone(),
         type_name: type_name.clone(),
         reliability: .Reliable,
         durability: .Volatile,
         unicast: [],
     }, .Publication)?
-    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+    bros.rtps.encode_data(bros.rtps.Data {
         reader_id: PUBLICATIONS_READER,
         writer_id: PUBLICATIONS_WRITER,
         writer_sn: sn,
         inline_qos: .None,
         payload,
-    }, true)?)
-    packet
+    }, true)?
 }
 
 test "endpoint probe requires the selected participant, destination, DDS topic and type" {
     let reader = bros.rtps.ReaderState.new()
     let packet = test_publication("rt/chatter", "std_msgs::msg::dds_::String_", TEST_LOCAL, 1)?
-    assert read_publications(mut reader, packet, TEST_LOCAL, [3; 12])?.endpoint.is_none()
-    assert read_publications(mut reader, packet, [3; 12], TEST_REMOTE)?.endpoint.is_none()
+    assert read_publications(mut reader, packet, TEST_LOCAL, [3; 12])?.endpoints.is_empty()
+    assert read_publications(mut reader, packet, [3; 12], TEST_REMOTE)?.endpoints.is_empty()
     let wrong_topic = test_publication("rt/other", "std_msgs::msg::dds_::String_", TEST_LOCAL, 2)?
-    assert read_publications(mut reader, wrong_topic, TEST_LOCAL, TEST_REMOTE)?.endpoint.is_none()
+    assert read_publications(mut reader, wrong_topic, TEST_LOCAL, TEST_REMOTE)?.endpoints.is_empty()
     let wrong_type = test_publication("rt/chatter", "std_msgs::msg::dds_::Int32_", TEST_LOCAL, 3)?
-    assert read_publications(mut reader, wrong_type, TEST_LOCAL, TEST_REMOTE)?.endpoint.is_none()
+    assert read_publications(mut reader, wrong_type, TEST_LOCAL, TEST_REMOTE)?.endpoints.is_empty()
 
     let traffic = read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?
-    assert traffic.endpoint is .Some(endpoint) && endpoint.endpoint_guid == TEST_WRITER
-    assert read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?.endpoint.is_none()
+    assert traffic.endpoints.len() == 1 && traffic.endpoints[0].endpoint_guid == TEST_WRITER
+    assert read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?.endpoints.is_empty()
 }
 
 test "endpoint probe directs ACKNACK to the peer publications writer" {
@@ -117,7 +122,7 @@ test "endpoint probe applies GAP only for the matched source, destination and en
     packet.push_bytes(test_header(TEST_REMOTE))
     test_publication_gap(mut packet, [0; 4], PUBLICATIONS_WRITER)
     let gap_traffic = read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?
-    assert gap_traffic.ack.is_none() && gap_traffic.endpoint.is_none()
+    assert gap_traffic.ack.is_none() && gap_traffic.endpoints.is_empty()
     assert read_publications(mut reader, beat, TEST_LOCAL, TEST_REMOTE)?.ack.is_none()
 }
 
@@ -152,7 +157,7 @@ test "endpoint probe requests only what is still missing after DATA following a 
     let publication = test_publication("rt/chatter", "std_msgs::msg::dds_::String_", TEST_LOCAL, 1000)?
     packet.push_bytes(publication.view_of()[20..publication.len()])
     let traffic = read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?
-    assert traffic.endpoint is .Some(endpoint) && endpoint.endpoint_guid == TEST_WRITER
+    assert traffic.endpoints.len() == 1 && traffic.endpoints[0].endpoint_guid == TEST_WRITER
     let .Some(ack) = traffic.ack else { fail std.Malformed { at: 0 } }
     assert !ack.final_flag && ack.count == 1
     assert ack.reader_sn_state.base() == 1001
