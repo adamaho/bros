@@ -404,6 +404,21 @@ It compares each point against the odometry pose and the scanner height
 of 0.143 m. `BROS_REQUIRE_TURN=1` requires at least ten distinct matched
 timestamps and a yaw change of more than 0.45 rad from the first match.
 
+To check the recorded transform chain independently, replay the same bag
+with stock Lyrical after the simulation exits:
+
+```sh
+docker run --init --rm --network none -e ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST \
+  -v "$capture/turn:/turn:ro" ros:lyrical-ros-base bash -ec '
+    ros2 run tf2_ros tf2_echo odom base_scan -r 5 &
+    ros2 bag play /turn --delay 3 --disable-keyboard-controls --progress-bar-update-rate 0'
+```
+
+In one run, both bag readers counted 973 messages, including 30 clouds and
+one static transform message. Stock `tf2_echo` reported a scanner height of
+0.143 m and a final yaw of 90.009°. The recording can start partway through
+the turn because the controller and recorder discover the simulator independently.
+
 ### Updating a custom transport
 
 Custom `bros.Transport` layers must implement `poll()` to advance pending
