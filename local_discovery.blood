@@ -43,6 +43,11 @@ pub linear struct LoopbackSpdpListener {
     priv bytes: std.bytes.Bytes
 }
 
+/// Check that this listener excludes the local slot of the receiving participant.
+pub fn LoopbackSpdpListener.matches(listener: LoopbackSpdpListener, domain_id: u32, local_slot: u64) -> bool {
+    listener.domain_id == domain_id && listener.local_slot == local_slot
+}
+
 pub fn LoopbackSpdpListener.open(domain_id: u32, local_slot: u64) -> LoopbackSpdpListener
     from {} needs { SpdpSocket, std.sys.Net } fails { std.sys.IoError, std.Overflow } {
     let group = bros.addressing.multicast_destinations(domain_id.to_u64())?.discovery
@@ -116,12 +121,19 @@ pub fn discover_loopback_peer_slots(domain_id: u32, local_slot: u64, wait_ms: u6
 priv fn loopback_spdp_peer(domain_id: u32, local_slot: u64, source: std.sys.SocketAddr, raw: [u8])
     -> Option<(u64, [u8; 12])> fails { std.Malformed, std.Overflow } {
     if source.ip() != std.sys.SocketAddr.localhost(0).ip() { return .None }
+    spdp_slot_claim(domain_id, local_slot, [0; 12], raw)?
+}
+
+/// Check the slot and participant identity in an SPDP refresh received on loopback.
+/// The caller checks the UDP source before accepting this claim.
+pub fn spdp_slot_claim(domain_id: u32, local_slot: u64, local: [u8; 12], raw: [u8])
+    -> Option<(u64, [u8; 12])> fails { std.Malformed, std.Overflow } {
     let message = parse_message(raw)?
     let prefix = message.header.guid_prefix
     if prefix == [0; 12] { return .None }
 
     let from_header = true
-    let undirected = true
+    let addressed = true
     let selected: Option<u64> = .None
     while message.next()? is .Some(sub) {
         if sub.id == 0x0c { // INFO_SRC
@@ -131,10 +143,10 @@ priv fn loopback_spdp_peer(domain_id: u32, local_slot: u64, source: std.sys.Sock
         }
         if sub.id == 0x0e { // INFO_DST
             if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
-            undirected = std.bytes.eq(sub.body, [0; 12])
+            addressed = std.bytes.eq(sub.body, [0; 12]) || std.bytes.eq(sub.body, local)
             continue
         }
-        if !from_header || !undirected || !is_spdp_data(sub)? { continue }
+        if !from_header || !addressed || !is_spdp_data(sub)? { continue }
         let reader = std.bytes.load_u32_be(sub.body, 4)
         if reader != 0 && reader != SPDP_READER { continue }
         let .Some(data) = parse_live_data(sub)? else { continue }
@@ -143,7 +155,7 @@ priv fn loopback_spdp_peer(domain_id: u32, local_slot: u64, source: std.sys.Sock
         if !std.bytes.eq(participant.participant_guid[..12], prefix) { continue }
         // A participant may omit PID_DOMAIN_ID; the multicast and unicast
         // ports are then the domain evidence.
-        if domain is .Some(advertised) && advertised != domain_id { continue }
+        if domain is .Some(advertised) && advertised != domain_id { return .None }
         for locator in participant.metatraffic_unicast {
             if locator.address != std.sys.Ipv4Addr.LOCALHOST.octets() { continue }
             let .Some(slot) = bros.addressing.discovery_unicast_slot(domain_id.to_u64(), locator.port)? else { continue }

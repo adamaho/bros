@@ -1,5 +1,10 @@
 namespace bros.dds
 
+priv fn multi_topic_slots(domain: u32, slot: u64, peers: [u64]) -> PeerSlots fails { bros.TransportError } {
+    if peers.is_empty() { return empty_peer_slots(domain, slot)? }
+    new_peer_slots(domain, slot, peers)?
+}
+
 priv fn bind_multi_sockets(slots: PeerSlots) -> LoopbackSockets from {}
     needs { std.sys.Net } fails { bros.TransportError } {
     bind_loopback_primary(slots.local)?
@@ -66,17 +71,32 @@ priv fn take_multi_sample(state: std.sync.Shared<std.sync.Mutex<MultiParticipant
     })?
 }
 
+/// For an initially empty MultiLoopback, poll multicast before processing unicast.
+/// The caller owns the listener and closes it after the final poll.
+pub service MultiDiscovery {
+    fn poll_peers(mut listener: bros.rtps.LoopbackSpdpListener) fails { bros.TransportError }
+}
+
 /// Direct UDPv4 loopback with one local participant and up to sixteen topic
-/// endpoints. Discovery and graph updates target one to eight configured slots.
+/// endpoints. Supply one to eight fixed slots, or [] with MultiDiscovery.poll_peers.
 pub layer MultiLoopback(domain: u32, slot: u64, peer_slots: [u64]):
     bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
-    bros.LivelinessEvents
+    bros.LivelinessEvents, MultiDiscovery
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
-    let slots: PeerSlots = new_peer_slots(domain, slot, peer_slots)?
+    let slots: PeerSlots = multi_topic_slots(domain, slot, peer_slots)?
     let sockets: LoopbackSockets = bind_multi_sockets(slots)?
     defer close_loopback_sockets(move sockets)
     let state: std.sync.Shared<std.sync.Mutex<MultiParticipant>> = open_multi_participant(domain, slot, slots)?
     defer close_multi_participant(move state)
+
+    fn poll_peers(mut listener: bros.rtps.LoopbackSpdpListener) fails { bros.TransportError } {
+        if !peer_slots.is_empty() || !listener.matches(domain, slot) {
+            fail .Backend { message: "SPDP listener requires an unconfigured participant with matching domain and local slot" }
+        }
+        std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try poll_multi_discovery(mut active, sockets, mut listener)
+        })?
+    }
 
     fn advertise(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.PublisherId fails { bros.TransportError } {
         let value = std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {

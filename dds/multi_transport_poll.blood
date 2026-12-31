@@ -1,13 +1,45 @@
 namespace bros.dds
 
+priv fn poll_multi_discovery(mut state: MultiParticipant, sockets: LoopbackSockets,
+    mut listener: bros.rtps.LoopbackSpdpListener)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    let now = std.sys.Clock.now()
+    expire_multi_peers(mut state, now)
+    let _ = listener.poll(SESSION_POLL_BUDGET) { slot, prefix, raw =>
+        observe_discovered_peer(mut state, sockets.meta, slot, prefix, raw, now) catch {
+            std.Malformed { .. } => return,
+            _ => ?,
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "SPDP discovery: ${kind.message()} ($path)" },
+        std.Overflow { .. } => fail .Backend { message: "SPDP discovery: port or sequence out of range" },
+    }
+    // Refresh unicast routing after admission so new peers can progress immediately.
+    poll_multi_participant(mut state, sockets)?
+}
+
+priv fn observe_discovered_peer(mut state: MultiParticipant, meta: std.os.Fd, slot: u64,
+    prefix: [u8; 12], raw: [u8], now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if (state.slots.peers.find_index { peer => peer.slot == slot }) is .Some(index) {
+        if state.peers[index].last_spdp.is_some() {
+            observe_multi_meta(mut state, meta, index, prefix, raw, now)?
+            return
+        }
+    }
+    let _ = admit_multi_peer(mut state, meta, slot, raw, now)?
+}
+
 priv fn announce_multi_spdp(mut state: MultiParticipant, meta: std.os.Fd, now: u64)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    if !(state.peers.any { peer => now >= peer.next_spdp }) { return }
+    let dynamic = state.dynamic
+    if !(state.peers.any { peer => (!dynamic || peer.last_spdp.is_some()) && now >= peer.next_spdp }) { return }
     if state.spdp_sn == std.i64.MAX { fail std.Overflow {} }
     let sn = state.spdp_sn + 1
     let packet = state.sedp.participant_packet(state.domain, state.slot, sn)?
     state.spdp_sn = sn
     for peer in mut state.peers {
+        if dynamic && peer.last_spdp.is_none() { continue }
         if now >= peer.next_spdp && send_session_packet(meta, peer.meta, packet)? {
             peer.next_spdp = now.saturating_add(ANNOUNCE_NS)
         }
@@ -23,12 +55,10 @@ priv fn poll_multi_fds(mut state: MultiParticipant, meta: std.os.Fd, user: std.o
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let now = std.sys.Clock.now()
     for endpoint in mut state.endpoints { expire_session_history(mut endpoint.session, now) }
+    expire_multi_peers(mut state, now)
     let count = state.peers.len()
     let prefixes: [Option<[u8; 12]>; 8] = [.None; 8]
     for index in 0..count {
-        if state.peers[index].last_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
-            reset_multi_peer(mut state, index)
-        }
         prefixes[index] = shared_remote_prefix(state.peers[index].remote)
     }
     let bytes = std.mem.take(mut state.bytes)
@@ -41,6 +71,13 @@ priv fn poll_multi_fds(mut state: MultiParticipant, meta: std.os.Fd, user: std.o
             std.Malformed { .. } => continue,
         }
         let .Some((index, prefix)) = routing else { continue }
+        if state.dynamic && (contains_spdp(bytes) ?? true) {
+            let claim = bros.rtps.spdp_slot_claim(state.domain, state.slot, state.local, bytes) catch {
+                std.Malformed { .. } => continue,
+                err => fail err,
+            }
+            if claim != .Some((state.slots.peers[index].slot, prefix)) { continue }
+        }
         defer { prefixes[index] = shared_remote_prefix(state.peers[index].remote) }
         observe_multi_meta(mut state, meta, index, prefix, bytes, now) catch {
             std.Malformed { .. } => continue,

@@ -1,0 +1,55 @@
+namespace discover_once
+
+// Register both subscriptions before observing any remote participants.
+priv fn receive_both(mut listener: bros.rtps.LoopbackSpdpListener)
+    needs { bros.Transport, bros.dds.MultiDiscovery, std.sys.Clock, std.sys.Stdio }
+    fails { bros.TransportError, bros.NameError, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("blood_follow", "/")?
+    let first = node.create_subscription<bros.std_msgs.msg.String>("/first", bros.QoS.default())?
+    defer first.destroy()?
+    let second = node.create_subscription<bros.std_msgs.msg.String>("/second", bros.QoS.default())?
+    defer second.destroy()?
+    let seen_first = false
+    let seen_second = false
+    std.sys.Stdio.write_out("Listening for /first and /second\n")?
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 15_000 {
+        bros.dds.MultiDiscovery.poll_peers(mut listener)?
+        if !seen_first && first.take()? is .Some(sample) {
+            std.sys.Stdio.write_out("/first: ${std.json.encode(sample.data)}\n")?
+            seen_first = true
+        }
+        if !seen_second && second.take()? is .Some(sample) {
+            std.sys.Stdio.write_out("/second: ${std.json.encode(sample.data)}\n")?
+            seen_second = true
+        }
+        if seen_first && seen_second { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "waiting for both topics" }
+}
+
+priv fn follow_publishers() -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, bros.rtps.SpdpSocket } {
+    try {
+        let listener = bros.rtps.LoopbackSpdpListener.open(0, 9)?
+        defer bros.rtps.LoopbackSpdpListener.close(move listener)
+        provide { bros.dds.MultiLoopback(0, 9, []) } {
+            receive_both(mut listener)?
+        }
+        0
+    } catch {
+        bros.TransportError.Backend { message } => {
+            std.sys.Stdio.eprintln("discovery: $message")
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("discovery: ${kind.message()} ($path)")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("discovery: invalid endpoint or sample")
+            1
+        },
+    }
+}
