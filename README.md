@@ -1224,6 +1224,31 @@ to enable address reuse before binding and restrict reception to its own
 multicast membership. Two concurrent listeners each observed slots 0 and 1
 with two stock Lyrical publishers in an isolated container.
 
+#### Exchange retained samples without configured peers
+
+On Linux, call `bros.dds.enable_shared_spdp_multicast()` inside
+`MultiLoopback(domain, local_slot, [])` to announce the participant even
+before any remote peers are known. Keep polling `MultiDiscovery` with a
+matching listener. The [exchange example](examples/discover_once/exchange.blood)
+does both. Each process gets only its own slot and the two sample names.
+
+```sh
+mkdir -p .blood
+blood build discover_once.main -o .blood/discover-once
+docker run --init --rm --network none \
+  -v "$PWD/.blood/discover-once:/discover:ro" ubuntu:26.04 bash -ec '
+    /discover --exchange 9 alpha beta & a=$!
+    sleep 1
+    /discover --exchange 3 beta alpha & b=$!
+    wait "$a"
+    wait "$b"'
+```
+
+Each participant writes its name once on `/exchange`, then polls for five
+seconds. Expect `alpha received beta` and `beta received alpha` in either
+order. Each rejects duplicate or unexpected samples. Both endpoints use
+reliable transient-local QoS so the initial write can reach a late reader.
+
 #### Offer a retained sample to two late readers
 
 [`discover_once --offer`](examples/discover_once/offer.blood) starts at domain

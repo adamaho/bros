@@ -1,0 +1,44 @@
+namespace discover_once
+
+// Both participants publish once before either has polled discovery.
+priv fn exchange(slot: u64, name: str, expected: str) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, bros.rtps.SpdpSocket } {
+    try {
+        let listener = bros.rtps.LoopbackSpdpListener.open(0, slot)?
+        defer bros.rtps.LoopbackSpdpListener.close(move listener)
+        provide { bros.dds.MultiLoopback(0, slot, []) } {
+            bros.dds.enable_shared_spdp_multicast()?
+            let node = bros.Node.new(name, "/")?
+            let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.default() }
+            let writer = node.create_publisher<bros.std_msgs.msg.String>("/exchange", qos)?
+            defer writer.destroy()?
+            let reader = node.create_subscription<bros.std_msgs.msg.String>("/exchange", qos)?
+            defer reader.destroy()?
+            writer.publish(bros.std_msgs.msg.String { data: name.clone() })?
+            let timer = std.time.Timer.start()
+            let received = false
+            while timer.elapsed_ms() < WAIT_MS {
+                bros.dds.MultiDiscovery.poll_peers(mut listener)?
+                if reader.take()? is .Some(sample) {
+                    if received || sample.data != expected {
+                        fail bros.TransportError.Backend { message: "unexpected or duplicate exchange sample" }
+                    }
+                    received = true
+                    std.sys.Stdio.write_out("$name received $expected\n")?
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            if !received { fail bros.TransportError.Backend { message: "exchange timed out" } }
+        }
+        0
+    } catch {
+        bros.TransportError.Backend { message } => {
+            std.sys.Stdio.eprintln("$name: $message")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("exchange failed: check local slot, node name and loopback sockets")
+            1
+        },
+    }
+}
