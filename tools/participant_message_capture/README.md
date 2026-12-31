@@ -9,6 +9,16 @@ It uses Linux packet sockets (`CAP_NET_RAW`). Run it with
 disposable stock peers in an isolated container. Only the stock peers
 participate in DDS discovery and liveliness.
 
+With `--liveliness-streams`, `WLP` records show automatic assertion DATA as
+`WLP <writer-prefix> <destination-prefix> <sequence> <datagram>`, and
+`WLP_ACK` records show `WLP_ACK <base> <reader-prefix> <destination-prefix> <datagram>`.
+A missing INFO_DST is printed as `-`. `PUBLICATION_STREAM` and
+`SUBSCRIPTION_STREAM` records identify the RTPS source prefix, endpoint entity
+ID and DDS topic name; `USER_DATA` records give the source prefix and writer
+entity ID for non-builtin DATA and DATA_FRAG. The
+[two-reader writer runs](../../examples/liveliness_loopback/README.md#two-independent-stock-readers)
+use these records to check a shared assertion stream.
+
 From the repository root, run this on Linux amd64 with the pinned Lyrical
 image available locally:
 

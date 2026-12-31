@@ -1,6 +1,6 @@
 namespace liveliness_loopback
 
-priv fn write_automatic(poll: () -> Result<(), bros.TransportError>)
+priv fn write_automatic(expected_readers: u64, poll: () -> Result<(), bros.TransportError>)
     needs { bros.Transport, bros.MatchedEvents, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.sys.IoError } {
     let node = bros.Node.new("automatic_liveliness_writer", "/")?
@@ -8,18 +8,25 @@ priv fn write_automatic(poll: () -> Result<(), bros.TransportError>)
     let publisher = node.create_publisher<bros.std_msgs.msg.String>(TOPIC, qos)?
     defer publisher.destroy()?
     let discovery = std.time.Timer.start()
+    let matched: u64 = 0
     loop {
         if discovery.elapsed_ms() >= TIMEOUT_MS {
             fail std.sys.IoError { kind: .TimedOut, path: "automatic writer discovery" }
         }
         poll()?
         if publisher.take_publication_matched()? is .Some(status) {
-            if status != MATCH {
-                fail bros.TransportError.Backend { message: "automatic writer expected one reader match" }
+            if status.current_count != status.total_count || status.total_count > expected_readers
+                || status.total_count <= matched || status.total_count - matched != status.total_count_change
+                || status.current_count_change <= 0 || status.current_count_change.to_u64() != status.total_count_change {
+                fail bros.TransportError.Backend { message: "unexpected reader match change during automatic writer discovery" }
             }
-            break
+            matched = status.total_count
+            if matched == expected_readers { break }
         }
         std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if expected_readers == 2 {
+        std.sys.Stdio.write_out("automatic writer: matched two readers\n")?
     }
     let quiet = std.time.Timer.start()
     while quiet.elapsed_ns() < 3 * LEASE_NS {
