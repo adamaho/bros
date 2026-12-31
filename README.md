@@ -982,6 +982,15 @@ samples before delivery, including samples already queued. They use the
 writer's `INFO_TS` source timestamp when available and otherwise measure
 from reception. Source timestamps require synchronized wall clocks.
 
+To expose logger levels, open `bros.logging.LoggerServer` for a node and
+poll it in the same `bros.logging.Levels.Memory` scope as its loggers.
+The `rosout` example's `--logger-services` mode serves
+`/lab/rosout_demo/get_logger_levels` and `/lab/rosout_demo/set_logger_levels`
+on loopback. Get reports explicit levels; a named logger with no explicit
+level reports `0` even when its log filtering inherits a parent threshold.
+Set accepts `0` to unset a logger and reports success or failure separately
+for each entry. An empty logger name addresses the default threshold.
+
 ### Exchange a parameter service request
 
 The [GetParameters example](examples/parameter_loopback/main.blood) uses

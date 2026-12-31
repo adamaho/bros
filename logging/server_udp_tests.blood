@@ -1,0 +1,45 @@
+namespace bros.logging
+
+test "logger UDP server discards malformed requests and recovers with depth one" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, Levels.Memory } {
+        let node = bros.Node.new("camera", "/lab")?
+        let server = LoggerServer.open(node, 188, 110, 112, 112, 1)?
+        defer server.close()
+        let client = bros.services.SerializedClient.open_owned(188, 112, 111, 111,
+            "/lab/camera/set_logger_levels", "rcl_interfaces/srv/SetLoggerLevels", 1,
+            bros.EndpointOwner { name: "logger_client", node_namespace: "/" })?
+        defer client.close()
+
+        let matched = false
+        for _ in 0..24 {
+            assert server.poll()? == 0
+            matched = client.poll()?
+            if matched { break }
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        assert matched
+        let malformed = client.send_request([0, 1, 0, 0])?
+        for _ in 0..8 {
+            assert server.poll()? == 0
+            assert client.take_response(malformed)?.is_none()
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        assert client.remove_pending_request(malformed)
+
+        let request = bros.rcl_interfaces.srv.SetLoggerLevelsRequest { levels: [
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab.camera", level: 10 },
+        ] }.encode()?
+        let valid = client.send_request(request)?
+        let received: Option<Vec<u8>> = .None
+        for _ in 0..24 {
+            let _ = server.poll()?
+            received = client.take_response(valid)?
+            if received.is_some() { break }
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        let payload = received.get()?
+        let response = bros.rcl_interfaces.srv.SetLoggerLevelsResponse.decode(payload)?
+        assert response.results.len() == 1 && response.results[0].successful
+        assert Levels.level("lab.camera") is .Some(.Debug)
+    }
+}

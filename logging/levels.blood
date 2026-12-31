@@ -1,0 +1,75 @@
+namespace bros.logging
+
+/// Shared named logger configuration. An empty name addresses the default
+/// threshold. `None` corresponds to ROS UNSET.
+pub shareable service Levels {
+    fn level(name: str) -> Option<Severity>
+    fn set_level(name: str, level: Option<Severity>)
+}
+
+/// The level policy used by local and rosout logger handles.
+pub shareable service LevelPolicy default LevelPolicy.Local {
+    fn minimum(name: str, local_level: Severity) -> u8
+    fn configure(name: str, level: Severity)
+}
+
+pub layer LevelPolicy.Local: LevelPolicy {
+    fn minimum(_name: str, local_level: Severity) -> u8 { local_level.code() }
+    fn configure(_name: str, _level: Severity) {}
+}
+
+priv struct LevelState {
+    default_level: Option<Severity> = .Some(.Info)
+    named: std.SecureMap<str, Severity>
+}
+
+priv fn LevelState.set(mut state: LevelState, name: str, level: Option<Severity>) {
+    if name.is_empty() {
+        state.default_level = level
+    } else if level is .Some(severity) {
+        state.named.insert(name.clone(), severity)
+    } else {
+        let _ = state.named.remove(name)
+    }
+}
+
+priv fn LevelState.minimum(state: LevelState, name: str) -> u8 {
+    let end = name.len()
+    while end > 0 {
+        let ancestor = name[..end]
+        if state.named.get_cloned_str(ancestor) is .Some(level) { return level.code() }
+        end = std.text.rfind(ancestor, ".") ?? 0
+    }
+    if state.default_level is .Some(level) { return level.code() }
+    bros.rcl_interfaces.msg.LOG_LEVEL_UNKNOWN
+}
+
+priv fn shared_levels() -> std.sync.Shared<std.sync.Mutex<LevelState>>
+    needs { std.sys.Random } fails { std.sys.IoError } {
+    let named = std.SecureMap.new<str, Severity>()?
+    std.sync.Shared.new_mutex(LevelState { named: move named })
+}
+
+/// Provide once around both the logger operations and service polling that
+/// should share configuration. Dotted names inherit from the nearest parent.
+pub layer Levels.Memory: Levels, LevelPolicy needs { std.sys.Random } fails { std.sys.IoError } {
+    let levels: std.sync.Shared<std.sync.Mutex<LevelState>> = shared_levels()?
+
+    fn level(name: str) -> Option<Severity> {
+        std.sync.Shared.with_mutex(levels, |mut state: LevelState| {
+            if name.is_empty() { state.default_level } else { state.named.get_cloned_str(name) }
+        })
+    }
+
+    fn set_level(name: str, level: Option<Severity>) {
+        std.sync.Shared.with_mutex(levels, |mut state: LevelState| { state.set(name, level) })
+    }
+
+    fn minimum(name: str, _local_level: Severity) -> u8 {
+        std.sync.Shared.with_mutex(levels, |mut state: LevelState| { state.minimum(name) })
+    }
+
+    fn configure(name: str, level: Severity) {
+        std.sync.Shared.with_mutex(levels, |mut state: LevelState| { state.set(name, .Some(level)) })
+    }
+}

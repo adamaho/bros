@@ -1,0 +1,130 @@
+namespace bros.logging
+
+priv linear struct LoggerEndpoint {
+    wire: bros.services.SerializedServer
+    reply: bros.services.ReplyBuffer
+}
+
+/// Opt-in GetLoggerLevels and SetLoggerLevels endpoints for one ROS node.
+pub linear struct LoggerServer {
+    priv get: LoggerEndpoint
+    priv set: LoggerEndpoint
+}
+
+priv fn LoggerEndpoint.open(domain: u32, slot: u64, peer_slots: (u64, u64), name: str, type_name: str,
+    depth: u64, owner: bros.EndpointOwner,
+) -> LoggerEndpoint from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let (request, reply) = peer_slots
+    let wire = bros.services.SerializedServer.open_owned(domain, slot, request, reply, name, type_name, depth, owner)?
+    LoggerEndpoint { wire: move wire, reply: bros.services.ReplyBuffer.new() }
+}
+
+/// Advertise both services under the node's fully qualified name. The Get
+/// endpoint uses `slot`; Set uses `slot + 1`. Pass the same peer slot twice
+/// for a client on one participant, such as stock Fast DDS.
+pub fn LoggerServer.open(node: bros.Node, domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    depth: u64,
+) -> LoggerServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let owner = bros.EndpointOwner { name: node.name.clone(), node_namespace: node.node_namespace.clone() }
+    let prefix = if owner.node_namespace == "/" { "" } else { owner.node_namespace.clone() }
+    let name = "$prefix/${owner.name}"
+    let set_slot = std.u64.checked_add(slot, 1) catch {
+        std.Overflow { .. } => fail .Backend { message: "logger service local slots out of range" },
+    }
+    let peers = (peer_request_slot, peer_reply_slot)
+    let get = LoggerEndpoint.open(domain, slot, peers, "$name/get_logger_levels",
+        "rcl_interfaces/srv/GetLoggerLevels", depth, owner)?
+    errdefer get.close()
+    let set = LoggerEndpoint.open(domain, set_slot, peers, "$name/set_logger_levels",
+        "rcl_interfaces/srv/SetLoggerLevels", depth, owner)?
+    LoggerServer { get: move get, set: move set }
+}
+
+priv fn LoggerEndpoint.close(move endpoint: LoggerEndpoint) needs { std.sys.Net } {
+    let LoggerEndpoint { wire, reply: _ } = move endpoint
+    wire.close()
+}
+
+pub fn LoggerServer.close(move server: LoggerServer) needs { std.sys.Net } {
+    let LoggerServer { get, set } = move server
+    set.close()
+    get.close()
+}
+
+priv fn logger_level_code(level: Option<Severity>) -> u32 {
+    if level is .Some(severity) { return severity.code().to_u32() }
+    0
+}
+
+priv fn logger_severity(code: u32) -> Option<Severity> {
+    match code {
+        10 => .Some(.Debug),
+        20 => .Some(.Info),
+        30 => .Some(.Warn),
+        40 => .Some(.Error),
+        50 => .Some(.Fatal),
+        _ => .None,
+    }
+}
+
+priv fn get_logger_levels(payload: [u8]) -> Vec<u8> needs { Levels } fails { std.Malformed, std.Overflow } {
+    let request = bros.rcl_interfaces.srv.GetLoggerLevelsRequest.decode(payload)?
+    let levels = Vec.with_capacity<bros.rcl_interfaces.msg.LoggerLevel>(request.names.len())
+    for name in request.names {
+        levels.push(bros.rcl_interfaces.msg.LoggerLevel { name: name.clone(), level: logger_level_code(Levels.level(name)) })
+    }
+    bros.rcl_interfaces.srv.GetLoggerLevelsResponse { levels }.encode()?
+}
+
+priv fn set_logger_levels(payload: [u8]) -> Vec<u8> needs { Levels } fails { std.Malformed, std.Overflow } {
+    let request = bros.rcl_interfaces.srv.SetLoggerLevelsRequest.decode(payload)?
+    let results = Vec.with_capacity<bros.rcl_interfaces.msg.SetLoggerLevelsResult>(request.levels.len())
+    for entry in request.levels {
+        let valid = entry.level == 0 || logger_severity(entry.level).is_some()
+        let reason = if valid { "" } else { "Invalid logger level" }
+        results.push(bros.rcl_interfaces.msg.SetLoggerLevelsResult { successful: valid, reason })
+    }
+    let response = bros.rcl_interfaces.srv.SetLoggerLevelsResponse { results: move results }
+    let encoded = response.encode()?
+    if encoded.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    for index in 0..request.levels.len() {
+        if response.results[index].successful {
+            let entry = request.levels[index]
+            Levels.set_level(entry.name, logger_severity(entry.level))
+        }
+    }
+    encoded
+}
+
+priv fn LoggerEndpoint.poll(mut endpoint: LoggerEndpoint, setter: bool) -> u64
+    needs { std.sys.Net, std.sys.Clock, Levels } fails { bros.services.Error } {
+    if endpoint.reply.is_pending() { return endpoint.reply.flush(mut endpoint.wire)? }
+    let request = endpoint.wire.take_request() catch {
+        std.Malformed { .. } => return 0,
+        error => fail error,
+    }
+    let .Some(call) = move request else { return 0 }
+    let payload = try {
+        if setter { set_logger_levels(call.payload)? } else { get_logger_levels(call.payload)? }
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let _ = endpoint.wire.discard_request(call.id)
+            return 0
+        },
+    }
+    if payload.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES {
+        let _ = endpoint.wire.discard_request(call.id)
+        return 0
+    }
+    endpoint.reply.send(mut endpoint.wire, call.id, move payload)?
+}
+
+/// Advance both endpoints and return the number of replies sent. Provide the
+/// same `Levels` instance on every poll and for the loggers it controls.
+/// Malformed requests and oversized replies are dropped.
+pub fn LoggerServer.poll(mut server: LoggerServer) -> u64
+    needs { std.sys.Net, std.sys.Clock, Levels } fails { bros.services.Error } {
+    let get = try server.get.poll(false)
+    let set = try server.set.poll(true)
+    get? + set?
+}

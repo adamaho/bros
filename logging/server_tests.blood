@@ -1,0 +1,82 @@
+namespace bros.logging
+
+test "logger services report only explicitly set levels and apply ordered partial updates" {
+    provide { std.sys.Random.Live, Levels.Memory, Capture, WallClock(0) } {
+        let logger = bros.Node.new("camera", "/lab")?.logger()
+        logger.set_level(.Error)
+
+        let get = bros.rcl_interfaces.srv.GetLoggerLevelsRequest {
+            names: ["lab.camera", "lab", "lab.camera.child", "unknown", "", "lab.camera"],
+        }.encode()?
+        let first = bros.rcl_interfaces.srv.GetLoggerLevelsResponse.decode(get_logger_levels(get)?)?
+        assert first.levels.map { entry => entry.level } == [40, 0, 0, 0, 20, 40]
+        assert first.levels.map { entry => entry.name.clone() } ==
+            ["lab.camera", "lab", "lab.camera.child", "unknown", "", "lab.camera"]
+
+        let set = bros.rcl_interfaces.srv.SetLoggerLevelsRequest { levels: [
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab", level: 30 },
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab", level: 11 },
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab.camera", level: 0 },
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab.camera", level: 266 },
+            bros.rcl_interfaces.msg.LoggerLevel { name: "", level: 10 },
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab.camera.child", level: 50 },
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab.camera.child", level: 40 },
+        ] }.encode()?
+        let results = bros.rcl_interfaces.srv.SetLoggerLevelsResponse.decode(set_logger_levels(set)?)?.results
+        assert results.map { result => result.successful } == [true, false, true, false, true, true, true]
+        for result in results {
+            assert result.reason.is_empty() == result.successful
+        }
+        let second = bros.rcl_interfaces.srv.GetLoggerLevelsResponse.decode(get_logger_levels(get)?)?
+        assert second.levels.map { entry => entry.level } == [0, 30, 40, 0, 10, 0]
+
+        logger.log(.Info, "filtered by inherited Warn")?
+        assert Captured.take().is_none()
+        logger.log(.Warn, "accepted after clearing Error")?
+        assert Captured.take() is .Some(record) && record.msg == "accepted after clearing Error"
+        Logger.new("other").log(.Debug, "uses the default")?
+        assert Captured.take() is .Some(record) && record.msg == "uses the default"
+        Logger.new("lab.camera.child.detail").log(.Warn, "filtered by nearest ancestor")?
+        assert Captured.take().is_none()
+    }
+}
+
+test "malformed logger level payload does not apply partially decoded updates" {
+    provide { std.sys.Random.Live, Levels.Memory } {
+        let set = bros.rcl_interfaces.srv.SetLoggerLevelsRequest { levels: [
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab", level: 10 },
+            bros.rcl_interfaces.msg.LoggerLevel { name: "lab.camera", level: 40 },
+        ] }.encode()?
+        Levels.set_level("lab", .Some(.Warn))
+        let malformed = try {
+            let _ = set_logger_levels(set[..set.len() - 1])?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            std.Overflow { .. } => false,
+        }
+        assert malformed
+        assert Levels.level("lab") is .Some(.Warn)
+        assert Levels.level("lab.camera").is_none()
+    }
+}
+
+test "a shared rosout logger observes named levels and configured defaults" {
+    provide { std.sys.Random.Live, Levels.Memory, bros.Transport.Memory, Capture, WallClock(0) } {
+        let node = bros.Node.new("camera", "/lab")?
+        let logger = RosoutLogger.new(node)?
+        defer logger.destroy()?
+        let reader = node.create_subscription<bros.rcl_interfaces.msg.Log>("/rosout", rosout_qos())?
+        defer reader.destroy()?
+        logger.set_level(.Error)
+        assert Levels.level("lab.camera") is .Some(.Error)
+        logger.log(.Warn, "filtered by explicit Error")?
+        assert Captured.take().is_none() && reader.take()?.is_none()
+        Levels.set_level("lab.camera", .None)
+        Levels.set_level("", .None)
+        logger.log(.Debug, "accepted after unsetting the default")?
+        assert Levels.level("").is_none()
+        assert Captured.take() is .Some(record) && record.level == 10
+        assert reader.take()? is .Some(record) && record.msg == "accepted after unsetting the default"
+    }
+}

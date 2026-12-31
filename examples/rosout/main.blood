@@ -3,7 +3,7 @@ namespace rosout
 priv const RUN_MS: u64 = 15_000
 priv const POLL_MS: i64 = 10
 
-priv fn publish_once() needs { bros.Transport, bros.logging.Output, std.sys.Clock }
+priv fn publish_once() needs { bros.Transport, bros.logging.Output, bros.logging.LevelPolicy, std.sys.Clock }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
     let node = bros.Node.new("rosout_demo", "/")?
     let logger = bros.logging.RosoutLogger.new(node)?
@@ -19,15 +19,38 @@ priv fn publish_once() needs { bros.Transport, bros.logging.Output, std.sys.Cloc
     }
 }
 
+priv fn serve_logger_levels()
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock, bros.logging.Levels, bros.logging.LevelPolicy, bros.logging.Output }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, std.Overflow } {
+    let node = bros.Node.new("rosout_demo", "/lab")?
+    let logger = node.logger()
+    let server = bros.logging.LoggerServer.open(node, 0, 1, 0, 0, 10)?
+    defer server.close()
+
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 30_000 {
+        if server.poll()? > 0 {
+            logger.log(.Debug, "Debug probe after a service reply")?
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let multicast = std.sys.Env.arg(0) == .Some("--announce-spdp")
         try {
-            provide { bros.dds.SharedLoopback(0, 1, 0), bros.logging.Output.Stderr } {
-                if multicast {
-                    provide { std.os.Libc } { bros.dds.enable_shared_spdp_multicast()? }
+            if std.sys.Env.arg(0) == .Some("--logger-services") {
+                provide { bros.logging.Levels.Memory, bros.logging.Output.Stderr } {
+                    serve_logger_levels()?
                 }
-                publish_once()?
+            } else {
+                provide { bros.dds.SharedLoopback(0, 1, 0), bros.logging.Output.Stderr, bros.logging.LevelPolicy.Local } {
+                    if multicast {
+                        provide { std.os.Libc } { bros.dds.enable_shared_spdp_multicast()? }
+                    }
+                    publish_once()?
+                }
             }
             0
         } catch {
