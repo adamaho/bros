@@ -18,7 +18,10 @@ but produce no moving edges.
 
 The default `publish_frequency` is 20 Hz. The interval is truncated to whole
 milliseconds, and the sample stamp must meet the interval relative to the
-least recently published tree joint in the sample. Tree joints start at time
+earlier of the current clock and the least recent publication time among
+tree joints in the sample. As in Lyrical, this means future-dated samples
+can pass the gate repeatedly. Use the same clock for joint stamps and `poll`.
+Tree joints start at time
 zero, and a backward jump in the supplied clock clears the history, even on
 an idle poll or a poll that drops an invalid sample. With `ignore_timestamp`,
 there is no publish history and the gate is bypassed even for zero or

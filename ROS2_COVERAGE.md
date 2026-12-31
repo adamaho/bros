@@ -102,6 +102,23 @@ decoded five streams: `/clock`, `/odom`, `/map`, `/scan` and `/points`.
 It checked advancing simulated timestamps, occupancy and XYZ projections
 for corresponding scan and cloud timestamps. Counts vary with discovery.
 
+The [MCAP reader](bag/mcap.blood) also reads LZ4 frames. Stock Lyrical
+received a replayed message from an LZ4 recording. [Chunk tests](bag/mcap_tests.blood)
+cover valid and corrupt nonzero CRCs for uncompressed, Zstandard and LZ4 data.
+
+### Burger model and telemetry
+
+With the output of `burger_sim --urdf` loaded by the
+[Blood robot state publisher](tools/robot_state_publisher/README.md),
+stock Lyrical published wheel joint positions of 1 and −1 radians.
+Late stock subscribers received `base_scan` and `imu_link` on `/tf_static`
+and both wheel frames on `/tf`.
+
+The [read-only observer](examples/burger_observer/README.md) checks six
+streams during a supervised drive or turn. It requires advancing stamps,
+a shared timestamp, and at least 200 ms of simulation clock advancement
+within the observed zero-twist interval after motion.
+
 ### Shared Burger participant and Blood playback
 
 With `SharedLoopback` in the [UDP simulator](examples/burger_udp/main.blood),
