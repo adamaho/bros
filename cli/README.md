@@ -69,11 +69,12 @@ wait "$sim"
 
 Expect `/burger`.
 
-## Read node parameters
+## Read and set node parameters
 
 ```sh
 .blood/bros param get /robot/state_publisher use_sim_time
 .blood/bros param list /robot/state_publisher
+.blood/bros param set /robot/state_publisher use_sim_time true
 ```
 
 `NODE` accepts an absolute name or a name interpreted from the root
@@ -81,8 +82,17 @@ namespace (for example, `robot/state_publisher`). `get` reads one
 parameter and prints its type and value, for example
 `Boolean value is: False`. `list` recursively lists the node's
 parameters in alphabetical order, one indented name per line.
-Discovery and the reply share a five-second timeout. A timeout or
-unavailable parameter exits 1.
+
+`set` updates one parameter and prints `Set parameter successful` when the
+node accepts it. Pass `VALUE` as one argument in the same single-line YAML
+subset as ROS parameter overrides: booleans, integers, doubles, plain or
+quoted strings, and nonempty homogeneous flow arrays of those types.
+For example, `'[-1, 2]'` passes an integer array and `'"true"'` passes the
+string `true`. Empty arrays, byte arrays, mixed or nested arrays, mappings,
+and YAML tags and aliases are unsupported.
+
+Discovery and the reply share a five-second timeout. Usage errors exit 2;
+an unavailable parameter, rejected update, timeout, or invalid reply exits 1.
 
 These commands use UDPv4 loopback and `ROS_DOMAIN_ID` as above, with
 DDS slots 1 and 2 for `bros` and slot 0 for the stock ROS peer.
@@ -212,8 +222,11 @@ ros2 run tf2_ros static_transform_publisher \
 peer=$!
 /bros param get /interop/param_peer use_sim_time
 /bros param list /interop/param_peer
+/bros param set /interop/param_peer use_sim_time true
+/bros param get /interop/param_peer use_sim_time
 kill "$peer"
 ```
 
-Expect `Boolean value is: False` from `get` and indented names including
-`frame_id` and `use_sim_time` from `list`.
+Expect `Boolean value is: False` from the first `get`, indented names
+including `frame_id` and `use_sim_time` from `list`, then
+`Set parameter successful` and `Boolean value is: True`.

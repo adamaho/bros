@@ -4,10 +4,11 @@ priv const PARAM_TIMEOUT_NS: u64 = 5_000_000_000
 priv const PARAM_POLL_NS: u64 = 10_000_000
 priv const GET_PARAMETERS_TYPE: str = "rcl_interfaces/srv/GetParameters"
 priv const LIST_PARAMETERS_TYPE: str = "rcl_interfaces/srv/ListParameters"
+priv const SET_PARAMETERS_TYPE: str = "rcl_interfaces/srv/SetParameters"
 
 priv struct ParamError { message: str }
 
-priv enum ParamAction { Get(str), List }
+priv enum ParamAction { Get(str), List, Set(bros.parameters.Parameter) }
 
 priv struct ParamCommand {
     service: str,
@@ -16,10 +17,12 @@ priv struct ParamCommand {
 
 priv fn parse_param_command(args: [str]) -> ParamCommand fails { UsageError } {
     let (action, suffix) = match args.len() {
-        4 if args[1] == "get" && !args[3].is_empty() && !args[3].starts_with("-") && !args[3].contains("\0") =>
+        4 if args[1] == "get" && valid_parameter_operand(args[3]) =>
             (ParamAction.Get(args[3].clone()), "get_parameters"),
         3 if args[1] == "list" => (ParamAction.List, "list_parameters"),
-        _ => fail UsageError { message: "expected param get NODE NAME or param list NODE" },
+        5 if args[1] == "set" && valid_parameter_operand(args[3]) && !args[4].starts_with("--") =>
+            (ParamAction.Set(parse_parameter_update(args[3], args[4])?), "set_parameters"),
+        _ => fail UsageError { message: "expected param get NODE NAME, param list NODE, or param set NODE NAME VALUE" },
     }
     let node = args[2]
     let absolute = if node.starts_with("/") { node.clone() } else { "/$node" }
@@ -28,6 +31,25 @@ priv fn parse_param_command(args: [str]) -> ParamCommand fails { UsageError } {
         _ => fail UsageError { message: "invalid node name for parameter service: ${std.json.encode(node)}" },
     }
     ParamCommand { service, action }
+}
+
+priv fn valid_parameter_operand(name: str) -> bool {
+    !name.is_empty() && !name.starts_with("-") && !name.contains("\0")
+}
+
+priv fn parse_parameter_update(name: str, text: str) -> bros.parameters.Parameter fails { UsageError } {
+    if name.len() + text.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES {
+        fail UsageError { message: "parameter set arguments are too large" }
+    }
+    let value = bros.parameters.yaml.parse_argument_value(text) catch {
+        bros.parameters.yaml.Error.InvalidFile { reason, .. } =>
+            fail UsageError { message: "invalid parameter value: $reason" },
+        bros.parameters.yaml.Error.InvalidSelector => fail UsageError { message: "invalid parameter value" },
+    }
+    if value is .NotSet {
+        fail UsageError { message: "invalid parameter value: empty array has no element type" }
+    }
+    bros.parameters.Parameter { name: name.clone(), value: move value }
 }
 
 priv fn call_parameter_service(domain: u32, service: str, type_name: str, request: [u8]) -> Vec<u8>
@@ -82,12 +104,33 @@ priv fn query_parameter(domain: u32, command: ParamCommand) -> str
                 let payload = call_parameter_service(domain, command.service, LIST_PARAMETERS_TYPE, request)?
                 format_parameter_list(bros.rcl_interfaces.srv.ListParametersResponse.decode(payload)?)
             },
+            .Set(parameter) => {
+                let request = bros.rcl_interfaces.srv.SetParametersRequest {
+                    parameters: [bros.rcl_interfaces.msg.Parameter.from_parameter(parameter)],
+                }.encode()?
+                if request.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+                let payload = call_parameter_service(domain, command.service, SET_PARAMETERS_TYPE, request)?
+                format_parameter_set(bros.rcl_interfaces.srv.SetParametersResponse.decode(payload)?)?
+            },
         }
     } catch {
         std.Malformed { .. } => fail ParamError { message: "invalid parameter service data (${command.service})" },
         std.Overflow { .. } => fail ParamError { message: "parameter service request is too large (${command.service})" },
         _ => ?,
     }
+}
+
+priv fn format_parameter_set(response: bros.rcl_interfaces.srv.SetParametersResponse) -> str
+    fails { ParamError } {
+    if response.results.len() != 1 {
+        fail ParamError { message: "expected one parameter set result, got ${response.results.len()}" }
+    }
+    let result = response.results[0]
+    if !result.successful {
+        if result.reason.is_empty() { fail ParamError { message: "setting parameter failed" } }
+        fail ParamError { message: "setting parameter failed: ${std.json.encode(result.reason)}" }
+    }
+    "Set parameter successful\n"
 }
 
 priv fn format_parameter_list(response: bros.rcl_interfaces.srv.ListParametersResponse) -> str {

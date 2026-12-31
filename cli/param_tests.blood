@@ -28,6 +28,89 @@ test "param commands reject invalid node names and unsupported argument forms" {
     assert (try parse_command(["param", "list", "node", "extra"])).is_err()
 }
 
+test "param set uses the ROS override types and targets SetParameters" {
+    let command = parse_param_command(["param", "set", "robot/camera", "stream.enabled", "on"])?
+    assert command.service == "/robot/camera/set_parameters"
+    let .Set(parameter) = command.action else {
+        assert false
+        return
+    }
+    assert parameter.name == "stream.enabled"
+    assert parameter.value is .Bool(true)
+    assert parse_parameter_update("sample", "-42")?.value is .Integer(-42)
+    assert parse_parameter_update("sample", r#""true""#)?.value is .String("true")
+
+    let .Double(double) = parse_parameter_update("sample", "1.5")?.value else {
+        assert false
+        return
+    }
+    assert double == 1.5
+    let .BoolArray(bools) = parse_parameter_update("sample", "[true, false]")?.value else {
+        assert false
+        return
+    }
+    assert bools == [true, false]
+    let .IntegerArray(integers) = parse_parameter_update("sample", "[-1, 0x10]")?.value else {
+        assert false
+        return
+    }
+    assert integers == [-1, 16]
+    let .DoubleArray(doubles) = parse_parameter_update("sample", "[1.0, 2.5]")?.value else {
+        assert false
+        return
+    }
+    assert doubles == [1.0, 2.5]
+    let .StringArray(strings) = parse_parameter_update("sample", r#"['a,b', "true"]"#)?.value else {
+        assert false
+        return
+    }
+    assert strings == ["a,b", "true"]
+}
+
+test "param set rejects unsupported arguments and values before opening sockets" {
+    assert (try parse_command(["param", "set", "node", "name"])).is_err()
+    assert (try parse_command(["param", "set", "node", "name", "true", "extra"])).is_err()
+    assert (try parse_command(["param", "set", "bad-node", "name", "true"])).is_err()
+    assert (try parse_command(["param", "set", "node", "", "true"])).is_err()
+    assert (try parse_command(["param", "set", "node", "--name", "true"])).is_err()
+    assert (try parse_command(["param", "set", "node", "name", "--help"])).is_err()
+    for value in ["", "[]", "[1, true]", "[[1]]", "{key: value}", "!!binary YQ==", "one\ntwo", r#""\u0000""#] {
+        assert (try parse_command(["param", "set", "node", "name", value.clone()])).is_err()
+    }
+    let large = std.text.repeat("x", bros.dds.SERVICE_MAX_PAYLOAD_BYTES)
+    assert (try parse_parameter_update("sample", large)).is_err()
+}
+
+test "param set rejects serialized updates that exceed the service packet limit" {
+    let domain: u32 = 181
+    let text = std.text.repeat("x", bros.dds.SERVICE_MAX_PAYLOAD_BYTES - 6)
+    let command = parse_param_command(["param", "set", "node", "sample", move text])?
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let start = std.sys.Clock.now()
+        let result = query_parameter(domain, command) catch {
+            ParamError { message } => message,
+            _ => ?,
+        }
+        assert result == "parameter service request is too large (/node/set_parameters)"
+        assert std.sys.Clock.now() == start
+    }
+}
+
+test "param set succeeds only for one successful result and reports a rejection safely" {
+    let success = bros.rcl_interfaces.msg.SetParametersResult { successful: true, reason: "" }
+    let rejected = bros.rcl_interfaces.msg.SetParametersResult { successful: false, reason: "wrong type\nsecond line" }
+    assert format_parameter_set(bros.rcl_interfaces.srv.SetParametersResponse { results: [success.clone()] })? ==
+        "Set parameter successful\n"
+    let error = format_parameter_set(bros.rcl_interfaces.srv.SetParametersResponse { results: [move rejected] }) catch {
+        ParamError { message } => message,
+    }
+    assert error == r#"setting parameter failed: "wrong type\nsecond line""#
+    assert (try format_parameter_set(bros.rcl_interfaces.srv.SetParametersResponse { results: [] })).is_err()
+    assert (try format_parameter_set(bros.rcl_interfaces.srv.SetParametersResponse {
+        results: [success.clone(), move success],
+    })).is_err()
+}
+
 priv fn render_test_parameter(value: bros.parameters.Value) -> str fails { ParamError } {
     format_parameter_get(
         bros.rcl_interfaces.srv.GetParametersResponse {
