@@ -1,0 +1,85 @@
+namespace bros.nav_msgs.msg
+
+// ros:lyrical-ros-base, --network none, rmw_fastrtps_cpp and rclpy.serialization.
+// Unspecified internal padding bytes are zeroed.
+priv const LYRICAL_MAP_META_DATA: str =
+    "00010000fdffffff7b0000000000003e030000000100000000000000000000000000f83f00000000000002c00000000000000940000000000000e03f000000000000e0bf000000000000e03f000000000000e03f"
+priv const LYRICAL_OCCUPANCY_GRID: str =
+    "000100000c00000015030000060000006d6170c3a9000000fdffffff7b0000000000003e0300000001000000000000000000f83f00000000000002c00000000000000940000000000000e03f000000000000e0bf000000000000e03f000000000000e03f03000000ff0064"
+priv const LYRICAL_MISMATCHED_GRID: str =
+    "000100000c00000015030000060000006d6170c3a9000000fdffffff7b0000000000003effffffffffffffff000000000000f83f00000000000002c00000000000000940000000000000e03f000000000000e0bf000000000000e03f000000000000e03f02000000807f"
+
+test "MapMetaData matches stock ROS Lyrical CDR1 with an aligned geometry origin" {
+    let fixture = std.enc.hex_decode_vec(LYRICAL_MAP_META_DATA)?
+    assert MapMetaData.type_name() == "nav_msgs/msg/MapMetaData"
+    let info: MapMetaData = bros.Message.decode(fixture)?
+    assert info.map_load_time.sec == -3 && info.map_load_time.nanosec == 123
+    assert info.resolution == 0.125
+    assert info.width == 3 && info.height == 1
+    assert info.origin.position.x == 1.5 && info.origin.position.y == -2.25 && info.origin.position.z == 3.125
+    assert info.origin.orientation.x == 0.5 && info.origin.orientation.y == -0.5
+    assert info.origin.orientation.z == 0.5 && info.origin.orientation.w == 0.5
+    assert info.encode()? == fixture
+
+    let raw = fixture.clone()
+    raw[24] = 0x61
+    let padded: MapMetaData = bros.Message.decode(raw)?
+    assert padded.encode()? == fixture
+
+    for length in 0..fixture.len() {
+        let truncated: Result<MapMetaData, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert truncated.is_err()
+    }
+    fixture.push(0)
+    let trailing: Result<MapMetaData, std.Malformed> = try bros.Message.decode(fixture)
+    assert trailing is .Err(std.Malformed { at: 84 })
+}
+
+test "OccupancyGrid matches stock ROS Lyrical CDR1 with signed cells" {
+    let fixture = std.enc.hex_decode_vec(LYRICAL_OCCUPANCY_GRID)?
+    let metadata = std.enc.hex_decode_vec(LYRICAL_MAP_META_DATA)?
+    assert OccupancyGrid.type_name() == "nav_msgs/msg/OccupancyGrid"
+    let grid: OccupancyGrid = bros.Message.decode(fixture)?
+    assert grid.header.stamp.sec == 12 && grid.header.stamp.nanosec == 789
+    assert grid.header.frame_id == "mapé"
+    assert grid.info.encode()? == metadata
+    assert grid.data == [-1, 0, 100]
+    assert grid.has_consistent_dimensions()
+    assert grid.encode()? == fixture
+}
+
+test "OccupancyGrid transports dimension mismatches and checks consistency separately" {
+    let fixture = std.enc.hex_decode_vec(LYRICAL_MISMATCHED_GRID)?
+    let grid: OccupancyGrid = bros.Message.decode(fixture)?
+    assert grid.info.width == std.u32.MAX && grid.info.height == std.u32.MAX
+    assert grid.data == [-128, 127]
+    assert !grid.has_consistent_dimensions()
+    assert grid.encode()? == fixture
+
+    grid.info.height = 0
+    grid.data.clear()
+    assert grid.has_consistent_dimensions()
+    let empty: OccupancyGrid = bros.Message.decode(grid.encode()?)?
+    assert empty.info.width == std.u32.MAX && empty.info.height == 0
+    assert empty.data.is_empty() && empty.has_consistent_dimensions()
+}
+
+test "OccupancyGrid rejects truncated payloads, oversized counts and trailing bytes" {
+    let fixture = std.enc.hex_decode_vec(LYRICAL_OCCUPANCY_GRID)?
+    for length in 0..fixture.len() {
+        let truncated: Result<OccupancyGrid, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert truncated.is_err()
+    }
+    for index in 100..104 {
+        fixture[index] = 0xff
+    }
+    let huge: Result<OccupancyGrid, std.Malformed> = try bros.Message.decode(fixture)
+    assert huge is .Err(std.Malformed { at: 104 })
+
+    fixture[100] = 2
+    for index in 101..104 {
+        fixture[index] = 0
+    }
+    let trailing: Result<OccupancyGrid, std.Malformed> = try bros.Message.decode(fixture)
+    assert trailing is .Err(std.Malformed { at: 106 })
+}
