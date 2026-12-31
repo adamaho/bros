@@ -1,0 +1,130 @@
+namespace bros.example_interfaces.srv
+
+priv const SERVICE_POLL_MS: i64 = 5
+priv const SERVICE_DEADLINE_MS: u64 = 5_000
+
+priv fn service_test_request(server: bros.services.Server) -> bros.services.Request
+    needs { bros.services.AddTwoIntsTransport, std.sys.Clock, std.tasks.Tasks }
+    fails { bros.services.Error, std.Malformed, bros.TransportError } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < SERVICE_DEADLINE_MS {
+        if server.take_request()? is .Some(request) { return request }
+        std.tasks.sleep(std.time.millis(SERVICE_POLL_MS)) ?? break
+    }
+    fail .Backend { message: "service loopback timed out waiting for request" }
+}
+
+priv fn service_test_response(client: bros.services.Client, id: bros.services.RequestId) -> AddTwoIntsResponse
+    needs { bros.services.AddTwoIntsTransport, std.sys.Clock, std.tasks.Tasks }
+    fails { bros.services.Error, std.Malformed, bros.TransportError } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < SERVICE_DEADLINE_MS {
+        if client.take_response(id)? is .Some(response) { return response }
+        std.tasks.sleep(std.time.millis(SERVICE_POLL_MS)) ?? break
+    }
+    fail .Backend { message: "service loopback timed out waiting for response" }
+}
+
+priv fn service_test_client(domain: u32, slot: u64, server_slot: u64, phase: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, std.Malformed } {
+    provide { bros.services.AddTwoIntsTransport.Loopback(domain, slot, server_slot, server_slot + 1, .Client, 2) } {
+        let node = bros.Node.new("client", "/service_udp")?
+        let client = node.create_add_two_ints_client("add")?
+        assert client == node.create_add_two_ints_client("/service_udp/add")?
+        assert !client.server_is_ready()?
+        assert (try client.send_request(AddTwoIntsRequest { a: 1, b: 2 })) is .Err(.Unavailable)
+        phase.store(1, .Release)
+        let timer = std.time.Timer.start()
+        while !client.server_is_ready()? {
+            if timer.elapsed_ms() >= SERVICE_DEADLINE_MS {
+                fail bros.TransportError.Backend { message: "service loopback timed out waiting for both matches" }
+            }
+            std.tasks.sleep(std.time.millis(SERVICE_POLL_MS)) ?? return
+        }
+
+        let first = client.send_request(AddTwoIntsRequest { a: -3, b: 7 })?
+        let second = client.send_request(AddTwoIntsRequest { a: 19, b: 23 })?
+        assert first.sequence < second.sequence
+        assert (try client.send_request(AddTwoIntsRequest { a: 0, b: 0 })) is .Err(.PendingLimit)
+        assert service_test_response(client, first)?.sum == 4
+        assert service_test_response(client, second)?.sum == 42
+        assert !client.remove_pending_request(first)?
+
+        let cancelled = client.send_request(AddTwoIntsRequest { a: 1, b: 2 })?
+        assert client.remove_pending_request(cancelled)?
+        assert !client.remove_pending_request(cancelled)?
+        let next = client.send_request(AddTwoIntsRequest { a: 3, b: -8 })?
+        assert service_test_response(client, next)?.sum == -5
+        client.destroy()?
+        assert (try client.server_is_ready()) is .Err(.UnknownClient)
+        phase.store(2, .Release)
+    }
+}
+
+priv fn service_test_server(domain: u32, slot: u64, client_slot: u64, phase: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, std.Malformed } {
+    provide { bros.services.AddTwoIntsTransport.Loopback(domain, slot, client_slot, client_slot + 1, .Server, 2) } {
+        let timer = std.time.Timer.start()
+        while phase.load(.Acquire) == 0 {
+            if timer.elapsed_ms() >= SERVICE_DEADLINE_MS {
+                fail bros.TransportError.Backend { message: "service loopback timed out waiting for initial client poll" }
+            }
+            std.tasks.sleep(std.time.millis(SERVICE_POLL_MS)) ?? return
+        }
+        let node = bros.Node.new("server", "/service_udp")?
+        let server = node.create_add_two_ints_service("add")?
+        assert (try bros.services.AddTwoIntsTransport.create_server("/service_udp/add")) is .Err(.DuplicateServer)
+        let first = service_test_request(server)?
+        let second = service_test_request(server)?
+        assert first.message.a == -3 && second.message.a == 19
+        server.send_response(second.id, AddTwoIntsResponse { sum: second.message.a + second.message.b })?
+        server.send_response(first.id, AddTwoIntsResponse { sum: first.message.a + first.message.b })?
+        let cancelled = service_test_request(server)?
+        let next = service_test_request(server)?
+        server.send_response(cancelled.id, AddTwoIntsResponse { sum: cancelled.message.a + cancelled.message.b })?
+        server.send_response(next.id, AddTwoIntsResponse { sum: next.message.a + next.message.b })?
+
+        let finish = std.time.Timer.start()
+        while phase.load(.Acquire) != 2 {
+            if finish.elapsed_ms() >= SERVICE_DEADLINE_MS {
+                fail bros.TransportError.Backend { message: "service loopback timed out waiting for client completion" }
+            }
+            assert server.take_request()?.is_none()
+            std.tasks.sleep(std.time.millis(SERVICE_POLL_MS)) ?? return
+        }
+        server.destroy()?
+        assert (try server.destroy()) is .Err(.UnknownServer)
+    }
+}
+
+test "AddTwoInts loopback correlates out-of-order replies over reliable UDP" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Use four adjacent slots below the next domain's range. Retry a
+        // port collision without masking discovery or correlation failures.
+        for attempt in 0..4 {
+            let block = std.rand.below(480)?
+            let domain = (184 + block / 30).to_u32()
+            let client_slot = (block % 30) * 4
+            let server_slot = client_slot + 2
+            let phase = std.sync.Atomic.new(0u64)
+            try {
+                let _ = all {
+                    service_test_client(domain, client_slot, server_slot, phase)?,
+                    service_test_server(domain, server_slot, client_slot, phase)?,
+                }
+            } catch {
+                bros.TransportError.Backend { message } if attempt < 3 && message.starts_with("service loopback bind ") => continue,
+                err => fail err,
+            }
+            assert phase.load(.Acquire) == 2
+            // All four sockets from the client scope can be rebound.
+            provide { bros.services.AddTwoIntsTransport.Loopback(domain, client_slot, server_slot, server_slot + 1, .Client, 2) } {
+                let fresh = bros.services.AddTwoIntsTransport.create_client("/service_udp/add")
+                assert !fresh.server_is_ready()?
+            }
+            return
+        }
+    }
+}
