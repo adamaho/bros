@@ -199,6 +199,21 @@ To generate bindings, pass a package name and the interface files. For
 example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes
 Blood source to stdout and reports input errors on stderr.
 
+To compute a REP-2011 type hash, supply the root `.msg` followed by
+one package/file pair for each transitive dependency. For example, with
+the Lyrical definitions installed:
+
+```sh
+msgs=/opt/ros/lyrical/share/geometry_msgs/msg
+.blood/rosidl_gen --type-hash geometry_msgs "$msgs/Twist.msg" \
+  geometry_msgs "$msgs/Vector3.msg"
+```
+
+Expected output: `RIHS01_9c45bf16fe0983d80e3cfe750d6835843d265a9a6c46bd2e609fcddde6fb8d2a`.
+This works for the `.msg` subset accepted by the parser. DDS discovery
+separately advertises [pinned standard hashes](type_hash.blood) by wire
+name. Use those names only for the corresponding Lyrical definitions.
+
 ### Burger simulation and MCAP capture
 
 The `burger_sim` example runs entirely in memory. With no arguments it prints
