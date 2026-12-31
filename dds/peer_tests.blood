@@ -33,7 +33,7 @@ priv fn match_spdp(source: [u8; 12], mask: u32, address: [u8; 4], port: u16)
 priv fn match_spdp_defaults(source: [u8; 12], writer_sn: i64, defaults: [bros.rtps.Udpv4Locator])
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
     let guid = match_guid(source, [0, 0, 1, 0xc1])
-    let spdp = bros.rtps.SpdpAnnouncement.udp_v4(guid, 0x18, 0, 0, MATCH_LOOPBACK, 5000)?
+    let spdp = bros.rtps.SpdpAnnouncement.udp_v4(guid, 0x3c, 0, 0, MATCH_LOOPBACK, 5000)?
     spdp.default_unicast = defaults.to_vec()
     bros.rtps.encode_spdp_packet(spdp, writer_sn)?
 }
@@ -330,8 +330,67 @@ test "peer best-effort volatile subscriber accepts stronger writer QoS" {
     packet.push_bytes(match_sedp(transient, true, [0; 4], 2)?)
     peer.observe(packet)?
     assert peer.endpoints().len() == 2
-    assert peer.endpoints()[0].reliability is .Reliable
+    assert peer.endpoints()[0].reliability is .Reliable && peer.endpoints()[0].unicast.is_empty()
     assert peer.endpoints()[1].durability is .TransientLocal
+}
+
+test "peer matches best-effort and reliable QoS in the offered and requested directions" {
+    let kinds: [bros.Reliability; 2] = [.BestEffort, .Reliable]
+    for publisher in [false, true] {
+        for local in kinds {
+            for remote in kinds {
+                let config = match_config()
+                config.qos.reliability = local
+                let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, config, publisher)?
+                let packet = match_spdp(MATCH_REMOTE, if publisher { 0x18 } else { 0x24 }, MATCH_LOOPBACK, MATCH_PORT)?
+                let endpoint = match_endpoint([0, 0, 1, if publisher { 4 } else { 3 }])
+                endpoint.reliability = remote
+                endpoint.unicast = [bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7421 }]
+                packet.push_bytes(match_sedp(endpoint, !publisher, [0; 4], 1)?)
+                peer.observe(packet)?
+
+                let offered = if publisher { local } else { remote }
+                let requested = if publisher { remote } else { local }
+                let compatible = offered is .Reliable || requested is .BestEffort
+                assert !peer.endpoints().is_empty() == compatible
+            }
+        }
+    }
+}
+
+test "peer reliable subscriber requires a usable explicit or inherited writer route" {
+    let config = match_config()
+    config.qos.reliability = .Reliable
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, config, false)?
+    let unusable = bros.rtps.Udpv4Locator { address: [192, 0, 2, 1], port: 7421 }
+    let reachable = bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7423 }
+    peer.observe(match_spdp_defaults(MATCH_REMOTE, 1, [unusable])?)?
+
+    let implicit = match_endpoint([0, 0, 1, 3])
+    implicit.reliability = .Reliable
+    let off_loopback = match_endpoint([0, 0, 2, 3])
+    off_loopback.reliability = .Reliable
+    off_loopback.unicast = [unusable]
+    let explicit = match_endpoint([0, 0, 3, 3])
+    explicit.reliability = .Reliable
+    explicit.unicast = [unusable, reachable]
+    let packet = match_packet(MATCH_REMOTE)
+    packet.push_bytes(match_sedp(implicit, true, [0; 4], 1)?)
+    packet.push_bytes(match_sedp(off_loopback, true, [0; 4], 2)?)
+    packet.push_bytes(match_sedp(explicit, true, [0; 4], 3)?)
+    peer.observe(packet)?
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == explicit.endpoint_guid
+
+    peer.observe(match_spdp_defaults(MATCH_REMOTE, 2, [
+        bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7425 },
+    ])?)?
+    assert peer.endpoints().len() == 2
+    assert peer.endpoints()[0].endpoint_guid == implicit.endpoint_guid && peer.endpoints()[0].unicast[0].port == 7425
+    assert peer.endpoints()[1].endpoint_guid == explicit.endpoint_guid && peer.endpoints()[1].unicast.len() == 1
+    assert peer.endpoints()[1].unicast[0].address == MATCH_LOOPBACK && peer.endpoints()[1].unicast[0].port == 7423
+
+    peer.observe(match_spdp_defaults(MATCH_REMOTE, 3, [])?)?
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == explicit.endpoint_guid
 }
 
 test "peer ACKs only the sent local SEDP announcement, for either role" {
