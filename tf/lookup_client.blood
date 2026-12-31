@@ -1,0 +1,193 @@
+namespace bros.tf
+
+/// Synchronous ROS 2 LookupTransform service client. Each call has at most one
+/// outstanding request; a response timeout releases the local request but does
+/// not stop any work already accepted by the server.
+pub linear struct LookupTransformClient {
+    priv goal: bros.services.SerializedClient
+    priv result: bros.services.SerializedClient
+    priv cancel: bros.services.SerializedClient
+}
+
+@derive(Copy)
+pub enum LookupTransformClientError {
+    Timeout,
+    ZeroGoalId,
+    Rejected,
+    InvalidResultStatus { status: i8 },
+    InvalidCancelResponse { return_code: i8 },
+}
+
+pub struct LookupTransformOutcome {
+    pub status: bros.actions.GoalStatus
+    pub result: bros.tf2_msgs.action.LookupTransformResult
+}
+
+/// Use a fully qualified action name and six consecutive local UDP slots.
+/// Both peer slots may be equal for a single Fast DDS participant.
+pub fn LookupTransformClient.open(action_name: str, domain: u32, first_slot: u64,
+    peer_request_slot: u64, peer_reply_slot: u64,
+) -> LookupTransformClient from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    let peer = (peer_request_slot, peer_reply_slot)
+    open_lookup_client(action_name, domain, first_slot, [peer, peer, peer])?
+}
+
+/// Open against a Blood server using six consecutive peer slots. Both sides
+/// allocate request then reply for send-goal, get-result and cancel-goal.
+pub fn LookupTransformClient.open_paired(action_name: str, domain: u32, first_slot: u64, first_peer_slot: u64)
+    -> LookupTransformClient from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    let last = last_lookup_service_slot(domain, first_peer_slot)?
+    open_lookup_client(action_name, domain, first_slot, [
+        (first_peer_slot, first_peer_slot + 1),
+        (first_peer_slot + 2, first_peer_slot + 3),
+        (first_peer_slot + 4, last),
+    ])?
+}
+
+priv fn open_lookup_client(action_name: str, domain: u32, first_slot: u64, peers: [(u64, u64); 3])
+    -> LookupTransformClient from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    bros.validate_full_topic_name(action_name)?
+    validate_lookup_service_slots(domain, first_slot, peers)?
+    let prefix = "$action_name/_action"
+    let (goal_request, goal_reply) = peers[0]
+    let goal = bros.services.SerializedClient.open(domain, first_slot, goal_request, goal_reply,
+        "$prefix/send_goal", "tf2_msgs/action/LookupTransform_SendGoal", 1)?
+    errdefer goal.close()
+    let (result_request, result_reply) = peers[1]
+    let result = bros.services.SerializedClient.open(domain, first_slot + 2, result_request, result_reply,
+        "$prefix/get_result", "tf2_msgs/action/LookupTransform_GetResult", 1)?
+    errdefer result.close()
+    let (cancel_request, cancel_reply) = peers[2]
+    let cancel = bros.services.SerializedClient.open(domain, first_slot + 4, cancel_request, cancel_reply,
+        "$prefix/cancel_goal", "action_msgs/srv/CancelGoal", 1)?
+    LookupTransformClient { goal: move goal, result: move result, cancel: move cancel }
+}
+
+pub fn LookupTransformClient.close(move client: LookupTransformClient) needs { std.sys.Net } {
+    let LookupTransformClient { goal, result, cancel } = move client
+    cancel.close()
+    result.close()
+    goal.close()
+}
+
+/// Pump all three services without waiting. A call only needs its own service
+/// to match, and will drive discovery itself within the caller's deadline.
+pub fn LookupTransformClient.poll(mut client: LookupTransformClient) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    let goal = client.goal.poll()?
+    let result = client.result.poll()?
+    let cancel = client.cancel.poll()?
+    goal && result && cancel
+}
+
+priv const LOOKUP_CLIENT_POLL_NS: u64 = 10_000_000
+
+priv fn call_lookup_service(mut client: bros.services.SerializedClient, payload: [u8],
+    timer: std.time.Timer, timeout_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, LookupTransformClientError } {
+    while timer.elapsed_ns() < timeout_ns {
+        if client.poll()? { break }
+        sleep_lookup_client(timer, timeout_ns)
+    }
+    if timer.elapsed_ns() >= timeout_ns { fail .Timeout }
+    let .Some(id) = client.send_request_before(payload, timer, timeout_ns)? else { fail .Timeout }
+    defer { let _ = client.remove_pending_request(id) }
+    while timer.elapsed_ns() < timeout_ns {
+        if move client.take_response(id)? is .Some(reply) {
+            if timer.elapsed_ns() >= timeout_ns { fail .Timeout }
+            return move reply
+        }
+        sleep_lookup_client(timer, timeout_ns)
+    }
+    fail .Timeout
+}
+
+priv fn sleep_lookup_client(timer: std.time.Timer, timeout_ns: u64) needs { std.sys.Clock } {
+    let remaining = timeout_ns.saturating_sub(timer.elapsed_ns())
+    if remaining > 0 {
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(LOOKUP_CLIENT_POLL_NS, remaining)))
+    }
+}
+
+/// Send a goal with a caller-generated, nonzero UUID and return its acceptance
+/// stamp. Reuse the same timer and budget across calls for one overall deadline.
+/// The client's monotonic deadline is independent of the timeout in the goal.
+pub fn LookupTransformClient.send_goal(mut client: LookupTransformClient,
+    request: bros.tf2_msgs.action.LookupTransform_SendGoal_Request, timer: std.time.Timer, timeout_ns: u64,
+) -> bros.builtin_interfaces.msg.Time needs { std.sys.Net, std.sys.Clock }
+    fails { bros.services.Error, LookupTransformClientError, std.Malformed, std.Overflow } {
+    if request.goal_id.uuid == [0; 16] { fail .ZeroGoalId }
+    let bytes = call_lookup_service(mut client.goal, request.encode()?, timer, timeout_ns)?
+    let reader = bros.cdr.Reader.new(bytes)?
+    let response = bros.tf2_msgs.action.LookupTransform_SendGoal_Response.read_cdr(mut reader)?
+    finish_lookup_service_cdr(reader, bytes)?
+    if !response.accepted { fail .Rejected }
+    response.stamp
+}
+
+/// Wait for a terminal result. None means the server does not know or no
+/// longer retains the goal. Inspect the TF2 error even when status is Succeeded.
+pub fn LookupTransformClient.get_result(mut client: LookupTransformClient,
+    goal_id: bros.unique_identifier_msgs.msg.UUID, timer: std.time.Timer, timeout_ns: u64,
+) -> Option<LookupTransformOutcome> needs { std.sys.Net, std.sys.Clock }
+    fails { bros.services.Error, LookupTransformClientError, std.Malformed, std.Overflow } {
+    if goal_id.uuid == [0; 16] { fail .ZeroGoalId }
+    let request = bros.tf2_msgs.action.LookupTransform_GetResult_Request { goal_id }
+    let bytes = call_lookup_service(mut client.result, request.encode()?, timer, timeout_ns)?
+    decode_lookup_client_result(bytes)?
+}
+
+priv fn decode_lookup_client_result(bytes: [u8]) -> Option<LookupTransformOutcome>
+    fails { std.Malformed, LookupTransformClientError } {
+    let reader = bros.cdr.Reader.new(bytes)?
+    let response = bros.tf2_msgs.action.LookupTransform_GetResult_Response.read_cdr(mut reader)?
+    finish_lookup_service_cdr(reader, bytes)?
+    let status: bros.actions.GoalStatus = match response.status {
+        0 => return .None,
+        4 => .Succeeded,
+        5 => .Canceled,
+        6 => .Aborted,
+        status => fail .InvalidResultStatus { status },
+    }
+    .Some(LookupTransformOutcome { status, result: move response.result })
+}
+
+/// Ask the server to cancel exactly this nonzero goal ID. A successful cancel
+/// response means the goal entered cancellation; use get_result for its outcome.
+pub fn LookupTransformClient.cancel_goal(mut client: LookupTransformClient,
+    goal_id: bros.unique_identifier_msgs.msg.UUID, timer: std.time.Timer, timeout_ns: u64,
+) -> bros.actions.CancelReturnCode needs { std.sys.Net, std.sys.Clock }
+    fails { bros.services.Error, LookupTransformClientError, std.Malformed } {
+    if goal_id.uuid == [0; 16] { fail .ZeroGoalId }
+    let request = bros.action_msgs.srv.CancelGoalRequest {
+        goal_info: bros.action_msgs.msg.GoalInfo {
+            goal_id, stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+        },
+    }
+    let bytes = call_lookup_service(mut client.cancel, request.encode(), timer, timeout_ns)?
+    decode_lookup_client_cancel(bytes, goal_id)?
+}
+
+priv fn decode_lookup_client_cancel(bytes: [u8], goal_id: bros.unique_identifier_msgs.msg.UUID)
+    -> bros.actions.CancelReturnCode fails { std.Malformed, LookupTransformClientError } {
+    let reader = bros.cdr.Reader.new(bytes)?
+    let response = bros.action_msgs.srv.CancelGoalResponse.read_cdr(mut reader)?
+    finish_lookup_service_cdr(reader, bytes)?
+    let return_code = response.return_code
+    if return_code == 0 {
+        if response.goals_canceling.len() == 1 && response.goals_canceling[0].goal_id.uuid == goal_id.uuid {
+            return .None
+        }
+        fail .InvalidCancelResponse { return_code }
+    }
+    if !response.goals_canceling.is_empty() { fail .InvalidCancelResponse { return_code } }
+    match return_code {
+        1 => .Rejected,
+        2 => .UnknownGoalId,
+        3 => .GoalTerminated,
+        _ => fail .InvalidCancelResponse { return_code },
+    }
+}

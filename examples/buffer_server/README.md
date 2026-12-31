@@ -19,7 +19,7 @@ docker run --rm --network none \
   '
 ```
 
-Expect `identity lookup: succeeded`, `unknown frame: LOOKUP_ERROR`, and
-`queued lookup: canceled`. Omit `--cancel-test` to run just the first two
-checks. Omit `--blood-peer` when running either binary against a stock ROS 2
-peer instead.
+Expect `identity lookup: succeeded`, `unknown frame: LOOKUP_ERROR`,
+`expired lookup: aborted`, and `queued lookup: canceled`. Omit `--cancel-test`
+to skip the cancellation check. Omit `--blood-peer` when running either
+binary against a stock ROS 2 peer instead.

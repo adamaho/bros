@@ -76,12 +76,7 @@ priv fn open_lookup_wire(node: bros.Node, action_name: str, domain: u32, first_s
     needs { bros.Transport, std.sys.Net, std.sys.Random }
     fails { bros.NameError, bros.TransportError } {
     bros.validate_full_topic_name(action_name)?
-    let last_slot = last_lookup_service_slot(domain, first_slot)?
-    for (request, reply) in peers {
-        if (request >= first_slot && request <= last_slot) || (reply >= first_slot && reply <= last_slot) {
-            fail .Backend { message: "LookupTransform requires distinct local and peer service slots" }
-        }
-    }
+    validate_lookup_service_slots(domain, first_slot, peers)?
 
     let prefix = "$action_name/_action"
     let (goal_request, goal_reply) = peers[0]
@@ -103,6 +98,16 @@ priv fn open_lookup_wire(node: bros.Node, action_name: str, domain: u32, first_s
     let status = node.create_publisher<bros.action_msgs.msg.GoalStatusArray>(
         "$prefix/status", bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) })?
     LookupTransformWire { goal: move goal, result: move result, cancel: move cancel, feedback, status }
+}
+
+priv fn validate_lookup_service_slots(domain: u32, first_slot: u64, peers: [(u64, u64); 3])
+    fails { bros.TransportError } {
+    let last_slot = last_lookup_service_slot(domain, first_slot)?
+    for (request, reply) in peers {
+        if (request >= first_slot && request <= last_slot) || (reply >= first_slot && reply <= last_slot) {
+            fail .Backend { message: "LookupTransform requires distinct local and peer service slots" }
+        }
+    }
 }
 
 /// Release all endpoints. Use the same topic transport that opened the wire.
@@ -136,6 +141,11 @@ pub fn LookupTransformWire.poll(mut wire: LookupTransformWire) -> bool
 priv fn decode_lookup_goal(payload: [u8]) -> bros.tf2_msgs.action.LookupTransform_SendGoal_Request fails { std.Malformed } {
     let reader = bros.cdr.Reader.new(payload)?
     let message = bros.tf2_msgs.action.LookupTransform_SendGoal_Request.read_cdr(mut reader)?
+    finish_lookup_service_cdr(reader, payload)?
+    message
+}
+
+priv fn finish_lookup_service_cdr(reader: bros.cdr.Reader, payload: [u8]) fails { std.Malformed } {
     // Fast DDS can align DATA to four bytes without recording the tail in
     // the CDR options. Only accept a zero-filled tail of exactly that size.
     reader.finish() catch {
@@ -149,7 +159,6 @@ priv fn decode_lookup_goal(payload: [u8]) -> bros.tf2_msgs.action.LookupTransfor
             }
         },
     }
-    message
 }
 
 /// Take one request without waiting. A malformed request is discarded before

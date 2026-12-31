@@ -953,11 +953,11 @@ ros2 run tf2_ros buffer_server &
 /lookup-client
 ```
 
-The client checks an identity lookup and a missing frame (`LOOKUP_ERROR`).
-Queued cancellation is a separate `--cancel-test` probe. In isolated tests,
-stock `tf2_ros` 0.45.12 aborted on an `EXECUTING` to `CANCELED` transition,
-leaving the client to time out. Keep that probe confined to a disposable
-test server.
+The probe uses `bros.tf.LookupTransformClient`. It checks a successful identity
+lookup, an immediate missing-frame lookup (`LOOKUP_ERROR`), and a missing-frame
+lookup that reaches its server-side timeout (`ABORTED`). Run the separate
+`--cancel-test` probe with a [Blood peer](examples/buffer_server/README.md):
+stock `tf2_ros` 0.45.12 aborts on the `EXECUTING` to `CANCELED` transition.
 
 ### Live discovery probe
 

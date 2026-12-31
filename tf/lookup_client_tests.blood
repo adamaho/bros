@@ -1,0 +1,165 @@
+namespace bros.tf
+
+test "LookupTransform client validates result statuses without losing the TF2 error" {
+    let request = lookup_wire_test_goal()
+    let reply = bros.tf2_msgs.action.LookupTransform_GetResult_Response {
+        status: 0, result: Buffer.new().try_lookup_goal(request.goal),
+    }
+    assert decode_lookup_client_result(reply.encode()?)?.is_none()
+    for status in [4i8, 5, 6] {
+        reply.status = status
+        let .Some(outcome) = decode_lookup_client_result(reply.encode()?)? else { fail std.NotFound {} }
+        assert outcome.status.to_i8() == status
+        assert outcome.result.error.error == bros.tf2_msgs.msg.LOOKUP_ERROR
+    }
+    for status in [-1i8, 1, 2, 3, 7] {
+        reply.status = status
+        let invalid = try {
+            let _ = decode_lookup_client_result(reply.encode()?)?
+            false
+        } catch {
+            LookupTransformClientError.InvalidResultStatus { status: actual } => actual == status,
+            _ => ?,
+        }
+        assert invalid
+    }
+    reply.status = 4
+    let bytes = reply.encode()?
+    let malformed = try {
+        let _ = decode_lookup_client_result(bytes[..(bytes.len() - 1)])?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        _ => ?,
+    }
+    assert malformed
+}
+
+priv fn assert_invalid_lookup_cancel(response: bros.action_msgs.srv.CancelGoalResponse,
+    id: bros.unique_identifier_msgs.msg.UUID) fails { std.Malformed, std.Overflow, LookupTransformClientError } {
+    let invalid = try {
+        let _ = decode_lookup_client_cancel(response.encode()?, id)?
+        false
+    } catch {
+        LookupTransformClientError.InvalidCancelResponse { return_code } => return_code == response.return_code,
+        _ => ?,
+    }
+    assert invalid
+}
+
+test "LookupTransform client validates single-goal cancellation replies" {
+    let goal_id = lookup_wire_test_goal().goal_id
+    let info = bros.action_msgs.msg.GoalInfo {
+        goal_id, stamp: bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 0 },
+    }
+    let response = bros.action_msgs.srv.CancelGoalResponse { return_code: 0, goals_canceling: [info] }
+    assert decode_lookup_client_cancel(response.encode()?, goal_id)? is .None
+    assert_invalid_lookup_cancel(response, bros.unique_identifier_msgs.msg.UUID {
+        uuid: [9; 16],
+    })?
+    response.goals_canceling.push(info)
+    assert_invalid_lookup_cancel(response, goal_id)?
+    response.goals_canceling.clear()
+    assert_invalid_lookup_cancel(response, goal_id)?
+    for code in [1i8, 2, 3] {
+        response.return_code = code
+        assert decode_lookup_client_cancel(response.encode()?, goal_id)?.to_i8() == code
+    }
+    response.return_code = 7
+    assert_invalid_lookup_cancel(response, goal_id)?
+}
+
+priv fn assert_lookup_goal_times_out(mut client: LookupTransformClient,
+    goal: bros.tf2_msgs.action.LookupTransform_SendGoal_Request, timer: std.time.Timer, budget: u64,
+) needs { std.sys.Net, std.sys.Clock }
+    fails { bros.services.Error, LookupTransformClientError, std.Malformed, std.Overflow } {
+    let timed_out = try {
+        let _ = client.send_goal(goal, timer, budget)?
+        false
+    } catch {
+        LookupTransformClientError.Timeout => true,
+        _ => ?,
+    }
+    assert timed_out
+    assert timer.elapsed_ns() == budget
+}
+
+test "LookupTransform client bounds discovery and replies and releases timed-out requests" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 191
+        let client_slot: u64 = 40
+        let server_slot: u64 = 46
+        let client = LookupTransformClient.open_paired("/lookup_client", domain, client_slot, server_slot)?
+        defer client.close()
+        let goal = lookup_wire_test_goal()
+        let discovery = std.time.Timer.start()
+        let budget: u64 = 15_000_001
+        assert !client.poll()?
+        assert_lookup_goal_times_out(mut client, goal, discovery, budget)?
+
+        let server = bros.services.SerializedServer.open(domain, server_slot, client_slot, client_slot + 1,
+            "/lookup_client/_action/send_goal", "tf2_msgs/action/LookupTransform_SendGoal", 2)?
+        defer server.close()
+        for _ in 0..8 {
+            let _ = server.poll()?
+            if client.goal.poll()? { break }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+        assert client.goal.poll()?
+        let spent = std.time.Timer.start()
+        std.sys.Clock.Test.advance(std.time.nanos(budget))
+        assert_lookup_goal_times_out(mut client, goal, spent, budget)?
+        assert server.take_request()?.is_none()
+
+        for sequence in 1..=2 {
+            let timer = std.time.Timer.start()
+            assert_lookup_goal_times_out(mut client, goal, timer, budget)?
+            let .Some(request) = server.take_request()? else { fail std.NotFound {} }
+            assert request.id.sequence == sequence
+            let decoded = decode_lookup_goal(request.payload)?
+            assert decoded.goal_id.uuid == goal.goal_id.uuid
+            assert decoded.goal.advanced
+            let late = bros.tf2_msgs.action.LookupTransform_SendGoal_Response {
+                accepted: true, stamp: bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 0 },
+            }
+            server.send_response(request.id, late.encode()?)?
+        }
+        let zero = bros.unique_identifier_msgs.msg.UUID { uuid: [0; 16] }
+        let rejected = try {
+            let _ = client.cancel_goal(zero, std.time.Timer.start(), budget)?
+            false
+        } catch {
+            LookupTransformClientError.ZeroGoalId => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+priv fn open_and_close_lookup_client(domain: u32, first_slot: u64)
+    needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    let client = LookupTransformClient.open("/lookup_client", domain, first_slot, 0, 0)?
+    client.close()
+}
+
+test "LookupTransform client rolls back all local slots on a later bind failure" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let domain: u32 = 191
+        let slot: u64 = 52
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), slot + 5)?
+        {
+            let occupied = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+            defer std.sys.Net.close_quiet(move occupied)
+            let failed = try {
+                open_and_close_lookup_client(domain, slot)?
+                false
+            } catch {
+                bros.TransportError.Backend { .. } => true,
+                _ => ?,
+            }
+            assert failed
+        }
+        open_and_close_lookup_client(domain, slot)?
+        open_and_close_lookup_client(domain, slot)?
+    }
+}
