@@ -142,6 +142,22 @@ The [offline route](examples/burger_route/README.md) followed 15 waypoints
 around this obstacle in 438 motion ticks and stopped at (0.50 m, 0 m).
 The planner and collision checks shared the same cell bounds.
 
+The [stationary scene probe](examples/burger_scene/README.md) joined
+after map publication and received the retained grid. At 1.4 s of
+simulation time it matched all 360 ranges to the map, all 360 projected
+points to the scan, and the stopped pose to the same timestamp.
+
+In an isolated `ubuntu:26.04` container with `--network none`, the
+[live follower](examples/burger_follow/README.md) planned three straight
+segments from the retained map. The dry run left the robot at the origin.
+With `--simulate`, it stopped at (0.49834 m, −0.00929 m), yaw 0.03316 rad,
+9.4 mm from the goal. In a supervised run the
+[observer](examples/burger_observer/README.md) checked obstacle clearance
+at 20 ms odometry intervals, matched wheel motion to 360 odometry samples
+and verified 200 ms of rest. The observer reuses the simulator's collision
+model. The controller uses a known map and ideal odometry; these checks
+do not establish localization or mapping performance.
+
 The [Blood GetPlan probe](examples/plan_client/README.md) uses an empty
 room. It received 16 waypoints for a reachable goal and an empty path
 for a wall-adjacent goal. With 0.2 m tolerance it received 36 waypoints
