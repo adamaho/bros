@@ -48,6 +48,7 @@ wildcards and backreferences, as stock Lyrical does.
 The memory transport supports volatile queues, transient-local KeepLast replay and
 reliability, durability and deadline matching. Use `bros.Transport.TimedMemory()` with an injected
 `std.sys.Clock` to expire queued and retained samples by publisher lifespan.
+The same layer provides `bros.DeadlineEvents` for taking missed deadline status.
 The clock-free `Memory()` layer ignores lifespan.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
 on the transport that created them. `bros.dds.Loopback` connects the same
@@ -452,10 +453,35 @@ an offer no longer than the request. The default `.None` is infinite. An infinit
 request accepts any offer; an infinite offer satisfies only an infinite request.
 Memory and DDS apply this rule alongside reliability and durability. DDS
 announces finite deadlines in SEDP and rejects durations whose whole seconds
-exceed the signed 32-bit wire limit. `.Some(0)` is a literal zero interval in
-Blood; stock ROS 2 uses a zero RMW duration to leave the middleware default
-in place. Deadline only affects matching: Blood does not schedule publication,
-expire samples by deadline, or track and report missed deadlines.
+exceed the signed 32-bit wire limit. Deadline does not schedule publication
+or expire samples.
+
+`Transport.TimedMemory()` also provides `DeadlineEvents`. Call
+`take_offered_deadline_missed(publisher_id)` or
+`take_requested_deadline_missed(subscription_id)` in the same provider scope.
+Each returns `None` if nothing new has happened, or a status with lifetime
+`total_count` and `total_count_change` since the last successful event take.
+Taking clears only the change and does not consume samples.
+
+For a positive finite interval, tracking starts at the first write or first
+accepted reception (including transient-local replay), respectively. Each
+subsequent write or reception restarts that endpoint's interval; reading
+from the queue does not. `Transport.poll()`, taking deadline status, and
+new activity account for all elapsed periods. A sample at the exact boundary
+is processed after the miss. Infinite deadlines never generate events.
+A literal `.Some(0)` produces one saturated status (`u32.MAX`) at endpoint
+creation, like native Fast DDS; stock ROS 2 treats a zero RMW duration as
+unspecified.
+
+[Fast DDS 3.6.3's writer](https://github.com/eProsima/Fast-DDS/blob/v3.6.3/src/cpp/fastdds/publisher/DataWriterImpl.cpp)
+and [reader](https://github.com/eProsima/Fast-DDS/blob/v3.6.3/src/cpp/fastdds/subscriber/DataReaderImpl.cpp)
+arm positive deadlines after the first successful write or accepted
+reception, restart their timer after each miss, and clear the change count
+when status is read. TimedMemory models one unkeyed stream
+per endpoint. It aggregates elapsed periods from the injected monotonic
+clock rather than using DDS's background timers, instance handles, or
+listener and wait-set notifications. Clock-free `Memory` and the RTPS
+transports apply deadline matching but do not expose deadline events.
 
 Stock ROS 2 Lyrical (Fast DDS 3.6.3, Docker `--network none`) exchanged
 reliable Strings in both directions with equal 500,000,001 ns deadlines and

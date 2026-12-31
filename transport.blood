@@ -64,9 +64,78 @@ pub service SubscriptionReadiness {
     fn ready(id: SubscriptionId) -> bool fails { TransportError }
 }
 
+/// Deadline misses for one endpoint. Taking the event clears only the change.
+@derive(Copy, std.Eq)
+pub struct DeadlineMissedStatus {
+    pub total_count: u32
+    pub total_count_change: u32
+}
+
+/// Optional deadline-event capability for the Transport in the same provider scope.
+pub service DeadlineEvents {
+    /// Update and take pending offered misses, or return None if there are no new misses.
+    /// Unknown or removed IDs fail with UnknownPublisher.
+    fn take_offered_deadline_missed(id: PublisherId) -> Option<DeadlineMissedStatus> fails { TransportError }
+    /// Update and take pending requested misses, or return None if there are no new misses.
+    /// Unknown or removed IDs fail with UnknownSubscription.
+    fn take_requested_deadline_missed(id: SubscriptionId) -> Option<DeadlineMissedStatus> fails { TransportError }
+}
+
+@derive(Copy)
+priv struct MemoryDeadline {
+    period: u64 = 0
+    last_boundary: Option<u64> = .None
+    total_count: u32 = 0
+    total_count_change: u32 = 0
+}
+
+priv fn MemoryDeadline.from_qos(deadline: Option<u64>, timed: bool) -> MemoryDeadline {
+    if !timed { return MemoryDeadline {} }
+    let .Some(period) = deadline else { return MemoryDeadline {} }
+    // A literal zero cannot have periodic ticks. Like native Fast DDS,
+    // report one saturated status and leave the timer disarmed.
+    if period == 0 {
+        return MemoryDeadline { total_count: std.u32.MAX, total_count_change: std.u32.MAX }
+    }
+    MemoryDeadline { period }
+}
+
+priv fn MemoryDeadline.update(mut deadline: MemoryDeadline, now: u64) {
+    let .Some(last) = deadline.last_boundary else { return }
+    if deadline.total_count == std.u32.MAX { return }
+    let periods = std.u64.saturating_sub(now, last) / deadline.period
+    deadline.last_boundary = .Some(last + periods * deadline.period)
+    let count = std.num.min(periods, (std.u32.MAX - deadline.total_count).to_u64()).to_u32()
+    deadline.total_count += count
+    deadline.total_count_change += count
+}
+
+priv fn MemoryDeadline.record_activity(mut deadline: MemoryDeadline, now: u64) {
+    if deadline.period == 0 { return }
+    deadline.update(now)
+    deadline.last_boundary = .Some(now)
+}
+
+priv fn MemoryDeadline.take(mut deadline: MemoryDeadline, now: u64) -> Option<DeadlineMissedStatus> {
+    deadline.update(now)
+    if deadline.total_count_change == 0 { return .None }
+    let status = DeadlineMissedStatus {
+        total_count: deadline.total_count,
+        total_count_change: deadline.total_count_change,
+    }
+    deadline.total_count_change = 0
+    .Some(status)
+}
+
+priv struct MemoryPublisher {
+    config: EndpointConfig
+    deadline: MemoryDeadline
+}
+
 priv struct MemorySubscription {
     config: EndpointConfig
     queue: std.VecDeque<MemorySample>
+    deadline: MemoryDeadline
 }
 
 priv struct MemorySample {
@@ -76,7 +145,7 @@ priv struct MemorySample {
 }
 
 priv struct MemoryTransport {
-    publishers: Map<u64, EndpointConfig>
+    publishers: Map<u64, MemoryPublisher>
     subscriptions: Map<u64, MemorySubscription>
     histories: Map<u64, std.VecDeque<MemorySample>>
     sequence: u64
@@ -133,8 +202,8 @@ priv fn memory_replay(state: MemoryTransport, mut sub: MemorySubscription) {
     let histories = state.histories.values_view()
     let pending: std.BinaryHeap<MemoryHistoryCursor> = std.BinaryHeap.new()
     for writer in 0..histories.len() {
-        let .Some(offered) = state.publishers.get_view(writers[writer]) else { continue }
-        if !memory_matches(offered, sub.config) { continue }
+        let .Some(publisher) = state.publishers.get_view(writers[writer]) else { continue }
+        if !memory_matches(publisher.config, sub.config) { continue }
         let history = histories[writer]
         let .Some(sample) = history.back() else { continue }
         pending.push(MemoryHistoryCursor { sequence: sample.sequence, writer, index: history.len() - 1 })
@@ -157,7 +226,10 @@ priv fn memory_replay(state: MemoryTransport, mut sub: MemorySubscription) {
 }
 
 priv fn MemoryTransport.publish(mut state: MemoryTransport, id: PublisherId, payload: [u8], now: Option<u64>) fails { TransportError } {
-    let .Some(offered) = state.publishers.get_view(id.value) else { fail .UnknownPublisher }
+    let .Some(index) = state.publishers.index_of_opt(id.value) else { fail .UnknownPublisher }
+    let publishers = state.publishers.values_view_mut()
+    if now is .Some(time) { publishers[index].deadline.record_activity(time) }
+    let offered = publishers[index].config
     let offered_qos = offered.qos
     let expires_at: Option<u64> = if now is .Some(time) && offered_qos.lifespan_ns is .Some(lifespan) {
         if lifespan == 0 { return }
@@ -180,7 +252,10 @@ priv fn MemoryTransport.publish(mut state: MemoryTransport, id: PublisherId, pay
     let subscriptions = state.subscriptions.values_view_mut()
     for sub in mut subscriptions {
         if memory_matches(offered, sub.config) {
-            if now is .Some(time) { memory_prune_queue(mut sub.queue, time) }
+            if now is .Some(time) {
+                sub.deadline.record_activity(time)
+                memory_prune_queue(mut sub.queue, time)
+            }
             let copy: Vec<u8> = Vec.with_capacity(payload.len())
             copy.push_bytes(payload)
             if sub.queue.len() == sub.config.qos.depth {
@@ -200,7 +275,7 @@ priv fn memory_state() -> std.sync.Shared<std.sync.Mutex<MemoryTransport>> {
     })
 }
 
-priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointConfig) -> PublisherId {
+priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointConfig, timed: bool) -> PublisherId {
     let id = std.sync.next_unique_id()
     let writer_config = config.clone()
     if writer_config.qos.durability is .TransientLocal {
@@ -209,13 +284,14 @@ priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointC
         }
         memory.histories.insert(id, std.VecDeque.new())
     }
-    memory.publishers.insert(id, move writer_config)
+    let deadline = MemoryDeadline.from_qos(writer_config.qos.deadline_ns, timed)
+    memory.publishers.insert(id, MemoryPublisher { config: move writer_config, deadline })
     PublisherId { value: id }
 }
 
 priv fn MemoryTransport.unadvertise(mut memory: MemoryTransport, id: PublisherId) fails { TransportError } {
-    let .Some(config) = memory.publishers.remove(id.value) else { fail .UnknownPublisher }
-    if config.qos.durability is .TransientLocal {
+    let .Some(publisher) = memory.publishers.remove(id.value) else { fail .UnknownPublisher }
+    if publisher.config.qos.durability is .TransientLocal {
         let _ = memory.histories.remove(id.value)
     }
 }
@@ -226,13 +302,16 @@ priv fn MemoryTransport.subscribe(mut memory: MemoryTransport, config: EndpointC
     if reader_config.qos.depth == 0 {
         reader_config.qos.depth = QoS.default().depth
     }
+    let deadline = MemoryDeadline.from_qos(reader_config.qos.deadline_ns, now.is_some())
     let sub = MemorySubscription {
         config: reader_config,
         queue: std.VecDeque.new(),
+        deadline,
     }
     if sub.config.qos.durability is .TransientLocal {
         if now is .Some(time) { memory_prune_histories(mut memory, time) }
         memory_replay(memory, mut sub)
+        if now is .Some(time) && !sub.queue.is_empty() { sub.deadline.record_activity(time) }
     }
     memory.subscriptions.insert(id, move sub)
     SubscriptionId { value: id }
@@ -244,8 +323,13 @@ priv fn MemoryTransport.unsubscribe(mut memory: MemoryTransport, id: Subscriptio
 
 priv fn MemoryTransport.poll(mut memory: MemoryTransport, now: u64) {
     memory_prune_histories(mut memory, now)
+    let publishers = memory.publishers.values_view_mut()
+    for publisher in mut publishers {
+        publisher.deadline.update(now)
+    }
     let subscriptions = memory.subscriptions.values_view_mut()
     for sub in mut subscriptions {
+        sub.deadline.update(now)
         memory_prune_queue(mut sub.queue, now)
     }
 }
@@ -277,7 +361,7 @@ pub layer Transport.Memory(): Transport, SubscriptionReadiness {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
 
     fn advertise(config: EndpointConfig, _owner: Option<EndpointOwner>) -> PublisherId {
-        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| memory.advertise(config))
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| memory.advertise(config, false))
     }
 
     fn unadvertise(id: PublisherId) fails { TransportError } {
@@ -314,12 +398,12 @@ pub layer Transport.Memory(): Transport, SubscriptionReadiness {
     }
 }
 
-/// Like Memory, with publisher lifespan enforced using the supplied monotonic clock.
-pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness needs { std.sys.Clock } {
+/// Like Memory, with publisher lifespan and deadline events using the supplied monotonic clock.
+pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEvents needs { std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
 
     fn advertise(config: EndpointConfig, _owner: Option<EndpointOwner>) -> PublisherId {
-        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| memory.advertise(config))
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| memory.advertise(config, true))
     }
 
     fn unadvertise(id: PublisherId) fails { TransportError } {
@@ -368,6 +452,26 @@ pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness needs { std.
         std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
             let now = std.sys.Clock.now()
             try memory.ready(id, .Some(now))
+        })?
+    }
+
+    fn take_offered_deadline_missed(id: PublisherId) -> Option<DeadlineMissedStatus> fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            try {
+                let .Some(index) = memory.publishers.index_of_opt(id.value) else { fail TransportError.UnknownPublisher }
+                let publishers = memory.publishers.values_view_mut()
+                publishers[index].deadline.take(std.sys.Clock.now())
+            }
+        })?
+    }
+
+    fn take_requested_deadline_missed(id: SubscriptionId) -> Option<DeadlineMissedStatus> fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            try {
+                let .Some(index) = memory.subscriptions.index_of_opt(id.value) else { fail TransportError.UnknownSubscription }
+                let subscriptions = memory.subscriptions.values_view_mut()
+                subscriptions[index].deadline.take(std.sys.Clock.now())
+            }
         })?
     }
 }
@@ -712,6 +816,127 @@ test "timed memory replays unexpired history in order and keeps its original lif
         let later = Transport.subscribe(config)?
         assert Transport.take(later)? == .Some([1])
         assert Transport.take(later)?.is_none()
+    }
+}
+
+test "timed memory starts deadline tracking at first publication and reception" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let writer = Transport.advertise(test_endpoint("/chatter", QoS { deadline_ns: .Some(10), ..QoS.keep_last(1) }))?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
+        assert DeadlineEvents.take_offered_deadline_missed(writer)?.is_none()
+        Transport.publish(writer, [1])?
+        let reader = Transport.subscribe(test_endpoint("/chatter", QoS { deadline_ns: .Some(15), ..QoS.keep_last(1) }))?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 9 })
+        assert DeadlineEvents.take_offered_deadline_missed(writer)?.is_none()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        assert DeadlineEvents.take_offered_deadline_missed(writer)? ==
+            .Some(DeadlineMissedStatus { total_count: 1, total_count_change: 1 })
+        assert DeadlineEvents.take_requested_deadline_missed(reader)?.is_none()
+
+        Transport.publish(writer, [2])?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 40 })
+        Transport.poll()?
+        Transport.poll()?
+        assert DeadlineEvents.take_offered_deadline_missed(writer)? ==
+            .Some(DeadlineMissedStatus { total_count: 5, total_count_change: 4 })
+        assert DeadlineEvents.take_requested_deadline_missed(reader)? ==
+            .Some(DeadlineMissedStatus { total_count: 2, total_count_change: 2 })
+        assert DeadlineEvents.take_offered_deadline_missed(writer)?.is_none()
+        assert DeadlineEvents.take_requested_deadline_missed(reader)?.is_none()
+        assert Transport.take(reader)? == .Some([2])
+
+        // A late write/reception must account for elapsed periods before rearming.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 6 })
+        Transport.publish(writer, [3])?
+        assert DeadlineEvents.take_offered_deadline_missed(writer)?.is_none()
+        assert DeadlineEvents.take_requested_deadline_missed(reader)? ==
+            .Some(DeadlineMissedStatus { total_count: 3, total_count_change: 1 })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        assert DeadlineEvents.take_offered_deadline_missed(writer)? ==
+            .Some(DeadlineMissedStatus { total_count: 6, total_count_change: 1 })
+        assert DeadlineEvents.take_requested_deadline_missed(reader)?.is_none()
+    }
+}
+
+test "timed memory deadline events respect matching and endpoint lifetime" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let qos = QoS { deadline_ns: .Some(10), ..QoS.keep_last(1) }
+        let config = test_endpoint("/chatter", qos)
+        let writer = Transport.advertise(config)?
+        let silent = Transport.advertise(config)?
+        let reader = Transport.subscribe(config)?
+        let other = Transport.subscribe(config)?
+        let incompatible = Transport.subscribe(test_endpoint("/chatter", QoS { deadline_ns: .Some(9), ..qos }))?
+        let infinite = Transport.subscribe(test_endpoint("/chatter", QoS.keep_last(1)))?
+        Transport.publish(writer, [1])?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 20 })
+        assert DeadlineEvents.take_offered_deadline_missed(silent)?.is_none()
+        assert DeadlineEvents.take_requested_deadline_missed(incompatible)?.is_none()
+        assert DeadlineEvents.take_requested_deadline_missed(infinite)?.is_none()
+        assert DeadlineEvents.take_requested_deadline_missed(reader)? ==
+            .Some(DeadlineMissedStatus { total_count: 2, total_count_change: 2 })
+        assert DeadlineEvents.take_requested_deadline_missed(other)? ==
+            .Some(DeadlineMissedStatus { total_count: 2, total_count_change: 2 })
+
+        Transport.unadvertise(writer)?
+        Transport.unsubscribe(reader)?
+        let replacement = Transport.subscribe(config)?
+        assert (try DeadlineEvents.take_offered_deadline_missed(writer)) is .Err(TransportError.UnknownPublisher)
+        assert (try DeadlineEvents.take_requested_deadline_missed(reader)) is .Err(TransportError.UnknownSubscription)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        assert DeadlineEvents.take_requested_deadline_missed(replacement)?.is_none()
+        assert DeadlineEvents.take_requested_deadline_missed(other)? ==
+            .Some(DeadlineMissedStatus { total_count: 3, total_count_change: 1 })
+    }
+}
+
+test "timed memory deadline tracks retained reception and zero-lifespan writes" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let qos = QoS { deadline_ns: .Some(10), durability: .TransientLocal, ..QoS.keep_last(1) }
+        let config = test_endpoint("/chatter", qos)
+        let writer = Transport.advertise(config)?
+        let expired = Transport.advertise(test_endpoint("/expired", QoS { lifespan_ns: .Some(0), ..qos }))?
+        let empty = Transport.subscribe(test_endpoint("/expired", qos))?
+        Transport.publish(writer, [1])?
+        Transport.publish(expired, [2])?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 7 })
+        let late = Transport.subscribe(config)?
+        assert Transport.take(late)? == .Some([1])
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 9 })
+        assert DeadlineEvents.take_requested_deadline_missed(late)?.is_none()
+        assert DeadlineEvents.take_requested_deadline_missed(empty)?.is_none()
+        assert DeadlineEvents.take_offered_deadline_missed(expired)? ==
+            .Some(DeadlineMissedStatus { total_count: 1, total_count_change: 1 })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        assert DeadlineEvents.take_requested_deadline_missed(late)? ==
+            .Some(DeadlineMissedStatus { total_count: 1, total_count_change: 1 })
+    }
+}
+
+test "timed memory deadline arithmetic saturates counters without wrapping the clock" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let zero = test_endpoint("/zero", QoS { deadline_ns: .Some(0), ..QoS.keep_last(1) })
+        let zero_writer = Transport.advertise(zero)?
+        let zero_reader = Transport.subscribe(zero)?
+        let saturated = DeadlineMissedStatus { total_count: std.u32.MAX, total_count_change: std.u32.MAX }
+        assert DeadlineEvents.take_offered_deadline_missed(zero_writer)? == .Some(saturated)
+        assert DeadlineEvents.take_requested_deadline_missed(zero_reader)? == .Some(saturated)
+        let writer = Transport.advertise(test_endpoint("/chatter", QoS { deadline_ns: .Some(1), ..QoS.keep_last(1) }))?
+        Transport.publish(writer, [1])?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: std.i64.MAX })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: std.i64.MAX })
+        assert DeadlineEvents.take_offered_deadline_missed(writer)? == .Some(saturated)
+        assert DeadlineEvents.take_offered_deadline_missed(zero_writer)?.is_none()
+        assert DeadlineEvents.take_requested_deadline_missed(zero_reader)?.is_none()
+        let boundary = Transport.advertise(test_endpoint("/chatter", QoS { deadline_ns: .Some(1), ..QoS.keep_last(1) }))?
+        let beyond = Transport.advertise(test_endpoint("/chatter", QoS { deadline_ns: .Some(2), ..QoS.keep_last(1) }))?
+        Transport.publish(boundary, [2])?
+        Transport.publish(beyond, [3])?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        assert DeadlineEvents.take_offered_deadline_missed(writer)?.is_none()
+        assert DeadlineEvents.take_offered_deadline_missed(boundary)? ==
+            .Some(DeadlineMissedStatus { total_count: 1, total_count_change: 1 })
+        assert DeadlineEvents.take_offered_deadline_missed(beyond)?.is_none()
     }
 }
 
