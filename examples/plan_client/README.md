@@ -5,13 +5,17 @@ domain 0. It uses loopback slots 13 and 14 locally and expects a Blood
 server on slots 1 and 2, serving the simulator room in `odom` with a
 0.1 m footprint radius.
 
-Build from the repository root, then run alongside the server in Blood-peer
-mode:
+Build both Blood programs from the repository root. Run them in the same
+isolated container so the probe can only reach the simulation server:
 
 ```sh
 mkdir -p .blood
 blood build plan_client.main -o .blood/plan-client
-.blood/plan-client
+blood build plan_server.main -o .blood/plan-server
+docker run --init --rm --network none \
+  -v "$PWD/.blood/plan-client:/client:ro" \
+  -v "$PWD/.blood/plan-server:/server:ro" \
+  ubuntu:26.04 sh -ec '/server --blood-peer & /client'
 ```
 
 The probe checks three requests from `(0.125, 0.125)`:

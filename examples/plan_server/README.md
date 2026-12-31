@@ -17,7 +17,8 @@ empty `odom` Path. Malformed serialized requests are discarded.
 The server uses loopback slots 1 and 2 on domain 0. By default it expects
 stock Fast DDS on slot 0. With `--blood-peer`, it receives from slot 13
 and replies to slot 14. Open a Blood `SerializedClient` with domain 0,
-local slot 13, and peer slots 1 and 2.
+local slot 13, and peer slots 1 and 2. The [Blood client probe](../plan_client/README.md)
+checks an exact route, a blocked goal, and a goal reached within tolerance.
 
 Build and test from the repository root:
 
