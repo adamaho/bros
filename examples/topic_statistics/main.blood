@@ -1,0 +1,64 @@
+namespace topic_statistics
+
+priv const NODE_NAME: str = "statistics_listener"
+
+priv fn record_delivery(
+    subscription: bros.Subscription<bros.std_msgs.msg.String>,
+    mut collector: bros.topic_statistics.SubscriptionTopicStatistics,
+)
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError, std.Malformed } {
+    if subscription.take()?.is_some() {
+        // The typed take API exposes no middleware source timestamp.
+        collector.record(0)
+    }
+}
+
+priv fn publish_window(
+    publisher: bros.Publisher<bros.statistics_msgs.msg.MetricsMessage>,
+    mut collector: bros.topic_statistics.SubscriptionTopicStatistics,
+)
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError, std.Malformed, std.Overflow } {
+    let (age, period) = collector.finish_window()?
+    publisher.publish(age)?
+    publisher.publish(period)?
+}
+
+priv fn serve(mut collector: bros.topic_statistics.SubscriptionTopicStatistics)
+    needs { bros.Transport, std.sys.Clock }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
+    let node = bros.Node.new(NODE_NAME, "/")?
+    let subscription = node.create_subscription<bros.std_msgs.msg.String>("/chatter", bros.QoS.default())?
+    defer subscription.destroy()?
+    let publisher = node.create_publisher<bros.statistics_msgs.msg.MetricsMessage>("/statistics", bros.QoS.default())?
+    defer publisher.destroy()?
+
+    for _ in 0..10 {
+        let window = std.time.Timer.start()
+        while window.elapsed_ms() < 1_000 {
+            record_delivery(subscription, mut collector)?
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        publish_window(publisher, mut collector)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        try {
+            provide { bros.dds.MultiLoopback(0, 2, [0, 1]) } {
+                let collector = bros.topic_statistics.SubscriptionTopicStatistics.new(NODE_NAME)?
+                serve(mut collector)?
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("topic-statistics: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("topic-statistics: could not collect or publish subscription statistics")
+                1
+            },
+        }
+    }
+}

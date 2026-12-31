@@ -11,6 +11,8 @@ Call `finish_window` on your reporting schedule. It returns the
 `bros.statistics_msgs.msg.MetricsMessage` values. To use the Lyrical reporting
 defaults, call it once per second and publish both reports on `/statistics`.
 The caller owns the timer, publisher, and delivery hook.
+See the [live subscription example](../examples/topic_statistics/README.md)
+for wiring and a two-peer stock ROS 2 run.
 
 - **Age:** receive time minus middleware source timestamp. A zero source or
   receive timestamp skips the age measurement. A future source can give a
