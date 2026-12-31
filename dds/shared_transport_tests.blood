@@ -58,6 +58,92 @@ test "shared SPDP commits the sequence only after unicast succeeds even if multi
     }
 }
 
+test "SharedLoopback acknowledges participant messages once and renews only matching automatic writers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let sockets = bind_loopback_primary(loopback_ports(0, 0, 1)?)?
+        defer close_loopback_sockets(move sockets)
+        let state = new_shared_participant(WLP_LOCAL, 0, 0, 1, 7411)?
+        let peer = bros.udp.bind(state.peer_meta)?
+        defer std.sys.Net.close_quiet(move peer)
+        let qos = bros.QoS { liveliness_lease_duration_ns: .Some(10), ..bros.QoS.default() }
+        let config = shared_string_config("/automatic", qos)
+        let longer = shared_string_config("/automatic", bros.QoS { liveliness_lease_duration_ns: .Some(20), ..qos })
+        let _ = add_shared_participant_endpoint(mut state, config, false, .None)?
+        let _ = add_shared_participant_endpoint(mut state, longer, false, .None)?
+
+        let writer: [u8; 4] = [0, 0, 4, 3]
+        let sedp = SharedSedp.new(WLP_REMOTE, 7413)?
+        let spdp = sedp.participant_packet(0, 1, 1)?
+        observe_shared_meta(mut state, sockets.meta, spdp, std.sys.Clock.now())?
+        let automatic = sedp.announce(writer, config)?
+        let manual = sedp.announce([0, 0, 5, 3], shared_string_config("/automatic",
+            bros.QoS { liveliness: .ManualByTopic, ..qos }))?
+        for packet in sedp.packets(WLP_LOCAL, [automatic, manual], .None, .None, SESSION_MAX_DATAGRAM)? {
+            observe_shared_meta(mut state, sockets.meta, packet, std.sys.Clock.now())?
+        }
+        assert state.endpoints[0].session.peer.endpoints().len() == 2
+        let first = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        first.push_bytes(test_wlp_data(1)?)
+        first.push_bytes(test_wlp_heartbeat(1, 1, 1)?)
+        observe_shared_meta(mut state, sockets.meta, first, std.sys.Clock.now())?
+        assert state.endpoints[0].session.take_liveliness_changed()?.is_none()
+        assert state.endpoints[1].session.take_liveliness_changed()?.is_none()
+
+        let upgraded = shared_sedp_participant_packet(sedp, 0, 1, 2, bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT)?
+        observe_shared_meta(mut state, sockets.meta, upgraded, std.sys.Clock.now())?
+        observe_shared_meta(mut state, sockets.meta, first, std.sys.Clock.now())?
+        let ack = session_test_ack(session_test_datagram(peer)?, WLP_LOCAL, WLP_REMOTE)?
+        assert ack.reader_id == WLP_READER && ack.writer_id == WLP_WRITER && ack.reader_sn_state.base() == 2
+        let bytes = std.bytes.Bytes.new()
+        assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        let alive = bros.LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+        }
+        for endpoint in mut state.endpoints { assert endpoint.session.take_liveliness_changed()? == .Some(alive) }
+
+        std.sim.ClockCtrl.advance(8)
+        let renewal = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+        renewal.push_bytes(test_wlp_data(2)?)
+        observe_shared_meta(mut state, sockets.meta, renewal, std.sys.Clock.now())?
+        std.sim.ClockCtrl.advance(9)
+        assert state.endpoints[0].session.take_liveliness_changed()?.is_none()
+        observe_shared_meta(mut state, sockets.meta, renewal, std.sys.Clock.now())?
+        std.sim.ClockCtrl.advance(1)
+        assert state.endpoints[0].session.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 1, alive_count_change: -1, not_alive_count_change: 1,
+        })
+        assert state.endpoints[1].session.take_liveliness_changed()?.is_none()
+
+        let retired = sedp.dispose(writer)?
+        for packet in sedp.packets(WLP_LOCAL, [retired], .None, .None, SESSION_MAX_DATAGRAM)? {
+            observe_shared_meta(mut state, sockets.meta, packet, std.sys.Clock.now())?
+        }
+        assert state.endpoints[0].session.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 0, alive_count_change: 0, not_alive_count_change: -1,
+        })
+        assert state.endpoints[1].session.take_liveliness_changed()? == .Some(bros.LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 0, alive_count_change: -1, not_alive_count_change: 0,
+        })
+
+        let replacement = SharedSedp.new(WLP_OTHER, 7413)?
+        let joined = shared_sedp_participant_packet(replacement, 0, 1, 1, bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT)?
+        observe_shared_meta(mut state, sockets.meta, joined, std.sys.Clock.now())?
+        let fresh = replacement.announce(writer, config)?
+        for packet in replacement.packets(WLP_LOCAL, [fresh], .None, .None, SESSION_MAX_DATAGRAM)? {
+            observe_shared_meta(mut state, sockets.meta, packet, std.sys.Clock.now())?
+        }
+        observe_shared_meta(mut state, sockets.meta, renewal, std.sys.Clock.now())?
+        assert state.endpoints[0].session.take_liveliness_changed()?.is_none()
+        let assertion = directed_discovery_packet(WLP_OTHER, WLP_LOCAL)
+        assertion.push_bytes(test_wlp_data(1, WLP_OTHER)?)
+        assertion.push_bytes(test_wlp_heartbeat(1, 1, 1)?)
+        observe_shared_meta(mut state, sockets.meta, assertion, std.sys.Clock.now())?
+        let ack = session_test_ack(session_test_datagram(peer)?, WLP_LOCAL, WLP_OTHER)?
+        assert ack.reader_sn_state.base() == 2 && ack.count == 2
+        for endpoint in mut state.endpoints { assert endpoint.session.take_liveliness_changed()? == .Some(alive) }
+    }
+}
+
 // Redirect the multicast send to loopback unicast without multicasting in tests.
 priv layer CaptureSharedSpdp(group: std.sys.SocketAddr, peer: std.sys.SocketAddr, capture: std.sys.SocketAddr):
     std.sys.Net needs { std.sys.Net } {
@@ -86,14 +172,16 @@ test "shared loopback multicast SPDP mirrors the unicast participant packet and 
         provide { CaptureSharedSpdp(group, state.peer_meta, capture_addr) } {
             poll_shared_sockets(mut state, sockets)?
             assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_some()
-            assert std.bytes.eq(bytes, state.sedp.participant_packet(domain, 1, 1)?)
+            let announcement = bros.rtps.decode_spdp_packet(bytes)?
+            assert announcement[0].participant_message_reader_reliability() is .Some(.Reliable)
+            assert !announcement[0].has_participant_message_writer()
             bytes.clear()
             assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
         }
 
         state.spdp_multicast = .Some(group)
         std.sys.Clock.Test.advance(std.time.millis(250))
-        let expected = state.sedp.participant_packet(domain, 1, 2)?
+        let expected = shared_sedp_participant_packet(state.sedp, domain, 1, 2, bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?
         provide { CaptureSharedSpdp(group, state.peer_meta, capture_addr) } {
             poll_shared_sockets(mut state, sockets)?
             let unicast = bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?
@@ -264,7 +352,7 @@ test "shared loopback routes multiple topics and disposes one endpoint without d
 }
 
 test "shared loopback publisher-only peer does not retain unsupported publication disposals" {
-    provide { std.sys.Net.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
         let domain = (216 + std.rand.below(16)?).to_u32()
         let slot = std.rand.below(60)? * 2
         let peer_slot = slot + 1

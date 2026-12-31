@@ -35,6 +35,7 @@ priv struct SharedParticipant {
     publication_count: u32
     subscription_count: u32
     ack_counts: [u32; 2]
+    participant_message_ack_count: u32 = 0
     replay: bool
     bytes: std.bytes.Bytes
 }
@@ -133,8 +134,12 @@ priv fn reset_shared_peer(mut state: SharedParticipant) fails { std.Malformed, s
     }
 }
 
+priv fn renew_shared_automatic_writers(mut session: Session, remote: [u8; 12]) needs { std.sys.Clock } {
+    renew_automatic_writers(mut session.reader_liveliness, session.peer.endpoints(), remote)
+}
+
 priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: [u8], now: u64)
-    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let prefix = bros.rtps.parse_message(raw)?.header.guid_prefix
     if prefix == state.local || prefix == [0; 12] || state.retired_prefixes.contains(prefix) { return }
     let previous = shared_remote_prefix(state.remote)
@@ -189,6 +194,22 @@ priv fn observe_shared_meta(mut state: SharedParticipant, meta: std.os.Fd, raw: 
         reconcile_session_matches(mut endpoint.session, previous_endpoint, retired)
     }
     let _ = state.graph.observe_meta(raw, remote)?
+    if state.remote.publications.participant_message_writer {
+        let (ack, renew) = observe_participant_messages(mut state.remote.participant_messages,
+            raw, state.local, remote) ?? (.None, false)
+        if renew {
+            for endpoint in mut state.endpoints {
+                renew_shared_automatic_writers(mut endpoint.session, remote)
+            }
+        }
+        if ack is .Some(received) {
+            // Keep the count monotonic across temporary discovery expiry, as for SEDP.
+            state.participant_message_ack_count = next_sedp_count(state.participant_message_ack_count)
+            let reply = received
+            reply.count = state.participant_message_ack_count.to_i32()
+            let _ = send_session_packet(meta, state.peer_meta, ack_packet(state.local, remote, reply))?
+        }
+    }
     let replies = [pub_ack, sub_ack]
     for i in 0..replies.len() {
         if replies[i] is .Some(ack) {
@@ -235,7 +256,9 @@ priv fn poll_shared_sockets(mut state: SharedParticipant, sockets: LoopbackSocke
     if now >= state.next_spdp {
         if state.spdp_sn == std.i64.MAX { fail std.Overflow {} }
         let sn = state.spdp_sn + 1
-        let packet = state.sedp.participant_packet(state.domain, state.slot, sn)?
+        // The participant reader remains matched across local endpoint churn.
+        let packet = shared_sedp_participant_packet(state.sedp, state.domain, state.slot, sn,
+            bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?
         if send_session_packet(sockets.meta, state.peer_meta, packet)? {
             state.spdp_sn = sn
             state.next_spdp = now.saturating_add(ANNOUNCE_NS)
