@@ -1,0 +1,77 @@
+namespace bros.tf
+
+test "TF time cache interpolates translation and takes the shortest spherical rotation" {
+    let cache = TimeCache.new(100)
+    let half_sqrt_three = (3.0f64).sqrt() / 2.0
+    let before = Transform.new([-2.0, 4.0, 6.0], [0.0, 0.0, 0.0, 1.0])?
+    // Negative of a 120-degree turn about Z: interpolate a 30-degree turn at 1/4.
+    let after = Transform.new([6.0, -4.0, 2.0], [0.0, 0.0, -half_sqrt_three, -0.5])?
+    cache.insert(0, before)?
+    cache.insert(100, after)?
+    let interpolated = cache.lookup(25)?
+    assert_transform_point(interpolated.translation(), [0.0, 2.0, 5.0])
+    assert_transform_point(interpolated.apply_point([1.0, 0.0, 0.0]), [half_sqrt_three, 2.5, 5.0])
+
+    assert cache.lookup(0)?.rotation_xyzw() == before.rotation_xyzw()
+    assert cache.lookup(100)?.rotation_xyzw() == after.rotation_xyzw()
+    let latest = cache.latest()?
+    assert latest.stamp_ns == 100
+    assert latest.transform.translation() == after.translation()
+}
+
+test "TF time cache interpolates opposite-sign representations of the same rotation" {
+    let cache = TimeCache.new(100)
+    let half_sqrt_two = (2.0f64).sqrt() / 2.0
+    let before = Transform.new([0.0, 0.0, 0.0], [0.0, 0.0, half_sqrt_two, half_sqrt_two])?
+    let after = Transform.new([2.0, 4.0, 6.0], [0.0, 0.0, -half_sqrt_two, -half_sqrt_two])?
+    cache.insert(100, after)?
+    cache.insert(0, before)?
+    assert_transform_point(cache.lookup(50)?.apply_point([1.0, 0.0, 0.0]), [1.0, 3.0, 3.0])
+}
+
+test "TF time cache retains inclusive bounds and prunes on a newer insertion" {
+    let cache = TimeCache.new(20)
+    let rotation: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let first = Transform.new([0.0, 0.0, 0.0], rotation)?
+    let middle = Transform.new([1.0, 0.0, 0.0], rotation)?
+    let latest = Transform.new([3.0, 0.0, 0.0], rotation)?
+    assert (try cache.lookup(100)) is .Err(.Empty)
+    assert (try cache.latest()) is .Err(.Empty)
+
+    cache.insert(120, latest)?
+    cache.insert(100, first)?
+    cache.insert(110, first)?
+    cache.insert(110, middle)?
+    assert (try cache.insert(99, first)) is .Err(.TooOld { stamp_ns: 99, latest_ns: 120 })
+    assert cache.lookup(100)?.translation() == first.translation()
+    assert cache.lookup(110)?.translation() == middle.translation()
+    assert_transform_point(cache.lookup(115)?.translation(), [2.0, 0.0, 0.0])
+
+    cache.insert(130, latest)?
+    assert (try cache.lookup(109)) is .Err(.PastExtrapolation { stamp_ns: 109, oldest_ns: 110 })
+    assert cache.lookup(110)?.translation() == middle.translation()
+    assert cache.lookup(130)?.translation() == latest.translation()
+    assert (try cache.lookup(131)) is .Err(.FutureExtrapolation { stamp_ns: 131, latest_ns: 130 })
+
+    cache.insert(200, first)?
+    assert (try cache.lookup(180)) is .Err(.PastExtrapolation { stamp_ns: 180, oldest_ns: 200 })
+    assert cache.lookup(200)?.translation() == first.translation()
+    assert (try cache.lookup(201)) is .Err(.FutureExtrapolation { stamp_ns: 201, latest_ns: 200 })
+}
+
+test "TF time cache accepts the signed timestamp limits without overflow" {
+    let rotation: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let first = Transform.new([0.0, 0.0, 0.0], rotation)?
+    let latest = Transform.new([2.0, 0.0, 0.0], rotation)?
+    let wide = TimeCache.new(std.u64.MAX)
+    wide.insert(std.i64.MAX, latest)?
+    wide.insert(std.i64.MIN, first)?
+    assert_transform_point(wide.lookup(0)?.translation(), [1.0, 0.0, 0.0])
+
+    let zero = TimeCache.new(0)
+    zero.insert(std.i64.MIN, first)?
+    zero.insert(std.i64.MAX, latest)?
+    assert (try zero.lookup(std.i64.MIN)) is .Err(.PastExtrapolation { .. })
+    assert (try zero.insert(std.i64.MIN, first)) is .Err(.TooOld { .. })
+    assert zero.latest()?.stamp_ns == std.i64.MAX
+}

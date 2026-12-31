@@ -1,0 +1,144 @@
+namespace bros.tf
+
+@derive(Copy)
+pub struct TransformSample {
+    stamp_ns: i64,
+    transform: Transform,
+}
+
+@derive(Copy)
+pub enum TimeCacheError {
+    Empty,
+    TooOld { stamp_ns: i64, latest_ns: i64 },
+    PastExtrapolation { stamp_ns: i64, oldest_ns: i64 },
+    FutureExtrapolation { stamp_ns: i64, latest_ns: i64 },
+}
+
+/// Time-ordered samples for a single parent/child edge, retained by age
+/// relative to the newest timestamp. All timestamps share one ROS clock.
+pub struct TimeCache {
+    priv window_ns: u64,
+    priv samples: Vec<TransformSample>,
+}
+
+/// A zero window retains only the newest timestamp.
+pub fn TimeCache.new(window_ns: u64) -> TimeCache {
+    TimeCache { window_ns: window_ns, samples: [] }
+}
+
+/// Inserts a sample or replaces the transform at the same timestamp.
+/// The window is inclusive: samples exactly window_ns behind the newest
+/// are retained. A rejected insertion leaves the cache unchanged.
+pub fn TimeCache.insert(mut cache: TimeCache, stamp_ns: i64, transform: Transform) -> ()
+    fails { TimeCacheError } {
+    let length = cache.samples.len()
+    let window_ns = cache.window_ns
+    if length > 0 {
+        let latest_ns = cache.samples[length - 1].stamp_ns
+        if stamp_ns < latest_ns && nanoseconds_between(stamp_ns, latest_ns) > window_ns {
+            fail .TooOld { stamp_ns: stamp_ns, latest_ns: latest_ns }
+        }
+    }
+
+    let sample = TransformSample { stamp_ns: stamp_ns, transform: transform }
+    let index = lower_bound(cache.samples, stamp_ns)
+    if index == length {
+        cache.samples.push(sample)
+        if nanoseconds_between(cache.samples[0].stamp_ns, stamp_ns) > window_ns {
+            cache.samples.retain { entry => nanoseconds_between(entry.stamp_ns, stamp_ns) <= window_ns }
+        }
+    } else if cache.samples[index].stamp_ns == stamp_ns {
+        let _ = std.mem.replace(mut cache.samples[index], move sample)
+    } else {
+        // lower_bound always returns a valid insertion position.
+        cache.samples.insert(index, sample) ?? ()
+    }
+}
+
+/// Returns the newest sample and its timestamp.
+pub fn TimeCache.latest(cache: TimeCache) -> TransformSample fails { TimeCacheError } {
+    let length = cache.samples.len()
+    if length == 0 {
+        fail .Empty
+    }
+    cache.samples[length - 1]
+}
+
+/// Returns the exact sample or interpolates between enclosing samples.
+/// Zero is a timestamp; use latest() to request the newest sample.
+pub fn TimeCache.lookup(cache: TimeCache, stamp_ns: i64) -> Transform fails { TimeCacheError } {
+    let length = cache.samples.len()
+    if length == 0 {
+        fail .Empty
+    }
+    let index = lower_bound(cache.samples, stamp_ns)
+    if index == length {
+        fail .FutureExtrapolation { stamp_ns: stamp_ns, latest_ns: cache.samples[length - 1].stamp_ns }
+    }
+    let after = cache.samples[index]
+    if after.stamp_ns == stamp_ns {
+        return after.transform
+    }
+    if index == 0 {
+        fail .PastExtrapolation { stamp_ns: stamp_ns, oldest_ns: after.stamp_ns }
+    }
+    let before = cache.samples[index - 1]
+    let span = nanoseconds_between(before.stamp_ns, after.stamp_ns).to_f64()
+    let before_weight = nanoseconds_between(stamp_ns, after.stamp_ns).to_f64() / span
+    let after_weight = nanoseconds_between(before.stamp_ns, stamp_ns).to_f64() / span
+    interpolate_sample(before.transform, after.transform, before_weight, after_weight)
+}
+
+priv fn lower_bound(samples: [TransformSample], stamp_ns: i64) -> u64 {
+    let low: u64 = 0
+    let high = samples.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if samples[middle].stamp_ns < stamp_ns {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+priv fn nanoseconds_between(earlier_ns: i64, later_ns: i64) -> u64 {
+    if earlier_ns >= 0 || later_ns < 0 {
+        return (later_ns - earlier_ns).to_u64()
+    }
+    // Split across zero so even i64.MIN to i64.MAX fits without signed overflow.
+    later_ns.to_u64() + (-(earlier_ns + 1)).to_u64() + 1
+}
+
+priv fn interpolate_sample(before: Transform, after: Transform, before_weight: f64, after_weight: f64)
+    -> Transform {
+    let first = before.rotation
+    let second = after.rotation
+    let dot = first[0] * second[0] + first[1] * second[1] + first[2] * second[2] + first[3] * second[3]
+    if dot < 0.0 {
+        second = [-second[0], -second[1], -second[2], -second[3]]
+    }
+    let cosine = dot.abs()
+    let first_scale = before_weight
+    let second_scale = after_weight
+    // Near identical rotations use normalized lerp to avoid dividing by sin(0).
+    if cosine < 1.0 - 1e-12 {
+        let angle = cosine.acos()
+        let sine = angle.sin()
+        first_scale = (before_weight * angle).sin() / sine
+        second_scale = (after_weight * angle).sin() / sine
+    }
+    let rotation: [f64; 4] = [0.0; 4]
+    for axis in 0..4 {
+        rotation[axis] = first_scale * first[axis] + second_scale * second[axis]
+    }
+    let translation: [f64; 3] = [0.0; 3]
+    for axis in 0..3 {
+        translation[axis] = before_weight * before.translation[axis] + after_weight * after.translation[axis]
+    }
+    Transform {
+        translation: translation,
+        rotation: unit_quaternion(rotation, quaternion_squared_norm(rotation)),
+    }
+}
