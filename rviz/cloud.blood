@@ -1,0 +1,169 @@
+namespace bros.rviz.cloud
+
+/// Strides from PointCloud2 and offsets for its resolved scalar FLOAT32 x, y, z fields.
+/// The caller resolves field names, datatypes, and counts from the message schema.
+@derive(Copy)
+pub struct XyzLayout {
+    pub width: u32,
+    pub height: u32,
+    pub point_step: u32,
+    pub row_step: u32,
+    pub is_bigendian: bool,
+    pub offsets: [u32; 3],
+}
+
+@derive(Copy)
+pub enum LayoutError {
+    FieldOutsidePoint { offset: u32 },
+    RowTooShort,
+    DataSizeMismatch,
+}
+
+@derive(Copy)
+pub struct Xyz {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+@derive(Copy)
+pub struct XyzView {
+    priv data: [u8],
+    priv layout: XyzLayout,
+    priv row: u64,
+    priv col: u64,
+}
+
+/// Borrows the PointCloud2 data bytes; the data length must include every row's padding.
+pub fn XyzView.new(data: [u8], layout: XyzLayout) -> XyzView fails { LayoutError } {
+    let point_step = layout.point_step.to_u64()
+    let row_step = layout.row_step.to_u64()
+    for axis in 0..3 {
+        let offset = layout.offsets[axis]
+        if offset.to_u64() + 4 > point_step { fail .FieldOutsidePoint { offset } }
+    }
+    // Products of two ROS uint32 fields fit in u64.
+    if layout.width.to_u64() * point_step > row_step { fail .RowTooShort }
+    if layout.height.to_u64() * row_step != data.len() { fail .DataSizeMismatch }
+    XyzView { data, layout, row: 0, col: 0 }
+}
+
+/// Returns the next finite XYZ triple in row-major order, skipping NaNs and infinities.
+pub fn XyzView.next(mut cloud: XyzView) -> Option<Xyz> {
+    let layout = cloud.layout
+    let width = layout.width.to_u64()
+    if width == 0 { return .None }
+
+    while cloud.row < layout.height.to_u64() {
+        // The validated strides keep this point and its fields within the current row.
+        let at = cloud.row * layout.row_step.to_u64() + cloud.col * layout.point_step.to_u64()
+        cloud.col += 1
+        if cloud.col == width {
+            cloud.col = 0
+            cloud.row += 1
+        }
+
+        let x = read_f32(cloud.data, at + layout.offsets[0].to_u64(), layout.is_bigendian)
+        let y = read_f32(cloud.data, at + layout.offsets[1].to_u64(), layout.is_bigendian)
+        let z = read_f32(cloud.data, at + layout.offsets[2].to_u64(), layout.is_bigendian)
+        if std.f32.is_finite(x) && std.f32.is_finite(y) && std.f32.is_finite(z) {
+            return .Some(Xyz { x, y, z })
+        }
+    }
+    .None
+}
+
+priv fn read_f32(data: [u8], at: u64, big_endian: bool) -> f32 {
+    let bits = if big_endian { std.bytes.load_u32_be(data, at) } else { std.bytes.load_u32_le(data, at) }
+    std.f32.from_bits(bits)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_padded_scan(data: [u8], big_endian: bool) fails { LayoutError } {
+    let layout = XyzLayout {
+        width: 2, height: 2, point_step: 13, row_step: 29,
+        is_bigendian: big_endian, offsets: [5, 1, 9],
+    }
+    let cloud = XyzView.new(data, layout)?
+    for i in 1..=4 {
+        let .Some(point) = cloud.next() else {
+            assert false
+            return
+        }
+        assert point.x == i.to_f32()
+        assert point.y == -2.0
+        assert point.z == 0.5
+    }
+    assert cloud.next().is_none()
+}
+
+test "organized XYZ accepts reordered unaligned fields and padded rows in both byte orders" {
+    let little: [u8; 58] = [
+        0xaa, 0, 0, 0, 0xc0, 0, 0, 0x80, 0x3f, 0, 0, 0, 0x3f,
+        0xaa, 0, 0, 0, 0xc0, 0, 0, 0, 0x40, 0, 0, 0, 0x3f,
+        0xaa, 0xaa, 0xaa,
+        0xaa, 0, 0, 0, 0xc0, 0, 0, 0x40, 0x40, 0, 0, 0, 0x3f,
+        0xaa, 0, 0, 0, 0xc0, 0, 0, 0x80, 0x40, 0, 0, 0, 0x3f,
+        0xaa, 0xaa, 0xaa,
+    ]
+    let big: [u8; 58] = [
+        0xaa, 0xc0, 0, 0, 0, 0x3f, 0x80, 0, 0, 0x3f, 0, 0, 0,
+        0xaa, 0xc0, 0, 0, 0, 0x40, 0, 0, 0, 0x3f, 0, 0, 0,
+        0xaa, 0xaa, 0xaa,
+        0xaa, 0xc0, 0, 0, 0, 0x40, 0x40, 0, 0, 0x3f, 0, 0, 0,
+        0xaa, 0xc0, 0, 0, 0, 0x40, 0x80, 0, 0, 0x3f, 0, 0, 0,
+        0xaa, 0xaa, 0xaa,
+    ]
+    verify_padded_scan(little, false)?
+    verify_padded_scan(big, true)?
+}
+
+test "XYZ rejects invalid offsets, row strides, and byte lengths without wrapping" {
+    let data: [u8; 13] = [0; 13]
+    let layout = XyzLayout {
+        width: 1, height: 1, point_step: 12, row_step: 12,
+        is_bigendian: false, offsets: [0, 4, 8],
+    }
+    assert (try XyzView.new(data, layout)).is_err()
+    assert (try XyzView.new(data[..11], layout)).is_err()
+    layout.offsets = [0, 4, 9]
+    assert (try XyzView.new(data[..12], layout)).is_err()
+    layout.offsets = [0, 4, std.u32.MAX]
+    assert (try XyzView.new(data[..12], layout)).is_err()
+    layout.offsets = [0, 4, 8]
+    layout.row_step = 11
+    assert (try XyzView.new(data[..11], layout)).is_err()
+    layout.row_step = 12
+    layout.width = 0x4000_0001
+    assert (try XyzView.new(data[..12], layout)).is_err()
+    layout.width = 0
+    layout.row_step = 0x8000_0000
+    layout.height = 2
+    assert (try XyzView.new(data[..0], layout)).is_err()
+    layout.row_step = 0
+    layout.height = std.u32.MAX
+    let empty = XyzView.new(data[..0], layout)?
+    assert empty.next().is_none()
+}
+
+test "XYZ skips a NaN or infinity in any axis and yields later finite points" {
+    let data: [u8; 60] = [
+        0, 0, 0xc0, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0x80, 0xff, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x7f,
+        0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 0, 0, 0x40, 0x40,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0x7f,
+    ]
+    let layout = XyzLayout {
+        width: 5, height: 1, point_step: 12, row_step: 60,
+        is_bigendian: false, offsets: [0, 4, 8],
+    }
+    let cloud = XyzView.new(data, layout)?
+    let .Some(point) = cloud.next() else {
+        assert false
+        return
+    }
+    assert point.x == 1.0 && point.y == 2.0 && point.z == 3.0
+    assert cloud.next().is_none()
+    assert cloud.next().is_none()
+}
