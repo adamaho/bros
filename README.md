@@ -1550,6 +1550,16 @@ and omit excess endpoints, so large participants can produce partial
 listings. The [node info command](cli/README.md#inspect-a-node) uses the
 combined mode.
 
+For sorted ROS names and distinct types, use `node.get_publisher_names_and_types_by_node`,
+`node.get_subscriber_names_and_types_by_node`, `node.get_service_names_and_types_by_node`,
+or `node.get_client_names_and_types_by_node` with `(cache, name, namespace)`.
+An empty namespace means `/`. A missing node fails with `std.NotFound`; an
+advertised node with no matching typed endpoints returns an empty map.
+Duplicate node names use the first match by participant GID and snapshot order.
+`node.get_service_names_and_types(cache)` lists typed services from discovered
+request and reply readers or writers, even before node snapshots arrive.
+Service writers share the 256-publication limit per peer with topic writers.
+
 ### One-shot String exchange with stock ROS 2
 
 Use the same container setup above, starting a **fresh container for each

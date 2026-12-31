@@ -478,6 +478,7 @@ test "DDS joined graph discovery reserves writer capacity for snapshots after th
 
         let endpoints: Vec<SedpSample> = [
             sedp.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rr/resetReply", "std_srvs::srv::dds_::Trigger_Response_")?,
+            sedp.announce_named([1, 0, 0, 3], GRAPH_QOS, "rr/rawReply", "std_srvs::srv::dds_::Trigger_Request_")?,
         ]
         for key in 1..=PEER_MAX_TOPIC_ENDPOINTS {
             let id: [u8; 4] = [1, (key / 256).to_u8(), (key % 256).to_u8(), 3]
@@ -496,6 +497,10 @@ test "DDS joined graph discovery reserves writer capacity for snapshots after th
         bros.udp.send(fd, user, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 1, snapshot)?)?
         reader.poll(mut cache)?
         assert reader.topic_endpoints().len() == PEER_MAX_TOPIC_ENDPOINTS
+        assert cache.service_names_and_types().keys() == ["/reset"]
+        assert cache.service_names_and_types().get("/reset")? == ["std_srvs/srv/Trigger"]
+        assert cache.count_services("/reset") == 0 && cache.count_clients("/reset") == 0
+        assert cache.count_publishers("/topic255") == 1 && cache.count_publishers("/topic256") == 0
         assert cache.nodes().len() == 1 && cache.nodes()[0].name == "full_topics"
         let ack = bros.rtps.parse_acknack(graph_reader_test_sub(session_test_datagram(fd)?, local, remote)?)?
         assert ack.writer_id == PEER_PUBLICATIONS_WRITER && ack.reader_sn_state.base() == beat.last_sn + 1
@@ -530,9 +535,12 @@ test "DDS joined graph counts nonstandard types until participant expiry" {
         let subscriber = sedp.announce_named(reader_id, GRAPH_QOS, "rt/data", "VendorData")?
         let request = sedp.announce_named(request_id, GRAPH_QOS, "rq/_resetRequest", "VendorRequest")?
         let reply = sedp.announce_named(reply_id, GRAPH_QOS, "rr/_resetReply", "VendorReply")?
+        let writer_id: [u8; 4] = [0, 0, 6, 3]
+        let service_writer = sedp.announce_named(writer_id, GRAPH_QOS,
+            "rq/_typedRequest", "std_srvs::srv::dds_::Trigger_Request_")?
         let graph = sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
         bros.udp.send(fd, meta, sedp.participant_packet(domain, 0, 1)?)?
-        for packet in sedp.packets(local, [graph, writer, subscriber, request, reply], .None, .None, 8192)? {
+        for packet in sedp.packets(local, [graph, writer, subscriber, request, reply, service_writer], .None, .None, 8192)? {
             bros.udp.send(fd, meta, packet)?
         }
         let snapshot = graph_test_snapshot("raw_node")
@@ -548,6 +556,21 @@ test "DDS joined graph counts nonstandard types until participant expiry" {
         assert cache.publishers("raw_node", "/robot").is_empty()
         assert cache.service_servers("raw_node", "/robot").is_empty()
         assert cache.endpoint_owner(packet_guid(remote, reply_id), .Subscription).is_none()
+        let query = bros.Node.new("query", "/")?
+        assert query.get_topic_names_and_types(cache).is_empty()
+        assert query.get_service_names_and_types(cache).keys() == ["/_typed"]
+        assert query.get_publisher_names_and_types_by_node(cache, "raw_node", "/robot")?.is_empty()
+        assert query.get_subscriber_names_and_types_by_node(cache, "raw_node", "/robot")?.is_empty()
+        assert query.get_service_names_and_types_by_node(cache, "raw_node", "/robot")?.is_empty()
+        assert query.get_client_names_and_types_by_node(cache, "raw_node", "/robot")?.is_empty()
+
+        let retired = sedp.dispose(writer_id)?
+        for packet in sedp.packets(local, [retired], .None, .None, 8192)? {
+            bros.udp.send(fd, meta, packet)?
+        }
+        reader.poll(mut cache)?
+        assert query.get_service_names_and_types(cache).is_empty()
+        assert cache.count_services("/_reset") == 1 && cache.count_clients("/_reset") == 1
 
         std.sys.Clock.Test.advance(std.time.millis(5_000))
         reader.poll(mut cache)?

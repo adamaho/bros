@@ -1,0 +1,134 @@
+namespace bros.graph
+
+test "names and types by node distinguish invalid, missing and empty nodes" {
+    let node = bros.Node.new("query", "/local")?
+    let cache = Cache.new()
+    let missing = try {
+        let _ = node.get_publisher_names_and_types_by_node(cache, "target", "/")?
+        false
+    } catch { std.NotFound { .. } => true, _ => ? }
+    assert missing
+    let invalid_namespace = try {
+        let _ = node.get_publisher_names_and_types_by_node(cache, "/target", "local")?
+        false
+    } catch { bros.NameError.InvalidNamespace { at } => at == 0, _ => ? }
+    assert invalid_namespace
+    let invalid_name = try {
+        let _ = node.get_client_names_and_types_by_node(cache, "/target", "/")?
+        false
+    } catch { bros.NameError.InvalidNodeName { at } => at == 0, _ => ? }
+    assert invalid_name
+
+    cache.update_participant(fixture_snapshot(1, [fixture_node("target", "/", [], [])]))?
+    assert node.get_publisher_names_and_types_by_node(cache, "target", "")?.is_empty()
+    assert node.get_subscriber_names_and_types_by_node(cache, "target", "")?.is_empty()
+    assert node.get_service_names_and_types_by_node(cache, "target", "")?.is_empty()
+    assert node.get_client_names_and_types_by_node(cache, "target", "")?.is_empty()
+    let wrong_namespace = try {
+        let _ = node.get_subscriber_names_and_types_by_node(cache, "target", "/local")?
+        false
+    } catch { std.NotFound { .. } => true, _ => ? }
+    assert wrong_namespace
+}
+
+test "names and types by node use only the first duplicate and group its typed endpoints" {
+    let node = bros.Node.with_topic_remaps("query", "/local", ["/scan:=/elsewhere"])?
+    let cache = Cache.new()
+    let text_writer = fixture_gid(1, 2, 3)
+    let image_writer = fixture_gid(1, 3, 3)
+    let image_duplicate = fixture_gid(1, 4, 3)
+    let local_duplicate = fixture_gid(1, 5, 3)
+    let unsupported = fixture_gid(1, 6, 3)
+    let unmatched = fixture_gid(1, 7, 3)
+    let remote_duplicate = fixture_gid(2, 2, 3)
+    let reader = fixture_gid(1, 2, 4)
+    let request = fixture_gid(1, 3, 4)
+    let reply = fixture_gid(1, 4, 4)
+    let unsupported_request = fixture_gid(1, 5, 4)
+    let unsupported_reply = fixture_gid(1, 6, 4)
+    let request_writer = fixture_gid(1, 8, 3)
+    let text = "std_msgs::msg::dds_::String_"
+    let image = "sensor_msgs::msg::dds_::Image_"
+    let request_type = "example::srv::dds_::Echo_Request_"
+    cache.update_endpoint(.Publication, fixture_endpoint(text_writer, "rt/scan", text))?
+    cache.update_endpoint(.Publication, fixture_endpoint(image_writer, "rt/scan", image))?
+    cache.update_endpoint(.Publication, fixture_endpoint(image_duplicate, "rt/scan", image))?
+    cache.update_endpoint(.Publication, fixture_endpoint(local_duplicate, "rt/local_duplicate", text))?
+    cache.update_endpoint(.Publication, fixture_endpoint(remote_duplicate, "rt/remote_duplicate", text))?
+    cache.update_endpoint(.Publication, fixture_endpoint(unsupported, "rt/custom", "CustomDDS"))?
+    cache.update_endpoint(.Publication, fixture_endpoint(request_writer, "rq/writer_onlyRequest", request_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(reader, "rt/_input", text))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(request, "rq/serverRequest", request_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(reply, "rr/clientReply", "example::srv::dds_::Echo_Response_"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(unsupported_request, "rq/_rawRequest", "CustomDDS"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(unsupported_reply, "rr/_rawReply", request_type))?
+
+    cache.update_participant(fixture_snapshot(2, [fixture_node("target", "/robot", [], [remote_duplicate])]))?
+    let first = fixture_snapshot(1, [
+        fixture_node("target", "/robot", [reader, request, reply, request, unsupported_request, unsupported_reply],
+            [text_writer, image_writer, image_duplicate, unsupported, unmatched, remote_duplicate, request_writer]),
+        fixture_node("target", "/robot", [], [local_duplicate]),
+    ])
+    cache.update_participant(first)?
+    let publishers = node.get_publisher_names_and_types_by_node(cache, "target", "/robot")?
+    assert publishers.keys() == ["/scan"]
+    assert publishers.get("/scan")? == ["sensor_msgs/msg/Image", "std_msgs/msg/String"]
+    let subscriptions = node.get_subscriber_names_and_types_by_node(cache, "target", "/robot")?
+    assert subscriptions.keys() == ["/_input"]
+    assert subscriptions.get("/_input")? == ["std_msgs/msg/String"]
+    let servers = node.get_service_names_and_types_by_node(cache, "target", "/robot")?
+    assert servers.keys() == ["/server"]
+    assert servers.get("/server")? == ["example/srv/Echo"]
+    let clients = node.get_client_names_and_types_by_node(cache, "target", "/robot")?
+    assert clients.keys() == ["/client"]
+    assert clients.get("/client")? == ["example/srv/Echo"]
+    assert cache.count_publishers("/custom") == 1
+    assert cache.count_services("/_raw") == 1 && cache.count_clients("/_raw") == 1
+    assert cache.endpoint_owner(unsupported.data, .Publication).is_none()
+    assert cache.endpoint_owner(unsupported_request.data, .Subscription).is_none()
+    assert cache.endpoint_owner(unsupported_reply.data, .Subscription).is_none()
+    assert node.get_service_names_and_types(cache).keys() == ["/client", "/server", "/writer_only"]
+
+    cache.remove_endpoint(request.data)
+    assert node.get_service_names_and_types_by_node(cache, "target", "/robot")?.is_empty()
+    cache.update_participant(fixture_snapshot(1, [
+        fixture_node("target", "/robot", [], []),
+        fixture_node("target", "/robot", [], [local_duplicate]),
+    ]))?
+    assert node.get_publisher_names_and_types_by_node(cache, "target", "/robot")?.is_empty()
+    cache.remove_participant(first.gid)
+    assert node.get_publisher_names_and_types_by_node(cache, "target", "/robot")?.keys() == ["/remote_duplicate"]
+}
+
+test "global service names and types include typed writer-only discoveries" {
+    let node = bros.Node.new("query", "/")?
+    let cache = Cache.new()
+    assert node.get_service_names_and_types(cache).is_empty()
+
+    let participant = fixture_gid(1, 1, 0xc1)
+    let request_writer = fixture_gid(1, 2, 3)
+    let reply_writer = fixture_gid(1, 3, 3)
+    let request_reader = fixture_gid(1, 2, 4)
+    let reply_reader = fixture_gid(1, 3, 4)
+    let publications = [
+        fixture_endpoint(request_writer, "rq/writer_onlyRequest", "std_srvs::srv::dds_::Trigger_Request_"),
+        fixture_endpoint(reply_writer, "rr/writer_onlyReply", "std_srvs::srv::dds_::Trigger_Response_"),
+        fixture_endpoint(fixture_gid(1, 4, 3), "rr/_unsupportedReply", "CustomDDS"),
+    ]
+    let subscriptions = [
+        fixture_endpoint(request_reader, "rq/_sharedRequest", "std_srvs::srv::dds_::Trigger_Request_"),
+        fixture_endpoint(reply_reader, "rr/_sharedReply", "example::srv::dds_::Echo_Response_"),
+        fixture_endpoint(fixture_gid(1, 4, 4), "rt/topic", "std_msgs::msg::dds_::String_"),
+    ]
+    cache.replace_participant_endpoints(participant, publications, subscriptions)?
+    let services = node.get_service_names_and_types(cache)
+    assert services.keys() == ["/_shared", "/writer_only"]
+    assert services.get("/_shared")? == ["example/srv/Echo", "std_srvs/srv/Trigger"]
+    assert services.get("/writer_only")? == ["std_srvs/srv/Trigger"]
+    assert node.get_topic_names_and_types(cache).keys() == ["/topic"]
+    assert cache.count_services("/writer_only") == 0 && cache.count_clients("/writer_only") == 0
+    cache.replace_participant_endpoints(participant, [], subscriptions)?
+    assert node.get_service_names_and_types(cache).keys() == ["/_shared"]
+    cache.remove_participant(participant)
+    assert node.get_service_names_and_types(cache).is_empty()
+}

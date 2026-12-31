@@ -2,13 +2,57 @@ namespace bros.graph
 
 /// Group the cache's typed ROS topic readers and writers independently of node ownership.
 pub fn Cache.topic_names_and_types(cache: Cache) -> Map<str, Vec<str>> {
+    cache_names_and_types(cache, |role| role is .Publisher || role is .Subscription)
+}
+
+/// Include typed request and reply endpoints, regardless of node ownership.
+pub fn Cache.service_names_and_types(cache: Cache) -> Map<str, Vec<str>> {
+    cache_names_and_types(cache, |role| role is .ServiceServer || role is .ServiceClient || role is .ServiceWriter)
+}
+
+/// List typed topic endpoints for the first matching node.
+pub fn Cache.topic_names_and_types_by_node(cache: Cache, name: str, node_namespace: str,
+    kind: bros.rtps.SedpKind) -> Map<str, Vec<str>> fails { bros.NameError, std.NotFound } {
+    let role: EndpointRole = if kind is .Publication { .Publisher } else { .Subscription }
+    names_and_types_by_node(cache, name, node_namespace, role)?
+}
+
+/// List typed request readers for servers or reply readers for clients of the first matching node.
+pub fn Cache.service_names_and_types_by_node(cache: Cache, name: str, node_namespace: str,
+    direction: bros.dds.ServiceDirection) -> Map<str, Vec<str>> fails { bros.NameError, std.NotFound } {
+    let role: EndpointRole = if direction is .Request { .ServiceServer } else { .ServiceClient }
+    names_and_types_by_node(cache, name, node_namespace, role)?
+}
+
+priv fn names_and_types_by_node(cache: Cache, name: str, node_namespace: str,
+    role: EndpointRole) -> Map<str, Vec<str>> fails { bros.NameError, std.NotFound } {
+    // Lyrical rcl normalizes the empty namespace and validates the namespace first.
+    let namespace_name = if node_namespace.is_empty() { "/" } else { node_namespace }
+    bros.validate_namespace(namespace_name)?
+    bros.validate_node_name(name)?
+    let .Some(endpoints) = first_node_endpoints_for_role(cache, name, namespace_name, role) else {
+        fail std.NotFound {}
+    }
+    let entries = Vec.with_capacity<(str, str)>(endpoints.len())
+    for endpoint in move endpoints {
+        let EndpointInfo { topic_name, type_name, .. } = move endpoint
+        entries.push((move topic_name, move type_name))
+    }
+    group_names_and_types(move entries)
+}
+
+priv fn cache_names_and_types(cache: Cache, accepts: |EndpointRole| -> bool) -> Map<str, Vec<str>> {
     let entries: Vec<(str, str)> = []
     for matched in cache.endpoints {
-        if matched.role is .Publisher || matched.role is .Subscription {
+        if accepts(matched.role) {
             let .Some(type_name) = matched.type_name else { continue }
             entries.push((matched.topic_name.clone(), type_name.clone()))
         }
     }
+    group_names_and_types(move entries)
+}
+
+priv fn group_names_and_types(move entries: Vec<(str, str)>) -> Map<str, Vec<str>> {
     entries.sort_by { left, right =>
         let order = std.text.cmp(left.0, right.0)
         if order is .Equal { std.text.cmp(left.1, right.1) } else { order }
