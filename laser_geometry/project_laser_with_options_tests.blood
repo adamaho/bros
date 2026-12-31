@@ -1,0 +1,91 @@
+namespace bros.laser_geometry
+
+priv fn channel_test_scan() -> bros.sensor_msgs.msg.LaserScan {
+    bros.sensor_msgs.msg.LaserScan {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 9 },
+            frame_id: "laser",
+        },
+        angle_min: 0.0, angle_max: 0.0, angle_increment: 0.0,
+        time_increment: 0.125, scan_time: 1.0, range_min: 1.0, range_max: 3.0,
+        ranges: [0.5, 1.0, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 3.0, 3.5, 2.0],
+        intensities: [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0],
+    }
+}
+
+test "Lyrical projection packs all requested channels in stock field order" {
+    let scan = channel_test_scan()
+    let channels = CHANNEL_DEFAULT | CHANNEL_DISTANCE | CHANNEL_TIMESTAMP
+    let cloud = project_laser_with_options(scan, -1.0, channels)?
+    assert cloud.header.frame_id == "laser"
+    assert cloud.header.stamp.sec == 42 && cloud.header.stamp.nanosec == 9
+    assert cloud.height == 1 && cloud.width == 2 && !cloud.is_bigendian && !cloud.is_dense
+    assert cloud.point_step == 28 && cloud.row_step == 56 && cloud.data.len() == 56
+    let names: [str; 7] = ["x", "y", "z", "intensity", "index", "distances", "stamps"]
+    let datatypes: [u8; 7] = [7, 7, 7, 7, 5, 7, 7]
+    assert cloud.fields.len() == names.len()
+    for i in 0..names.len() {
+        let field = cloud.fields[i]
+        assert field.name == names[i] && field.offset == i.to_u32() * 4
+        assert field.datatype == datatypes[i] && field.count == 1
+    }
+
+    // Lyrical 2.11.3 keeps beams 1 and 7; the stamp is relative to beam zero.
+    let words: [u32; 14] = [
+        0x3f800000, 0, 0, 0x41300000, 1, 0x3f800000, 0x3e000000,
+        0x40000000, 0, 0, 0x41880000, 7, 0x40000000, 0x3f600000,
+    ]
+    for i in 0..words.len() {
+        assert std.bytes.load_u32_le(cloud.data, i * 4) == words[i]
+    }
+}
+
+test "Lyrical cutoff replaces range_max and stays exclusive" {
+    let scan = channel_test_scan()
+    let near = project_laser_with_options(scan, 2.0, CHANNEL_INDEX)?
+    assert near.width == 1 && near.point_step == 16
+    assert near.fields.len() == 4 && near.fields[3].name == "index" && near.fields[3].offset == 12
+    assert std.bytes.load_u32_le(near.data, 12) == 1
+    let far = project_laser_with_options(scan, 3.50000001, CHANNEL_INDEX)?
+    assert far.width == 4
+    assert std.bytes.load_u32_le(far.data, 28) == 5
+    assert std.bytes.load_u32_le(far.data, 44) == 6
+    let empty = project_laser_with_options(scan, 0.0, CHANNEL_DISTANCE | CHANNEL_TIMESTAMP)?
+    assert empty.height == 1 && empty.width == 0 && empty.point_step == 20
+    assert empty.row_step == 0 && empty.data.is_empty()
+    assert empty.fields.len() == 5
+    assert empty.fields[3].name == "distances" && empty.fields[3].offset == 12
+    assert empty.fields[4].name == "stamps" && empty.fields[4].offset == 16
+}
+
+test "Lyrical projection preserves available intensities in a short array" {
+    let scan = channel_test_scan()
+    scan.intensities = [10.0, 11.0]
+    let cloud = project_laser_with_options(scan, -1.0, CHANNEL_INTENSITY)?
+    assert cloud.width == 2 && cloud.point_step == 16
+    assert cloud.fields.len() == 4 && cloud.fields[3].name == "intensity"
+    assert std.f32.from_bits(std.bytes.load_u32_le(cloud.data, 12)) == 11.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(cloud.data, 28)).is_nan()
+}
+
+test "Lyrical projection indexes Burger wall hits while the simulator keeps XYZ" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 3, nanosec: 9 }
+    let scan = bros.sim.room_scan(3.0, 0.0, std.f64.PI, stamp)
+    let xyz = project_laser(scan)?
+    let no_channels = project_laser_with_options(scan, -1.0, CHANNEL_NONE)?
+    assert xyz.encode()?.view_of() == no_channels.encode()?.view_of()
+    let indexed = project_laser_with_options(scan, -1.0, CHANNEL_DEFAULT)?
+    assert indexed.width == xyz.width && indexed.width > 0 && indexed.width < 360
+    assert indexed.fields.len() == 4 && indexed.fields[3].name == "index"
+    assert indexed.point_step == 16 && xyz.point_step == 12
+    let point: u64 = 0
+    for i in 0..scan.ranges.len() {
+        if !scan.ranges[i].is_finite() { continue }
+        let at = point * 16
+        assert std.bytes.load_u32_le(indexed.data, at + 12) == i.to_u32()
+        let x = std.f32.from_bits(std.bytes.load_u32_le(indexed.data, at))
+        assert (x - 1.0).abs() < 0.000_01
+        point += 1
+    }
+    assert point == indexed.width.to_u64()
+}

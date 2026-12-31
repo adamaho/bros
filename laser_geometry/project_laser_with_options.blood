@@ -1,0 +1,65 @@
+namespace bros.laser_geometry
+
+pub const CHANNEL_NONE: u8 = 0
+pub const CHANNEL_INTENSITY: u8 = 1
+pub const CHANNEL_INDEX: u8 = 2
+pub const CHANNEL_DISTANCE: u8 = 4
+pub const CHANNEL_TIMESTAMP: u8 = 8
+pub const CHANNEL_DEFAULT: u8 = CHANNEL_INTENSITY | CHANNEL_INDEX
+
+/// Project in the scan frame with ROS 2 Lyrical `LaserProjection.projectLaser`
+/// channel flags. `CHANNEL_DEFAULT` requests intensity and original beam index.
+/// A negative cutoff uses `range_max`; otherwise it replaces `range_max`.
+/// The lower bound is inclusive and the cutoff is exclusive.
+/// A missing intensity array omits the field; a short array supplies NaN for
+/// retained beams with no corresponding intensity.
+pub fn project_laser_with_options(scan: bros.sensor_msgs.msg.LaserScan, range_cutoff: f64, channels: u8)
+    -> bros.sensor_msgs.msg.PointCloud2 fails { std.Overflow } {
+    let intensity = (channels & CHANNEL_INTENSITY) != 0 && !scan.intensities.is_empty()
+    let index = (channels & CHANNEL_INDEX) != 0
+    let distance = (channels & CHANNEL_DISTANCE) != 0
+    let timestamp = (channels & CHANNEL_TIMESTAMP) != 0
+    let float32 = bros.sensor_msgs.msg.POINT_FIELD_FLOAT32
+    let fields: Vec<bros.sensor_msgs.msg.PointField> = []
+    append_projection_field(mut fields, "x", float32)
+    append_projection_field(mut fields, "y", float32)
+    append_projection_field(mut fields, "z", float32)
+    if intensity { append_projection_field(mut fields, "intensity", float32) }
+    if index { append_projection_field(mut fields, "index", bros.sensor_msgs.msg.POINT_FIELD_INT32) }
+    if distance { append_projection_field(mut fields, "distances", float32) }
+    if timestamp { append_projection_field(mut fields, "stamps", float32) }
+    let point_step = fields.len().to_u32() * 4
+
+    let cutoff = if range_cutoff < 0.0 { scan.range_max.to_f64() } else { range_cutoff }
+    let angle_min = scan.angle_min.to_f64()
+    let increment = scan.angle_increment.to_f64()
+    let data = std.bytes.Bytes.new()
+    for i in 0..scan.ranges.len() {
+        let range = scan.ranges[i]
+        let meters = range.to_f64()
+        if !(meters < cutoff && range >= scan.range_min) { continue }
+        if data.len() + point_step.to_u64() > std.u32.MAX.to_u64() { fail std.Overflow {} }
+        let (sin, cos) = std.f64.sin_cos(angle_min + i.to_f64() * increment)
+        data.push_u32_le((meters * cos).to_f32().to_bits())
+        data.push_u32_le((meters * sin).to_f32().to_bits())
+        data.push_u32_le(0)
+        if intensity {
+            let value = scan.intensities.get_cloned(i) ?? std.f32.NAN
+            data.push_u32_le(value.to_bits())
+        }
+        if index { data.push_u32_le(i.to_u32()) }
+        if distance { data.push_u32_le(range.to_bits()) }
+        if timestamp { data.push_u32_le((i.to_f32() * scan.time_increment).to_bits()) }
+    }
+    let row_step = data.len().to_u32()
+    let header = bros.std_msgs.msg.Header { stamp: scan.header.stamp, frame_id: scan.header.frame_id.clone() }
+    bros.sensor_msgs.msg.PointCloud2 {
+        header, height: 1, width: row_step / point_step, fields, is_bigendian: false,
+        point_step, row_step, data: std.bytes.Bytes.into_vec(move data), is_dense: false,
+    }
+}
+
+priv fn append_projection_field(mut fields: Vec<bros.sensor_msgs.msg.PointField>, name: str, datatype: u8) {
+    let offset = fields.len().to_u32() * 4
+    fields.push(bros.sensor_msgs.msg.PointField { name: name.clone(), offset, datatype, count: 1 })
+}
