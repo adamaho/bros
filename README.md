@@ -153,6 +153,25 @@ To generate bindings, pass a package name and the interface files. For
 example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes
 Blood source to stdout and reports input errors on stderr.
 
+### Burger simulation and MCAP capture
+
+The Burger simulation runs entirely in memory. With no arguments it prints
+the smoke-test report. `--mcap` runs the same checks and writes a standalone
+MCAP to stdout containing 200 `/clock`, 200 `/odom` and 20 `/scan` samples,
+with simulation timestamps and bundled ROS 2 message definitions.
+The bag has no message index, so stock playback reads in file order.
+
+```sh
+mkdir -p .blood
+blood build burger_sim.main -o .blood/burger_sim
+.blood/burger_sim
+(set -C; .blood/burger_sim --mcap > .blood/burger.mcap)
+docker run --rm --network none \
+  --mount "type=bind,src=$PWD/.blood/burger.mcap,dst=/burger.mcap,readonly" \
+  ros:lyrical-ros-base bash -c \
+  'ros2 bag info /burger.mcap && ros2 bag play /burger.mcap --disable-keyboard-controls'
+```
+
 ### Typed nodes over UDP loopback
 
 The [typed example](examples/typed_loopback/main.blood) sends or receives

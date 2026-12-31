@@ -32,7 +32,12 @@ priv fn advance(
     stamp
 }
 
-priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
+priv struct SmokeRun {
+    report: str,
+    messages: Vec<bros.bag.mcap.Message>,
+}
+
+priv fn simulate(record: bool) -> SmokeRun needs { bros.Transport, std.sys.Clock } fails {
     SmokeError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow,
     bros.sim.DriveError, bros.time.ClockError, bros.rosgraph_msgs.msg.TimestampError,
     bros.tf.BufferError, bros.tf.TransformError, bros.tf.IngestError,
@@ -65,6 +70,14 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
     defer bros.sim.SimulationClock.destroy(move sim)?
     let source = bros.time.TimeSource.new(observer)?
     defer source.destroy()?
+    // TimeSource consumes its own subscription and returns only a timestamp.
+    let clock_sub: Option<bros.Subscription<bros.rosgraph_msgs.msg.Clock>> = if record {
+        .Some(observer.create_subscription<bros.rosgraph_msgs.msg.Clock>(
+            "/clock", bros.QoS { depth: 1, ..sensor_qos })?)
+    } else { .None }
+    defer {
+        if clock_sub is .Some(sub) { sub.destroy()? }
+    }
     let broadcaster = bros.tf.TransformBroadcaster.new(robot)?
     defer broadcaster.destroy()?
 
@@ -97,6 +110,7 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
     let timers: Vec<bros.time.Timer> = []
     let scans: i64 = 0
     let last_range: f64 = 0.0
+    let messages: Vec<bros.bag.mcap.Message> = []
     loop (step: i64 = 1) {
         let now_ns = step * STEP_NS
         let previous_ns = clock.now_ns()?
@@ -135,6 +149,11 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
         let tick = source.poll(mut clock, mut timers)?
         let received_ns = clock.now_ns()?
         check(tick == .Some(now_ns) && received_ns == now_ns, "/clock", step)?
+        if clock_sub is .Some(sub) {
+            let .Some(message) = sub.take()? else { fail .Mismatch { subject: "missing recorded /clock", step } }
+            check(message.to_ns()? == received_ns, "recorded /clock", step)?
+            messages.push(sample(CLOCK_CHANNEL, step.to_u32(), received_ns.to_u64(), message)?)
+        }
 
         let .Some(odom) = odom_sub.take()? else { fail .Mismatch { subject: "missing /odom", step } }
         let position = odom.pose.pose.position
@@ -144,6 +163,9 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
             near(position.x, x) && near(position.y, 0.0) && near(position.z, 0.0) &&
             near(rotation.z, rotation_z) && near(rotation.w, rotation_w) &&
             odom.twist.twist.linear.x == linear && odom.twist.twist.angular.z == angular, "/odom", step)?
+        if record {
+            messages.push(sample(ODOM_CHANNEL, step.to_u32(), received_ns.to_u64(), odom)?)
+        }
 
         check(listener.poll(mut buffer)? == 1, "/tf delivery", step)?
         let tf = buffer.lookup_transform_latest("odom", "base_footprint")?
@@ -179,6 +201,9 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
             last_range = message.ranges[0].to_f64()
             check((last_range - std.f64.min(east, north)).abs() < 1e-6, "/scan first range", step)?
             scans += 1
+            if record {
+                messages.push(sample(SCAN_CHANNEL, scans.to_u32(), received_ns.to_u64(), message)?)
+            }
         }
         if step == PHASE_STEPS {
             sim.pause()
@@ -190,6 +215,9 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
                 "paused drive", step)?
             check(source.poll(mut clock, mut timers)?.is_none() && clock.now_ns()? == now_ns,
                 "paused /clock", step)?
+            if clock_sub is .Some(sub) {
+                check(sub.take()?.is_none(), "paused recorded /clock", step)?
+            }
             sim.resume()
         }
         if step == PHASE_STEPS * 2 {
@@ -207,26 +235,40 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
             report.push("/imu: final yaw rate=${imu.angular_velocity.z} rad/s\n")
             report.push("/scan: $scans scans at 5 Hz, final first range=$last_range m\n")
             report.push("/robot_description: ${urdf.data.len()} bytes replayed\n")
-            return report
+            return SmokeRun { report, messages }
         }
         continue(step + 1)
     }
 }
 
-priv fn smoke() -> str fails {
+priv fn smoke(record: bool) -> SmokeRun fails {
     SmokeError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow,
     bros.sim.DriveError, bros.time.ClockError, bros.rosgraph_msgs.msg.TimestampError,
     bros.tf.BufferError, bros.tf.TransformError, bros.tf.IngestError,
 } {
     provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
-        simulate()?
+        simulate(record)?
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio } {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let extra = std.sys.Env.arg(1).is_some()
+        let record = match std.sys.Env.arg(0) {
+            .None => false,
+            .Some(arg) if arg == "--mcap" && !extra => true,
+            _ => {
+                std.sys.Stdio.eprintln("Usage: burger_sim [--mcap]")
+                return 2
+            },
+        }
         try {
-            std.sys.Stdio.write_out(smoke()?)?
+            let run = smoke(record)?
+            if record {
+                std.sys.Stdio.write_out(encode_bag(run.messages)?)?
+            } else {
+                std.sys.Stdio.write_out(run.report)?
+            }
             0
         } catch {
             SmokeError.Mismatch { subject, step } => {
@@ -242,6 +284,7 @@ pub fn main() -> u8 {
 }
 
 test "Burger smoke exchanges and verifies the complete run over Memory" {
-    let result = smoke()?
-    assert result.starts_with("Burger smoke passed: 200 steps, clock=4000000000 ns")
+    let result = smoke(false)?
+    assert result.report.starts_with("Burger smoke passed: 200 steps, clock=4000000000 ns")
+    assert result.messages.is_empty()
 }

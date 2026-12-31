@@ -1,0 +1,41 @@
+namespace burger_sim
+
+test "Burger MCAP roundtrips received clock, odometry and scans" {
+    let run = smoke(true)?
+    let bag = bros.bag.mcap.read(encode_bag(run.messages)?)?
+    assert bag.header.profile == "ros2"
+    assert bag.channels.len() == 3
+    assert bag.schemas.len() == 3
+    assert bag.channels.get(CLOCK_CHANNEL)?.topic == "/clock"
+    assert bag.channels.get(ODOM_CHANNEL)?.topic == "/odom"
+    assert bag.channels.get(SCAN_CHANNEL)?.topic == "/scan"
+    assert bag.messages.len() == 420
+
+    let index: u64 = 0
+    for tick_index in 1..=200 {
+        let step = tick_index.to_i64()
+        let time_ns = step * STEP_NS
+        let clock = bag.messages[index]
+        let odom = bag.messages[index + 1]
+        assert clock.channel_id == CLOCK_CHANNEL && odom.channel_id == ODOM_CHANNEL
+        assert clock.sequence == step.to_u32() && odom.sequence == step.to_u32()
+        assert clock.log_time_ns == time_ns.to_u64() && clock.publish_time_ns == clock.log_time_ns
+        assert odom.log_time_ns == clock.log_time_ns && odom.publish_time_ns == clock.log_time_ns
+        let tick = bros.rosgraph_msgs.msg.Clock.decode(clock.data)?
+        assert tick.to_ns()? == time_ns
+        let pose = bros.nav_msgs.msg.Odometry.decode(odom.data)?
+        assert has_stamp(pose.header, tick.clock) && pose.child_frame_id == "base_footprint"
+        assert near(pose.pose.pose.position.x, std.num.min(step, PHASE_STEPS).to_f64() * 0.002)
+        index += 2
+        if step % SCAN_STEPS == 0 {
+            let scan = bag.messages[index]
+            assert scan.channel_id == SCAN_CHANNEL && scan.sequence == (step / SCAN_STEPS).to_u32()
+            assert scan.log_time_ns == clock.log_time_ns && scan.publish_time_ns == clock.log_time_ns
+            let laser = bros.sensor_msgs.msg.LaserScan.decode(scan.data)?
+            assert has_stamp(laser.header, tick.clock) && laser.header.frame_id == "base_scan"
+            assert laser.ranges.len() == 360
+            index += 1
+        }
+    }
+    assert index == bag.messages.len()
+}
