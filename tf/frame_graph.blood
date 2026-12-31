@@ -1,0 +1,115 @@
+namespace bros.tf
+
+/// Snapshot the current child edges and retained cache statistics as TF2 YAML.
+/// Supply current ROS time in nanoseconds to include transform delay; zero
+/// omits delay, like the stock FrameGraph service.
+pub fn Buffer.frame_graph_yaml(buffer: Buffer, now_ns: i64 = 0) -> str {
+    let out = ""
+    for child in buffer.frames.keys_view() {
+        let .Some(.Child { parent, edge }) = buffer.frames.get_view(child) else { continue }
+        let (oldest_ns, latest_ns, count): (i64, i64, u64) = match edge {
+            .Static(_) => (0, 0, 1),
+            .Dynamic(index) => {
+                let .Ok(range) = try cache_time_range(buffer.caches[index]) else { continue }
+                (range.oldest_ns, range.latest_ns, buffer.caches[index].samples.len())
+            },
+        }
+        let length_ns = nanoseconds_between(oldest_ns, latest_ns)
+        // TF2 floors the duration used to calculate rate at 100 microseconds.
+        let rate = count.to_f64() * 1e9 / std.num.max(length_ns, 100_000).to_f64()
+        let child_key = frame_graph_scalar(child)
+        if child_key.len() > 1024 {
+            // YAML limits implicit keys to 1024 characters.
+            out.push("? $child_key\n: \n")
+        } else {
+            out.push("$child_key: \n")
+        }
+        out.push("  parent: ${frame_graph_scalar(parent)}\n")
+        // TFMessage carries no authority; match the stock Python listener's fallback.
+        out.push("  broadcaster: 'default_authority'\n")
+        out.push("  rate: ${std.text.fmt_f64_fixed_ties_even(rate, 3)}\n")
+        out.push("  most_recent_transform: ${std.text.fmt_f64_fixed_ties_even(latest_ns.to_f64() / 1e9, 6)}\n")
+        out.push("  oldest_transform: ${std.text.fmt_f64_fixed_ties_even(oldest_ns.to_f64() / 1e9, 6)}\n")
+        if now_ns != 0 {
+            let delay = if now_ns >= latest_ns {
+                nanoseconds_between(latest_ns, now_ns).to_f64() / 1e9
+            } else {
+                -nanoseconds_between(now_ns, latest_ns).to_f64() / 1e9
+            }
+            out.push("  transform_delay: ${std.text.fmt_f64_fixed_ties_even(delay, 3)}\n")
+        }
+        out.push("  buffer_length: ${std.text.fmt_f64_fixed_ties_even(length_ns.to_f64() / 1e9, 3)}\n")
+    }
+    if out.is_empty() { "[]" } else { out }
+}
+
+priv fn frame_graph_scalar(id: str) -> str {
+    // JSON quotes preserve string keys such as `true`. Escape the additional
+    // characters that YAML readers can reject or interpret as line breaks.
+    let encoded = std.json.encode(id)
+    let out = ""
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < encoded.len() {
+        let decoded = std.text.decode_char(encoded, at)
+        let code: u32 = decoded.c
+        if (code >= 0x7f && code <= 0x9f) || code == 0x2028 || code == 0x2029 ||
+            code == 0xfeff || code == 0xfffe || code == 0xffff {
+            out.push(encoded[start..at])
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, code.to_u64(), 4)
+            start = at + decoded.len
+        }
+        at += decoded.len
+    }
+    if start == 0 { return encoded }
+    out.push(encoded[start..encoded.len()])
+    out
+}
+
+/// A poll-driven TF2 FrameGraph ROS service over one graph-owned DDS participant.
+pub linear struct FrameGraphServer {
+    priv wire: bros.services.SerializedServer
+    priv reply: bros.services.ReplyBuffer
+}
+
+/// Advertise a fully qualified service name (typically `/tf2_frames`). The
+/// server binds `slot`; use equal peer slots for a single DDS participant.
+pub fn FrameGraphServer.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    name: str, max_pending: u64, owner: bros.EndpointOwner,
+) -> FrameGraphServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    bros.validate_full_topic_name(name)?
+    let wire = bros.services.SerializedServer.open_owned(domain, slot, peer_request_slot, peer_reply_slot,
+        name, "tf2_msgs/srv/FrameGraph", max_pending, owner)?
+    FrameGraphServer { wire: move wire, reply: bros.services.ReplyBuffer.new() }
+}
+
+pub fn FrameGraphServer.close(move server: FrameGraphServer) needs { std.sys.Net } {
+    let FrameGraphServer { wire, .. } = move server
+    wire.close()
+}
+
+/// Drive discovery and handle at most one request or reply retry. The reply
+/// reflects the supplied buffer at dispatch time. With an optional clock,
+/// sample ROS time once at dispatch for the transform_delay field.
+pub fn FrameGraphServer.poll(mut server: FrameGraphServer, buffer: Buffer, clock: Option<bros.time.Clock> = .None)
+    -> u64 needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, std.Malformed, std.Overflow } {
+    if server.reply.is_pending() {
+        return server.reply.flush(mut server.wire)?
+    }
+    let .Some(request) = move server.wire.take_request()? else { return 0 }
+    if (try bros.tf2_msgs.srv.FrameGraphRequest.decode(request.payload)).is_err() {
+        let _ = server.wire.discard_request(request.id)
+        return 0
+    }
+    let payload = try {
+        let now_ns = if clock is .Some(ros_clock) { ros_clock.now_ns()? } else { 0 }
+        bros.tf2_msgs.srv.FrameGraphResponse { frame_yaml: buffer.frame_graph_yaml(now_ns) }.encode()?
+    } catch {
+        error => {
+            let _ = server.wire.discard_request(request.id)
+            fail error
+        },
+    }
+    server.reply.send(mut server.wire, request.id, move payload)?
+}

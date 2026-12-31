@@ -1,0 +1,45 @@
+namespace frame_graph_server
+
+priv fn serve() needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, std.Overflow, std.Malformed, std.sys.IoError } {
+    let node = bros.Node.new("frame_graph_server", "/")?
+    let listener = bros.tf.TransformListener.new(node)?
+    defer listener.destroy()?
+    let server = bros.tf.FrameGraphServer.open(0, 1, 0, 0, "/tf2_frames", 8,
+        bros.EndpointOwner { name: "frame_graph_server", node_namespace: "/" })?
+    defer server.close()
+    let buffer = bros.tf.Buffer.new()
+    let diagnostics: Vec<str> = []
+    std.sys.Stdio.write_out("Serving /tf2_frames for 30s\n")?
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 30_000 {
+        listener.poll_recovering(mut buffer, mut diagnostics)?
+        for diagnostic in diagnostics {
+            std.sys.Stdio.eprintln("frame_graph_server: $diagnostic")
+        }
+        diagnostics.clear()
+        let _ = server.poll(buffer) catch {
+            bros.services.Error.Unavailable => 0,
+            _ => ?,
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            provide { bros.dds.SharedLoopback(0, 2, 0) } { serve()? }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("frame_graph_server: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("frame_graph_server: service failed")
+                1
+            },
+        }
+    }
+}

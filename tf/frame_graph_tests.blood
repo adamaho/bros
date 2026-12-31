@@ -1,0 +1,93 @@
+namespace bros.tf
+
+test "FrameGraph describes retained TF edges as YAML, including escaped frame IDs" {
+    let buffer = Buffer.with_cache_window(2_000_000_000)
+    buffer.register_frame("standalone")?
+    assert buffer.frame_graph_yaml() == "[]"
+    let pose = Transform.new([0.0; 3], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_static("map's origin", "true", pose)?
+    let child = "arm:\n\"tip\"\u{0085}\u{1F916}"
+    buffer.set_transform_dynamic("true", child, 1_000_000_000, pose)?
+    buffer.set_transform_dynamic("true", child, 6_000_000_000, pose)?
+    buffer.set_transform_dynamic("true", child, 4_000_000_000, pose)?
+    buffer.set_transform_dynamic("true", child, 6_000_000_000, pose)?
+    let frame_yaml = buffer.frame_graph_yaml(5_000_000_000)
+    let doc = yaml.Doc.parse(frame_yaml)?
+    let .Some(root) = doc.root_id() else {
+        assert false
+        return
+    }
+    assert doc.pair_count(root) == 2
+    let .Some(static_edge) = doc.get(root, "true") else {
+        assert false
+        return
+    }
+    assert frame_graph_field(doc, static_edge, "parent") == "map's origin"
+    assert frame_graph_field(doc, static_edge, "rate") == "10000.000"
+    let .Some(dynamic_edge) = doc.get(root, child) else {
+        assert false
+        return
+    }
+    assert frame_graph_field(doc, dynamic_edge, "parent") == "true"
+    assert frame_graph_field(doc, dynamic_edge, "rate") == "1.000"
+    assert frame_graph_field(doc, dynamic_edge, "most_recent_transform") == "6.000000"
+    assert frame_graph_field(doc, dynamic_edge, "oldest_transform") == "4.000000"
+    assert frame_graph_field(doc, dynamic_edge, "buffer_length") == "2.000"
+    assert frame_graph_field(doc, dynamic_edge, "transform_delay") == "-1.000"
+}
+
+priv fn frame_graph_field(doc: yaml.Doc, edge: yaml.NodeId, field: str) -> str {
+    let .Some(node) = doc.get(edge, field) else { return "" }
+    doc.as_str(node) ?? ""
+}
+
+test "FrameGraph serves current buffer over DDS and releases malformed calls" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let name = "/tf2_frames"
+        let owner = bros.EndpointOwner { name: "graph_listener", node_namespace: "/" }
+        let server = FrameGraphServer.open(domain, 126, 127, 127, name, 1, owner)?
+        defer server.close()
+        let client = bros.services.SerializedClient.open_owned(domain, 127, 126, 126, name, "tf2_msgs/srv/FrameGraph", 2,
+            bros.EndpointOwner { name: "graph_client", node_namespace: "/" })?
+        defer client.close()
+        let buffer = Buffer.new()
+        for _ in 0..40 {
+            let _ = server.poll(buffer)?
+            if client.poll()? { break }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+
+        let bad = client.send_request(b"\0\x01\0\0")?
+        let request = bros.tf2_msgs.srv.FrameGraphRequest {}.encode()
+        let first = client.send_request(request)?
+        let empty = frame_graph_reply(mut server, mut client, first, buffer, .None)?
+        assert empty == "[]"
+        assert client.take_response(bad)?.is_none()
+
+        let pose = Transform.new([0.0; 3], [0.0, 0.0, 0.0, 1.0])?
+        buffer.set_transform_dynamic("map", "base", 3_000_000_000, pose)?
+        let clock = bros.time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        clock.set_ros_time_override(7_500_000_000)?
+        let second = client.send_request(request)?
+        let frame_yaml = frame_graph_reply(mut server, mut client, second, buffer, .Some(clock))?
+        assert frame_yaml.contains("  transform_delay: 4.500\n")
+        assert frame_yaml.contains("  most_recent_transform: 3.000000\n")
+    }
+}
+
+priv fn frame_graph_reply(mut server: FrameGraphServer, mut client: bros.services.SerializedClient,
+    id: bros.services.RequestId, buffer: Buffer, clock: Option<bros.time.Clock>,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl }
+    fails { bros.services.Error, std.Malformed, std.Overflow } {
+    for _ in 0..40 {
+        let _ = server.poll(buffer, clock)?
+        if move client.take_response(id)? is .Some(payload) {
+            let response = bros.tf2_msgs.srv.FrameGraphResponse.decode(payload)?
+            return move response.frame_yaml
+        }
+        std.sys.Clock.Test.advance(std.time.millis(100))
+    }
+    fail bros.services.Error.Unavailable
+}

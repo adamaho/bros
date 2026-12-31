@@ -493,7 +493,10 @@ The [FrameGraph fixture](type_hash_frame_graph_tests.blood) checks the service,
 request, response and event hashes against Lyrical `tf2_msgs` 0.45.12.
 The [FrameGraph client](examples/frame_graph_client/README.md) calls the stock
 `view_frames` service and checks the returned YAML against a published
-static transform in isolated Docker loopback.
+static transform in isolated Docker loopback. The
+[FrameGraph server](examples/frame_graph_server/README.md) serves the live
+Blood TF buffer, with stock ROS 2 service calls and a comparison against
+Lyrical `view_frames` for empty, static, and dynamic graphs.
 
 The [rosbag2 interface fixtures](rosbag2_interfaces/type_hash_tests.blood)
 check the four message hashes and the service, request, response and event
