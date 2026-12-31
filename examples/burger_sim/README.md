@@ -45,6 +45,12 @@ SensorQueue saved three allocations and 4,632 allocated bytes per scan
 only 0.40 µs (1.6%) and trial ranges overlapped. The handoff-only cases isolate
 costs that are a small part of the full scan and projection workload.
 
+A second build pinned to logical CPU 1 reproduced the allocation counts and
+byte savings. Across six more pairs, SensorQueue averaged 23.66–24.02 µs
+per scan and Node/Memory averaged 24.08–24.44 µs. All twelve trial checksums
+matched. The original CPU 5 trials show why the small timing difference
+should be interpreted cautiously.
+
 ## Limits
 
 This is a same-thread, one-reader, immediate-take comparison. It omits wall-clock
