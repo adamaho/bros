@@ -514,7 +514,7 @@ Blood callers can use `bros.rosidl.service_type_hashes` to get the service,
 request, response and event hashes, and `bros.rosidl.action_type_hashes` to get
 the action, goal, result, feedback, send-goal and get-result service hashes
 (including their request, response and event hashes), and the feedback message
-hash. The generator preserves scalar boolean, integer and finite floating-point
+hash. The generator preserves scalar boolean, integer, string and finite floating-point
 defaults in `.msg`, `.srv` and `.action` files. REP-2011 excludes defaults
 from hashes. Other field defaults are unsupported. For `string<=N`, the
 bound counts UTF-8 bytes, excluding the CDR terminator. DDS discovery

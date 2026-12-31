@@ -344,6 +344,7 @@ geometry_msgs/msg/TwistStamped
 
 ```sh
 .blood/bros topic hz /chatter --window 100 --wall-time
+.blood/bros topic hz /scan --use-sim-time
 ```
 
 `topic hz` discovers the topic type and subscribes to serialized samples, so
@@ -366,12 +367,15 @@ and population standard deviation of inter-arrival times in seconds, and the
 number of intervals measured. `-w` or `--window` sets the maximum number of
 recent intervals to retain (a positive integer, default 10,000). The first
 sample establishes a timestamp. Like stock Lyrical, the command checks about
-once a second and skips the report if the newest arrival has the same wall
+once a second and skips the report if the newest arrival has the same
 timestamp as the last report. Equal-timestamp arrivals still count as
 zero-length intervals in the window.
-`--wall-time` uses system wall time rather than `/clock`; this is also the
-default because the CLI does not enable simulated time. The receiving rate
-can differ from the publisher's configured rate.
+The default clock is system wall time. `-s` or `--use-sim-time` timestamps
+arrivals with the latest `/clock` reading. Include the clock publisher in
+the discovered or configured peers. Measurements need a positive clock
+reading; a rewind clears the window. Discovery and report checks keep running
+while simulated time is paused. `--wall-time` takes precedence if both flags
+are supplied. The receiving rate can differ from the publisher's configured rate.
 
 On a backward wall-clock step, `bros` restarts the window at the current
 arrival and forgets the last reported timestamp. Stock Lyrical restarts after
