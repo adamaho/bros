@@ -1,0 +1,196 @@
+namespace bros_cli
+
+priv const PARAM_TIMEOUT_NS: u64 = 5_000_000_000
+priv const PARAM_POLL_NS: u64 = 10_000_000
+priv const GET_PARAMETERS_TYPE: str = "rcl_interfaces/srv/GetParameters"
+priv const LIST_PARAMETERS_TYPE: str = "rcl_interfaces/srv/ListParameters"
+
+priv struct ParamError { message: str }
+
+priv enum ParamAction { Get(str), List }
+
+priv struct ParamCommand {
+    service: str,
+    action: ParamAction,
+}
+
+priv fn parse_param_command(args: [str]) -> ParamCommand fails { UsageError } {
+    let (action, suffix) = match args.len() {
+        4 if args[1] == "get" && !args[3].is_empty() && !args[3].starts_with("-") && !args[3].contains("\0") =>
+            (ParamAction.Get(args[3].clone()), "get_parameters"),
+        3 if args[1] == "list" => (ParamAction.List, "list_parameters"),
+        _ => fail UsageError { message: "expected param get NODE NAME or param list NODE" },
+    }
+    let node = args[2]
+    let absolute = if node.starts_with("/") { node.clone() } else { "/$node" }
+    let service = "$absolute/$suffix"
+    bros.validate_full_topic_name(service) catch {
+        _ => fail UsageError { message: "invalid node name for parameter service: ${std.json.encode(node)}" },
+    }
+    ParamCommand { service, action }
+}
+
+priv fn call_parameter_service(domain: u32, service: str, type_name: str, request: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.TransportError, ParamError } {
+    let client = bros.services.SerializedClient.open(domain, 1, 0, 0, service, type_name, 1)?
+    defer client.close()
+
+    let start = std.sys.Clock.now()
+    let pending: Option<bros.services.RequestId> = .None
+    try {
+        while true {
+            let elapsed = std.sys.Clock.now().saturating_sub(start)
+            if elapsed >= PARAM_TIMEOUT_NS { break }
+            if pending is .Some(id) {
+                if client.take_response(id)? is .Some(payload) { return payload }
+            } else if client.poll()? {
+                pending = .Some(client.send_request(request)?)
+            }
+            let remaining = PARAM_TIMEOUT_NS.saturating_sub(std.sys.Clock.now().saturating_sub(start))
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(PARAM_POLL_NS, remaining)))
+        }
+    } catch {
+        _ => fail ParamError { message: "parameter service call failed ($service)" },
+    }
+    fail ParamError { message: "timed out waiting for parameter service ($service)" }
+}
+
+priv fn query_parameter(domain: u32, command: ParamCommand) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.TransportError, ParamError } {
+    try {
+        match command.action {
+            .Get(name) => {
+                let request = bros.rcl_interfaces.srv.GetParametersRequest { names: [name.clone()] }.encode()?
+                let payload = call_parameter_service(domain, command.service, GET_PARAMETERS_TYPE, request)?
+                format_parameter_get(bros.rcl_interfaces.srv.GetParametersResponse.decode(payload)?, name)?
+            },
+            .List => {
+                let request = bros.rcl_interfaces.srv.ListParametersRequest {}.encode()?
+                let payload = call_parameter_service(domain, command.service, LIST_PARAMETERS_TYPE, request)?
+                format_parameter_list(bros.rcl_interfaces.srv.ListParametersResponse.decode(payload)?)
+            },
+        }
+    } catch {
+        std.Malformed { .. } => fail ParamError { message: "invalid parameter service data (${command.service})" },
+        std.Overflow { .. } => fail ParamError { message: "parameter service request is too large (${command.service})" },
+        _ => ?,
+    }
+}
+
+priv fn format_parameter_list(response: bros.rcl_interfaces.srv.ListParametersResponse) -> str {
+    let names = response.result.names.clone()
+    names.sort()
+    let output = ""
+    for name in names { output.push("  $name\n") }
+    output
+}
+
+priv fn format_parameter_get(response: bros.rcl_interfaces.srv.GetParametersResponse, name: str) -> str
+    fails { ParamError } {
+    if response.values.is_empty() {
+        fail ParamError { message: "Parameter(s) '$name' not available on node" }
+    }
+    if response.values.len() != 1 {
+        fail ParamError { message: "expected one value for parameter '$name', got ${response.values.len()}" }
+    }
+    let value = response.values[0].to_value() catch {
+        bros.rcl_interfaces.msg.ParameterValueError.UnknownType { tag } =>
+            fail ParamError { message: "Unknown parameter type '$tag' for parameter '$name'" },
+    }
+    match value {
+        .NotSet => "Parameter not set.\n",
+        .Bool(v) => "Boolean value is: ${format_parameter_bool(v)}\n",
+        .Integer(v) => "Integer value is: $v\n",
+        .Double(v) => "Double value is: ${format_parameter_double(v)}\n",
+        .String(v) => "String value is: $v\n",
+        .ByteArray(v) => "Byte values are: ${format_parameter_array(v, format_parameter_byte)}\n",
+        .BoolArray(v) => "Boolean values are: ${format_parameter_array(v, format_parameter_bool)}\n",
+        .IntegerArray(v) => "Integer values are: ${format_parameter_array(v, std.text.show<i64>)}\n",
+        .DoubleArray(v) => "Double values are: ${format_parameter_array(v, format_parameter_double)}\n",
+        .StringArray(v) => "String values are: ${format_parameter_array(v, format_parameter_string)}\n",
+    }
+}
+
+priv fn format_parameter_array<T>(values: [T], format: T -> str) -> str {
+    let output = "["
+    for i in 0..values.len() {
+        if i > 0 { output.push(", ") }
+        output.push(format(values[i]))
+    }
+    output.push("]")
+    output
+}
+
+priv fn format_parameter_bool(value: bool) -> str {
+    if value { "True" } else { "False" }
+}
+
+priv fn format_parameter_double(value: f64) -> str {
+    if value.is_nan() { return "nan" }
+    let text = std.text.show(value)
+    let exponent = text.find("e") catch { std.NotFound { .. } => return text }
+    let digits_at = exponent + 1
+    let first = text.byte(digits_at)
+    let signed = first == '+' || first == '-'
+    let sign = if first == '-' { "-" } else { "+" }
+    let digits = text[(digits_at + if signed { 1 } else { 0 })..text.len()]
+    let pad = if digits.len() == 1 { "0" } else { "" }
+    "${text[..digits_at]}$sign$pad$digits"
+}
+
+priv fn format_parameter_byte(value: u8) -> str {
+    match value {
+        '\t' => "b'\\t'",
+        '\n' => "b'\\n'",
+        '\r' => "b'\\r'",
+        '\\' => "b'\\\\'",
+        '\'' => "b\"'\"",
+        _ => {
+            if value >= 32 && value < 127 {
+                let ascii = std.text.from_utf8_slice([value]) ?? ""
+                return "b'$ascii'"
+            }
+            let text = "b'\\x"
+            std.text.push_hex_u64(mut text, value.to_u64(), 2)
+            text.push("'")
+            text
+        },
+    }
+}
+
+priv fn format_parameter_string(value: str) -> str {
+    let quote = if value.contains("'") && !value.contains("\"") { "\"" } else { "'" }
+    let output = quote.clone()
+    let at: u64 = 0
+    while at < value.len() {
+        let decoded = std.text.decode_char(value, at)
+        let character = value[at..(at + decoded.len)]
+        let codepoint: u32 = decoded.c
+        if character == quote || character == "\\" {
+            output.push("\\")
+            output.push(character)
+        } else {
+            match codepoint {
+                '\t' => output.push("\\t"),
+                '\n' => output.push("\\n"),
+                '\r' => output.push("\\r"),
+                _ => {
+                    if codepoint < 32 || (codepoint >= 127 && codepoint <= 0xa0) {
+                        output.push("\\x")
+                        std.text.push_hex_u64(mut output, codepoint.to_u64(), 2)
+                    } else if codepoint != 32 && std.text.is_whitespace(decoded.c) {
+                        output.push("\\u")
+                        std.text.push_hex_u64(mut output, codepoint.to_u64(), 4)
+                    } else {
+                        output.push(character)
+                    }
+                },
+            }
+        }
+        at += decoded.len
+    }
+    output.push(quote)
+    output
+}

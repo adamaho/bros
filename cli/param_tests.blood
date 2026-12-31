@@ -1,0 +1,97 @@
+namespace bros_cli
+
+test "param commands build the canonical service name from a root-relative or absolute node" {
+    let .Param(get) = parse_command(["param", "get", "robot/camera", "stream.enabled"])? else {
+        assert false
+        return
+    }
+    assert get.service == "/robot/camera/get_parameters"
+    assert get.action is .Get("stream.enabled")
+
+    let .Param(list) = parse_command(["param", "list", "/robot/camera"])? else {
+        assert false
+        return
+    }
+    assert list.service == "/robot/camera/list_parameters"
+    assert list.action is .List
+}
+
+test "param commands reject invalid node names and unsupported argument forms" {
+    for node in ["", "/", "robot/", "/robot//camera", "/robot/2camera", "~/camera", "/bad-name"] {
+        assert (try parse_command(["param", "list", node.clone()])).is_err()
+    }
+    assert (try parse_command(["param"])).is_err()
+    assert (try parse_command(["param", "get", "node"])).is_err()
+    assert (try parse_command(["param", "get", "node", ""])).is_err()
+    assert (try parse_command(["param", "get", "node", "--hide-type"])).is_err()
+    assert (try parse_command(["param", "get", "node", "name", "extra"])).is_err()
+    assert (try parse_command(["param", "list", "node", "extra"])).is_err()
+}
+
+priv fn render_test_parameter(value: bros.parameters.Value) -> str fails { ParamError } {
+    format_parameter_get(
+        bros.rcl_interfaces.srv.GetParametersResponse {
+            values: [bros.rcl_interfaces.msg.ParameterValue.from_value(value)],
+        },
+        "sample",
+    )?
+}
+
+test "param get formats Lyrical typed values and array elements" {
+    assert render_test_parameter(.NotSet)? == "Parameter not set.\n"
+    assert render_test_parameter(.Bool(true))? == "Boolean value is: True\n"
+    assert render_test_parameter(.Bool(false))? == "Boolean value is: False\n"
+    assert render_test_parameter(.Integer(-42))? == "Integer value is: -42\n"
+    assert render_test_parameter(.Double(1.0))? == "Double value is: 1.0\n"
+    assert render_test_parameter(.Double(1.5e-7))? == "Double value is: 1.5e-07\n"
+    assert render_test_parameter(.Double(std.f64.NAN))? == "Double value is: nan\n"
+    assert render_test_parameter(.String("hello world"))? == "String value is: hello world\n"
+    assert render_test_parameter(.ByteArray([0, 65, 255]))? == "Byte values are: [b'\\x00', b'A', b'\\xff']\n"
+    assert render_test_parameter(.BoolArray([true, false]))? == "Boolean values are: [True, False]\n"
+    assert render_test_parameter(.IntegerArray([-1, 2]))? == "Integer values are: [-1, 2]\n"
+    assert render_test_parameter(.DoubleArray([1.0, -0.5]))? == "Double values are: [1.0, -0.5]\n"
+    assert render_test_parameter(.StringArray(["café", "a'b", "line\nend"]))? ==
+        "String values are: ['café', \"a'b\", 'line\\nend']\n"
+    assert render_test_parameter(.StringArray([]))? == "String values are: []\n"
+}
+
+test "param get rejects missing, multiple, and unknown values" {
+    let empty = bros.rcl_interfaces.srv.GetParametersResponse { values: [] }
+    let unknown = bros.rcl_interfaces.srv.GetParametersResponse {
+        values: [bros.rcl_interfaces.msg.ParameterValue { r#type: 255 }],
+    }
+    let multiple = bros.rcl_interfaces.srv.GetParametersResponse {
+        values: [bros.rcl_interfaces.msg.ParameterValue {}, bros.rcl_interfaces.msg.ParameterValue {}],
+    }
+    assert (try format_parameter_get(empty, "missing")).is_err()
+    assert (try format_parameter_get(unknown, "unknown")).is_err()
+    assert (try format_parameter_get(multiple, "multiple")).is_err()
+}
+
+test "param list sorts names only and prints nothing for an empty list" {
+    assert format_parameter_list(bros.rcl_interfaces.srv.ListParametersResponse {
+        result: bros.rcl_interfaces.msg.ListParametersResult {
+            names: ["use_sim_time", "qos.depth", "frame_id"], prefixes: ["qos"],
+        },
+    }) == "  frame_id\n  qos.depth\n  use_sim_time\n"
+    assert format_parameter_list(bros.rcl_interfaces.srv.ListParametersResponse {
+        result: bros.rcl_interfaces.msg.ListParametersResult { names: [], prefixes: [] },
+    }) == ""
+}
+
+test "param list times out at its deadline without a peer and releases both sockets" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 181
+        let command = parse_param_command(["param", "list", "/absent"])?
+        let start = std.sys.Clock.now()
+        let result = query_parameter(domain, command) catch {
+            ParamError { message } => message,
+            _ => ?,
+        }
+        assert result == "timed out waiting for parameter service (/absent/list_parameters)"
+        assert std.sys.Clock.now() - start == PARAM_TIMEOUT_NS
+
+        let client = bros.services.SerializedClient.open(domain, 1, 0, 0, command.service, LIST_PARAMETERS_TYPE, 1)?
+        client.close()
+    }
+}

@@ -53,6 +53,24 @@ Run the peer first, and run only one `bros` CLI per domain. There is no
 daemon, multi-participant aggregation, or discovery across hosts. A short
 window or an incompatible peer can yield an empty list.
 
+## Read node parameters
+
+```sh
+.blood/bros param get /robot/state_publisher use_sim_time
+.blood/bros param list /robot/state_publisher
+```
+
+`NODE` accepts an absolute name or a name interpreted from the root
+namespace (for example, `robot/state_publisher`). `get` reads one
+parameter and prints its type and value, for example
+`Boolean value is: False`. `list` recursively lists the node's
+parameters in alphabetical order, one indented name per line.
+Discovery and the reply share a five-second timeout. A timeout or
+unavailable parameter exits 1.
+
+These commands use UDPv4 loopback and `ROS_DOMAIN_ID` as above, with
+DDS slots 1 and 2 for `bros` and slot 0 for the stock ROS peer.
+
 ## Run an installed executable
 
 ```sh
@@ -168,3 +186,18 @@ kill "$peer"
 
 Expect `/robot/static_tf` from both commands. Run the list commands
 sequentially so each can use participant slot 1.
+
+Stock ROS parameter server → `bros param`, inside a fresh container:
+
+```sh
+ros2 run tf2_ros static_transform_publisher \
+  --frame-id world --child-frame-id sensor \
+  --ros-args -r __node:=param_peer -r __ns:=/interop &
+peer=$!
+/bros param get /interop/param_peer use_sim_time
+/bros param list /interop/param_peer
+kill "$peer"
+```
+
+Expect `Boolean value is: False` from `get` and indented names including
+`frame_id` and `use_sim_time` from `list`.
