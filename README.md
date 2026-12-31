@@ -1094,7 +1094,8 @@ ACKs on a warmup String. The driver then checks the warmup from both readers
 and confirms that Linux stopped the second process before triggering the
 probe publication.
 
-From the repository root on Linux amd64:
+From the repository root on Linux amd64, with the pinned ROS image already
+cached locally (`--pull never`):
 
 ```bash
 blood build typed_loopback.multi_ack_probe.main -o .blood/multi-ack-probe
@@ -1147,6 +1148,7 @@ printf p >&5
 expect 3 2 publisher-ack-wire-probe fast
 expect 6 2 'one wire ACK; wait timed out with both readers matched' Blood
 kill -CONT "$slow"
+printf r >&5
 expect 4 2 publisher-ack-wire-probe slow
 expect 6 3 'two wire ACKs; wait succeeded with both original readers matched' Blood
 wait "$probe"
