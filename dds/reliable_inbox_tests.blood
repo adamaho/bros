@@ -552,6 +552,46 @@ test "reliable DDS inbox protects the next expected sequence while large fragmen
     assert inbox.take_sample().is_none()
 }
 
+test "reliable DDS inbox admits a competing writer when duplicate fragments make no progress" {
+    let inbox = ReliableInbox.new(2, "example/msg/Sample")
+    let remote_b: [u8; 12] = [3; 12]
+    let guid_b = packet_guid(remote_b, SAMPLE_WRITER_ID)
+    let writer_b = rx_writer(1)
+    writer_b.endpoint_guid = guid_b
+    let writers = [rx_writer(1), writer_b]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let size: u64 = FRAGMENT_BUFFER_BYTES / 2 + 8
+    let payload: Vec<u8> = Vec.filled(size, 0)
+    payload[1] = 1
+    let a_first = data_frag_packet(RX_REMOTE, reader, 1, payload, 0)?
+    let b_first = data_frag_packet(remote_b, reader, 1, payload, 0)?
+    assert inbox.receive(a_first, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+
+    for attempt in 1..=FRAGMENT_STALL_ATTEMPTS {
+        assert inbox.receive(a_first, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+        assert inbox.receive(b_first, RX_LOCAL, remote_b, writers)?.is_empty()
+        assert inbox.fragments.len() == 1
+        if attempt < FRAGMENT_STALL_ATTEMPTS {
+            assert inbox.fragments[0].sequence.guid == writers[0].endpoint_guid
+        }
+    }
+    assert inbox.fragments[0].sequence.guid == guid_b
+
+    let offset = USER_FRAGMENT_BYTES
+    while offset < size {
+        let packet = data_frag_packet(remote_b, reader, 1, payload, offset)?
+        assert inbox.receive(packet, RX_LOCAL, remote_b, writers)?.is_empty()
+        offset += USER_FRAGMENT_BYTES
+    }
+    assert_rx_sample(inbox.take_sample(), guid_b, 1, payload, .None)
+    assert inbox.take_sample().is_none()
+
+    let beat = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    beat.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 1, 1)?)
+    let missing = rx_ack(inbox.receive(beat, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert missing.reader_sn_state.requests(1)
+}
+
 priv fn rx_large_repair(mut inbox: ReliableInbox, remote: [u8; 12], reader: [u8; 16],
     writers: [bros.rtps.SedpEndpoint], payload: [u8], start: u64) fails { std.Malformed, std.Overflow } {
     let offset = start
