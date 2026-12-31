@@ -1,0 +1,59 @@
+namespace bros.builtin_interfaces.msg
+
+test "Duration matches stock ROS Lyrical CDR1 in both directions" {
+    // ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization.
+    let fixture: [u8; 12] = [0, 1, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0, 0x65, 0xcd, 0x1d]
+    let message: Duration = bros.Message.decode(fixture)?
+    assert Duration.type_name() == "builtin_interfaces/msg/Duration"
+    assert message.sec == -2 && message.nanosec == 500_000_000
+    assert message.to_ns()? == -1_500_000_000
+    assert message.encode()?.view_of() == fixture[..]
+
+    let truncated: Result<Duration, std.Malformed> = try bros.Message.decode(fixture[..11])
+    assert truncated is .Err(std.Malformed { at: 8 })
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes(fixture)
+    extra.push_byte(0)
+    let trailing: Result<Duration, std.Malformed> = try bros.Message.decode(extra)
+    assert trailing is .Err(std.Malformed { at: 12 })
+}
+
+test "Duration and Time floor negative fractional seconds and preserve integer limits" {
+    let cases: [(i64, i32, u32); 7] = [
+        (-2_147_483_648_000_000_000, std.i32.MIN, 0),
+        (-1_000_000_001, -2, 999_999_999),
+        (-1_000_000_000, -1, 0),
+        (-1, -1, 999_999_999),
+        (0, 0, 0),
+        (1_000_000_001, 1, 1),
+        (2_147_483_647_999_999_999, std.i32.MAX, 999_999_999),
+    ]
+    for (ns, sec, nanosec) in cases {
+        let duration = Duration.from_ns(ns)?
+        assert duration.sec == sec && duration.nanosec == nanosec
+        assert duration.to_ns()? == ns
+        let timestamp = Time.from_ns(ns)?
+        assert timestamp.sec == sec && timestamp.nanosec == nanosec
+        assert timestamp.to_ns()? == ns
+    }
+
+    for ns in [std.i64.MIN, -2_147_483_648_000_000_001, 2_147_483_648_000_000_000, std.i64.MAX] {
+        assert (try Duration.from_ns(ns)) is .Err(std.Overflow {})
+        assert (try Time.from_ns(ns)) is .Err(std.Overflow {})
+    }
+}
+
+test "Duration and Time reject unnormalized nanoseconds when converting" {
+    // Stock Lyrical serializes the field as-is; validation belongs to conversion.
+    let fixture: [u8; 12] = [0, 1, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0xca, 0x9a, 0x3b]
+    let duration: Duration = bros.Message.decode(fixture)?
+    assert duration.nanosec == 1_000_000_000
+    assert duration.encode()?.view_of() == fixture[..]
+    assert (try duration.to_ns()) is .Err(NanosecondsError.InvalidNanosec)
+
+    let invalid_nanoseconds: [u32; 2] = [1_000_000_000, std.u32.MAX]
+    for nanosec in invalid_nanoseconds {
+        let timestamp = Time { sec: -1, nanosec }
+        assert (try timestamp.to_ns()) is .Err(NanosecondsError.InvalidNanosec)
+    }
+}
