@@ -1,0 +1,62 @@
+namespace bros.udp
+
+// The test sends only nonempty datagrams; readable reports queued bytes.
+priv fn wait_readable(fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..100 {
+        if std.sys.Net.readable(fd)? > 0 { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "UDP loopback" }
+}
+
+test "UDP loopback discards truncation and delivers RTPS String DATA" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let rx = bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let tx = bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let dest = std.sys.SocketAddr.localhost(std.sys.Net.local_port(rx)?)
+        let source = std.sys.SocketAddr.localhost(std.sys.Net.local_port(tx)?)
+
+        let text = "hello from bros"
+        let payload = bros.encode_string(text)?
+        let header = bros.rtps.Header {
+            minor: 5,
+            vendor_id: [0, 0],
+            guid_prefix: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        }
+        let data = bros.rtps.encode_data(bros.rtps.Data {
+            reader_id: [0, 0, 0, 0],
+            writer_id: [0, 0, 1, 2],
+            writer_sn: 1,
+            inline_qos: .None,
+            payload,
+        }, true)?
+        let packet = std.bytes.Bytes.new()
+        packet.push_bytes(bros.rtps.encode_header(header))
+        packet.push_bytes(data)
+        let limit = packet.len()
+        let bytes = std.bytes.Bytes.new()
+
+        assert receive(rx, mut bytes, limit)?.is_none()
+        packet.push_byte(0)
+        send(tx, dest, packet)?
+        wait_readable(rx)?
+        assert receive(rx, mut bytes, limit)?.is_none()
+        assert bytes.is_empty()
+
+        send(tx, dest, packet.view_of()[..limit])?
+        wait_readable(rx)?
+        let .Some(info) = receive(rx, mut bytes, limit)? else {
+            fail std.sys.IoError { kind: .WouldBlock, path: "UDP loopback" }
+        }
+        assert info.addr == source
+        assert info.len == limit
+        let message = bros.rtps.parse_message(bytes)?
+        let .Some(sub) = message.next()? else { fail std.Malformed { at: 20 } }
+        let sample = bros.rtps.parse_data(sub)?
+        assert sample.writer_sn == 1
+        assert bros.decode_string(sample.payload)? == text
+        assert message.next()?.is_none()
+    }
+}
