@@ -1,0 +1,250 @@
+namespace bros.dds
+
+priv const MATCH_LOCAL: [u8; 12] = [1; 12]
+priv const MATCH_REMOTE: [u8; 12] = [2; 12]
+priv const MATCH_OTHER: [u8; 12] = [3; 12]
+priv const MATCH_PORT: u16 = 7410
+priv const MATCH_LOOPBACK: [u8; 4] = [127, 0, 0, 1]
+
+priv fn match_config() -> bros.EndpointConfig {
+    bros.EndpointConfig {
+        topic: "/robot/angle",
+        type_name: "example_interfaces/msg/Float64",
+        qos: bros.QoS.sensor_data(),
+    }
+}
+
+priv fn match_guid(prefix: [u8; 12], entity: [u8; 4]) -> [u8; 16] {
+    let guid: [u8; 16] = [0; 16]
+    for i in 0..12 { guid[i] = prefix[i] }
+    for i in 0..4 { guid[12 + i] = entity[i] }
+    guid
+}
+
+priv fn match_spdp(source: [u8; 12], mask: u32, address: [u8; 4], port: u16)
+    -> std.bytes.Bytes fails { std.Malformed, std.Overflow } {
+    let spdp = bros.rtps.SpdpAnnouncement.udp_v4(match_guid(source, [0, 0, 1, 0xc1]), mask, 0, 0, address, 5000)?
+    spdp.participant.metatraffic_unicast[0].port = port
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(bros.rtps.encode_spdp_packet(spdp, 1)?)
+    move packet
+}
+
+priv fn match_packet(source: [u8; 12]) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header { minor: 3, vendor_id: [0; 2], guid_prefix: source }))
+    move packet
+}
+
+priv fn match_destination(mut packet: std.bytes.Bytes, destination: [u8; 12]) {
+    packet.push_bytes([0x0e, 1, 12, 0])
+    packet.push_bytes(destination)
+}
+
+priv fn match_source(mut packet: std.bytes.Bytes, source: [u8; 12]) {
+    packet.push_bytes([0x0c, 1, 20, 0, 0, 0, 0, 0, 2, 3, 0, 0])
+    packet.push_bytes(source)
+}
+
+priv fn match_endpoint(entity: [u8; 4]) -> bros.rtps.SedpEndpoint {
+    bros.rtps.SedpEndpoint {
+        endpoint_guid: match_guid(MATCH_REMOTE, entity),
+        topic_name: "rt/robot/angle",
+        type_name: "example_interfaces::msg::dds_::Float64_",
+        reliability: .BestEffort,
+        durability: .Volatile,
+        unicast: [],
+    }
+}
+
+priv fn match_sedp(endpoint: bros.rtps.SedpEndpoint, publisher: bool, reader: [u8; 4], sn: i64)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let payload = bros.rtps.encode_sedp(endpoint, if publisher { .Publication } else { .Subscription })?
+    bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: reader,
+        writer_id: if publisher { [0, 0, 3, 0xc2] } else { [0, 0, 4, 0xc2] },
+        writer_sn: sn,
+        inline_qos: .None,
+        payload,
+    }, true)?
+}
+
+priv fn match_heartbeat(first_sn: i64, last_sn: i64, final_flag: bool, liveliness: bool)
+    -> Vec<u8> fails { std.Malformed } {
+    bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: [0; 4],
+        writer_id: [0, 0, 3, 0xc2],
+        first_sn,
+        last_sn,
+        count: 1,
+        final_flag,
+        liveliness,
+    }, true)?
+}
+
+priv fn match_ack(reader_id: [u8; 4], writer_id: [u8; 4], base: i64, missing: [i64])
+    -> Vec<u8> fails { std.Malformed } {
+    bros.rtps.encode_acknack(bros.rtps.AckNack {
+        reader_id,
+        writer_id,
+        reader_sn_state: bros.rtps.SequenceNumberSet.new(base, missing)?,
+        count: 1,
+        final_flag: missing.is_empty(),
+    }, true)
+}
+
+test "peer routes direct SPDP and SEDP and pins a single participant until reset" {
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), false)?
+    peer.observe(match_spdp(MATCH_LOCAL, 0x24, MATCH_LOOPBACK, MATCH_PORT)?)?
+    peer.observe(match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT + 2)?)?
+    peer.observe(match_spdp(MATCH_REMOTE, 0x24, [192, 0, 2, 1], MATCH_PORT)?)?
+    peer.observe(match_spdp(MATCH_REMOTE, 0x04, MATCH_LOOPBACK, MATCH_PORT)?)?
+    let elsewhere = match_packet(MATCH_REMOTE)
+    match_destination(mut elsewhere, MATCH_OTHER)
+    let spdp_data = match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?
+    elsewhere.push_bytes(spdp_data.view_of()[20..])
+    peer.observe(elsewhere)?
+    assert peer.remote().is_none()
+
+    let packet = match_packet(MATCH_REMOTE)
+    let endpoint = match_endpoint([0, 0, 1, 3])
+    packet.push_bytes(match_sedp(endpoint, true, [0; 4], 1)?)
+    peer.observe(packet)?
+    assert peer.endpoints().is_empty()
+
+    let spdp = match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?
+    match_destination(mut spdp, MATCH_OTHER)
+    spdp.push_bytes(match_sedp(endpoint, true, [0; 4], 1)?)
+    match_destination(mut spdp, MATCH_LOCAL)
+    match_source(mut spdp, MATCH_OTHER)
+    spdp.push_bytes(match_sedp(endpoint, true, [0; 4], 1)?)
+    match_source(mut spdp, MATCH_REMOTE)
+    spdp.push_bytes(match_sedp(endpoint, true, [0, 0, 4, 0xc7], 1)?)
+    spdp.push_bytes(match_sedp(endpoint, true, [0, 0, 3, 0xc7], 1)?)
+    peer.observe(spdp)?
+    assert peer.remote() == .Some(MATCH_REMOTE)
+    assert peer.endpoints().len() == 1
+    assert peer.endpoints()[0].endpoint_guid == endpoint.endpoint_guid
+
+    let other = match_spdp(MATCH_OTHER, 0x24, MATCH_LOOPBACK, MATCH_PORT)?
+    peer.observe(other)?
+    assert peer.remote() == .Some(MATCH_REMOTE)
+    let fresh = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), false)?
+    assert fresh.remote().is_none() && fresh.endpoints().is_empty() && !fresh.acked()
+    fresh.observe(other)?
+    assert fresh.remote() == .Some(MATCH_OTHER)
+}
+
+test "peer matches only eligible topic, type, QoS and loopback subscriber locators" {
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), true)?
+    peer.observe(match_spdp(MATCH_REMOTE, 0x18, MATCH_LOOPBACK, MATCH_PORT)?)?
+    let packet = match_packet(MATCH_REMOTE)
+    match_destination(mut packet, MATCH_LOCAL)
+    let endpoint = match_endpoint([0, 0, 1, 4])
+    packet.push_bytes(match_sedp(endpoint, false, [0; 4], 1)?)
+    endpoint.unicast.push(bros.rtps.Udpv4Locator { address: [192, 0, 2, 1], port: 7411 })
+    packet.push_bytes(match_sedp(endpoint, false, [0; 4], 2)?)
+    endpoint.unicast.push(bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7411 })
+    endpoint.topic_name = "rt/other"
+    packet.push_bytes(match_sedp(endpoint, false, [0; 4], 3)?)
+    endpoint.topic_name = "rt/robot/angle"
+    endpoint.type_name = "example_interfaces::msg::dds_::Float32_"
+    packet.push_bytes(match_sedp(endpoint, false, [0; 4], 4)?)
+    endpoint.type_name = "example_interfaces::msg::dds_::Float64_"
+    endpoint.reliability = .Reliable
+    packet.push_bytes(match_sedp(endpoint, false, [0; 4], 5)?)
+    endpoint.reliability = .BestEffort
+    endpoint.durability = .TransientLocal
+    packet.push_bytes(match_sedp(endpoint, false, [0; 4], 6)?)
+    peer.observe(packet)?
+    assert peer.endpoints().is_empty()
+
+    let good = match_packet(MATCH_REMOTE)
+    endpoint.durability = .Volatile
+    good.push_bytes(match_sedp(endpoint, false, [0; 4], 7)?)
+    peer.observe(good)?
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].unicast.len() == 1
+    assert peer.endpoints()[0].unicast[0].address == MATCH_LOOPBACK
+    assert peer.endpoints()[0].unicast[0].port == 7411
+}
+
+test "peer ACKs only the sent local SEDP announcement, for either role" {
+    for publisher in [false, true] {
+        let local = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), publisher)?
+        local.observe(match_spdp(MATCH_REMOTE, if publisher { 0x18 } else { 0x24 }, MATCH_LOOPBACK, MATCH_PORT)?)?
+        let reader: [u8; 4] = if publisher { [0, 0, 3, 0xc7] } else { [0, 0, 4, 0xc7] }
+        let writer: [u8; 4] = if publisher { [0, 0, 3, 0xc2] } else { [0, 0, 4, 0xc2] }
+        let ack = match_ack(reader, writer, 2, [])?
+        let directed = match_packet(MATCH_REMOTE)
+        match_destination(mut directed, MATCH_LOCAL)
+        directed.push_bytes(ack)
+        local.observe(directed)?
+        assert !local.acked()
+
+        local.announced()
+        let invalid = match_packet(MATCH_REMOTE)
+        invalid.push_bytes(ack)
+        match_destination(mut invalid, MATCH_OTHER)
+        invalid.push_bytes(ack)
+        match_destination(mut invalid, MATCH_LOCAL)
+        invalid.push_bytes(match_ack(reader, writer, 1, [1])?)
+        invalid.push_bytes(match_ack([0; 4], writer, 2, [])?)
+        invalid.push_bytes(match_ack(reader, [0; 4], 2, [])?)
+        local.observe(invalid)?
+        assert !local.acked()
+        let bad_tail = match_packet(MATCH_REMOTE)
+        match_destination(mut bad_tail, MATCH_LOCAL)
+        bad_tail.push_bytes(ack)
+        bad_tail.push_byte(1)
+        assert (try local.observe(bad_tail)) is .Err(std.Malformed { .. }) && !local.acked()
+        local.observe(directed)?
+        assert local.acked()
+        local.announced()
+        assert local.acked()
+    }
+}
+
+test "peer stages discovery, GAP, DATA and ACK counter until the whole datagram is valid" {
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), false)?
+    let packet = match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?
+    packet.push_bytes(match_heartbeat(1, 2, false, false)?)
+    packet.push_bytes([0x08, 1, 28, 0, 0, 0, 3, 0xc7, 0, 0, 3, 0xc2])
+    // gapStart = 1, bitmapBase = 2, no additional bits.
+    packet.push_bytes(b"\0\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0")
+    packet.push_bytes(match_sedp(match_endpoint([0, 0, 1, 3]), true, [0; 4], 2)?)
+    let length = packet.len()
+    packet.push_byte(1)
+    assert (try peer.observe(packet)) is .Err(std.Malformed { .. })
+    assert peer.remote().is_none() && peer.endpoints().is_empty()
+    let .Some(reply) = peer.observe(packet.view_of()[..length])? else { fail std.Malformed { at: 0 } }
+    assert reply.count == 1 && reply.final_flag && reply.reader_sn_state.base() == 3
+    assert reply.reader_id == [0, 0, 3, 0xc7] && reply.writer_id == [0, 0, 3, 0xc2]
+    assert peer.endpoints().len() == 1
+
+    let beat = match_packet(MATCH_REMOTE)
+    beat.push_bytes(match_heartbeat(3, 3, true, true)?)
+    assert peer.observe(beat)?.is_none()
+    beat.push_bytes(match_heartbeat(3, 3, true, false)?)
+    let .Some(missing) = peer.observe(beat)? else { fail std.Malformed { at: 0 } }
+    assert missing.count == 2 && !missing.final_flag && missing.reader_sn_state.requests(3)
+}
+
+test "peer retains at most 32 unique endpoints without stalling discovery ACKs" {
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), false)?
+    peer.observe(match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?)?
+    let packet = match_packet(MATCH_REMOTE)
+    let first = match_endpoint([0, 0, 1, 3])
+    packet.push_bytes(match_sedp(first, true, [0; 4], 1)?)
+    packet.push_bytes(match_sedp(first, true, [0; 4], 1)?)
+    packet.push_bytes(match_sedp(first, true, [0; 4], 2)?)
+    for i in 2..=40 {
+        packet.push_bytes(match_sedp(match_endpoint([0, 0, i.to_u8(), 3]), true, [0; 4], (i + 1).to_i64())?)
+    }
+    packet.push_bytes(match_heartbeat(1, 41, false, false)?)
+    let .Some(ack) = peer.observe(packet)? else { fail std.Malformed { at: 0 } }
+    assert ack.final_flag && ack.reader_sn_state.base() == 42
+    assert peer.endpoints().len() == 32
+    for i in 0..32 {
+        assert peer.endpoints()[i].endpoint_guid[14] == (i + 1).to_u8()
+    }
+}

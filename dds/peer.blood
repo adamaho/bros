@@ -1,0 +1,181 @@
+namespace bros.dds
+
+priv const PEER_LOOPBACK: [u8; 4] = [127, 0, 0, 1]
+priv const PEER_MAX_ENDPOINTS: u64 = 32
+priv const PEER_INFO_SRC: u8 = 0x0c
+priv const PEER_INFO_DST: u8 = 0x0e
+priv const PEER_SPDP_WRITER: [u8; 4] = [0, 1, 0, 0xc2]
+priv const PEER_SPDP_READER: [u8; 4] = [0, 1, 0, 0xc7]
+priv const PEER_PUBLICATIONS_WRITER: [u8; 4] = [0, 0, 3, 0xc2]
+priv const PEER_PUBLICATIONS_READER: [u8; 4] = [0, 0, 3, 0xc7]
+priv const PEER_SUBSCRIPTIONS_WRITER: [u8; 4] = [0, 0, 4, 0xc2]
+priv const PEER_SUBSCRIPTIONS_READER: [u8; 4] = [0, 0, 4, 0xc7]
+
+@derive(Copy)
+priv enum PeerAnnouncement { Pending, Sent, Acked }
+
+/// Discovery state for one local endpoint and one direct loopback participant.
+pub struct Peer {
+    priv local: [u8; 12]
+    priv peer_port: u16
+    priv topic: str
+    priv type_name: str
+    priv publisher: bool
+    priv remote_prefix: Option<[u8; 12]>
+    priv reader: bros.rtps.ReaderState
+    priv announcement: PeerAnnouncement
+    priv matches: Vec<bros.rtps.SedpEndpoint>
+}
+
+pub fn Peer.new(local: [u8; 12], peer_port: u16, config: bros.EndpointConfig, publisher: bool)
+    -> Peer fails { std.Malformed, std.Overflow } {
+    let topic = topic_to_dds(config.topic)?
+    if topic.len() > DDS_NAME_MAX { fail std.Overflow {} }
+    let type_name = type_to_dds(config.type_name)?
+    Peer {
+        local,
+        peer_port,
+        topic: move topic,
+        type_name: move type_name,
+        publisher,
+        remote_prefix: .None,
+        reader: bros.rtps.ReaderState.new(),
+        announcement: .Pending,
+        matches: [],
+    }
+}
+
+pub fn Peer.remote(peer: Peer) -> Option<[u8; 12]> { peer.remote_prefix }
+
+pub fn Peer.announced(mut peer: Peer) {
+    if peer.remote_prefix.is_some() && peer.announcement is .Pending {
+        peer.announcement = .Sent
+    }
+}
+
+pub fn Peer.acked(peer: Peer) -> bool { peer.announcement is .Acked }
+
+pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] { peer.matches.view_of() }
+
+/// Accept metadata from the selected participant and emit at most one ACKNACK.
+/// Changes are staged until the entire datagram has been parsed successfully.
+pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    let source = message.header.guid_prefix
+    if source == peer.local || source == [0; 12] { return .None }
+    if peer.remote_prefix is .Some(prefix) && prefix != source { return .None }
+
+    let reader_id = if peer.publisher { PEER_SUBSCRIPTIONS_READER } else { PEER_PUBLICATIONS_READER }
+    let writer_id = if peer.publisher { PEER_SUBSCRIPTIONS_WRITER } else { PEER_PUBLICATIONS_WRITER }
+    let local_reader_id = if peer.publisher { PEER_PUBLICATIONS_READER } else { PEER_SUBSCRIPTIONS_READER }
+    let local_writer_id = if peer.publisher { PEER_PUBLICATIONS_WRITER } else { PEER_SUBSCRIPTIONS_WRITER }
+    let required_endpoints: u32 = if peer.publisher { 0x18 } else { 0x24 }
+
+    let remote = peer.remote_prefix
+    let reader = peer.reader
+    let announcement = peer.announcement
+    let matches: Vec<bros.rtps.SedpEndpoint> = []
+    let from_peer = true
+    let destination: [u8; 12] = [0; 12]
+    let reply_allowed = false
+    let reply_required = false
+
+    while message.next()? is .Some(sub) {
+        if sub.id == PEER_INFO_SRC {
+            if sub.body.len() < 20 { fail std.Malformed { at: sub.body.len() } }
+            from_peer = std.bytes.eq(sub.body[8..20], source)
+            continue
+        }
+        if sub.id == PEER_INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            for i in 0..12 { destination[i] = sub.body[i] }
+            continue
+        }
+        if !from_peer || (destination != peer.local && destination != [0; 12]) { continue }
+
+        if sub.id == bros.rtps.DATA && (sub.flags & 4) != 0 {
+            if sub.body.len() < 12 { fail std.Malformed { at: sub.body.len() } }
+            let data_reader = sub.body[4..8]
+            let data_writer = sub.body[8..12]
+            if std.bytes.eq(data_writer, PEER_SPDP_WRITER)
+                && (std.bytes.eq(data_reader, PEER_SPDP_READER) || std.bytes.eq(data_reader, [0; 4])) {
+                if matches_participant(sub, source, peer.peer_port, required_endpoints)? { remote = .Some(source) }
+            } else if remote.is_some() && std.bytes.eq(data_writer, writer_id)
+                && (std.bytes.eq(data_reader, reader_id) || std.bytes.eq(data_reader, [0; 4])) {
+                let .Some(sample) = bros.rtps.decode_sedp_data(sub, source)? else { continue }
+                if !reader.deliver(sample.writer_sn) || peer.matches.len() + matches.len() >= PEER_MAX_ENDPOINTS {
+                    continue
+                }
+                let .Some(endpoint) = matching_endpoint(peer, move sample.endpoint) else { continue }
+                if !has_endpoint(peer.matches, endpoint.endpoint_guid) && !has_endpoint(matches, endpoint.endpoint_guid) {
+                    matches.push(move endpoint)
+                }
+            }
+            continue
+        }
+
+        if remote.is_none() { continue }
+        if sub.id == bros.rtps.ACKNACK {
+            if destination != peer.local { continue }
+            let ack = bros.rtps.parse_acknack(sub)?
+            // Our SEDP writer retains just SN 1; base 2 with no bits acknowledges it.
+            if announcement is .Sent && ack.reader_id == local_reader_id && ack.writer_id == local_writer_id
+                && ack.reader_sn_state.base() == 2 && ack.reader_sn_state.num_bits() == 0 {
+                announcement = .Acked
+            }
+        } else if sub.id == bros.rtps.GAP {
+            let gap = bros.rtps.parse_gap(sub)?
+            if gap.writer_id == writer_id && (gap.reader_id == reader_id || gap.reader_id == [0; 4]) {
+                reader.on_gap(gap)
+            }
+        } else if sub.id == bros.rtps.HEARTBEAT {
+            let beat = bros.rtps.parse_heartbeat(sub)?
+            if beat.writer_id != writer_id || (beat.reader_id != reader_id && beat.reader_id != [0; 4]) { continue }
+            reader.observe_heartbeat(beat)?
+            reply_allowed = reply_allowed || !beat.final_flag || !beat.liveliness
+            reply_required = reply_required || !beat.final_flag
+        }
+    }
+
+    let reply = if reply_allowed { reader.heartbeat_reply(reader_id, writer_id, reply_required)? } else { .None }
+    peer.remote_prefix = remote
+    peer.reader = reader
+    peer.announcement = announcement
+    for endpoint in move matches { peer.matches.push(move endpoint) }
+    reply
+}
+
+priv fn matches_participant(sub: bros.rtps.Submessage, source: [u8; 12], peer_port: u16, required: u32)
+    -> bool fails { std.Malformed } {
+    let .Some(data) = bros.rtps.parse_live_data(sub)? else { return false }
+    let spdp = bros.rtps.decode_spdp(data.payload)?
+    let guid = spdp.participant_guid
+    if !std.bytes.eq(guid[..12], source) || (spdp.builtin_endpoint_set & required) != required { return false }
+    for locator in spdp.metatraffic_unicast {
+        if locator.address == PEER_LOOPBACK && locator.port == peer_port { return true }
+    }
+    false
+}
+
+priv fn matching_endpoint(peer: Peer, move endpoint: bros.rtps.SedpEndpoint) -> Option<bros.rtps.SedpEndpoint> {
+    if endpoint.topic_name != peer.topic || endpoint.type_name != peer.type_name
+        || !(endpoint.reliability is .BestEffort) || !(endpoint.durability is .Volatile) {
+        return .None
+    }
+    if peer.publisher {
+        let loopback: Vec<bros.rtps.Udpv4Locator> = []
+        for locator in endpoint.unicast {
+            if locator.address == PEER_LOOPBACK { loopback.push(locator) }
+        }
+        if loopback.is_empty() { return .None }
+        endpoint.unicast = move loopback
+    }
+    .Some(move endpoint)
+}
+
+priv fn has_endpoint(endpoints: [bros.rtps.SedpEndpoint], guid: [u8; 16]) -> bool {
+    for endpoint in endpoints {
+        if endpoint.endpoint_guid == guid { return true }
+    }
+    false
+}
