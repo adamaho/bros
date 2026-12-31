@@ -1,0 +1,98 @@
+namespace bros.rcl_interfaces.srv
+
+test "DescribeParameters descriptors with ranges match stock Lyrical CDR1" {
+    // ros:lyrical-ros-base (sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5),
+    // rmw_fastrtps_cpp, via rclcpp::Serialization with a zeroed output buffer.
+    let bytes: [u8; 164] = [
+        0, 1, 0, 0, 3, 0, 0, 0,
+        6, 0, 0, 0, 0x73, 0x63, 0x61, 0x6c, 0x65, 0, 3, 0,
+        3, 0, 0, 0, 0xce, 0xbc, 0, 0,
+        3, 0, 0, 0, 0x6f, 0x6b, 0, 1,
+        1, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0xf8, 0xbf,
+        0, 0, 0, 0, 0, 0, 0x06, 0x40,
+        0, 0, 0, 0, 0, 0, 0xd0, 0x3f,
+        0, 0, 0, 0,
+        6, 0, 0, 0, 0x63, 0x6f, 0x75, 0x6e, 0x74, 0, 2, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0,
+        0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        21, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0x80,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let response = DescribeParametersResponse.decode(bytes)?
+    assert response.descriptors.len() == 3
+    let floating = response.descriptors[0]
+    assert floating.name == "scale" && floating.r#type == bros.rcl_interfaces.msg.PARAMETER_DOUBLE
+    assert floating.description == "μ" && floating.additional_constraints == "ok"
+    assert floating.read_only && floating.dynamic_typing
+    assert floating.integer_range.is_empty() && floating.floating_point_range.len() == 1
+    let f = floating.floating_point_range[0]
+    assert f.from_value == -1.5 && f.to_value == 2.75 && f.step == 0.25
+
+    let integer = response.descriptors[1]
+    assert integer.name == "count" && integer.r#type == bros.rcl_interfaces.msg.PARAMETER_INTEGER
+    assert integer.floating_point_range.is_empty() && integer.integer_range.len() == 1
+    let i = integer.integer_range[0]
+    assert i.from_value == -4 && i.to_value == 21 && i.step == 0x8000000000000001
+    assert response.encode()?.view_of() == bytes[..]
+
+    // Standalone serialization of each range has the same header and no alignment prefix.
+    let float_bytes = bytes[..4].to_vec()
+    float_bytes.push_bytes(bytes[44..68])
+    let int_bytes = bytes[..4].to_vec()
+    int_bytes.push_bytes(bytes[108..132])
+    let decoded_f: bros.rcl_interfaces.msg.FloatingPointRange = bros.Message.decode(float_bytes)?
+    let decoded_i: bros.rcl_interfaces.msg.IntegerRange = bros.Message.decode(int_bytes)?
+    assert decoded_f.encode()?.view_of() == float_bytes.view_of()
+    assert decoded_i.encode()?.view_of() == int_bytes.view_of()
+
+    let default_bytes = bytes[..4].to_vec()
+    default_bytes.push_bytes(bytes[132..])
+    let default_descriptor: bros.rcl_interfaces.msg.ParameterDescriptor = bros.Message.decode(default_bytes)?
+    assert default_descriptor.encode()?.view_of() == default_bytes.view_of()
+    assert bros.rcl_interfaces.msg.ParameterDescriptor {}.encode()?.view_of() == default_bytes.view_of()
+
+    let excess_count: [u8; 8] = [0, 1, 0, 0, 255, 255, 255, 255]
+    assert (try DescribeParametersRequest.decode(excess_count)).is_err()
+    assert (try DescribeParametersResponse.decode(excess_count)).is_err()
+    assert (try DescribeParametersResponse.decode(bytes[..163])).is_err()
+    let trailing = bytes[..].to_vec()
+    trailing.push(0)
+    assert (try DescribeParametersResponse.decode(trailing)).is_err()
+}
+
+test "DescribeParameters enforces both one-element range bounds on encode and decode" {
+    let floating = bros.rcl_interfaces.msg.FloatingPointRange {}
+    let integer = bros.rcl_interfaces.msg.IntegerRange {}
+    let too_many_floats = bros.rcl_interfaces.msg.ParameterDescriptor { floating_point_range: [floating, floating] }
+    let too_many_integers = bros.rcl_interfaces.msg.ParameterDescriptor { integer_range: [integer, integer] }
+    let float_encoded: Option<Vec<u8>> = try too_many_floats.encode()
+    let integer_encoded: Option<Vec<u8>> = try too_many_integers.encode()
+    assert float_encoded.is_none() && integer_encoded.is_none()
+
+    let counts: [u32; 2] = [0, 2]
+    for float_count in counts {
+        let integer_count: u32 = 2 - float_count
+        let writer = bros.cdr.Writer.new()
+        writer.write_string("")?
+        writer.write_u8(0)
+        writer.write_string("")?
+        writer.write_string("")?
+        writer.write_bool(false)
+        writer.write_bool(false)
+        writer.write_u32(float_count)
+        for _ in 0..float_count.to_u64() { floating.write_cdr(mut writer) }
+        writer.write_u32(integer_count)
+        for _ in 0..integer_count.to_u64() { integer.write_cdr(mut writer) }
+        // All fields are present; the only violation is the sequence count.
+        let payload = writer.finish()
+        let decoded: Result<bros.rcl_interfaces.msg.ParameterDescriptor, std.Malformed> = try bros.Message.decode(payload)
+        assert decoded.is_err()
+    }
+}
