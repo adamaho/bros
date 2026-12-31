@@ -1,0 +1,100 @@
+namespace bros.dds
+
+// `slot` has been validated against the SPDP source, domain and locators.
+// An existing binding is refreshed via observe_multi_meta rather than admitted
+// again. A vacant index keeps its slot and prefix history until reused.
+priv fn admit_multi_peer(mut state: MultiParticipant, meta: std.os.Fd, slot: u64, raw: [u8], now: u64)
+    -> Option<u64> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if !state.dynamic || slot == state.slot { return .None }
+    let prefix = bros.rtps.parse_message(raw)?.header.guid_prefix
+    if prefix == state.local || prefix == [0; 12] { return .None }
+    let occupied = state.slots.peers.find_index { peer => peer.slot == slot }
+    for i in 0..state.peers.len() {
+        let peer = state.peers[i]
+        if peer.retired_prefixes.contains(prefix) { return .None }
+        if peer.last_peer_prefix == .Some(prefix) && (peer.last_spdp.is_some() || occupied != .Some(i)) {
+            return .None
+        }
+    }
+    let index = if occupied is .Some(i) {
+        if state.peers[i].last_spdp.is_some() { return .None }
+        i
+    } else {
+        state.peers.find_index { peer => peer.last_spdp.is_none() } ?? state.peers.len()
+    }
+    if index >= MULTI_PEER_LIMIT { return .None }
+    let ports = bros.addressing.unicast_ports(state.domain.to_u64(), slot)?
+    observe_multi_meta(mut state, meta, index, prefix, raw, now, .Some(PeerSlot { slot, ports }))?
+    if index < state.peers.len() && state.peers[index].last_spdp.is_some() { .Some(index) } else { .None }
+}
+
+priv struct MultiMatchObservation {
+    peer: Peer
+    events: TopicEvents
+    retired: Vec<[u8; 16]>
+}
+
+priv fn install_multi_peer(mut state: MultiParticipant, index: u64, slot: PeerSlot, prefix: [u8; 12],
+    raw: [u8], now: u64)
+    -> Option<(Option<bros.rtps.AckNack>, Option<bros.rtps.AckNack>, [Option<bros.rtps.AckNack>; 2])>
+    fails { std.Malformed } {
+    let port = slot.ports.discovery
+    let peer = new_multi_peer(state.local, port)
+    let observation = observe_shared_remote(mut peer.remote, raw)?
+    if observation.is_none() || shared_remote_prefix(peer.remote) != .Some(prefix) { return .None }
+    let (_, graph_retired) = peer.graph.observe_with_retirements(raw)?
+    let matches: Vec<MultiMatchObservation> = []
+    for endpoint in state.endpoints {
+        let matcher = new_multi_matcher(endpoint.session.peer, port)
+        let events = endpoint.session.topic_events
+        let retired = if endpoint.service_peer.is_none() || endpoint.service_peer == .Some(index) {
+            let (_, retired) = observe_topic_peer(mut matcher, raw, mut events)?
+            move retired
+        } else {
+            []
+        }
+        matches.push(MultiMatchObservation { peer: move matcher, events, retired: move retired })
+    }
+
+    // Commit only after every matcher and the graph have accepted the packet.
+    // Network replies happen after commitment and can be retried by discovery.
+    peer.last_peer_prefix = .Some(prefix)
+    peer.last_spdp = .Some(now)
+    let append = index == state.peers.len()
+    if append {
+        state.slots.peers.push(slot)
+        state.peers.push(move peer)
+    } else {
+        peer.retired_prefixes = std.mem.take(mut state.peers[index].retired_prefixes)
+        if state.peers[index].last_peer_prefix is .Some(retired) && retired != prefix {
+            remember_retired_prefix(mut peer.retired_prefixes, retired)
+            discard_multi_peer_requests(mut state, retired)
+        }
+        state.slots.peers[index] = slot
+        state.peers[index] = move peer
+    }
+    reconcile_graph_readers(mut state.graph, prefix, state.peers[index].graph.endpoints(), graph_retired)
+    let i: u64 = 0
+    for matched in move matches {
+        state.endpoints[i].session.topic_events = matched.events
+        reconcile_multi_match(mut state.endpoints[i].session, prefix, matched.peer, matched.retired)
+        if append {
+            state.endpoints[i].matches.push(move matched.peer)
+        } else {
+            state.endpoints[i].matches[index] = move matched.peer
+        }
+        i += 1
+    }
+    observation
+}
+
+priv fn announce_admitted_multi_spdp(mut state: MultiParticipant, meta: std.os.Fd, index: u64, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if state.spdp_sn == std.i64.MAX { fail std.Overflow {} }
+    let sn = state.spdp_sn + 1
+    let packet = state.sedp.participant_packet(state.domain, state.slot, sn)?
+    state.spdp_sn = sn
+    if send_session_packet(meta, state.peers[index].meta, packet)? {
+        state.peers[index].next_spdp = now.saturating_add(ANNOUNCE_NS)
+    }
+}

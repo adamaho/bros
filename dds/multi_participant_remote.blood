@@ -9,6 +9,12 @@ priv fn reset_multi_peer(mut state: MultiParticipant, index: u64) {
     state.peers[index].next_spdp = 0
     state.peers[index].next_sedp = 0
     state.peers[index].replay = true
+    if state.dynamic {
+        state.peers[index].publication_count = 0
+        state.peers[index].subscription_count = 0
+        state.peers[index].ack_counts = [0; 2]
+        clear_multi_disposals(mut state, index)
+    }
     if remote is .Some(prefix) {
         reconcile_graph_readers(mut state.graph, prefix, [], [])
     }
@@ -23,14 +29,51 @@ priv fn reset_multi_peer(mut state: MultiParticipant, index: u64) {
     }
 }
 
+priv fn expire_multi_peers(mut state: MultiParticipant, now: u64) {
+    for index in 0..state.peers.len() {
+        if state.peers[index].last_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
+            reset_multi_peer(mut state, index)
+        }
+    }
+}
+
 priv fn new_multi_matcher(template: Peer, port: u16) -> Peer {
     let peer = peer_with_names(template.local, port, template.qos, template.publisher, template.topic.clone(), template.type_name.clone())
     peer.track_topic_events = template.track_topic_events
     move peer
 }
 
-priv fn observe_multi_meta(mut state: MultiParticipant, meta: std.os.Fd, index: u64, prefix: [u8; 12], raw: [u8], now: u64)
+priv fn observe_multi_meta(mut state: MultiParticipant, meta: std.os.Fd, index: u64, prefix: [u8; 12], raw: [u8], now: u64,
+    admission: Option<PeerSlot> = .None)
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let observation = if admission is .Some(slot) {
+        install_multi_peer(mut state, index, slot, prefix, raw, now)?
+    } else {
+        if state.dynamic && shared_remote_prefix(state.peers[index].remote) != .Some(prefix) { return }
+        apply_multi_meta(mut state, index, prefix, raw, now)?
+    }
+    let .Some((pub_ack, sub_ack, repairs)) = observation else { return }
+    let replies = [pub_ack, sub_ack]
+    for i in 0..replies.len() {
+        if replies[i] is .Some(ack) {
+            state.peers[index].ack_counts[i] = next_sedp_count(state.peers[index].ack_counts[i])
+            let reply = ack
+            reply.count = state.peers[index].ack_counts[i].to_i32()
+            let _ = send_session_packet(meta, state.peers[index].meta, ack_packet(state.local, prefix, reply))?
+        }
+    }
+    for repair in repairs {
+        if repair is .Some(ack) { repair_multi_sedp(mut state, meta, index, prefix, ack)? }
+    }
+    if admission.is_some() {
+        announce_admitted_multi_spdp(mut state, meta, index, now)?
+        announce_multi_peer_sedp(mut state, meta, index, now)?
+    }
+}
+
+priv fn apply_multi_meta(mut state: MultiParticipant, index: u64, prefix: [u8; 12], raw: [u8], now: u64)
+    -> Option<(Option<bros.rtps.AckNack>, Option<bros.rtps.AckNack>, [Option<bros.rtps.AckNack>; 2])>
+    fails { std.Malformed } {
     let previous = shared_remote_prefix(state.peers[index].remote)
     let last_sn = shared_remote_spdp_sn(state.peers[index].remote)
     let publish = state.peers[index].remote.subscriptions.remote().is_some()
@@ -39,22 +82,15 @@ priv fn observe_multi_meta(mut state: MultiParticipant, meta: std.os.Fd, index: 
     let refresh = false
     let observation = if previous != .Some(prefix) {
         if state.peers[index].retired_prefixes.contains(prefix)
-            || (previous.is_some() && state.peers[index].retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT) { return }
+            || (previous.is_some() && state.peers[index].retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT) { return .None }
         let candidate = new_shared_remote(state.local, port)
         let observed = observe_shared_remote(mut candidate, raw)?
-        if observed.is_none() || shared_remote_prefix(candidate) != .Some(prefix) { return }
+        if observed.is_none() || shared_remote_prefix(candidate) != .Some(prefix) { return .None }
         if state.peers[index].last_peer_prefix is .Some(retired) && retired != prefix {
             if previous.is_some() { reset_multi_peer(mut state, index) }
             remember_retired_prefix(mut state.peers[index].retired_prefixes, retired)
             clear_multi_disposals(mut state, index)
-            // A replacement participant cannot receive the previous client's
-            // replies. Keep queued requests across lease or endpoint loss
-            // until a different participant actually claims the slot.
-            for endpoint in mut state.endpoints {
-                if endpoint.service_peer.is_none() && endpoint.session.reliable_inbox.request_backpressure {
-                    discard_retired_requests(mut endpoint.session.reliable_inbox, retired)
-                }
-            }
+            discard_multi_peer_requests(mut state, retired)
         }
         state.peers[index].remote = move candidate
         state.peers[index].last_peer_prefix = .Some(prefix)
@@ -70,7 +106,7 @@ priv fn observe_multi_meta(mut state: MultiParticipant, meta: std.os.Fd, index: 
         }
         observe_shared_remote(mut state.peers[index].remote, raw)?
     }
-    let .Some((pub_ack, sub_ack, repairs)) = observation else { return }
+    if observation.is_none() { return .None }
     if refresh || shared_remote_spdp_sn(state.peers[index].remote) > last_sn {
         state.peers[index].last_spdp = .Some(now)
     }
@@ -86,22 +122,25 @@ priv fn observe_multi_meta(mut state: MultiParticipant, meta: std.os.Fd, index: 
         let events = endpoint.session.topic_events
         let (_, retired) = observe_topic_peer(mut matches[index], raw, mut events)?
         endpoint.session.topic_events = events
-        let endpoints = if !endpoint.session.publisher || matches[index].acked() { matches[index].endpoints() } else { [] }
-        reconcile_multi_endpoint(mut endpoint.session, prefix, endpoints, retired)
+        reconcile_multi_match(mut endpoint.session, prefix, matches[index], retired)
     }
     let (_, retired) = state.peers[index].graph.observe_with_retirements(raw)?
     reconcile_graph_readers(mut state.graph, prefix, state.peers[index].graph.endpoints(), retired)
-    let replies = [pub_ack, sub_ack]
-    for i in 0..replies.len() {
-        if replies[i] is .Some(ack) {
-            state.peers[index].ack_counts[i] = next_sedp_count(state.peers[index].ack_counts[i])
-            let reply = ack
-            reply.count = state.peers[index].ack_counts[i].to_i32()
-            let _ = send_session_packet(meta, state.peers[index].meta, ack_packet(state.local, prefix, reply))?
+    observation
+}
+
+priv fn reconcile_multi_match(mut session: Session, prefix: [u8; 12], peer: Peer, retired: Vec<[u8; 16]>) {
+    let endpoints = if !session.publisher || peer.acked() { peer.endpoints() } else { [] }
+    reconcile_multi_endpoint(mut session, prefix, endpoints, retired)
+}
+
+priv fn discard_multi_peer_requests(mut state: MultiParticipant, prefix: [u8; 12]) {
+    // Keep queued requests across lease or endpoint loss until replacement:
+    // a different participant cannot receive the previous client's replies.
+    for endpoint in mut state.endpoints {
+        if endpoint.service_peer.is_none() && endpoint.session.reliable_inbox.request_backpressure {
+            discard_retired_requests(mut endpoint.session.reliable_inbox, prefix)
         }
-    }
-    for repair in repairs {
-        if repair is .Some(ack) { repair_multi_sedp(mut state, meta, index, prefix, ack)? }
     }
 }
 

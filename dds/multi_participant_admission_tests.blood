@@ -1,0 +1,135 @@
+namespace bros.dds
+
+priv fn expect_admission_replay(state: MultiParticipant, socket: std.os.Fd, prefix: [u8; 12])
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.bytes.Bytes.new()
+    let spdp = false
+    let announced: Vec<[u8; 16]> = []
+    while bros.udp.receive(socket, mut raw, SESSION_MAX_DATAGRAM)? is .Some(received) {
+        assert received.addr == std.sys.SocketAddr.localhost(state.slots.local.discovery)
+        let msg = bros.rtps.parse_message(raw)?
+        assert msg.header.guid_prefix == state.local
+        while msg.next()? is .Some(sub) {
+            if sub.id == PEER_INFO_DST { assert std.bytes.eq(sub.body, prefix) }
+            if sub.id != bros.rtps.DATA { continue }
+            if std.bytes.eq(sub.body[8..12], PEER_SPDP_WRITER) {
+                spdp = true
+                continue
+            }
+            let .Some(change) = bros.rtps.decode_sedp_change(sub, state.local)? else { continue }
+            let .Alive { endpoint } = change.endpoint else { fail std.Malformed { at: 0 } }
+            announced.push(endpoint.endpoint_guid)
+        }
+        raw.clear()
+    }
+    assert spdp
+    assert announced.len() == state.endpoints.len() + 1
+    assert announced.contains(packet_guid(state.local, GRAPH_WRITER_ID))
+    for endpoint in state.endpoints { assert announced.contains(endpoint.session.endpoint_guid()) }
+}
+
+test "dynamic multi immediately replays registered endpoints and graph to each late peer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let domain: u32 = 7
+        let state = new_dynamic_multi_participant([90; 12], domain, 0)?
+        let local = bros.udp.bind(std.sys.SocketAddr.localhost(state.slots.local.discovery))?
+        defer std.sys.Net.close_quiet(move local)
+        let config = shared_string_config("/dynamic", bros.QoS.default())
+        let _ = add_multi_endpoint(mut state, config, true, .None)?
+        let _ = add_multi_endpoint(mut state, config, false, .None)?
+        let removed = add_multi_endpoint(mut state, config, true, .None)?
+        assert state.slots.peers.is_empty() && state.peers.is_empty()
+        assert state.endpoints[0].matches.is_empty()
+
+        let first: [u8; 12] = [91; 12]
+        let second: [u8; 12] = [92; 12]
+        let first_ports = bros.addressing.unicast_ports(domain.to_u64(), 1)?
+        let second_ports = bros.addressing.unicast_ports(domain.to_u64(), 2)?
+        let a = bros.udp.bind(std.sys.SocketAddr.localhost(first_ports.discovery))?
+        defer std.sys.Net.close_quiet(move a)
+        let b = bros.udp.bind(std.sys.SocketAddr.localhost(second_ports.discovery))?
+        defer std.sys.Net.close_quiet(move b)
+        let first_spdp = participant_packet_with_endpoints(first, domain, 1, 0x3f, 1)?
+        let second_spdp = participant_packet_with_endpoints(second, domain, 2, 0x3f, 1)?
+        assert admit_multi_peer(mut state, local, 1, first_spdp, 10)? == .Some(0)
+        expect_admission_replay(state, a, first)?
+        assert admit_multi_peer(mut state, local, 2, second_spdp, 20)? == .Some(1)
+        expect_admission_replay(state, b, second)?
+        let raw = std.bytes.Bytes.new()
+        assert bros.udp.receive(a, mut raw, SESSION_MAX_DATAGRAM)?.is_none()
+        assert state.endpoints[0].matches[0].remote() == .Some(first)
+        assert state.endpoints[0].matches[1].remote() == .Some(second)
+
+        let subscription = endpoint_packet(first, state.local, first_ports.user, config, false, 1)?
+        observe_multi_meta(mut state, local, 0, first, subscription, 20)?
+        assert bros.udp.receive(a, mut raw, SESSION_MAX_DATAGRAM)?.is_some()
+        assert state.peers[0].ack_counts[1] == 1
+        assert state.endpoints[0].matches[0].endpoints().len() == 1
+        remove_multi_endpoint(mut state, removed, true)?
+        assert state.disposals[0].pending == 3
+        expire_multi_peers(mut state, 10 + PEER_IDLE_NS)
+        assert state.peers[0].last_spdp.is_none() && state.peers[1].last_spdp == .Some(20)
+        assert state.peers[0].ack_counts == [0; 2]
+        assert state.endpoints[0].matches[0].remote().is_none()
+        assert state.endpoints[0].matches[0].endpoints().is_empty()
+        assert state.endpoints[0].matches[1].remote() == .Some(second)
+        assert state.endpoints[0].advertised == 2 && state.disposals[0].pending == 2
+
+        let replacement: [u8; 12] = [93; 12]
+        let replacement_spdp = participant_packet_with_endpoints(replacement, domain, 1, 0x3f, 1)?
+        assert admit_multi_peer(mut state, local, 1, replacement_spdp, 10 + PEER_IDLE_NS)? == .Some(0)
+        expect_admission_replay(state, a, replacement)?
+        assert state.endpoints[0].advertised == 3 && state.disposals[0].pending == 2
+        assert admit_multi_peer(mut state, local, 1, first_spdp, 10 + PEER_IDLE_NS)?.is_none()
+        let moved_spdp = participant_packet_with_endpoints(first, domain, 3, 0x3f, 2)?
+        assert admit_multi_peer(mut state, local, 3, moved_spdp, 10 + PEER_IDLE_NS)?.is_none()
+    }
+}
+
+test "dynamic multi rejects invalid bindings and reuses an expired index at capacity" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let domain: u32 = 7
+        let state = new_dynamic_multi_participant([90; 12], domain, 0)?
+        let local = bros.udp.bind(std.sys.SocketAddr.localhost(state.slots.local.discovery))?
+        defer std.sys.Net.close_quiet(move local)
+        for i in 1..=MULTI_PEER_LIMIT {
+            let prefix: [u8; 12] = [i.to_u8(); 12]
+            let raw = participant_packet(prefix, domain, i, false, 1)?
+            assert admit_multi_peer(mut state, local, i, raw, i)? == .Some(i - 1)
+        }
+        let ninth = participant_packet([9; 12], domain, 9, false, 1)?
+        assert admit_multi_peer(mut state, local, 9, ninth, 9)?.is_none()
+        let duplicate = participant_packet([1; 12], domain, 1, false, 2)?
+        assert admit_multi_peer(mut state, local, 1, duplicate, 9)?.is_none()
+        let replacement = participant_packet([9; 12], domain, 1, false, 1)?
+        assert admit_multi_peer(mut state, local, 1, replacement, 9)?.is_none()
+        assert state.peers[0].last_spdp == .Some(1)
+
+        let now = 1 + PEER_IDLE_NS
+        expire_multi_peers(mut state, now)
+        let crossed = participant_packet([2; 12], domain, 9, false, 2)?
+        assert admit_multi_peer(mut state, local, 9, crossed, now)?.is_none()
+        let local_prefix = participant_packet(state.local, domain, 9, false, 2)?
+        assert admit_multi_peer(mut state, local, 9, local_prefix, now)?.is_none()
+        let zero_prefix = directed_discovery_packet([0; 12], state.local)
+        assert admit_multi_peer(mut state, local, 9, zero_prefix, now)?.is_none()
+        let local_slot = participant_packet([9; 12], domain, 0, false, 1)?
+        assert admit_multi_peer(mut state, local, 0, local_slot, now)?.is_none()
+        let malformed = std.bytes.Bytes.new()
+        malformed.push_bytes(ninth)
+        malformed.push_bytes([PEER_INFO_DST, 1, 1, 0, 0])
+        let rejected = try {
+            let _ = admit_multi_peer(mut state, local, 9, malformed, now)?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            err => fail err,
+        }
+        assert rejected
+        assert state.slots.peers[0].slot == 1 && state.peers[0].last_spdp.is_none()
+        assert admit_multi_peer(mut state, local, 9, ninth, now)? == .Some(0)
+        assert state.slots.peers.len() == MULTI_PEER_LIMIT && state.slots.peers[0].slot == 9
+        assert state.peers[0].retired_prefixes.contains([1; 12])
+        assert state.peers[1].last_spdp == .Some(2)
+    }
+}

@@ -33,6 +33,7 @@ priv struct MultiParticipant {
     domain: u32
     slot: u64
     local: [u8; 12]
+    dynamic: bool
     slots: PeerSlots
     peers: Vec<MultiPeer>
     ownership: ParticipantGraph
@@ -48,23 +49,31 @@ priv struct MultiParticipant {
 priv fn new_multi_participant(local: [u8; 12], domain: u32, slot: u64, move slots: PeerSlots)
     -> MultiParticipant fails { std.Malformed, std.Overflow } {
     let peers: Vec<MultiPeer> = []
-    for peer_slot in slots.peers {
-        let port = peer_slot.ports.discovery
-        peers.push(MultiPeer {
-            meta: std.sys.SocketAddr.localhost(port),
-            remote: new_shared_remote(local, port), graph: graph_discovery(local, port),
-            retired_prefixes: [], last_peer_prefix: .None, last_spdp: .None, next_spdp: 0, next_sedp: 0,
-            publication_count: 0, subscription_count: 0, ack_counts: [0; 2], replay: true,
-        })
-    }
+    for peer_slot in slots.peers { peers.push(new_multi_peer(local, peer_slot.ports.discovery)) }
+    let dynamic = peers.is_empty()
     let sedp = SharedSedp.new(local, slots.local.user)?
     let graph_announcement = sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
-    let graph = GraphWriter.new(local, peers[0].meta.port(), true)?
+    let graph_port = if dynamic { 0 } else { peers[0].meta.port() }
+    let graph = GraphWriter.new(local, graph_port, true)?
     let ownership = ParticipantGraph.new(local)
     graph.record(ownership.snapshot())?
     MultiParticipant {
-        domain, slot, local, slots, peers, ownership, endpoints: [], graph, graph_announcement, sedp, disposals: [],
+        domain, slot, local, dynamic, slots, peers, ownership, endpoints: [], graph, graph_announcement, sedp, disposals: [],
         spdp_sn: 0, bytes: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn new_dynamic_multi_participant(local: [u8; 12], domain: u32, slot: u64)
+    -> MultiParticipant fails { bros.TransportError, std.Malformed, std.Overflow } {
+    new_multi_participant(local, domain, slot, empty_peer_slots(domain, slot)?)?
+}
+
+priv fn new_multi_peer(local: [u8; 12], port: u16) -> MultiPeer {
+    MultiPeer {
+        meta: std.sys.SocketAddr.localhost(port),
+        remote: new_shared_remote(local, port), graph: graph_discovery(local, port),
+        retired_prefixes: [], last_peer_prefix: .None, last_spdp: .None, next_spdp: 0, next_sedp: 0,
+        publication_count: 0, subscription_count: 0, ack_counts: [0; 2], replay: true,
     }
 }
 
@@ -80,7 +89,9 @@ priv fn add_multi_endpoint(mut state: MultiParticipant, config: bros.EndpointCon
     }
     let ownership = state.ownership.clone()
     let entity = ownership.add(owner, publisher)?
-    let peer_slot = state.slots.peers[0].slot
+    // A shared session uses this Peer as a template; each actual route gets
+    // its own matcher with the admitted peer's metatraffic port.
+    let peer_slot = if !state.dynamic { state.slots.peers[0].slot } else if state.slot == 0 { 1 } else { 0 }
     let session = if service.is_some() {
         new_session(state.local, state.domain, state.slot, peer_slot, config, entity, publisher, service)?
     } else {
