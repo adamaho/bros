@@ -12,23 +12,48 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
-Both commands accept `--qos-reliability best_effort`. This is also the
-default; the transport uses volatile, best-effort KeepLast QoS. These
-commands support only `std_msgs/msg/String` and fully qualified topic names. The CLI
-uses UDPv4 loopback, with DDS participant slot 1 for `bros` and slot 0 for
-its peer. Run only one `bros` CLI per domain. `ROS_DOMAIN_ID` must be a
-decimal integer in `0`–`232` and defaults to `0` when unset. Socket
-availability depends on the host.
+Both commands support `std_msgs/msg/String` and fully qualified topic names.
+They use volatile, best-effort KeepLast QoS with depth 5 by default:
+
+- `--qos-reliability reliable|best_effort`
+- `--qos-durability volatile|transient_local`
+- `--qos-depth DEPTH`: positive decimal integer up to 2,147,483,647
+  (up to 1,000 for a reliable publisher).
+
+The CLI uses UDPv4 loopback with one DDS peer. `ROS_DOMAIN_ID` must be a
+decimal integer in `0`–`232` and defaults to `0` when unset. `--peer-slot`
+defaults to `0`; `--local-slot` defaults to `1` unless the peer slot is `1`,
+in which case it defaults to `0`. Both slots must be distinct nonnegative
+decimal integers whose DDS ports fit the domain. Choose an unused local slot.
 
 `echo --once` prints one YAML document (`data:` with a double-quoted
 string, followed by `---`) and exits. It exits 1 after 10 seconds without
 a sample. `pub` requires a positive `--times` and accepts an integer
 `--rate` from 1 to 1000 Hz (default 1). The publication schedule may span
-at most 60 seconds. `pub` exits silently on success after making that
-many publish calls. Discovery advances on each call, and volatile
-samples sent before matching can be dropped. A successful exit does
-not confirm delivery; check the subscriber. Usage errors exit 2;
-transport, message, and I/O errors exit 1.
+at most 60 seconds. Best-effort publication starts immediately. Reliable
+publication polls for discovery for two seconds before the first write and
+polls for acknowledgments and repairs for half a second after the last write.
+Both modes poll between writes. Samples written before matching can be
+missed by volatile readers. A reliable transient-local publisher can replay
+retained samples to a matching late reader while the publisher is alive;
+the best-effort publisher only sends live samples. `pub` exits silently
+after the requested writes and any final polling. It does not require a
+match or confirmation of delivery. Start the reader first for a one-shot
+exchange. Usage errors exit 2; transport, message, and I/O errors exit 1.
+
+To exchange a sample between two `bros` processes, run both in the same
+loopback environment and give them reciprocal slots:
+
+```sh
+.blood/bros topic echo /chatter std_msgs/msg/String --once \
+  --qos-reliability reliable --qos-durability transient_local \
+  --local-slot 2 --peer-slot 3 &
+reader=$!
+.blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --times 1 \
+  --qos-reliability reliable --qos-durability transient_local \
+  --local-slot 3 --peer-slot 2
+wait "$reader"
+```
 
 ## List nodes
 

@@ -251,7 +251,9 @@ locates the shared files for `std_msgs`.
 The `topic echo` and `topic pub` commands support `std_msgs/msg/String`.
 With a best-effort publisher in participant slot 0, run
 `.blood/bros topic echo /chatter std_msgs/msg/String --once`. The command
-uses `ROS_DOMAIN_ID` and waits up to ten seconds.
+uses `ROS_DOMAIN_ID` and waits up to ten seconds. Both topic commands accept
+explicit reliability, durability, history depth and participant slots for
+exchanges with stock ROS or another Blood peer.
 
 To generate bindings, pass a package name and the interface files. For
 example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes

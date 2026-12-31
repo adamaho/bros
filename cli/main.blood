@@ -2,6 +2,9 @@ namespace bros_cli
 
 priv const ECHO_TIMEOUT_MS: u64 = 10_000
 priv const ECHO_POLL_MS: u64 = 10
+priv const PUB_POLL_NS: u64 = 10_000_000
+priv const PUB_WARMUP_NS: u64 = 2_000_000_000
+priv const PUB_DRAIN_NS: u64 = 500_000_000
 
 priv fn quoted_yaml_string(data: str) -> str {
     let quoted = std.json.encode(data)
@@ -26,10 +29,10 @@ priv fn quoted_yaml_string(data: str) -> str {
     out
 }
 
-priv fn echo(node: bros.Node, topic: str)
+priv fn echo(node: bros.Node, topic: str, qos: bros.QoS)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
-    let subscription = node.create_subscription<bros.std_msgs.msg.String>(topic, bros.QoS.sensor_data())?
+    let subscription = node.create_subscription<bros.std_msgs.msg.String>(topic, qos)?
     defer subscription.destroy()?
 
     let timer = std.time.Timer.start()
@@ -44,19 +47,29 @@ priv fn echo(node: bros.Node, topic: str)
     fail std.sys.IoError { kind: .TimedOut, path: "waiting for a sample on $topic" }
 }
 
-priv fn publish(node: bros.Node, topic: str, publication: Publication)
+priv fn poll_until(timer: std.time.Timer, deadline_ns: u64)
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
+    while timer.elapsed_ns() < deadline_ns {
+        bros.Transport.poll()?
+        let remaining = deadline_ns.saturating_sub(timer.elapsed_ns())
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(PUB_POLL_NS, remaining)))
+    }
+}
+
+priv fn publish(node: bros.Node, topic: str, publication: Publication, qos: bros.QoS)
     needs { bros.Transport, std.sys.Clock }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
-    let publisher = node.create_publisher<bros.std_msgs.msg.String>(topic, bros.QoS.sensor_data())?
+    let publisher = node.create_publisher<bros.std_msgs.msg.String>(topic, qos)?
     defer publisher.destroy()?
 
+    if qos.reliability is .Reliable { poll_until(std.time.Timer.start(), PUB_WARMUP_NS)? }
     let timer = std.time.Timer.start()
     for index in 0..publication.times {
         let scheduled = index * 1_000_000_000 / publication.rate
-        let remaining = scheduled.saturating_sub(timer.elapsed_ns())
-        if remaining > 0 { std.sys.Clock.sleep(std.time.nanos(remaining)) }
+        poll_until(timer, scheduled)?
         publisher.publish(publication.message)?
     }
+    if qos.reliability is .Reliable { poll_until(std.time.Timer.start(), PUB_DRAIN_NS)? }
 }
 
 pub fn main() -> u8 {
@@ -114,11 +127,12 @@ pub fn main() -> u8 {
                 },
                 .Topic(topic_command) => {
                     let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
+                    validate_slots(domain, topic_command.local_slot, topic_command.peer_slot)?
                     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
-                        provide { bros.dds.Loopback(domain, 1, 0) } {
+                        provide { bros.dds.Loopback(domain, topic_command.local_slot, topic_command.peer_slot) } {
                             match topic_command.action {
-                                .Echo => echo(bros.Node.new("bros_topic_echo", "/")?, topic_command.topic)?,
-                                .Publish(publication) => publish(bros.Node.new("bros_topic_pub", "/")?, topic_command.topic, publication)?,
+                                .Echo => echo(bros.Node.new("bros_topic_echo", "/")?, topic_command.topic, topic_command.qos)?,
+                                .Publish(publication) => publish(bros.Node.new("bros_topic_pub", "/")?, topic_command.topic, publication, topic_command.qos)?,
                             }
                         }
                     }

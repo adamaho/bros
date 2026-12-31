@@ -2,8 +2,8 @@ namespace bros_cli
 
 priv const USAGE: str = """
 Usage:
-  bros topic echo TOPIC std_msgs/msg/String --once [--qos-reliability best_effort]
-  bros topic pub TOPIC std_msgs/msg/String '{data: hello}' --times N [--rate HZ] [--qos-reliability best_effort]
+  bros topic echo TOPIC std_msgs/msg/String --once [TOPIC OPTIONS]
+  bros topic pub TOPIC std_msgs/msg/String '{data: hello}' --times N [--rate HZ] [TOPIC OPTIONS]
   bros bag info FILE.mcap
   bros bag play PATH --topics TOPIC [TOPIC ...]
   bros param get NODE NAME [--blood-peer]
@@ -17,6 +17,13 @@ Usage:
   bros pkg prefix [--share] PACKAGE
   bros run PACKAGE EXECUTABLE [args...]
   bros node list [--spin-time SECONDS] [-a | --all] [--peer-slot SLOT]... [--local-slot SLOT]
+
+Topic options:
+  --qos-reliability reliable|best_effort
+  --qos-durability volatile|transient_local
+  --qos-depth DEPTH
+  --local-slot SLOT
+  --peer-slot SLOT
 """
 
 priv struct UsageError { message: str }
@@ -32,6 +39,9 @@ priv enum Action { Echo, Publish(Publication) }
 priv struct TopicCommand {
     topic: str,
     action: Action,
+    qos: bros.QoS,
+    local_slot: u64,
+    peer_slot: u64,
 }
 
 priv struct BagPlayback {
@@ -109,7 +119,11 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
     }
     let at: u64 = if publishing { 5 } else { 4 }
     let once = false
-    let best_effort = false
+    let reliability: Option<bros.Reliability> = .None
+    let durability: Option<bros.Durability> = .None
+    let depth: Option<u64> = .None
+    let local_slot: Option<u64> = .None
+    let peer_slot: Option<u64> = .None
     let rate: Option<u64> = .None
     let times: Option<u64> = .None
     while at < args.len() {
@@ -117,11 +131,34 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
         at += 1
         match flag {
             "--once" if !publishing && !once => once = true,
-            "--qos-reliability" if !best_effort => {
-                if at == args.len() || args[at] != "best_effort" {
-                    fail UsageError { message: "--qos-reliability supports only best_effort" }
+            "--qos-reliability" if reliability.is_none() => {
+                let value = if at < args.len() { args[at] } else { "" }
+                reliability = match value {
+                    "reliable" => .Some(.Reliable),
+                    "best_effort" => .Some(.BestEffort),
+                    _ => fail UsageError { message: "--qos-reliability requires reliable or best_effort" },
                 }
-                best_effort = true
+                at += 1
+            },
+            "--qos-durability" if durability.is_none() => {
+                let value = if at < args.len() { args[at] } else { "" }
+                durability = match value {
+                    "volatile" => .Some(.Volatile),
+                    "transient_local" => .Some(.TransientLocal),
+                    _ => fail UsageError { message: "--qos-durability requires volatile or transient_local" },
+                }
+                at += 1
+            },
+            "--qos-depth" if depth.is_none() => {
+                depth = .Some(option_number(args, at, flag)?)
+                at += 1
+            },
+            "--local-slot" if local_slot.is_none() => {
+                local_slot = .Some(option_slot(args, at, flag)?)
+                at += 1
+            },
+            "--peer-slot" if peer_slot.is_none() => {
+                peer_slot = .Some(option_slot(args, at, flag)?)
                 at += 1
             },
             "--rate" if publishing && rate.is_none() => {
@@ -135,18 +172,51 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
             _ => fail UsageError { message: "unexpected or repeated option: $flag" },
         }
     }
-    if !publishing {
+    let qos = bros.QoS.sensor_data()
+    qos.reliability = reliability ?? qos.reliability
+    qos.durability = durability ?? qos.durability
+    qos.depth = depth ?? qos.depth
+    let max_depth = if publishing && qos.reliability is .Reliable {
+        bros.dds.WRITER_MAX_DEPTH
+    } else { std.i32.MAX.to_u64() }
+    if qos.depth > max_depth {
+        fail UsageError { message: "--qos-depth must be at most $max_depth for this endpoint" }
+    }
+
+    let peer_slot = peer_slot ?? 0
+    let local_slot = local_slot ?? (if peer_slot == 1 { 0 } else { 1 })
+    if local_slot == peer_slot {
+        fail UsageError { message: "--local-slot and --peer-slot must be different" }
+    }
+    let action = if !publishing {
         if !once { fail UsageError { message: "topic echo requires --once" } }
-        return TopicCommand { topic: topic.clone(), action: .Echo }
+        Action.Echo
+    } else {
+        let rate = rate ?? 1
+        if rate > 1000 { fail UsageError { message: "--rate must be at most 1000 Hz" } }
+        let .Some(times) = times else { fail UsageError { message: "topic pub requires --times" } }
+        if times - 1 > rate * 60 {
+            fail UsageError { message: "publish schedule must span at most 60 seconds" }
+        }
+        let message = parse_message(args[4])?
+        Action.Publish(Publication { message, rate, times })
     }
-    let rate = rate ?? 1
-    if rate > 1000 { fail UsageError { message: "--rate must be at most 1000 Hz" } }
-    let .Some(times) = times else { fail UsageError { message: "topic pub requires --times" } }
-    if times - 1 > rate * 60 {
-        fail UsageError { message: "publish schedule must span at most 60 seconds" }
+    TopicCommand { topic: topic.clone(), action, qos, local_slot, peer_slot }
+}
+
+priv fn validate_slots(domain: u32, local_slot: u64, peer_slot: u64) fails { UsageError } {
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
+        std.Overflow { .. } => fail UsageError { message: "--peer-slot $peer_slot is out of range for ROS_DOMAIN_ID $domain" },
     }
-    let message = parse_message(args[4])?
-    TopicCommand { topic: topic.clone(), action: .Publish(Publication { message, rate, times }) }
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), local_slot) catch {
+        std.Overflow { .. } => fail UsageError { message: "--local-slot $local_slot is out of range for ROS_DOMAIN_ID $domain" },
+    }
+}
+
+priv fn option_slot(args: [str], at: u64, flag: str) -> u64 fails { UsageError } {
+    let error = UsageError { message: "$flag requires a nonnegative decimal integer" }
+    if at == args.len() { fail error }
+    decimal(args[at]) catch { _ => fail error }
 }
 
 priv fn option_number(args: [str], at: u64, flag: str) -> u64 fails { UsageError } {
