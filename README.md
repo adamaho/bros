@@ -1077,12 +1077,13 @@ Inside the container:
 )
 ```
 
-The probe waits for one discovery match, publishes one String, observes a
-pending acknowledgment with a zero timeout, then waits for completion with
-the reader still matched. The stock CLI must print the exact String. Keep
-the reader running through the wait: disconnecting also clears its pending
-acknowledgments. The DDS acknowledgment and the CLI's receipt are separate
-checks.
+The probe waits for one discovery match, publishes one String, then checks
+for acknowledgment with a zero timeout. That check can process an ACK, so
+the probe reports whether the sample is already acknowledged or still
+pending. If pending, it waits up to five seconds for completion. The reader
+must still be matched when the check completes, since disconnecting also
+clears its pending acknowledgments. The stock CLI must independently print
+the exact String.
 
 For the Lyrical `NavSatFix` and `BatteryState` codecs, use the same isolated
 container setup. In separate runs, send stock messages to the Blood peer:
