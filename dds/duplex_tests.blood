@@ -1,0 +1,115 @@
+namespace bros.dds
+
+priv const DUPLEX_DOMAIN: u32 = 204
+priv const DUPLEX_PEER: [u8; 12] = [37; 12]
+priv const DUPLEX_OUT: str = "/duplex/out"
+priv const DUPLEX_IN: str = "/duplex/in"
+
+priv fn duplex_twist() -> bros.geometry_msgs.msg.Twist {
+    bros.geometry_msgs.msg.Twist {
+        linear: bros.geometry_msgs.msg.Vector3 { x: 2.5, y: 0.0, z: 0.0 },
+        angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: -0.5 },
+    }
+}
+
+priv fn duplex_node(received: std.sync.Atomic<bool>, delivered: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, std.Overflow, std.Malformed } {
+    provide { Loopback(DUPLEX_DOMAIN, 2, 3) } {
+        let node = bros.Node.new("node", "/duplex")?
+        let writer = node.create_publisher<bros.std_msgs.msg.String>("out", bros.QoS.sensor_data())?
+        let reader = node.create_subscription<bros.geometry_msgs.msg.Twist>("in", bros.QoS.sensor_data())?
+        let timer = std.time.Timer.start()
+        // First drive discovery and receive data using publish alone.
+        while !received.load(.Acquire) && timer.elapsed_ms() < 4_000 {
+            writer.publish(bros.std_msgs.msg.String { data: "from Blood" })?
+            std.tasks.sleep(std.time.millis(5)) ?? return
+        }
+        assert received.load(.Acquire)
+        writer.publish(bros.std_msgs.msg.String { data: "from Blood" })?
+        let .Some(message) = reader.take()? else { fail std.Malformed { at: 0 } }
+        assert message.linear.x == 2.5 && message.angular.z == -0.5
+        delivered.store(true, .Release)
+        writer.destroy()?
+        reader.destroy()?
+    }
+}
+
+// One wire peer advertises both SEDP directions at one discovery locator.
+priv fn duplex_peer_observe(mut peer: Peer, meta: std.os.Fd, source: std.sys.SocketAddr, bytes: [u8],
+    spdp: [u8], user_port: u16, config: bros.EndpointConfig, publisher: bool)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let previous = peer.remote()
+    let reply = peer.observe(bytes)?
+    let .Some(remote) = peer.remote() else { return }
+    if previous.is_none() {
+        bros.udp.send(meta, source, spdp)?
+        bros.udp.send(meta, source, endpoint_packet(DUPLEX_PEER, remote, user_port, config, publisher, 1)?)?
+    }
+    if reply is .Some(ack) {
+        bros.udp.send(meta, source, ack_packet(DUPLEX_PEER, remote, ack))?
+    }
+}
+
+priv fn duplex_peer(received: std.sync.Atomic<bool>, delivered: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let ports = bros.addressing.unicast_ports(DUPLEX_DOMAIN.to_u64(), 3)?
+    let outgoing = bros.addressing.unicast_ports(DUPLEX_DOMAIN.to_u64(), 2)?
+    let incoming = bros.addressing.unicast_ports(DUPLEX_DOMAIN.to_u64(), 4)?
+    let meta = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+    defer std.sys.Net.close_quiet(move meta)
+    let user = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+    defer std.sys.Net.close_quiet(move user)
+    let announcement = bros.rtps.SpdpAnnouncement.udp_v4(
+        packet_guid(DUPLEX_PEER, [0, 0, 1, 0xc1]), 0x3f, DUPLEX_DOMAIN, 3, [127, 0, 0, 1], 5_000,
+    )?
+    let spdp = bros.rtps.encode_spdp_packet(announcement, 1)?
+    let out_config = bros.EndpointConfig { topic: DUPLEX_OUT, type_name: "std_msgs/msg/String", qos: bros.QoS.sensor_data() }
+    let in_config = bros.EndpointConfig { topic: DUPLEX_IN, type_name: "geometry_msgs/msg/Twist", qos: bros.QoS.sensor_data() }
+    let reader = Peer.new(DUPLEX_PEER, outgoing.discovery, out_config, false)?
+    let writer = Peer.new(DUPLEX_PEER, incoming.discovery, in_config, true)?
+    let payload = bros.Message.encode(duplex_twist())?
+    let inbox = Inbox.new(1, out_config.type_name)
+    let bytes = std.bytes.Bytes.new()
+    let timer = std.time.Timer.start()
+    while !delivered.load(.Acquire) && timer.elapsed_ms() < 4_000 {
+        for _ in 0..8 {
+            bytes.clear()
+            let .Some(datagram) = bros.udp.receive(meta, mut bytes, 65_507)? else { break }
+            if datagram.addr.port() == outgoing.discovery {
+                duplex_peer_observe(mut reader, meta, datagram.addr, bytes, spdp, ports.user, out_config, false)?
+            } else if datagram.addr.port() == incoming.discovery {
+                duplex_peer_observe(mut writer, meta, datagram.addr, bytes, spdp, ports.user, in_config, true)?
+            }
+        }
+        // Send the inbound sample before reporting outbound receipt. The node
+        // has been pumping its subscription without calling take.
+        if writer.remote() is .Some(remote) && !writer.endpoints().is_empty() {
+            let packet = data_packet(DUPLEX_PEER, packet_guid(remote, [0, 0, 1, 4]), 1, payload)?
+            bros.udp.send(user, std.sys.SocketAddr.localhost(incoming.user), packet)?
+            bytes.clear()
+            if reader.remote() is .Some(source) && bros.udp.receive(user, mut bytes, 65_507)?.is_some() {
+                inbox.receive(bytes, DUPLEX_PEER, source, reader.endpoints())?
+                if inbox.take() is .Some(sample) {
+                    assert bros.decode_string(sample)? == "from Blood"
+                    received.store(true, .Release)
+                }
+            }
+        }
+        std.tasks.sleep(std.time.millis(5)) ?? return
+    }
+    assert delivered.load(.Acquire)
+}
+
+test "loopback node exchanges two typed topics concurrently with one UDP peer" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let received = std.sync.Atomic.new(false)
+        let delivered = std.sync.Atomic.new(false)
+        let _ = all {
+            duplex_peer(received, delivered)?,
+            duplex_node(received, delivered)?,
+        }
+        assert received.load(.Acquire)
+        assert delivered.load(.Acquire)
+    }
+}

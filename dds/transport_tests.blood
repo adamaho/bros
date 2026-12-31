@@ -8,13 +8,23 @@ priv fn loopback_test_config() -> bros.EndpointConfig {
     }
 }
 
-test "loopback permits one live endpoint and rejects stale or wrong-kind IDs" {
+priv fn loopback_test_port_busy(port: u16) -> bool needs { std.sys.Net } {
+    let socket = bros.udp.bind(std.sys.SocketAddr.localhost(port)) catch {
+        std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } if code == std.os.EADDRINUSE => return true,
+        std.sys.IoError { .. } => return false,
+    }
+    std.sys.Net.close_quiet(move socket)
+    false
+}
+
+test "loopback keeps simultaneous endpoints and rejects stale or wrong-kind IDs" {
     let config = loopback_test_config()
     let payload: [u8; 4] = [0, 1, 0, 0]
     provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, Loopback(208, 2, 3) } {
         let publisher = bros.Transport.advertise(config)?
-        assert (try bros.Transport.advertise(config)) is .Err(bros.TransportError.Backend { .. })
-        assert (try bros.Transport.subscribe(config)) is .Err(bros.TransportError.Backend { .. })
+        let second = bros.Transport.advertise(config)?
+        let sub = bros.Transport.subscribe(config)?
+        let other_sub = bros.Transport.subscribe(config)?
         let wrong_sub = bros.SubscriptionId { value: publisher.value }
         assert (try bros.Transport.take(wrong_sub)) is .Err(bros.TransportError.UnknownSubscription)
         assert (try bros.Transport.unsubscribe(wrong_sub)) is .Err(bros.TransportError.UnknownSubscription)
@@ -22,7 +32,6 @@ test "loopback permits one live endpoint and rejects stale or wrong-kind IDs" {
         bros.Transport.publish(publisher, payload)?
         bros.Transport.unadvertise(publisher)?
 
-        let sub = bros.Transport.subscribe(config)?
         let wrong_pub = bros.PublisherId { value: sub.value }
         assert (try bros.Transport.publish(wrong_pub, payload)) is .Err(bros.TransportError.UnknownPublisher)
         assert (try bros.Transport.unadvertise(wrong_pub)) is .Err(bros.TransportError.UnknownPublisher)
@@ -37,6 +46,8 @@ test "loopback permits one live endpoint and rejects stale or wrong-kind IDs" {
         assert (try bros.Transport.take(sub)) is .Err(bros.TransportError.UnknownSubscription)
         assert (try bros.Transport.unsubscribe(sub)) is .Err(bros.TransportError.UnknownSubscription)
         bros.Transport.publish(replacement, payload)?
+        bros.Transport.publish(second, payload)?
+        assert bros.Transport.take(other_sub)?.is_none()
     }
 }
 
@@ -80,8 +91,14 @@ test "loopback releases both sockets and invalidates IDs at scope exit" {
     provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let config = loopback_test_config()
         let old = provide { Loopback(211, 2, 3) } {
+            let _ = bros.Transport.advertise(config)?
             bros.Transport.subscribe(config)?
         }
+        let extra = bros.addressing.unicast_ports(211, 4)?
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(extra.discovery))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(extra.user))?
+        defer std.sys.Net.close_quiet(move user)
         let failure = try {
             provide { Loopback(211, 2, 3) } {
                 let current = bros.Transport.subscribe(config)?
@@ -94,6 +111,44 @@ test "loopback releases both sockets and invalidates IDs at scope exit" {
             let current = bros.Transport.subscribe(config)?
             assert bros.Transport.take(current)?.is_none()
         }
+    }
+}
+
+test "loopback skips the peer and a busy extra pair and releases that pair on destroy" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let busy = bros.addressing.unicast_ports(214, 4)?
+        let occupied = bros.udp.bind(std.sys.SocketAddr.localhost(busy.user))?
+        defer std.sys.Net.close_quiet(move occupied)
+        provide { Loopback(214, 2, 3) } {
+            let config = loopback_test_config()
+            let _ = bros.Transport.advertise(config)?
+            let sub = bros.Transport.subscribe(config)?
+            let peer = bros.addressing.unicast_ports(214, 3)?
+            let peer_meta = bros.udp.bind(std.sys.SocketAddr.localhost(peer.discovery))?
+            defer std.sys.Net.close_quiet(move peer_meta)
+            let unused = bros.udp.bind(std.sys.SocketAddr.localhost(busy.discovery))?
+            defer std.sys.Net.close_quiet(move unused)
+            let extra = bros.addressing.unicast_ports(214, 5)?
+            assert loopback_test_port_busy(extra.discovery)
+            assert loopback_test_port_busy(extra.user)
+            bros.Transport.unsubscribe(sub)?
+            let released_meta = bros.udp.bind(std.sys.SocketAddr.localhost(extra.discovery))?
+            defer std.sys.Net.close_quiet(move released_meta)
+            let released_user = bros.udp.bind(std.sys.SocketAddr.localhost(extra.user))?
+            defer std.sys.Net.close_quiet(move released_user)
+        }
+    }
+}
+
+test "loopback bounds participant allocation and reuses a removed slot" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, std.sys.Random.Fixed, Loopback(215, 2, 3) } {
+        let config = loopback_test_config()
+        let first = bros.Transport.advertise(config)?
+        for _ in 0..LOOPBACK_SLOT_COUNT - 2 { let _ = bros.Transport.subscribe(config)? }
+        assert (try bros.Transport.subscribe(config)) is .Err(bros.TransportError.Backend { .. })
+        bros.Transport.unadvertise(first)?
+        let replacement = bros.Transport.subscribe(config)?
+        assert bros.Transport.take(replacement)?.is_none()
     }
 }
 

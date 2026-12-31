@@ -1,9 +1,17 @@
 namespace bros.dds
 
-priv struct LoopbackEndpoint {
+priv const LOOPBACK_SLOT_COUNT: u64 = 16
+
+priv linear struct LoopbackSockets {
+    meta: std.os.Fd
+    user: std.os.Fd
+}
+
+priv linear struct LoopbackEndpoint {
     id: u64
     publisher: bool
     session: Session
+    extra: Option<LoopbackSockets>
 }
 
 priv fn loopback_ports(domain: u32, slot: u64, peer_slot: u64) -> bros.addressing.UnicastPorts
@@ -18,12 +26,45 @@ priv fn loopback_ports(domain: u32, slot: u64, peer_slot: u64) -> bros.addressin
     local
 }
 
-priv fn bind_loopback_socket(ports: bros.addressing.UnicastPorts, discovery: bool) -> std.os.Fd from {}
+priv fn bind_loopback_socket(port: u16, skip_busy: bool) -> Option<std.os.Fd> from {}
     needs { std.sys.Net } fails { bros.TransportError } {
-    let port = if discovery { ports.discovery } else { ports.user }
-    bros.udp.bind(std.sys.SocketAddr.localhost(port)) catch {
+    try {
+        .Some(bros.udp.bind(std.sys.SocketAddr.localhost(port))?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } if skip_busy && code == std.os.EADDRINUSE => .None,
         std.sys.IoError { kind, .. } => fail .Backend { message: "loopback bind on port $port: ${kind.message()}" },
     }
+}
+
+priv fn bind_loopback_pair(ports: bros.addressing.UnicastPorts, skip_busy: bool) -> Option<LoopbackSockets> from {}
+    needs { std.sys.Net } fails { bros.TransportError } {
+    let .Some(meta) = move bind_loopback_socket(ports.discovery, skip_busy)? else { return .None }
+    errdefer std.sys.Net.close_quiet(move meta)
+    let .Some(user) = move bind_loopback_socket(ports.user, skip_busy)? else {
+        std.sys.Net.close_quiet(move meta)
+        return .None
+    }
+    .Some(LoopbackSockets { meta: move meta, user: move user })
+}
+
+priv fn bind_loopback_primary(ports: bros.addressing.UnicastPorts) -> LoopbackSockets from {}
+    needs { std.sys.Net } fails { bros.TransportError } {
+    let .Some(sockets) = move bind_loopback_pair(ports, false)? else {
+        fail .Backend { message: "loopback primary slot unavailable" }
+    }
+    move sockets
+}
+
+priv fn close_loopback_sockets(move sockets: LoopbackSockets) needs { std.sys.Net } {
+    let LoopbackSockets { meta, user } = move sockets
+    std.sys.Net.close_quiet(move user)
+    std.sys.Net.close_quiet(move meta)
+}
+
+priv fn loopback_empty_slots() -> Vec<Option<LoopbackEndpoint>> {
+    let endpoints = Vec.new_linear<Option<LoopbackEndpoint>>()
+    for _ in 0..LOOPBACK_SLOT_COUNT { endpoints.push_linear(.None) }
+    move endpoints
 }
 
 priv fn validate_loopback_config(config: bros.EndpointConfig) fails { bros.TransportError } {
@@ -57,90 +98,150 @@ priv fn loopback_prefix(id: u64) -> [u8; 12] needs { std.sys.Random } fails { br
 }
 
 priv fn open_loopback_endpoint(
-    mut active: Option<LoopbackEndpoint>,
+    mut active: Vec<Option<LoopbackEndpoint>>,
     domain: u32,
     slot: u64,
     peer_slot: u64,
     config: bros.EndpointConfig,
     publisher: bool,
-) -> u64 needs { std.sys.Random } fails { bros.TransportError } {
-    if active.is_some() { fail .Backend { message: "loopback already has an active local endpoint" } }
+) -> u64 needs { std.sys.Random, std.sys.Net } fails { bros.TransportError } {
     validate_loopback_config(config)?
-    let effective = config.clone()
-    if effective.qos.depth == 0 { effective.qos.depth = bros.QoS.default().depth }
     let id = std.sync.next_unique_id()
-    let session = Session.new(loopback_prefix(id)?, domain, slot, peer_slot, effective, publisher)?
-    active = .Some(LoopbackEndpoint { id, publisher, session: move session })
-    id
+    let prefix = loopback_prefix(id)?
+    for offset in 0..active.len() {
+        let candidate = slot + offset
+        if candidate == peer_slot || active[offset].is_some() { continue }
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), candidate) catch {
+            std.Overflow { .. } => break,
+        }
+        let session = Session.new(prefix, domain, candidate, peer_slot, config, publisher)?
+        let extra: Option<LoopbackSockets> = if offset == 0 {
+            .None
+        } else {
+            let .Some(sockets) = move bind_loopback_pair(ports, true)? else { continue }
+            .Some(move sockets)
+        }
+        let endpoint = LoopbackEndpoint { id, publisher, session: move session, extra: move extra }
+        put_loopback_slot(mut active[offset], move endpoint)
+        return id
+    }
+    fail .Backend { message: "loopback has no free participant slot in its $LOOPBACK_SLOT_COUNT-slot range" }
 }
 
-/// Scoped UDPv4 loopback transport with one directly addressed peer and one
-/// local endpoint at a time. Supports volatile best-effort KeepLast QoS; depth
-/// zero uses the default depth. Both unicast sockets stay bound for the scope.
-/// Publish and take poll discovery; samples published before a match are dropped.
+priv fn find_loopback_endpoint(active: Vec<Option<LoopbackEndpoint>>, id: u64, publisher: bool) -> Option<u64> {
+    for offset in 0..active.len() {
+        let .Some(endpoint) = active[offset] else { continue }
+        if endpoint.id == id && endpoint.publisher == publisher { return .Some(offset) }
+    }
+    .None
+}
+
+priv fn close_loopback_slot(move entry: Option<LoopbackEndpoint>) needs { std.sys.Net } {
+    let .Some(endpoint) = move entry else { return }
+    let LoopbackEndpoint { extra, .. } = move endpoint
+    if move extra is .Some(sockets) { close_loopback_sockets(move sockets) }
+}
+
+priv fn put_loopback_slot(mut entry: Option<LoopbackEndpoint>, move endpoint: LoopbackEndpoint) needs { std.sys.Net } {
+    close_loopback_slot(move std.mem.replace(mut entry, .Some(move endpoint)))
+}
+
+priv fn close_loopback_state(move state: std.sync.Shared<std.sync.Mutex<Vec<Option<LoopbackEndpoint>>>>)
+    needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move state, |move active: Vec<Option<LoopbackEndpoint>>| {
+        active.drain_with(|move entry: Option<LoopbackEndpoint>| { close_loopback_slot(move entry) })
+    })
+}
+
+priv fn pump_loopback_others(mut active: Vec<Option<LoopbackEndpoint>>, selected: u64, primary: LoopbackSockets)
+    needs { std.sys.Net, std.sys.Clock } {
+    for offset in 0..active.len() {
+        if offset == selected { continue }
+        let .Some(endpoint) = move std.mem.take(mut active[offset]) else { continue }
+        defer put_loopback_slot(mut active[offset], move endpoint)
+        // Poll without popping a subscription sample or advancing a writer's
+        // sequence. A background poll error belongs to that endpoint.
+        if endpoint.extra is .Some(sockets) {
+            pump(mut endpoint.session, sockets.meta, sockets.user) ?? ()
+        } else {
+            pump(mut endpoint.session, primary.meta, primary.user) ?? ()
+        }
+    }
+}
+
+/// Scoped UDPv4 transport for volatile best-effort KeepLast endpoints. Each
+/// endpoint uses its own participant and addresses the same configured peer.
+/// The primary slot is reserved for the scope; additional endpoints use free
+/// slots in the next 15 positions, skipping the peer and busy socket pairs.
+/// Publish and take poll all live endpoints; unmatched publications are dropped.
 pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
-    let meta: std.os.Fd = bind_loopback_socket(ports, true)?
-    defer std.sys.Net.close_quiet(move meta)
-    let user: std.os.Fd = bind_loopback_socket(ports, false)?
-    defer std.sys.Net.close_quiet(move user)
-    let state: std.sync.Shared<std.sync.Mutex<Option<LoopbackEndpoint>>> = std.sync.Shared.new_mutex(.None)
+    let primary: LoopbackSockets = bind_loopback_primary(ports)?
+    defer close_loopback_sockets(move primary)
+    let state: std.sync.Shared<std.sync.Mutex<Vec<Option<LoopbackEndpoint>>>> = std.sync.Shared.new_mutex(loopback_empty_slots())
+    defer close_loopback_state(move state)
 
     fn advertise(config: bros.EndpointConfig) -> bros.PublisherId fails { bros.TransportError } {
-        let value = std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+        let value = std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
             try open_loopback_endpoint(mut active, domain, slot, peer_slot, config, true)
         })?
         bros.PublisherId { value }
     }
 
     fn unadvertise(id: bros.PublisherId) fails { bros.TransportError } {
-        let removed = std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
-            let .Some(endpoint) = active else { return false }
-            if endpoint.id != id.value || !endpoint.publisher { return false }
-            active = .None
+        let removed = std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+            let .Some(offset) = find_loopback_endpoint(active, id.value, true) else { return false }
+            close_loopback_slot(move std.mem.take(mut active[offset]))
             true
         })
         if !removed { fail .UnknownPublisher }
     }
 
     fn subscribe(config: bros.EndpointConfig) -> bros.SubscriptionId fails { bros.TransportError } {
-        let value = std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+        let value = std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
             try open_loopback_endpoint(mut active, domain, slot, peer_slot, config, false)
         })?
         bros.SubscriptionId { value }
     }
 
     fn unsubscribe(id: bros.SubscriptionId) fails { bros.TransportError } {
-        let removed = std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
-            let .Some(endpoint) = active else { return false }
-            if endpoint.id != id.value || endpoint.publisher { return false }
-            active = .None
+        let removed = std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+            let .Some(offset) = find_loopback_endpoint(active, id.value, false) else { return false }
+            close_loopback_slot(move std.mem.take(mut active[offset]))
             true
         })
         if !removed { fail .UnknownSubscription }
     }
 
     fn publish(id: bros.PublisherId, payload: [u8]) fails { bros.TransportError } {
-        std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+        std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
             try {
-                let previous = active.take()
-                let .Some(endpoint) = move previous else { fail bros.TransportError.UnknownPublisher }
-                defer { active = .Some(move endpoint) }
-                if endpoint.id != id.value || !endpoint.publisher { fail bros.TransportError.UnknownPublisher }
-                endpoint.session.publish(meta, user, payload)?
+                let .Some(offset) = find_loopback_endpoint(active, id.value, true) else { fail bros.TransportError.UnknownPublisher }
+                pump_loopback_others(mut active, offset, primary)
+                let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownPublisher }
+                defer put_loopback_slot(mut active[offset], move endpoint)
+                if endpoint.extra is .Some(sockets) {
+                    endpoint.session.publish(sockets.meta, sockets.user, payload)?
+                } else {
+                    endpoint.session.publish(primary.meta, primary.user, payload)?
+                }
             }
         })?
     }
 
     fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
-        std.sync.Shared.with_mutex(state, |mut active: Option<LoopbackEndpoint>| {
+        std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
             try {
-                let previous = active.take()
-                let .Some(endpoint) = move previous else { fail bros.TransportError.UnknownSubscription }
-                defer { active = .Some(move endpoint) }
-                if endpoint.id != id.value || endpoint.publisher { fail bros.TransportError.UnknownSubscription }
-                endpoint.session.take(meta, user)?
+                let .Some(offset) = find_loopback_endpoint(active, id.value, false) else { fail bros.TransportError.UnknownSubscription }
+                pump_loopback_others(mut active, offset, primary)
+                let .Some(endpoint) = move std.mem.take(mut active[offset]) else { fail bros.TransportError.UnknownSubscription }
+                defer put_loopback_slot(mut active[offset], move endpoint)
+                if endpoint.extra is .Some(sockets) {
+                    endpoint.session.take(sockets.meta, sockets.user)?
+                } else {
+                    endpoint.session.take(primary.meta, primary.user)?
+                }
             }
         })?
     }
