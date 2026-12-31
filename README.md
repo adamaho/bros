@@ -1048,6 +1048,42 @@ To repeat either direction with reliable QoS, change the stock CLI option
 to `--qos-reliability reliable` and append `--reliable` to the `/typed`
 command. A best-effort publisher cannot satisfy a reliable subscription.
 
+To verify `Publisher.wait_for_all_acked` with a stock reliable reader, build
+the acknowledgment probe and run both peers in a fresh isolated container:
+
+```sh
+blood build typed_loopback.ack_probe.main -o .blood/ack-probe
+docker run --rm -it --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/ack-probe:/ack-probe:ro" ros:lyrical-ros-base bash
+```
+
+Inside the container:
+
+```bash
+(
+  set -eu
+  export PYTHONUNBUFFERED=1
+  coproc {
+    exec ros2 topic echo /publisher_ack_probe std_msgs/msg/String \
+      --no-daemon --qos-reliability reliable --csv
+  }
+  reader=$COPROC_PID
+  trap 'kill "$reader" 2>/dev/null || true' EXIT
+  /ack-probe
+  IFS= read -r -t 5 received <&"${COPROC[0]}"
+  test "$received" = publisher-ack-wire-probe
+  printf 'stock received: %s\n' "$received"
+)
+```
+
+The probe waits for one discovery match, publishes one String, observes a
+pending acknowledgment with a zero timeout, then waits for completion with
+the reader still matched. The stock CLI must print the exact String. Keep
+the reader running through the wait: disconnecting also clears its pending
+acknowledgments. The DDS acknowledgment and the CLI's receipt are separate
+checks.
+
 For the Lyrical `NavSatFix` and `BatteryState` codecs, use the same isolated
 container setup. In separate runs, send stock messages to the Blood peer:
 

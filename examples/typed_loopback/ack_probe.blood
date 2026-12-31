@@ -1,0 +1,49 @@
+namespace typed_loopback.ack_probe
+
+priv const TOPIC: str = "/publisher_ack_probe"
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try {
+            provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, bros.dds.Loopback(0, 1, 0) } {
+                let node = bros.Node.new("ack_probe", "/")?
+                let publisher = node.create_publisher<bros.std_msgs.msg.String>(TOPIC, bros.QoS.default())?
+                defer publisher.destroy()?
+
+                let discovery = std.time.Timer.start()
+                while publisher.subscription_count()? == 0 && discovery.elapsed_ms() < 10_000 {
+                    bros.Transport.poll()?
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                if publisher.subscription_count()? != 1 {
+                    fail bros.TransportError.Backend { message: "expected one matched stock reader" }
+                }
+                std.sys.Stdio.write_out("matched one reliable reader\n")?
+
+                publisher.publish(bros.std_msgs.msg.String { data: "publisher-ack-wire-probe" })?
+                if publisher.wait_for_all_acked(std.time.millis(0))? {
+                    fail bros.TransportError.Backend { message: "expected the sample to still be pending on the first check" }
+                }
+                std.sys.Stdio.write_out("sample pending after discovery\n")?
+
+                if !publisher.wait_for_all_acked(std.time.millis(5_000))? {
+                    fail bros.TransportError.Backend { message: "timed out waiting for the stock reader ACK" }
+                }
+                if publisher.subscription_count()? != 1 {
+                    fail bros.TransportError.Backend { message: "reader disconnected before acknowledgment could be confirmed" }
+                }
+                std.sys.Stdio.write_out("sample acknowledged while the reader remained matched\n")?
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("ack-probe: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("ack-probe: endpoint, message, or I/O error")
+                1
+            },
+        }
+    }
+}
