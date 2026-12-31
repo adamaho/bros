@@ -1,0 +1,112 @@
+namespace bros.dds
+
+test "DDS reliable Image repairs a dropped DATA_FRAG before delivering the next sequence" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_user)
+        let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_user)
+        let pub_relay = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_relay)
+        let sub_relay = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_relay)
+        let pub_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(pub_user)?)
+        let sub_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(sub_user)?)
+
+        let config = bros.EndpointConfig {
+            topic: "/repair_image", type_name: "sensor_msgs/msg/Image", qos: bros.QoS.default(),
+        }
+        let writer = Session.new(REPAIR_WRITER, 100, 0, 1, config, true)?
+        let reader = Session.new(REPAIR_READER, 100, 1, 0, config, false)?
+        // Advertise the relay ports so the test decides which user datagrams reach each session.
+        let writer_endpoint = repair_endpoint()
+        writer_endpoint.topic_name = "rt/repair_image"
+        writer_endpoint.type_name = "sensor_msgs::msg::dds_::Image_"
+        writer_endpoint.unicast[0].port = std.sys.Net.local_port(pub_relay)?
+        let reader_endpoint = writer_endpoint.clone()
+        reader_endpoint.endpoint_guid = reader.endpoint_guid()
+        reader_endpoint.unicast[0].port = std.sys.Net.local_port(sub_relay)?
+        session_test_match(mut writer, REPAIR_READER, [reader_endpoint])?
+        session_test_match(mut reader, REPAIR_WRITER, [writer_endpoint])?
+        assert writer.matched() && reader.matched()
+        writer.poll(meta, pub_user)?
+        let empty_beat = session_test_datagram(sub_relay)?
+        assert bros.rtps.parse_heartbeat(repair_submessage(empty_beat, REPAIR_WRITER, REPAIR_READER)?)?.last_sn == 0
+
+        let image = bros.sensor_msgs.msg.Image {
+            header: bros.std_msgs.msg.Header {
+                stamp: bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 2 },
+                frame_id: "repair_camera",
+            },
+            height: 1, width: 4, encoding: "mono8", is_bigendian: 0, step: 4, data: [1, 2, 3, 4],
+        }
+        let first = image.encode()?
+        writer.publish(meta, pub_user, first)?
+        bros.udp.send(sub_relay, sub_addr, session_test_datagram(sub_relay)?)?
+        assert reader.take(meta, sub_user)? == .Some(first)
+
+        image.height = 250
+        image.width = 400
+        image.step = 400
+        image.data = Vec.filled(100_000, 0)
+        for offset in 0..image.data.len() { image.data[offset] = (offset % 251).to_u8() }
+        let large = image.encode()?
+        assert (try writer.publish(meta, pub_user, large)).is_ok()
+        for number in 1..=2 {
+            let packet = session_test_datagram(sub_relay)?
+            let frag = bros.rtps.parse_data_frag(repair_submessage(packet, REPAIR_WRITER, REPAIR_READER)?)?
+            assert frag.reader_id == SAMPLE_READER_ID && frag.writer_id == SAMPLE_WRITER_ID
+            assert frag.writer_sn == 2 && frag.sample_size.to_u64() == large.len()
+            assert frag.fragment_starting_num == number.to_u32() && frag.fragments_in_submessage == 1
+            // Drop the second fragment before the reader's socket receives it.
+            if number == 1 { bros.udp.send(sub_relay, sub_addr, packet)? }
+        }
+
+        image.height = 1
+        image.width = 4
+        image.step = 4
+        image.data = [5, 6, 7, 8]
+        let later = image.encode()?
+        writer.publish(meta, pub_user, later)?
+        let third = session_test_datagram(sub_relay)?
+        assert bros.rtps.parse_data(repair_submessage(third, REPAIR_WRITER, REPAIR_READER)?)?.writer_sn == 3
+        bros.udp.send(sub_relay, sub_addr, third)?
+        assert reader.take(meta, sub_user)?.is_none()
+
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        writer.poll(meta, pub_user)?
+        let heartbeat = session_test_datagram(sub_relay)?
+        assert bros.rtps.parse_heartbeat(repair_submessage(heartbeat, REPAIR_WRITER, REPAIR_READER)?)?.last_sn == 3
+        bros.udp.send(sub_relay, sub_addr, heartbeat)?
+        assert reader.take(meta, sub_user)?.is_none()
+        let request = session_test_datagram(pub_relay)?
+        let ack = bros.rtps.parse_acknack(repair_submessage(request, REPAIR_READER, REPAIR_WRITER)?)?
+        assert ack.reader_id == SAMPLE_READER_ID && ack.writer_id == SAMPLE_WRITER_ID && !ack.final_flag
+        assert ack.reader_sn_state.base() == 2 && ack.reader_sn_state.num_bits() == 1 && ack.reader_sn_state.requests(2)
+
+        // A whole-sequence ACKNACK replays both fragments, including the one already received.
+        bros.udp.send(pub_relay, pub_addr, request)?
+        writer.poll(meta, pub_user)?
+        for number in 1..=2 {
+            let packet = session_test_datagram(sub_relay)?
+            let frag = bros.rtps.parse_data_frag(repair_submessage(packet, REPAIR_WRITER, REPAIR_READER)?)?
+            assert frag.writer_sn == 2 && frag.fragment_starting_num == number.to_u32()
+            bros.udp.send(sub_relay, sub_addr, packet)?
+            if number == 1 { assert reader.take(meta, sub_user)?.is_none() }
+        }
+        let repair_beat = session_test_datagram(sub_relay)?
+        bros.udp.send(sub_relay, sub_addr, repair_beat)?
+        let .Some(repaired) = reader.take_sample(meta, sub_user)? else { fail std.Malformed { at: 0 } }
+        let .Some(buffered) = reader.take_sample(meta, sub_user)? else { fail std.Malformed { at: 0 } }
+        assert repaired.identity.writer_guid == writer.endpoint_guid() && repaired.identity.sequence_number == 2
+        assert buffered.identity.writer_guid == writer.endpoint_guid() && buffered.identity.sequence_number == 3
+        assert repaired.payload == large && buffered.payload == later
+        assert reader.take(meta, sub_user)?.is_none()
+
+        let cumulative = session_test_datagram(pub_relay)?
+        let complete = bros.rtps.parse_acknack(repair_submessage(cumulative, REPAIR_READER, REPAIR_WRITER)?)?
+        assert complete.final_flag && complete.reader_sn_state.base() == 4 && complete.reader_sn_state.num_bits() == 0
+    }
+}
