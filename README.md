@@ -105,6 +105,14 @@ as `take()` and also returns `MessageInfo.source_timestamp_ns` from the writer's
 RTPS `INFO_TS`. The value is zero when unavailable, as with in-memory delivery
 or unstamped DDS data.
 
+DDS topic publications use middleware wall time, and reliable replay and
+repairs preserve the original timestamp. If the wall time is outside the
+signed 32-bit RTPS seconds range, infinite-lifespan topics still publish
+without `INFO_TS`; publications with a finite, nonzero lifespan still reject
+that wall time. A serialized topic payload fits in one IPv4 UDP DATA datagram
+up to 65,435 bytes with `INFO_TS` or 65,447 bytes without it. Larger topic
+payloads use DATA_FRAG.
+
 `lib.blood` emits unpadded little-endian CDR1 and accepts that representation
 and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
 0.11.11 (`Stores.ROS2_LYRICAL`) and were independently confirmed with

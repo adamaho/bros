@@ -504,7 +504,7 @@ test "DDS topic timestamps fit the UDP budget and survive fragment repairs with 
             if reliability is .Reliable { let _ = session_test_datagram(sub_user)? }
 
             let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES - 12 + 1, 0)
-            provide { SessionTestWallClock } {
+            provide { SessionTestWallClock(2_000_000_000) } {
                 publish_session_user(mut writer, pub_user, payload[..payload.len() - 1])?
             }
             let packet = session_test_datagram(sub_user)?
@@ -513,7 +513,7 @@ test "DDS topic timestamps fit the UDP budget and survive fragment repairs with 
             assert data.writer_sn == 1 && data.payload.len() == payload.len() - 1
 
             std.sys.Clock.Test.advance(std.time.nanos(62_500_000))
-            provide { SessionTestWallClock } {
+            provide { SessionTestWallClock(2_000_000_000) } {
                 publish_session_user(mut writer, pub_user, payload)?
             }
             let first = session_test_datagram(sub_user)?
@@ -546,10 +546,58 @@ test "DDS topic timestamps fit the UDP budget and survive fragment repairs with 
     }
 }
 
-priv layer SessionTestWallClock: std.sys.Clock needs { std.sys.Clock.TestControl } {
+test "DDS infinite lifespan omits INFO_TS only outside the signed RTPS seconds range" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move pub_user)
+        let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sub_user)
+        let local: [u8; 12] = [1; 12]
+        let remote: [u8; 12] = [2; 12]
+        let reader = packet_guid(remote, SAMPLE_READER_ID)
+        let config = session_config()
+        config.qos = bros.QoS.default()
+        let writer = Session.new(local, 100, 0, 1, config, true)?
+        session_test_match(mut writer, remote, [
+            session_test_endpoint(reader, std.sys.Net.local_port(sub_user)?, .Reliable),
+        ])?
+
+        let earliest = std.i32.MIN.to_i64() * 1_000_000_000
+        let latest = (std.i32.MAX.to_i64() + 1) * 1_000_000_000 - 1
+        let cases: [(i64, Option<i64>, u64); 4] = [
+            (earliest - 1, .None, MAX_SAMPLE_BYTES),
+            (earliest, .Some(earliest), MAX_SAMPLE_BYTES - 12),
+            (latest, .Some(latest), MAX_SAMPLE_BYTES - 12),
+            (latest + 1, .None, MAX_SAMPLE_BYTES),
+        ]
+        let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES, 0)
+        payload[1] = 1
+        for index in 0..cases.len() {
+            let (wall_ns, timestamp, size) = cases[index]
+            provide { SessionTestWallClock(wall_ns) } {
+                publish_session_user(mut writer, pub_user, payload[..size])?
+            }
+            let packet = session_test_datagram(sub_user)?
+            assert packet.len() == SESSION_MAX_DATAGRAM
+            let data = bros.rtps.parse_data(writer_test_sub(packet, reader, timestamp)?)?
+            assert data.writer_sn == (index + 1).to_i64() && std.bytes.eq(data.payload, payload[..size])
+        }
+
+        config.qos.lifespan_ns = .Some(1_000_000_000)
+        let finite_writer = Session.new(local, 100, 0, 1, config, true)?
+        for wall_ns in [earliest - 1, latest + 1] {
+            provide { SessionTestWallClock(wall_ns) } {
+                assert (try publish_session_user(mut finite_writer, pub_user, [0, 1, 0, 0])) is
+                    .Err(bros.TransportError.Backend { message: "DDS loopback publish: packet or sequence out of range" })
+            }
+        }
+    }
+}
+
+priv layer SessionTestWallClock(start_ns: i64): std.sys.Clock needs { std.sys.Clock.TestControl } {
     fn now() -> u64 { std.sys.Clock.Test.reading() }
     fn wall() -> std.time.Timestamp {
-        std.time.Timestamp { ns: 2_000_000_000 + std.sys.Clock.Test.reading().to_i64() }
+        std.time.Timestamp { ns: start_ns + std.sys.Clock.Test.reading().to_i64() }
     }
     fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
     fn sleep(duration: std.time.Duration) { std.sys.Clock.Test.advance(duration) }
