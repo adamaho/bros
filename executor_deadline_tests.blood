@@ -127,6 +127,50 @@ test "deadline executor rotates between ready samples and three ready statuses" 
     }
 }
 
+test "deadline executor rotates after consuming malformed samples" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("node", "/")?
+        let qos = QoS { deadline_ns: .Some(1_000_000), ..QoS.keep_last(2) }
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("input", qos)?
+        defer publisher.destroy()?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", qos)?
+        defer subscription.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let endpoints = [publisher.offered_deadline_endpoint()]
+        let order = DeadlineSpinOrder.new()
+        let poll = std.time.nanos(0)
+        Transport.publish(publisher.id, [0])?
+        Transport.publish(publisher.id, [0])?
+
+        for expected in [1u32, 2u32] {
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let malformed = try {
+                spin_once_with_deadlines(
+                    .Some(subscription), endpoints, mut order, poll, cancellation,
+                    { _ => assert false }, { _, _ => assert false },
+                )?
+                false
+            } catch {
+                std.Malformed { .. } => true,
+                _ => ?,
+            }
+            assert malformed
+
+            let due = spin_once_with_deadlines(
+                .Some(subscription), endpoints, mut order, poll, cancellation,
+                { _ => assert false },
+                { index, status =>
+                    assert index == 0
+                    assert status == DeadlineMissedStatus { total_count: expected, total_count_change: 1 }
+                },
+            )?
+            assert due is .Dispatched
+        }
+        assert subscription.take()?.is_none()
+    }
+}
+
 priv layer ShutdownOnDeadlineSleep(context: Context): std.sys.Clock needs { std.sys.Clock.TestControl } {
     fn now() -> u64 { std.sys.Clock.Test.reading() }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }

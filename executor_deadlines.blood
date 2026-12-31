@@ -27,9 +27,10 @@ pub fn DeadlineSpinOrder.new() -> DeadlineSpinOrder {
 
 /// Dispatch at most one callback for a sample or a missed deadline. The optional
 /// subscription goes first initially, followed by the deadline endpoints in
-/// slice order. Keep `order` across calls to resume just after the last dispatch.
+/// slice order. Keep `order` across calls to resume just after the last take.
 /// `on_deadline` receives the zero-based index into `endpoints` and the status.
-/// A failing callback still consumes its work and advances the order.
+/// A failing callback or a malformed sample still consumes its work and
+/// advances the order.
 ///
 /// Supply the transport that created the handles and its matching DeadlineEvents
 /// provider. Use a single consumer per source. Transport polling precedes each
@@ -64,10 +65,19 @@ pub fn spin_once_with_deadlines<M: Message>(
             if cancellation.is_cancelled() { return .Cancelled }
             let next = (slot + 1) % count
             if slot == 0 && subscription is .Some(incoming) {
-                let result = dispatch_sample(incoming) { message =>
-                    order.next_slot = next
-                    on_message(message)?
-                }?
+                let result = try {
+                    dispatch_sample(incoming) { message =>
+                        order.next_slot = next
+                        on_message(message)?
+                    }?
+                } catch {
+                    std.Malformed { at } => {
+                        // Decoding fails only after the transport has taken the sample.
+                        order.next_slot = next
+                        fail std.Malformed { at }
+                    },
+                    _ => ?,
+                }
                 if !(result is .Idle) { return result }
             } else {
                 let index = slot - message_slots
