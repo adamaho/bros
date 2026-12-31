@@ -64,22 +64,32 @@ test "node declaration batches keep earlier entries and stop at the first failur
 test "node can ignore parameter overrides for one declaration or a batch without consuming them" {
     let node = Node.with_ros_arguments("camera", "/", parse_ros_arguments([
         "--ros-args", "-p", "camera.rate:=42", "-p", "camera.mode:=fast", "-p", "camera.limit:=high",
+        "-p", "camera:camera.rate:=43", "-p", "other:camera.unmatched:=1",
     ])?)?
+    assert Node.new("camera", "/")?.get_parameter_overrides().len() == 0
+    assert node.get_parameter_overrides().len() == 3
+    assert node.get_parameter_overrides().get("camera.rate")? is .Integer(43)
+    assert node.get_parameter_overrides().get("camera.mode")? is .String("fast")
+    assert !node.has_parameter("camera.rate")
+
     let dynamic = parameters.Descriptor { dynamic_typing: true }
     assert node.declare_parameter("camera.rate", .Integer(10), dynamic, true)? is .Integer(10)
+    assert node.get_parameter_overrides().get("camera.rate")? is .Integer(43)
     node.undeclare_parameter("camera.rate")?
+    assert node.get_parameter_overrides().get("camera.rate")? is .Integer(43)
 
     let overridden = node.declare_parameters("camera", [
         parameters.Declaration { name: "rate", value: .Integer(20) },
         parameters.Declaration { name: "mode", value: .Integer(1), descriptor: dynamic },
     ])?
-    assert overridden[0] is .Integer(42) && overridden[1] is .String("fast")
+    assert overridden[0] is .Integer(43) && overridden[1] is .String("fast")
 
     let ignored = node.declare_parameters("camera", [
         parameters.Declaration { name: "limit", value: .Integer(2) },
     ], true)?
     assert ignored[0] is .Integer(2)
     assert node.get_parameter("camera.limit")? is .Integer(2)
+    assert node.get_parameter_overrides().get("camera.limit")? is .String("high")
 }
 
 test "node parameter batches roll back when a later parameter is read-only" {
@@ -236,11 +246,17 @@ test "node fallback queries ignore undeclared overrides and see dynamic deletion
     assert node.get_parameter_or("camera.rate", fallback) is .Integer(42)
     assert node.get_parameters_by_prefix("camera").contains("rate")
 
+    let updated = node.set_parameter(parameters.Parameter { name: "camera.rate", value: .Integer(21) })?
+    assert updated.successful && node.get_parameter("camera.rate")? is .Integer(21)
+    assert node.get_parameter_overrides().get("camera.rate")? is .Integer(42)
+
     let removed = node.set_parameter(parameters.Parameter { name: "camera.rate", value: .NotSet })?
     assert removed.successful && !node.has_parameter("camera.rate")
     assert node.get_parameters_by_prefix("camera").len() == 0
     assert node.get_parameter_or("camera.rate", fallback) is .String("fallback")
     assert !node.has_parameter("camera.rate")
+    assert node.get_parameter_overrides().get("camera.rate")? is .Integer(42)
+    assert node.declare_parameter("camera.rate", .Integer(20), descriptor)? is .Integer(42)
 }
 
 test "node queries distinguish undeclared names from empty requests and NOT_SET" {

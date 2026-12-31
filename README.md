@@ -44,6 +44,11 @@ Pass `true` as the last argument to `Node.declare_parameter` or
 `Node.declare_parameters` to ignore configured overrides during that call.
 Those overrides remain available for later declarations.
 
+`Node.get_parameter_overrides()` borrows the map of resolved initial overrides
+by full parameter name, including names that have never been declared. As in
+Lyrical's `NodeParametersInterface`, ignoring an override, updating a value,
+or deleting a declaration leaves the override map unchanged.
+
 `Node.has_parameter` checks for an existing declaration on that node.
 `Node.undeclare_parameter` removes a writable, dynamically typed parameter.
 It returns `NotDeclared` for an absent name, `ReadOnly` for a read-only
