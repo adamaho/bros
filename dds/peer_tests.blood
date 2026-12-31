@@ -339,6 +339,44 @@ test "peer validates retirement GUIDs and prevents an older live sample from rev
     assert peer.endpoints().len() == 1
 }
 
+test "peer rejects conflicting or malformed disposal DATA despite a valid inline key hash" {
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), false)?
+    let endpoint = match_endpoint([0, 0, 1, 3])
+    let spdp = match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?
+    spdp.push_bytes(match_sedp(endpoint, true, [0; 4], 1)?)
+    peer.observe(spdp)?
+    assert peer.endpoints().len() == 1
+
+    let conflicting = bros.rtps.encode_sedp(match_endpoint([0, 0, 2, 3]), .Publication)?
+    let payload = bros.rtps.encode_sedp(endpoint, .Publication)?
+    let malformed = payload.view_of()[..(payload.len() - 4)] // Missing PID_SENTINEL.
+    for serialized in [conflicting.view_of(), malformed] {
+        let packet = match_packet(MATCH_REMOTE)
+        let retirement = match_retirement(3, 2, .Some(endpoint.endpoint_guid), serialized)
+        retirement[1] = 7 // DATA and inline QoS, rather than serialized key.
+        retirement[31] = 1 // Disposed.
+        packet.push_bytes(retirement)
+        packet.push_bytes(match_heartbeat(1, 2, false, false)?)
+        assert (try peer.observe(packet)) is .Err(std.Malformed { .. })
+        assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == endpoint.endpoint_guid
+    }
+
+    let beat = match_packet(MATCH_REMOTE)
+    beat.push_bytes(match_heartbeat(1, 2, false, false)?)
+    let .Some(missing) = peer.observe(beat)? else { fail std.Malformed { at: 0 } }
+    assert missing.count == 1 && !missing.final_flag && missing.reader_sn_state.requests(2)
+
+    let packet = match_packet(MATCH_REMOTE)
+    let retirement = match_retirement(3, 2, .Some(endpoint.endpoint_guid), payload)
+    retirement[1] = 7
+    retirement[31] = 1
+    packet.push_bytes(retirement)
+    packet.push_bytes(match_heartbeat(1, 2, false, false)?)
+    let .Some(ack) = peer.observe(packet)? else { fail std.Malformed { at: 0 } }
+    assert ack.count == 2 && ack.final_flag && ack.reader_sn_state.base() == 3
+    assert peer.endpoints().is_empty()
+}
+
 test "peer retains at most 32 unique endpoints without stalling discovery ACKs" {
     let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), false)?
     peer.observe(match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?)?
