@@ -51,6 +51,43 @@ per scan and Node/Memory averaged 24.08–24.44 µs. All twelve trial checksums
 matched. The original CPU 5 trials show why the small timing difference
 should be interpreted cautiously.
 
+## Square-room scan optimization
+
+The same benchmark compares `8d2b622` (general segment raycasting for the
+square room) with `room_scan` projecting each shared corner once per beam.
+Both versions test the four walls in the same order, using the same segment
+intersection and sensor range filter. The timings include scan production,
+handoff and point-cloud projection.
+
+Build `burger_sim.sensor_benchmark.main` at each revision with Blood 0.0.28
+(`de7e0ab5`, store `b6a0044a`), `BLOOD_JOBS=1`, and distinct output paths.
+Run the two executables in four pairs, reversing which revision runs first
+in alternating pairs. The reported comparison was pinned to logical CPU 3
+on a shared Intel Core i7-7700K running Linux 7.0.0-48-generic.
+
+Each cell gives the baseline / optimized median of six trial means, in
+µs/scan. The last row is the median of the four run medians.
+
+| Pair | SensorQueue | Node/Memory |
+| --- | ---: | ---: |
+| 1 | 23.86 / 20.89 | 24.42 / 21.11 |
+| 2 | 24.66 / 21.03 | 24.96 / 21.52 |
+| 3 | 24.33 / 23.50 | 24.65 / 21.70 |
+| 4 | 29.01 / 26.92 | 31.36 / 27.46 |
+| Median | 24.49 / 22.27 | 24.81 / 21.61 |
+
+The optimized version was faster in every pair on both paths, with median
+reductions of 9.1% for SensorQueue and 12.9% for Node/Memory. Host timing
+varied across pairs. Allocation sizes and counts matched the previous
+results, and all runs passed the benchmark's cloud CDR and checksum checks
+with the same checksum (`1678131202488555`).
+
+The [differential tests](../../sim/lidar_tests.blood) compare complete
+`LaserScan` CDR with general raycasting at 3,983 poses, including the moving
+Burger trajectory, points on and outside the walls, corners, nearly parallel
+rays, blind-zone and sensor range boundaries, an `f32` rounding midpoint, and
+large or non-finite coordinates and headings.
+
 ## Limits
 
 This is a same-thread, one-reader, immediate-take comparison. It omits wall-clock

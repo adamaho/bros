@@ -3,6 +3,7 @@ namespace bros.sim
 // Horizontal scan geometry from the TurtleBot3 Burger Gazebo model.
 priv const RAY_COUNT: u64 = 360
 priv const ANGLE_MAX: f64 = 6.28
+priv const ANGLE_INCREMENT: f64 = ANGLE_MAX / (RAY_COUNT - 1).to_f64()
 priv const RANGE_MIN: f64 = 0.12
 priv const RANGE_MAX: f64 = 3.5
 priv const ROUNDING_TOLERANCE: f64 = 8.0 * std.f64.EPSILON
@@ -19,28 +20,34 @@ pub struct Segment {
 /// rays rotate counterclockwise. No return, including an occluding hit
 /// outside the sensor's range, is represented by positive infinity.
 pub fn lidar_scan(x: f64, y: f64, yaw: f64, stamp: bros.builtin_interfaces.msg.Time, walls: [Segment]) -> bros.sensor_msgs.msg.LaserScan {
-    let angle_increment = ANGLE_MAX / (RAY_COUNT - 1).to_f64()
     let ranges = Vec.with_capacity<f32>(RAY_COUNT)
     for i in 0..RAY_COUNT {
-        let (dy, dx) = std.f64.sin_cos(yaw + i.to_f64() * angle_increment)
+        let (dy, dx) = std.f64.sin_cos(yaw + i.to_f64() * ANGLE_INCREMENT)
         let nearest = std.f64.INFINITY
         for wall in walls {
             let distance = hit_distance(x, y, dx, dy, wall)
             nearest = std.f64.min(nearest, distance)
         }
-        let range = if nearest >= RANGE_MIN * (1.0 - ROUNDING_TOLERANCE) &&
-            nearest <= RANGE_MAX * (1.0 + ROUNDING_TOLERANCE) {
-            std.f64.clamp(nearest, RANGE_MIN, RANGE_MAX).to_f32()
-        } else {
-            std.f32.INFINITY
-        }
-        ranges.push(range)
+        ranges.push(sensor_range(nearest))
     }
+    scan_message(stamp, move ranges)
+}
+
+priv fn sensor_range(nearest: f64) -> f32 {
+    if nearest >= RANGE_MIN * (1.0 - ROUNDING_TOLERANCE) &&
+        nearest <= RANGE_MAX * (1.0 + ROUNDING_TOLERANCE) {
+        std.f64.clamp(nearest, RANGE_MIN, RANGE_MAX).to_f32()
+    } else {
+        std.f32.INFINITY
+    }
+}
+
+priv fn scan_message(stamp: bros.builtin_interfaces.msg.Time, move ranges: Vec<f32>) -> bros.sensor_msgs.msg.LaserScan {
     bros.sensor_msgs.msg.LaserScan {
         header: bros.std_msgs.msg.Header { stamp, frame_id: "base_scan" },
         angle_min: 0.0,
         angle_max: ANGLE_MAX.to_f32(),
-        angle_increment: angle_increment.to_f32(),
+        angle_increment: ANGLE_INCREMENT.to_f32(),
         time_increment: 0.0,
         scan_time: 0.2,
         range_min: RANGE_MIN.to_f32(),
@@ -53,7 +60,26 @@ pub fn lidar_scan(x: f64, y: f64, yaw: f64, stamp: bros.builtin_interfaces.msg.T
 /// Scan the four walls of a square room spanning [-2, 2] meters on both axes.
 pub fn room_scan(x: f64, y: f64, yaw: f64, stamp: bros.builtin_interfaces.msg.Time) -> bros.sensor_msgs.msg.LaserScan {
     let walls = room_walls()
-    lidar_scan(x, y, yaw, stamp, walls[..])
+    let west = walls[0].start[0] - x
+    let south = walls[0].start[1] - y
+    let east = walls[2].start[0] - x
+    let north = walls[2].start[1] - y
+    let ranges = Vec.with_capacity<f32>(RAY_COUNT)
+    for i in 0..RAY_COUNT {
+        let (dy, dx) = std.f64.sin_cos(yaw + i.to_f64() * ANGLE_INCREMENT)
+        // A corner belongs to two walls. Project it once, then use the same
+        // intersection and wall order as the general segment path.
+        let sw = project_endpoint(dx, dy, west, south)
+        let se = project_endpoint(dx, dy, east, south)
+        let ne = project_endpoint(dx, dy, east, north)
+        let nw = project_endpoint(dx, dy, west, north)
+        let nearest = projected_hit(sw, se)
+        nearest = std.f64.min(nearest, projected_hit(se, ne))
+        nearest = std.f64.min(nearest, projected_hit(ne, nw))
+        nearest = std.f64.min(nearest, projected_hit(nw, sw))
+        ranges.push(sensor_range(nearest))
+    }
+    scan_message(stamp, move ranges)
 }
 
 priv fn room_walls() -> [Segment; 4] {
@@ -66,14 +92,24 @@ priv fn room_walls() -> [Segment; 4] {
 }
 
 priv fn hit_distance(x: f64, y: f64, dx: f64, dy: f64, wall: Segment) -> f64 {
-    let start_x = wall.start[0] - x
-    let start_y = wall.start[1] - y
-    let end_x = wall.end[0] - x
-    let end_y = wall.end[1] - y
-    let start_side = ray_side(dx, dy, start_x, start_y)
-    let end_side = ray_side(dx, dy, end_x, end_y)
-    let start = start_x * dx + start_y * dy
-    let end = end_x * dx + end_y * dy
+    let start = project_endpoint(dx, dy, wall.start[0] - x, wall.start[1] - y)
+    let end = project_endpoint(dx, dy, wall.end[0] - x, wall.end[1] - y)
+    projected_hit(start, end)
+}
+
+@derive(Copy)
+priv struct RayProjection {
+    side: f64
+    along: f64
+}
+
+priv fn project_endpoint(dx: f64, dy: f64, x: f64, y: f64) -> RayProjection {
+    RayProjection { side: ray_side(dx, dy, x, y), along: x * dx + y * dy }
+}
+
+priv fn projected_hit(first: RayProjection, last: RayProjection) -> f64 {
+    let RayProjection { side: start_side, along: start } = first
+    let RayProjection { side: end_side, along: end } = last
     if start_side == 0.0 && end_side == 0.0 {
         // Collinear: project both endpoints and take the start of the overlap.
         if std.f64.max(start, end) < 0.0 { return std.f64.INFINITY }
