@@ -61,7 +61,7 @@ test "context loads Lyrical scoped YAML fixtures through the injected filesystem
     assert root.declare_parameter("param_name", .String(""), descriptor)? is .String("value")
 }
 
-test "context applies repeated parameter files and command-line declarations in argument order" {
+test "context merges files and CLI overrides in argv order within a Lyrical selector group" {
     let context = provide { std.sys.MemFs } {
         std.sys.write_text("/first.yaml", """
             node:
@@ -71,7 +71,7 @@ test "context applies repeated parameter files and command-line declarations in 
                 cli_last: 11
             """)?
         std.sys.write_text("/last.yaml", """
-            /node:
+            node:
               ros__parameters:
                 rate: 20
                 cli_last: 21
@@ -88,6 +88,39 @@ test "context applies repeated parameter files and command-line declarations in 
     assert node.declare_parameter("rate", .Integer(0), descriptor)? is .Integer(20)
     assert node.declare_parameter("cli_last", .Integer(0), descriptor)? is .Integer(3)
     assert node.declare_parameter("first_only", .Bool(false), descriptor)? is .Bool(true)
+}
+
+test "context uses stock Lyrical precedence for mixed YAML and CLI selectors" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/relative.yaml", "node:\n  ros__parameters:\n    rate: 10\n")?
+        std.sys.write_text("/absolute.yaml", "/node:\n  ros__parameters:\n    rate: 20\n")?
+        std.sys.write_text("/empty.yaml", "node:\n  ros__parameters: {}\n")?
+        std.sys.write_text("/both.yaml", "/node:\n  ros__parameters:\n    rate: 20\nnode:\n  ros__parameters:\n    rate: 10\n")?
+        let cases: Vec<(Vec<str>, i64)> = [
+            // The unscoped CLI group is first, so the file group wins even
+            // after the last CLI flag updates the unscoped value to 2.
+            (["-p", "rate:=1", "--params-file", "/relative.yaml", "-p", "rate:=2"], 10),
+            // The file group is first in this case. `node:` updates that
+            // relative group in place; the unscoped group's 2 still wins.
+            (["--params-file", "/relative.yaml", "-p", "rate:=2", "-p", "node:rate:=3"], 2),
+            // `node:` and `/node` both match /node, but are separate groups.
+            (["-p", "node:rate:=1", "--params-file", "/absolute.yaml", "-p", "node:rate:=2"], 20),
+            (["--params-file", "/absolute.yaml", "-p", "node:rate:=1", "--params-file", "/absolute.yaml"], 1),
+            (["--params-file", "/both.yaml"], 10),
+            // An empty group still establishes its position.
+            (["--params-file", "/empty.yaml", "-p", "rate:=1", "--params-file", "/relative.yaml"], 1),
+        ]
+        for (args, expected) in cases {
+            let argv: Vec<str> = ["--ros-args"]
+            argv.append_cloned(args)
+            let context = Context.init_with_files(argv)?
+            defer context.close()
+            let node = context.create_node("node", "/")?
+            let .Integer(rate) = node.declare_parameter("rate", .Integer(0), parameters.Descriptor {})?
+                else { assert false; return }
+            assert rate == expected
+        }
+    }
 }
 
 test "context initialization reports unreadable and invalid parameter files before creating nodes" {

@@ -30,33 +30,32 @@ priv struct ArgumentRemap {
     priv target: str
 }
 
-priv enum ArgumentParameter {
-    Rule { scope: str, name: str, value: parameters.Value },
-    File { nodes: Map<str, Vec<parameters.Parameter>> },
+priv struct ArgumentParameter {
+    scope: str
+    parameter: parameters.Parameter
 }
 
 priv service ParameterFileReader {
-    fn load(path: str, index: u64) -> ArgumentParameter fails { RosArgumentError }
+    fn load(path: str, index: u64) -> Map<str, Vec<parameters.Parameter>> fails { RosArgumentError }
 }
 
 priv layer RejectParameterFiles: ParameterFileReader {
-    fn load(_path: str, index: u64) -> ArgumentParameter fails { RosArgumentError } {
+    fn load(_path: str, index: u64) -> Map<str, Vec<parameters.Parameter>> fails { RosArgumentError } {
         fail .ParameterFileRequiresFs { index }
     }
 }
 
 priv layer ReadParameterFiles: ParameterFileReader needs { std.sys.Fs } {
-    fn load(path: str, index: u64) -> ArgumentParameter fails { RosArgumentError } {
+    fn load(path: str, index: u64) -> Map<str, Vec<parameters.Parameter>> fails { RosArgumentError } {
         let text = std.sys.Fs.read_text(path) catch {
             std.sys.IoError { .. } => fail .UnreadableParameterFile { index },
             std.Malformed { at } => fail .InvalidParameterFileEncoding { index, at },
         }
-        let nodes = parameters.yaml.parse_document(text) catch {
+        parameters.yaml.parse_document(text) catch {
             parameters.yaml.Error.InvalidFile { line, .. } => fail .InvalidParameterFile { index, line },
             // parse_document does not take a selector.
             parameters.yaml.Error.InvalidSelector => fail .InvalidParameterFile { index, line: 1 },
         }
-        ArgumentParameter.File { nodes: move nodes }
     }
 }
 
@@ -64,7 +63,8 @@ pub struct RosArguments {
     /// Arguments outside ROS blocks, in their original order.
     pub non_ros: Vec<str>
     priv remaps: Vec<ArgumentRemap>
-    priv parameter_rules: Vec<ArgumentParameter>
+    // Map insertion order is the order in which selectors first appeared.
+    priv parameter_groups: Map<str, Vec<parameters.Parameter>>
 }
 
 /// Parse explicit ROS blocks, accepting -r/--remap and -p/--param.
@@ -81,7 +81,7 @@ pub fn parse_ros_arguments_with_files(args: [str]) -> RosArguments needs { std.s
 }
 
 priv fn parse_argument_blocks(args: [str]) -> RosArguments needs { ParameterFileReader } fails { RosArgumentError } {
-    let parsed = RosArguments { non_ros: [], remaps: [], parameter_rules: [] }
+    let parsed = RosArguments { non_ros: [], remaps: [], parameter_groups: Map.new() }
     let in_ros = false
     let index: u64 = 0
     while index < args.len() {
@@ -107,11 +107,16 @@ priv fn parse_argument_blocks(args: [str]) -> RosArguments needs { ParameterFile
                 let rule = parse_argument_remap(args[index], index)?
                 parsed.remaps.push(move rule)
             } else if arg == "--params-file" {
-                let file = ParameterFileReader.load(args[index], index)?
-                parsed.parameter_rules.push(move file)
+                let nodes = ParameterFileReader.load(args[index], index)?
+                parsed.parameter_groups = Map.union_with(move parsed.parameter_groups, move nodes,
+                    |move previous: Vec<parameters.Parameter>, move next: Vec<parameters.Parameter>| -> Vec<parameters.Parameter> {
+                        previous.append_move(move next)
+                        move previous
+                    })
             } else {
                 let rule = parse_argument_parameter(args[index], index)?
-                parsed.parameter_rules.push(move rule)
+                let ArgumentParameter { scope, parameter } = move rule
+                parsed.parameter_groups.push_entry(move scope, move parameter)
             }
         } else {
             fail .UnsupportedArgument { index }
@@ -146,7 +151,7 @@ priv fn parse_argument_parameter(rule: str, index: u64) -> ArgumentParameter fai
     let value = parameters.yaml.parse_argument_value(rule[(separator + 2)..rule.len()]) catch {
         _ => fail .InvalidParameterRule { index }
     }
-    ArgumentParameter.Rule { scope: move scope, name: move name, value: move value }
+    ArgumentParameter { scope: move scope, parameter: parameters.Parameter { name: move name, value: move value } }
 }
 
 priv fn parse_argument_remap(rule: str, index: u64) -> ArgumentRemap fails { RosArgumentError } {
@@ -206,9 +211,10 @@ priv fn argument_remap_applies(rule: ArgumentRemap, name: str) -> bool {
 /// Construct a node using the first eligible remap of each kind. Match node
 /// renames against the original name, then match namespace and exact topic
 /// rules against the renamed node. The input namespace must be absolute.
-/// CLI rules and file overrides supply defaults at declaration; the last
-/// applicable argument wins. Match exact selectors against the remapped full
-/// name. As in Lyrical, a CLI `node:` selector matches `/node`.
+/// CLI rules and files supply declaration defaults. As in Lyrical, the last
+/// assignment within a selector group wins. Apply matching groups in order of
+/// first appearance, matching relative and absolute selectors against the
+/// remapped full name.
 pub fn Node.with_ros_arguments(name: str, node_namespace: str, arguments: RosArguments) -> Node
     fails { NameError, RosArgumentError } {
     validate_node_name(name)?
@@ -239,19 +245,10 @@ pub fn Node.with_ros_arguments(name: str, node_namespace: str, arguments: RosArg
     }
     let overrides = Map.new<str, parameters.Value>()
     let selector = if final_namespace == "/" { "/$final_name" } else { "$final_namespace/$final_name" }
-    for rule in arguments.parameter_rules {
-        match rule {
-            .Rule { scope, name: parameter_name, value } => {
-                if scope.is_empty() || (final_namespace == "/" && scope == final_name) {
-                    overrides.insert(parameter_name.clone(), value.clone())
-                }
-            }
-            .File { nodes } => {
-                if nodes.get_view(selector) is .Some(entries) {
-                    for parameter in entries {
-                        overrides.insert(parameter.name.clone(), parameter.value.clone())
-                    }
-                }
+    arguments.parameter_groups.for_each { scope, entries =>
+        if scope.is_empty() || scope == selector || scope == selector[1..selector.len()] {
+            for parameter in entries {
+                overrides.insert(parameter.name.clone(), parameter.value.clone())
             }
         }
     }
