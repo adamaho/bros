@@ -230,28 +230,36 @@ test "DDS best-effort reader drops a lower sequence that evicts a higher timed s
     assert inbox.take_at(102).is_none()
 }
 
-test "DDS best-effort reader accepts an infinite-lifespan retry after fragment eviction" {
-    let inbox = Inbox.new(2, "example/msg/Sample")
+test "DDS best-effort reader preserves the timestamp on an infinite-lifespan retry after fragment eviction" {
     let writers = [rx_writer(1)]
     let partials = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
     partials.push_bytes(bros.rtps.encode_info_timestamp(.Some(100), true)?)
     for sn in 1..=FRAGMENT_BUFFER_SAMPLES {
         lifespan_fragment(mut partials, sn.to_i64(), 1, [0, 1, 0, 0])?
     }
-    inbox.receive_at(partials, RX_LOCAL, RX_REMOTE, writers, 100)?
     let pressure = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
     lifespan_fragment(mut pressure, FRAGMENT_BUFFER_SAMPLES.to_i64() + 1, 1, [0, 1, 0, 0])?
-    inbox.receive_at(pressure, RX_LOCAL, RX_REMOTE, writers, 101)?
-    assert inbox.pending.len() == FRAGMENT_BUFFER_SAMPLES
-    assert !(inbox.pending.any { entry => entry.sequence.sn == 1 })
-
-    let retry = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
     let payload = lifespan_payload(1)
-    lifespan_fragment(mut retry, 1, 1, payload[..4])?
-    lifespan_fragment(mut retry, 1, 2, payload[4..])?
-    inbox.receive_at(retry, RX_LOCAL, RX_REMOTE, writers, 1_000)?
-    assert inbox.take_at(1_000) == .Some(payload)
-    assert inbox.take_at(1_000).is_none()
+    for whole_retry in [true, false] {
+        let inbox = Inbox.new(2, "example/msg/Sample")
+        inbox.receive_at(partials, RX_LOCAL, RX_REMOTE, writers, 100)?
+        inbox.receive_at(pressure, RX_LOCAL, RX_REMOTE, writers, 101)?
+        assert inbox.pending.len() == FRAGMENT_BUFFER_SAMPLES
+        assert !(inbox.pending.any { entry => entry.sequence.sn == 1 })
+
+        let retry = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+        if whole_retry {
+            lifespan_data(mut retry, 1, 1)?
+        } else {
+            lifespan_fragment(mut retry, 1, 1, payload[..4])?
+            lifespan_fragment(mut retry, 1, 2, payload[4..])?
+        }
+        inbox.receive_at(retry, RX_LOCAL, RX_REMOTE, writers, 1_000)?
+        let sample = take_best_effort_sample(mut inbox, .Some(1_000)).get()?
+        assert sample.payload == payload
+        assert sample.info.source_timestamp_ns == 100
+        assert inbox.take_at(1_000).is_none()
+    }
 }
 
 test "DDS best-effort reader accepts an infinite-lifespan retry after fragment budget rejection" {

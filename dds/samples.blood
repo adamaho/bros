@@ -55,6 +55,11 @@ priv struct PendingSample {
     timed: bool
 }
 
+priv struct EvictedSampleTime {
+    sequence: SampleSequence
+    time: SampleTime
+}
+
 pub struct Inbox {
     priv depth: u64
     priv sample_shape: SampleShape
@@ -63,6 +68,7 @@ pub struct Inbox {
     priv next_expiry: Option<i64>
     priv sequences: Vec<SampleSequence>
     priv pending: Vec<PendingSample>
+    priv evicted_times: Vec<EvictedSampleTime>
 }
 
 /// A KeepLast queue for a positive reader depth and a ROS message type name.
@@ -80,6 +86,7 @@ pub fn Inbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) 
         next_expiry: .None,
         sequences: [],
         pending: [],
+        evicted_times: [],
     }
 }
 
@@ -111,6 +118,7 @@ pub fn Inbox.receive_peer_at(mut inbox: Inbox, raw: [u8], local: [u8; 12], remot
 pub fn Inbox.reconcile_peer(mut inbox: Inbox, remote: [u8; 12], writers: [bros.rtps.SedpEndpoint]) {
     inbox.sequences.retain { entry => sample_writer_retained(writers, remote, entry.guid) }
     inbox.pending.retain { entry => sample_writer_retained(writers, remote, entry.sequence.guid) }
+    inbox.evicted_times.retain { entry => sample_writer_retained(writers, remote, entry.sequence.guid) }
 }
 
 priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
@@ -149,9 +157,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             if limit_writers && !can_admit_sample_writer(inbox, guid, index) { continue }
             let size = data_sample_length(inbox.sample_shape, data.payload) catch { std.Malformed { .. } => continue }
             let sequence = SampleSequence { guid, sn: data.writer_sn }
-            let first = if pending_sample_index(inbox, sequence) is .Some(at) {
-                fragment_sample_time(inbox.pending[at].time, time)
-            } else { time }
+            let first = best_effort_fragment_time(inbox, sequence, pending_sample_index(inbox, sequence), time)
             let expires_at = sample_expiry(first, lifespan)
             record_sample_sequence(mut inbox, sequence)
             if !sample_expired(expires_at, now) {
@@ -205,17 +211,20 @@ priv fn take_best_effort_sample(mut inbox: Inbox, now: Option<i64>) -> Option<br
 priv fn reset_sample_writers(mut inbox: Inbox) {
     inbox.sequences.clear()
     inbox.pending.clear()
+    inbox.evicted_times.clear()
 }
 
 priv fn retire_sample_writers(mut inbox: Inbox, retired: Vec<[u8; 16]>) {
     if retired.is_empty() { return }
     inbox.sequences.retain { entry => !retired.contains(entry.guid) }
     inbox.pending.retain { entry => !retired.contains(entry.sequence.guid) }
+    inbox.evicted_times.retain { entry => !retired.contains(entry.sequence.guid) }
 }
 
 priv fn retain_sample_writers(mut inbox: Inbox, remote: [u8; 12], writers: [bros.rtps.SedpEndpoint]) {
     inbox.sequences.retain { entry => sample_writer_matches(writers, remote, entry.guid) }
     inbox.pending.retain { entry => sample_writer_matches(writers, remote, entry.sequence.guid) }
+    inbox.evicted_times.retain { entry => sample_writer_matches(writers, remote, entry.sequence.guid) }
 }
 
 priv fn sample_writer_retained(writers: [bros.rtps.SedpEndpoint], remote: [u8; 12], guid: [u8; 16]) -> bool {
@@ -273,6 +282,7 @@ priv fn record_sample_sequence(mut inbox: Inbox, sequence: SampleSequence) {
         inbox.sequences[index].sn = sequence.sn
     }
     inbox.pending.retain { entry => entry.sequence.guid != sequence.guid || entry.sequence.sn > sequence.sn }
+    inbox.evicted_times.retain { entry => entry.sequence.guid != sequence.guid || entry.sequence.sn > sequence.sn }
 }
 
 priv fn expire_sample_fragments(mut inbox: Inbox, now: Option<i64>) {
@@ -307,10 +317,21 @@ priv fn pending_sample_index(inbox: Inbox, sequence: SampleSequence) -> Option<u
     }
 }
 
+priv fn best_effort_fragment_time(inbox: Inbox, sequence: SampleSequence, pending: Option<u64>, incoming: SampleTime)
+    -> SampleTime {
+    if pending is .Some(at) { return fragment_sample_time(inbox.pending[at].time, incoming) }
+    if (inbox.evicted_times.find_index { entry =>
+        entry.sequence.guid == sequence.guid && entry.sequence.sn == sequence.sn
+    }) is .Some(at) {
+        return fragment_sample_time(inbox.evicted_times[at].time, incoming)
+    }
+    incoming
+}
+
 priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.rtps.DataFrag, time: SampleTime,
     lifespan: Option<u64>) -> Option<TimedSample<bros.SerializedSample>> {
     let pending = pending_sample_index(inbox, sequence)
-    let first = if pending is .Some(at) { fragment_sample_time(inbox.pending[at].time, time) } else { time }
+    let first = best_effort_fragment_time(inbox, sequence, pending, time)
     let expires_at = sample_expiry(first, lifespan)
     let timed = first.now.is_some() && lifespan.is_some()
     let info = bros.MessageInfo { source_timestamp_ns: first.source ?? 0 }
@@ -340,13 +361,20 @@ priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.r
     // Best effort: discard the oldest incomplete samples to admit new ones.
     while (inbox.pending.fold(0u64) { total, entry => total + entry.bytes }) + bytes > FRAGMENT_BUFFER_BYTES
         || inbox.pending.len() == FRAGMENT_BUFFER_SAMPLES {
+        let retired = inbox.pending[0].sequence
         if inbox.pending[0].timed {
-            let retired = inbox.pending[0].sequence
             // Discard the sequence as well as the payload so an unstamped
             // retransmission cannot start a new lifespan.
             record_sample_sequence(mut inbox, retired)
             if retired.guid == sequence.guid && sequence.sn <= retired.sn { return .None }
         } else {
+            let evicted = inbox.pending[0].time
+            if evicted.source.is_some() {
+                // Keep a bounded record of stamped evictions without resolving their sequences.
+                inbox.evicted_times.retain { entry => entry.sequence.guid != retired.guid || entry.sequence.sn != retired.sn }
+                if inbox.evicted_times.len() == FRAGMENT_BUFFER_SAMPLES { inbox.evicted_times.drop_front(1) }
+                inbox.evicted_times.push(EvictedSampleTime { sequence: retired, time: evicted })
+            }
             inbox.pending.drop_front(1)
         }
     }
