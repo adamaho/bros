@@ -138,3 +138,71 @@ priv fn admit_test_service(mut client: OwnedServiceClient, sockets: LoopbackSock
     let packet = state.sedp.participant_packet(state.domain, state.slot, 1)?
     observe_discovered_peer(mut client.state, sockets.meta, state.slot, state.local, packet, std.sys.Clock.now())?
 }
+
+// Deliver the listener's packets over simulated loopback UDP; SimNet has no
+// multicast memberships.
+priv layer ServiceTestSpdpSocket: bros.rtps.SpdpSocket needs { std.sys.Net } {
+    fn open(domain: u32) -> std.os.Fd fails { std.sys.IoError, std.Overflow } {
+        bros.udp.bind(std.sys.SocketAddr.localhost(bros.addressing.multicast_destinations(domain.to_u64())?.discovery.port()))?
+    }
+}
+
+priv layer ServiceTestSpdpMembership: std.sys.Net needs { std.sys.Net } {
+    fn join_multicast_v4(_fd: std.os.Fd, _group: std.sys.Ipv4Addr, _interface: std.sys.Ipv4Addr) {}
+    ..
+}
+
+test "discovered service ignores a departed prefix but rejects a new claim to an active slot" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let owner = bros.EndpointOwner { name: "service_test", node_namespace: "/" }
+        let domain: u32 = 7
+        let slot: u64 = 9
+        let server_slot: u64 = 21
+        let client = OwnedServiceClient.new_discovered(domain, slot, "/matching_service", "std_srvs/srv/Empty", owner)?
+        let sockets = bind_multi_sockets(client.state.slots)?
+        defer close_loopback_sockets(move sockets)
+        let listener = provide { ServiceTestSpdpMembership, ServiceTestSpdpSocket } {
+            bros.rtps.LoopbackSpdpListener.open(domain, slot)?
+        }
+        defer bros.rtps.LoopbackSpdpListener.close(move listener)
+        let discovery = std.sys.SocketAddr.localhost(bros.addressing.multicast_destinations(domain.to_u64())?.discovery.port())
+        let source = bros.udp.bind(std.sys.SocketAddr.localhost(57159))?
+        defer std.sys.Net.close_quiet(move source)
+
+        let old = participant_packet_with_endpoints(STOCK_DEPARTED_PREFIX, domain, server_slot, 0x3f, 1)?
+        bros.udp.send(source, discovery, old)?
+        assert !client.poll_discovered(sockets.meta, sockets.user, mut listener)?
+        assert client.state.peers[0].last_peer_prefix == .Some(STOCK_DEPARTED_PREFIX)
+        bros.udp.send(source, discovery, stock_participant_disposal()?)?
+
+        let server = OwnedService.open(domain, server_slot, slot, slot, "/matching_service", "std_srvs/srv/Empty", 1, owner)?
+        defer server.close()
+        let replacement = server.state.sedp.participant_packet(domain, server_slot, 1)?
+        bros.udp.send(server.sockets.meta, discovery, replacement)?
+        assert !client.poll_discovered(sockets.meta, sockets.user, mut listener)?
+        assert client.state.peers[0].last_peer_prefix == .Some(server.state.local)
+        for _ in 0..8 {
+            let _ = server.poll()?
+            let _ = client.poll_discovered(sockets.meta, sockets.user, mut listener)?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        std.sys.Clock.sleep(std.time.nanos(ANNOUNCE_NS))
+        assert client.poll_discovered(sockets.meta, sockets.user, mut listener)?
+
+        bros.udp.send(source, discovery, old)?
+        assert client.poll_discovered(sockets.meta, sockets.user, mut listener)?
+        assert client.state.peers[0].last_peer_prefix == .Some(server.state.local)
+
+        let conflict = participant_packet_with_endpoints([22; 12], domain, server_slot, 0x3f, 1)?
+        bros.udp.send(source, discovery, conflict)?
+        let rejected = try {
+            let _ = client.poll_discovered(sockets.meta, sockets.user, mut listener)?
+            false
+        } catch {
+            bros.TransportError.Backend { message: "conflicting service peer announcements for loopback slot 21" } => true,
+            _ => ?,
+        }
+        assert rejected && client.candidate.is_none()
+        assert client.state.peers[0].last_peer_prefix == .Some(server.state.local)
+    }
+}

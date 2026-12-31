@@ -81,7 +81,8 @@ sent copies to discovery multicast port 7400 and the simulator's unicast
 discovery port 7412. Dynamic `MultiLoopback` handles the multicast copy in
 the same queue as the next participant's announcement. It requires the
 admitted prefix and multicast UDP source port and a sequence newer than
-its last accepted live SPDP. The captured multicast packet is a
+its last accepted live SPDP. These checks assume trusted local peers;
+they do not authenticate the sender. The captured multicast packet is a
 [regression fixture](../../dds/multi_participant_admission_tests.blood).
 
 To reproduce the sequential capture:

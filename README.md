@@ -1253,7 +1253,9 @@ replacement. New endpoints require room
 in a 32-entry window counting endpoints and removals owed to active peers.
 The aggregate limit including expired peers is 256 entries. A returning
 peer can delay new registrations until it acknowledges pending removals.
-Loopback announcements are unauthenticated.
+Use dynamic discovery with trusted local peers. The UDP source port,
+participant GUID and SPDP sequence checks do not authenticate announcements
+or disposals.
 
 On Linux, a `bros.dds.SharedLoopback` participant can opt in to multicast
 SPDP by calling `bros.dds.enable_shared_spdp_multicast()` inside the layer
