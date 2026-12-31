@@ -1,0 +1,91 @@
+namespace bros.rtps
+
+// DDS-RPC 1.0 and the Fast DDS legacy alias.
+priv const PID_RELATED_SAMPLE_IDENTITY: u16 = 0x0083
+priv const PID_CUSTOM_RELATED_SAMPLE_IDENTITY: u16 = 0x800f
+priv const SAMPLE_IDENTITY_SIZE: u16 = 24
+
+/// DDSI-RTPS SequenceNumber_Unknown: signed high word -1 and unsigned low word 0.
+pub const UNKNOWN_SEQUENCE_NUMBER: i64 = -0x100000000
+
+@derive(Copy)
+pub struct SampleIdentity {
+    /// Opaque GUID octets. ROS service requests can carry a response reader GUID here.
+    pub writer_guid: [u8; 16],
+    pub sequence_number: i64,
+}
+
+/// Extracts a related identity from inline QoS using the DATA submessage byte order.
+/// The vendor ID is that of the effective RTPS source. Error offsets are relative to QoS.
+pub fn parse_related_sample_identity(inline_qos: Option<[u8]>, little_endian: bool, source_vendor_id: [u8; 2])
+    -> Option<SampleIdentity> fails { std.Malformed } {
+    let .Some(qos) = inline_qos else { return .None }
+    let end = qos_end(qos, 0, little_endian)?
+    if end != qos.len() { fail std.Malformed { at: end } }
+
+    let accept_legacy = related_identity_legacy_vendor(source_vendor_id)
+    let related: Option<SampleIdentity> = .None
+    let at: u64 = 0
+    while at < end - 4 {
+        let pid = read_u16(qos, at, little_endian)
+        let length = read_u16(qos, at + 2, little_endian)
+        let value = at + 4
+        if pid == PID_RELATED_SAMPLE_IDENTITY || (accept_legacy && pid == PID_CUSTOM_RELATED_SAMPLE_IDENTITY) {
+            if length != SAMPLE_IDENTITY_SIZE { fail std.Malformed { at: at + 2 } }
+            let writer_guid: [u8; 16] = [
+                qos[value], qos[value + 1], qos[value + 2], qos[value + 3],
+                qos[value + 4], qos[value + 5], qos[value + 6], qos[value + 7],
+                qos[value + 8], qos[value + 9], qos[value + 10], qos[value + 11],
+                qos[value + 12], qos[value + 13], qos[value + 14], qos[value + 15],
+            ]
+            let sequence_number = read_sequence_number(qos, value + 16, little_endian)
+            if !valid_related_sequence_number(sequence_number) { fail std.Malformed { at: value + 16 } }
+            if related is .Some(previous) {
+                if previous.sequence_number != sequence_number || std.bytes.cmp(previous.writer_guid, writer_guid) != .Equal {
+                    fail std.Malformed { at }
+                }
+            }
+            related = .Some(SampleIdentity { writer_guid, sequence_number })
+        }
+        at = value + length.to_u64()
+    }
+    related
+}
+
+/// Builds a complete inline QoS list with the standard PID, a legacy alias for
+/// eProsima or RTI Connext sources, and the sentinel.
+pub fn encode_related_sample_identity(identity: SampleIdentity, little_endian: bool, source_vendor_id: [u8; 2])
+    -> Vec<u8> fails { std.Malformed } {
+    if !valid_related_sequence_number(identity.sequence_number) { fail std.Malformed { at: 20 } }
+    let include_legacy = related_identity_legacy_vendor(source_vendor_id)
+    let capacity: u64 = if include_legacy { 60 } else { 32 }
+    let out = std.bytes.Bytes.with_capacity(capacity)
+    push_related_identity(mut out, PID_RELATED_SAMPLE_IDENTITY, identity, little_endian)
+    if include_legacy {
+        push_related_identity(mut out, PID_CUSTOM_RELATED_SAMPLE_IDENTITY, identity, little_endian)
+    }
+    if little_endian { out.push_u16_le(1) } else { out.push_u16_be(1) }
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn valid_related_sequence_number(sequence_number: i64) -> bool {
+    sequence_number > 0 || sequence_number == UNKNOWN_SEQUENCE_NUMBER
+}
+
+// Fast DDS 3.6.3 ParameterList::updateCacheChangeFromInlineQos accepts the custom PID from these vendors.
+priv fn related_identity_legacy_vendor(vendor_id: [u8; 2]) -> bool {
+    vendor_id[0] == 1 && (vendor_id[1] == 0x0f || vendor_id[1] == 1)
+}
+
+priv fn push_related_identity(mut out: std.bytes.Bytes, pid: u16, identity: SampleIdentity, little: bool) {
+    if little {
+        out.push_u16_le(pid)
+        out.push_u16_le(SAMPLE_IDENTITY_SIZE)
+    } else {
+        out.push_u16_be(pid)
+        out.push_u16_be(SAMPLE_IDENTITY_SIZE)
+    }
+    out.push_bytes(identity.writer_guid)
+    push_sequence_number(mut out, identity.sequence_number, little)
+}
