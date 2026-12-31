@@ -1,0 +1,33 @@
+namespace bros.dds
+
+priv fn send_reliable_sample(writer: Writer, user: std.os.Fd, addr: std.sys.SocketAddr, guid: [u8; 16], sn: i64,
+    first_fragment: u64 = 0) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let .Some(sample) = writer_sample(writer, guid, sn) else { return true }
+    let payload = sample.payload.view_of()
+    if payload.len() <= MAX_SAMPLE_BYTES {
+        let packet = retained_data_packet(writer, guid, sn, sample)?
+        return send_session_packet(user, addr, packet)?
+    }
+    let count = (payload.len() + USER_FRAGMENT_BYTES - 1) / USER_FRAGMENT_BYTES
+    let start = first_fragment % count
+    for i in 0..count {
+        let offset = ((start + i) % count) * USER_FRAGMENT_BYTES
+        let packet = data_frag_packet(writer.local, guid, sn, payload, offset)?
+        if !send_session_packet(user, addr, packet)? { return false }
+    }
+    true
+}
+
+priv fn send_reliable_repair(mut writer: Writer, user: std.os.Fd, addr: std.sys.SocketAddr, guid: [u8; 16],
+    repair: WriterRepair) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if writer.gap_packet(repair) is .Some(packet) && !send_session_packet(user, addr, packet)? { return false }
+    for sn in repair.samples() {
+        // Start successive whole-SN repairs at different fragments so a full
+        // receiver queue cannot repeatedly discard the same tail fragments.
+        if !send_reliable_sample(writer, user, addr, guid, sn, repair.first_fragment)? { return false }
+    }
+    if repair.heartbeat && writer.heartbeat(guid)? is .Some(packet) {
+        return send_session_packet(user, addr, packet)?
+    }
+    true
+}

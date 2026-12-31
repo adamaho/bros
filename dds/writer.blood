@@ -2,6 +2,8 @@ namespace bros.dds
 
 pub const WRITER_MAX_DEPTH: u64 = 100
 pub const WRITER_MAX_READERS: u64 = 32
+pub const WRITER_MAX_SAMPLE_BYTES: u64 = 1024 * 1024
+priv const WRITER_MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024
 priv const WRITER_MAX_DATAGRAM: u64 = 65_507
 
 priv struct WriterRequest {
@@ -17,6 +19,7 @@ priv struct WriterReader {
     ack_base: i64
     count: Option<i32>
     pending: Option<WriterRequest>
+    next_repair_fragment: u64
 }
 
 priv struct WriterSample {
@@ -35,17 +38,19 @@ pub struct Writer {
     priv heartbeat_count: u32
     priv repair_revision: u64
     priv history: std.VecDeque<WriterSample>
+    priv history_bytes: u64
     priv readers: [Option<WriterReader>; 32]
 }
 
 /// A bounded snapshot of one reader's pending repair. Generate it again after
-/// recording a sample, since eviction can turn a requested DATA into a GAP.
+/// recording a sample, since eviction can turn a requested change into a GAP.
 pub struct WriterRepair {
     pub count: i32
     pub heartbeat: bool
     priv writer: [u8; 16]
     priv reader: [u8; 16]
     priv revision: u64
+    priv first_fragment: u64
     priv sequence_numbers: [i64; 100]
     priv len: u64
     priv gap: Option<bros.rtps.Gap>
@@ -61,7 +66,7 @@ priv fn writer_with_entity(local: [u8; 12], entity: [u8; 4], depth: u64)
     if depth == 0 || depth > WRITER_MAX_DEPTH { fail std.Overflow {} }
     Writer {
         local, entity, depth, last_sn: 0, heartbeat_count: 0, repair_revision: 0,
-        history: std.VecDeque.new(), readers: [
+        history: std.VecDeque.new(), history_bytes: 0, readers: [
             .None, .None, .None, .None, .None, .None, .None, .None,
             .None, .None, .None, .None, .None, .None, .None, .None,
             .None, .None, .None, .None, .None, .None, .None, .None,
@@ -90,7 +95,9 @@ priv fn writer_match_reader(mut writer: Writer, guid: [u8; 16], first_sn: i64) -
     if writer_reader_index(writer.readers, guid).is_some() { return true }
     for i in 0..WRITER_MAX_READERS {
         if writer.readers[i].is_some() { continue }
-        writer.readers[i] = .Some(WriterReader { guid, first_sn, ack_base: 1, count: .None, pending: .None })
+        writer.readers[i] = .Some(WriterReader {
+            guid, first_sn, ack_base: 1, count: .None, pending: .None, next_repair_fragment: 0,
+        })
         return true
     }
     false
@@ -100,7 +107,7 @@ pub fn Writer.unmatch_reader(mut writer: Writer, guid: [u8; 16]) {
     if writer_reader_index(writer.readers, guid) is .Some(i) { writer.readers[i] = .None }
 }
 
-/// Record serialized DATA and allocate its sequence number. Reserve i64.MAX
+/// Record a serialized topic sample and allocate its sequence number. Reserve i64.MAX
 /// for the cumulative ACK base after the last representable change.
 pub fn Writer.record(mut writer: Writer, payload: [u8]) -> i64 fails { std.Malformed, std.Overflow } {
     writer_record(mut writer, payload, .None, .None)?
@@ -116,29 +123,44 @@ priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rt
     destination: Option<[u8; 16]>)
     -> i64 fails { std.Malformed, std.Overflow } {
     if payload.len() < 4 { fail std.Malformed { at: payload.len() } }
-    let max_payload = MAX_SAMPLE_BYTES
+    // The graph writer still sends unfragmented DATA.
+    let max_payload = if writer.entity == SAMPLE_WRITER_ID { WRITER_MAX_SAMPLE_BYTES } else { MAX_SAMPLE_BYTES }
     if related is .Some(identity) {
         // Match service_data_packet's inline QoS for the directed packet's vendor ID.
         let qos = bros.rtps.encode_related_sample_identity(identity, true, [0; 2])?
-        max_payload -= qos.len()
+        max_payload = MAX_SAMPLE_BYTES - qos.len()
     }
     if payload.len() > max_payload || writer.last_sn == std.i64.MAX - 1 { fail std.Overflow {} }
-    if writer.history.len() == writer.depth { let _ = writer.history.pop_front() }
+    while writer.history.len() == writer.depth || writer.history_bytes + payload.len() > WRITER_MAX_HISTORY_BYTES {
+        let .Some(evicted) = writer.history.pop_front() else { break }
+        writer.history_bytes -= evicted.payload.len()
+    }
     writer.history.push_back(WriterSample { payload: payload.to_vec(), related, destination })
+    writer.history_bytes += payload.len()
     writer.last_sn += 1
     writer.last_sn
 }
 
-/// DATA for a matched reader and retained, eligible sequence number.
+/// Unfragmented DATA for a matched reader and retained, eligible sequence number.
 pub fn Writer.data(writer: Writer, guid: [u8; 16], sn: i64) -> Option<Vec<u8>>
     fails { std.Malformed, std.Overflow } {
+    let .Some(sample) = writer_sample(writer, guid, sn) else { return .None }
+    if sample.payload.len() > MAX_SAMPLE_BYTES { return .None }
+    .Some(retained_data_packet(writer, guid, sn, sample)?)
+}
+
+priv fn writer_sample(writer: Writer, guid: [u8; 16], sn: i64) -> Option<view WriterSample> {
     let .Some(index) = writer_reader_index(writer.readers, guid) else { return .None }
     let .Some(reader) = writer.readers[index] else { return .None }
-    let .Some(sample) = writer_sample_for(writer, reader, sn) else { return .None }
+    writer_sample_for(writer, reader, sn)
+}
+
+priv fn retained_data_packet(writer: Writer, guid: [u8; 16], sn: i64, sample: WriterSample) -> Vec<u8>
+    fails { std.Malformed, std.Overflow } {
     if sample.related is .Some(related) {
-        return .Some(service_data_packet(writer.local, guid, writer.entity, sn, related, sample.payload.view_of())?)
+        return service_data_packet(writer.local, guid, writer.entity, sn, related, sample.payload.view_of())?
     }
-    .Some(writer_data_packet(writer.local, guid, writer.entity, sn, sample.payload.view_of())?)
+    writer_data_packet(writer.local, guid, writer.entity, sn, sample.payload.view_of())?
 }
 
 /// Build a directed HEARTBEAT. The caller decides when to send (including
@@ -232,7 +254,8 @@ pub fn Writer.repair(writer: Writer, guid: [u8; 16]) -> Option<WriterRepair> fai
     }
     .Some(WriterRepair {
         count, heartbeat: request.heartbeat, writer: packet_guid(writer.local, writer.entity),
-        reader: guid, revision: request.revision, sequence_numbers, len, gap,
+        reader: guid, revision: request.revision, first_fragment: reader.next_repair_fragment,
+        sequence_numbers, len, gap,
     })
 }
 
@@ -253,6 +276,11 @@ pub fn Writer.complete_repair(mut writer: Writer, repair: WriterRepair) {
     let .Some(request) = reader.pending else { return }
     if request.revision != repair.revision { return }
     reader.pending = .None
+    if repair.len > 0 {
+        reader.next_repair_fragment = if reader.next_repair_fragment == std.u64.MAX { 0 } else {
+            reader.next_repair_fragment + 1
+        }
+    }
     writer.readers[index] = .Some(move reader)
 }
 
