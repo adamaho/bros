@@ -1,0 +1,179 @@
+namespace parameter_loopback
+
+// Run in the same isolated container as a single stock Fast DDS participant
+// (domain 0, slot 0). The request and response endpoints use slots 1 and 2.
+priv const DOMAIN: u32 = 0
+priv const WAIT_MS: u64 = 15_000
+priv const POLL_MS: i64 = 10
+priv const REPAIR_MS: u64 = 500
+priv const PARAMETER: str = "use_sim_time"
+priv const SERVICE_TYPE: str = "rcl_interfaces/srv/GetParameters"
+
+priv linear struct Endpoint {
+    session: bros.dds.Session
+    meta: std.os.Fd
+    user: std.os.Fd
+}
+
+priv fn open_endpoint(config: bros.EndpointConfig, publisher: bool, direction: bros.dds.ServiceDirection) -> Endpoint from {}
+    needs { std.sys.Net, std.sys.Random }
+    fails { bros.TransportError, std.sys.IoError, std.Overflow, std.os.Errno } {
+    let slot: u64 = if direction is .Request { 1 } else { 2 }
+    let random = std.sys.Random.bytes(12)?
+    let prefix: [u8; 12] = [0; 12]
+    for i in 0..12 { prefix[i] = random[i] }
+    let session = bros.dds.Session.new_service(prefix, DOMAIN, slot, 0, config, publisher, direction)?
+    let ports = bros.addressing.unicast_ports(DOMAIN.to_u64(), slot)?
+    let meta = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+    errdefer std.sys.Net.close_quiet(move meta)
+    let user = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+    Endpoint { session: move session, meta: move meta, user: move user }
+}
+
+priv fn close_endpoint(move endpoint: Endpoint) needs { std.sys.Net } {
+    let Endpoint { session: _, meta, user } = move endpoint
+    std.sys.Net.close_quiet(move user)
+    std.sys.Net.close_quiet(move meta)
+}
+
+priv fn decode_request(payload: [u8]) -> bros.rcl_interfaces.srv.GetParametersRequest fails { std.Malformed } {
+    bros.rcl_interfaces.srv.GetParametersRequest.decode(payload) catch {
+        std.Malformed { at } => {
+            // Fast DDS can align the DATA payload to four bytes without
+            // updating the CDR encapsulation's padding count.
+            if payload.len() % 4 != 0 || at >= payload.len() || payload.len() - at > 3 {
+                fail std.Malformed { at }
+            }
+            let zeros: [u8; 3] = [0; 3]
+            if !std.bytes.eq(payload[at..], zeros[..(payload.len() - at)]) {
+                fail std.Malformed { at }
+            }
+            bros.rcl_interfaces.srv.GetParametersRequest.decode(payload[..at])?
+        },
+    }
+}
+
+priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { bros.TransportError, bros.services.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let discovery = std.time.Timer.start()
+    while discovery.elapsed_ms() < WAIT_MS {
+        tx.session.poll(tx.meta, tx.user)?
+        rx.session.poll(rx.meta, rx.user)?
+        if tx.session.matched() && rx.session.matched() { break }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    if !tx.session.matched() || !rx.session.matched() {
+        fail bros.TransportError.Backend { message: "timed out matching $service" }
+    }
+
+    let client = bros.services.Client { id: 1 }
+    let correlation = bros.services.ClientCorrelation.new(1)
+    let request = bros.rcl_interfaces.srv.GetParametersRequest { names: [PARAMETER] }
+    let payload = request.encode()?
+    let reader = rx.session.endpoint_guid()
+    let related = bros.services.request_related_identity(reader)
+    let identity = tx.session.publish_related(tx.meta, tx.user, payload, related)?
+    let .Some(id) = correlation.track_request(client, identity, reader)? else {
+        fail bros.TransportError.Backend { message: "duplicate request identity" }
+    }
+
+    let reply = std.time.Timer.start()
+    while reply.elapsed_ms() < WAIT_MS {
+        tx.session.poll(tx.meta, tx.user)?
+        if rx.session.take_sample(rx.meta, rx.user)? is .Some(sample)
+            && correlation.match_response(client, sample.related) == .Some(id) {
+            let response = bros.rcl_interfaces.srv.GetParametersResponse.decode(sample.payload)?
+            if response.values.len() != 1 || response.values[0].r#type != bros.rcl_interfaces.msg.PARAMETER_BOOL {
+                fail bros.TransportError.Backend { message: "$service: expected one boolean value for $PARAMETER" }
+            }
+            std.sys.Stdio.write_out("$service: $PARAMETER=${response.values[0].bool_value}\n")?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    fail bros.TransportError.Backend { message: "timed out waiting for a correlated reply from $service" }
+}
+
+priv fn serve_parameter(mut rx: Endpoint, mut tx: Endpoint, node: bros.Node, service: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio }
+    fails { bros.TransportError, bros.services.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let server = bros.services.Server { id: 1 }
+    let correlation = bros.services.ServerCorrelation.new(1)
+    let wait = std.time.Timer.start()
+    while wait.elapsed_ms() < WAIT_MS {
+        tx.session.poll(tx.meta, tx.user)?
+        if !tx.session.matched() {
+            rx.session.poll(rx.meta, rx.user)?
+        } else if rx.session.take_sample(rx.meta, rx.user)? is .Some(sample) {
+            let .Some(id) = correlation.track_request(server, sample.identity, sample.related)? else { continue }
+            let request = decode_request(sample.payload)?
+            let payload = node.handle_get_parameters(request).encode()?
+            let related = correlation.response_identity(server, id)?
+            let _ = tx.session.publish_related(tx.meta, tx.user, payload, related)?
+            std.sys.Stdio.write_out("$service: sent a correlated reply\n")?
+
+            // Give the peer time to request retransmission before closing.
+            let repair = std.time.Timer.start()
+            while repair.elapsed_ms() < REPAIR_MS {
+                tx.session.poll(tx.meta, tx.user)?
+                rx.session.poll(rx.meta, rx.user)?
+                std.sys.Clock.sleep(std.time.millis(POLL_MS))
+            }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+    fail bros.TransportError.Backend { message: "timed out waiting for a request on $service" }
+}
+
+priv fn run(node_name: str, client: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, bros.parameters.Error,
+        std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
+    let node = bros.Node.new(node_name, "/")?
+    let service = "/$node_name/get_parameters"
+    let config = bros.EndpointConfig { topic: service.clone(), type_name: SERVICE_TYPE, qos: bros.QoS.default() }
+    let request = open_endpoint(config, client, .Request)?
+    defer close_endpoint(move request)
+    let response = open_endpoint(config, !client, .Response)?
+    defer close_endpoint(move response)
+
+    if client {
+        get_parameter(mut request, mut response, service)?
+    } else {
+        let _ = node.declare_parameter(PARAMETER, .Bool(true), bros.parameters.Descriptor {})?
+        serve_parameter(mut request, mut response, node, service)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.len() != 2 || (args[0] != "--client" && args[0] != "--server") {
+            std.sys.Stdio.eprintln("Usage: parameter-loopback (--client|--server) NODE")
+            return 2
+        }
+        try {
+            run(args[1], args[0] == "--client")?
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("parameter-loopback: $message")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("parameter-loopback: ${kind.message()} ($path)")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("parameter-loopback: malformed service data at byte $at")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("parameter-loopback: could not complete GetParameters exchange")
+                1
+            },
+        }
+    }
+}
