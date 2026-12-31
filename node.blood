@@ -1,0 +1,96 @@
+namespace bros
+
+/// A ROS message and its serialized representation.
+pub trait Message {
+    fn type_name() -> str
+    fn encode(message: Self) -> Vec<u8> fails { std.Overflow, std.Malformed }
+    fn decode(payload: [u8]) -> Self fails { std.Malformed }
+}
+
+namespace bros.std_msgs.msg
+
+/// The ROS message `std_msgs/msg/String`.
+pub struct String {
+    pub data: str
+}
+
+impl bros.Message for bros.std_msgs.msg.String {
+    fn type_name() -> str { "std_msgs/msg/String" }
+
+    fn encode(message: bros.std_msgs.msg.String) -> Vec<u8> fails { std.Overflow, std.Malformed } {
+        bros.encode_string(message.data)?
+    }
+
+    fn decode(payload: [u8]) -> bros.std_msgs.msg.String fails { std.Malformed } {
+        bros.std_msgs.msg.String { data: bros.decode_string(payload)? }
+    }
+}
+
+namespace bros
+
+/// The name and namespace used to resolve a node's topics. Endpoints have
+/// separate lifetimes and must be destroyed on their creating transport.
+pub struct Node {
+    priv name: str
+    priv node_namespace: str
+}
+
+pub fn Node.new(name: str, node_namespace: str) -> Node fails { NameError } {
+    validate_node_name(name)?
+    validate_namespace(node_namespace)?
+    Node { name: name.clone(), node_namespace: node_namespace.clone() }
+}
+
+priv fn endpoint<M: Message>(node: Node, topic: str, qos: QoS) -> EndpointConfig fails { NameError } {
+    let resolved = expand_topic_name(topic, node.name, node.node_namespace)?
+    validate_full_topic_name(resolved)?
+    EndpointConfig { topic: resolved, type_name: M.type_name(), qos }
+}
+
+/// A typed publisher. Use it with the transport that created it.
+@derive(Copy)
+pub struct Publisher<M: Message> {
+    priv id: PublisherId
+}
+
+/// A typed subscription. Use it with the transport that created it.
+@derive(Copy)
+pub struct Subscription<M: Message> {
+    priv id: SubscriptionId
+}
+
+pub fn Node.create_publisher<M: Message>(node: Node, topic: str, qos: QoS) -> Publisher<M>
+    needs { Transport } fails { NameError, TransportError } {
+    let config = endpoint<M>(node, topic, qos)?
+    Publisher { id: Transport.advertise(config)? }
+}
+
+pub fn Node.create_subscription<M: Message>(node: Node, topic: str, qos: QoS) -> Subscription<M>
+    needs { Transport } fails { NameError, TransportError } {
+    let config = endpoint<M>(node, topic, qos)?
+    Subscription { id: Transport.subscribe(config)? }
+}
+
+pub fn Publisher.publish<M: Message>(publisher: Publisher<M>, message: M)
+    needs { Transport } fails { TransportError, std.Overflow, std.Malformed } {
+    let payload = message.encode()?
+    Transport.publish(publisher.id, payload)?
+}
+
+/// Remove this publisher from the transport. Its handle is no longer usable.
+pub fn Publisher.destroy<M: Message>(publisher: Publisher<M>) needs { Transport } fails { TransportError } {
+    Transport.unadvertise(publisher.id)?
+}
+
+/// Poll once. `None` means no sample was available. A malformed sample is consumed.
+pub fn Subscription.take<M: Message>(subscription: Subscription<M>) -> Option<M>
+    needs { Transport } fails { TransportError, std.Malformed } {
+    let .Some(payload) = Transport.take(subscription.id)? else { return .None }
+    let message: M = Message.decode(payload)?
+    .Some(message)
+}
+
+/// Unsubscribe and discard pending samples.
+pub fn Subscription.destroy<M: Message>(subscription: Subscription<M>) needs { Transport } fails { TransportError } {
+    Transport.unsubscribe(subscription.id)?
+}

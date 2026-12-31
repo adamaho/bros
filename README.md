@@ -9,21 +9,48 @@ through May 2031). This is a proposed baseline, not a support claim.
 
 ## What works
 
-Run `blood test` with Blood 0.0.19. `lib.blood` encodes and decodes one
-unpadded little-endian CDR1 representation of `std_msgs/msg/String`. The
-fixtures come from `rosbags` 0.11.11 with `Stores.ROS2_LYRICAL`. They check
-the bytes independently of our own round trip. There is no live node yet.
+Run `blood test --engine native` with Blood 0.0.28. Two Blood nodes can
+exchange `std_msgs/msg/String` messages offline using `Transport.Memory`.
+Nodes resolve absolute, relative, and private topic names. The memory
+transport supports volatile KeepLast queues and reliability matching.
+Subscriptions are polled with `take`, and endpoints are explicitly destroyed
+on the transport that created them. There is no network transport or discovery yet.
+
+`lib.blood` emits unpadded little-endian CDR1 and accepts that representation
+and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
+0.11.11 (`Stores.ROS2_LYRICAL`) and were independently confirmed with
+stock ROS 2 Lyrical.
+
+### In-memory `/chatter`
+
+This example is tested in `node_tests.blood`:
+
+```blood
+namespace bros
+
+test "two nodes exchange String on /chatter" {
+    provide { Transport.Memory } {
+        let talker = Node.new("talker", "/")?
+        let listener = Node.new("listener", "/robot")?
+        let publisher = talker.create_publisher<bros.std_msgs.msg.String>("chatter", QoS.default())?
+        defer publisher.destroy()?
+        let subscription = listener.create_subscription<bros.std_msgs.msg.String>("/chatter", QoS.default())?
+        defer subscription.destroy()?
+
+        publisher.publish(bros.std_msgs.msg.String { data: "hello, robot 🤖" })?
+        assert subscription.take()? is .Some(message) && message.data == "hello, robot 🤖"
+        assert subscription.take()?.is_none()
+    }
+}
+```
 
 ## First milestone: `/chatter` in both directions
 
-1. Run stock Lyrical with `rmw_fastrtps_cpp` in an isolated ROS domain.
-   Capture `rclpy.serialization.serialize_message` output for the three
-   fixtures. Check that `deserialize_message` accepts Blood output. Keep
-   middleware padding differences explicit in these tests.
-2. Exercise the same publisher and subscription with an in-memory Blood
-   layer and a native Blood DDS/RTPS layer. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
+1. Exercise the same publisher and subscription with a native Blood DDS/RTPS
+   layer. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
    as a behavioral reference. Keep discovery and sockets behind the service.
-3. Start a Blood listener, then run:
+2. In an isolated ROS domain with stock Lyrical and `rmw_fastrtps_cpp`,
+   start a Blood listener, then run:
 
    ```sh
    ros2 topic pub --once /chatter std_msgs/msg/String '{data: "hello from ROS"}'
@@ -42,7 +69,7 @@ Keep those two tests running as each dependency is removed.
 | Area | Next proof |
 | --- | --- |
 | Interfaces | Generate Blood types and codecs from `.msg` and IDL. Compare nested fields, alignment, bounded sequences and type hashes with ROS. Use `geometry_msgs/msg/Twist` and `sensor_msgs/msg/Image` next. |
-| Client runtime | Implement contexts, naming, remapping, graph queries, clocks, timers, wait sets and executors. Test cancellation and QoS mismatches against stock nodes. |
+| Client runtime | Implement contexts, remapping, graph queries, clocks, timers, wait sets and executors. Test cancellation and QoS mismatches against stock nodes. |
 | Distributed APIs | Add `.srv` and `.action` generation, request correlation, feedback and cancellation, parameters and lifecycle transitions. Mix Blood and stock clients and servers. |
 | Native middleware | Start with participant and endpoint discovery, ROS topic/type mapping and best-effort UDP. Add reliability, durability, fragmentation and security before claiming parity. Run against Fast DDS and Cyclone DDS without linking ROS libraries. |
 | Tools and packages | Exercise launch, CLI, logging, bag record/replay, transforms, package discovery, builds and diagnostics on a recorded robot workload. Track visualization, simulation, drivers and other middleware backends separately. |

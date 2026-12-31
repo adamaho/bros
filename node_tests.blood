@@ -1,0 +1,141 @@
+namespace bros
+
+test "two nodes exchange String on /chatter" {
+    provide { Transport.Memory } {
+        let talker = Node.new("talker", "/")?
+        let listener = Node.new("listener", "/robot")?
+        let publisher = talker.create_publisher<bros.std_msgs.msg.String>("chatter", QoS.default())?
+        defer publisher.destroy()?
+        let subscription = listener.create_subscription<bros.std_msgs.msg.String>("/chatter", QoS.default())?
+        defer subscription.destroy()?
+
+        publisher.publish(bros.std_msgs.msg.String { data: "hello, robot 🤖" })?
+        assert subscription.take()? is .Some(message) && message.data == "hello, robot 🤖"
+        assert subscription.take()?.is_none()
+    }
+}
+
+test "private topics resolve inside the subscriber's namespace and node name" {
+    provide { Transport.Memory } {
+        let talker = Node.new("talker", "/other")?
+        let listener = Node.new("listener", "/robot")?
+        let publisher = talker.create_publisher<bros.std_msgs.msg.String>("/robot/listener/chatter", QoS.default())?
+        defer publisher.destroy()?
+        let subscription = listener.create_subscription<bros.std_msgs.msg.String>("~/chatter", QoS.default())?
+        defer subscription.destroy()?
+
+        publisher.publish(bros.std_msgs.msg.String { data: "private" })?
+        assert subscription.take()? is .Some(message) && message.data == "private"
+    }
+}
+
+test "client validates node identity and expanded topic names" {
+    assert (try Node.new("2node", "/")) is .Err(NameError.InvalidNodeName { at: 0 })
+    assert (try Node.new("node", "relative")) is .Err(NameError.InvalidNamespace { at: 0 })
+    provide { Transport.Memory } {
+        let node = Node.new("node", "/robot")?
+        let qos = QoS.default()
+        let publisher_rejected = try {
+            let _ = node.create_publisher<bros.std_msgs.msg.String>("/chatter/{ns}", qos)?
+            false
+        } catch {
+            NameError.InvalidTopicName { .. } => true
+            _ => ?
+        }
+        let subscription_rejected = try {
+            let _ = node.create_subscription<bros.std_msgs.msg.String>("/chatter/{ns}", qos)?
+            false
+        } catch {
+            NameError.InvalidTopicName { .. } => true
+            _ => ?
+        }
+        assert publisher_rejected && subscription_rejected
+    }
+}
+
+test "client endpoints honor offered reliability and reader depth" {
+    provide { Transport.Memory } {
+        let talker = Node.new("talker", "/")?
+        let listener = Node.new("listener", "/")?
+        let reliable = talker.create_publisher<bros.std_msgs.msg.String>("/chatter", QoS.default())?
+        defer reliable.destroy()?
+        let best_effort = talker.create_publisher<bros.std_msgs.msg.String>("/chatter", QoS.sensor_data())?
+        defer best_effort.destroy()?
+        let subscription = listener.create_subscription<bros.std_msgs.msg.String>("/chatter", QoS.keep_last(1))?
+        defer subscription.destroy()?
+
+        reliable.publish(bros.std_msgs.msg.String { data: "old" })?
+        reliable.publish(bros.std_msgs.msg.String { data: "latest reliable" })?
+        best_effort.publish(bros.std_msgs.msg.String { data: "incompatible" })?
+        assert subscription.take()? is .Some(message) && message.data == "latest reliable"
+        assert subscription.take()?.is_none()
+    }
+}
+
+test "destroying endpoints invalidates old handles and discards the reader queue" {
+    provide { Transport.Memory } {
+        let talker = Node.new("talker", "/")?
+        let listener = Node.new("listener", "/")?
+        let qos = QoS.default()
+        let publisher = talker.create_publisher<bros.std_msgs.msg.String>("/chatter", qos)?
+        let subscription = listener.create_subscription<bros.std_msgs.msg.String>("/chatter", qos)?
+        let message = bros.std_msgs.msg.String { data: "queued" }
+        publisher.publish(message)?
+        subscription.destroy()?
+        let take_rejected = try {
+            let _ = subscription.take()?
+            false
+        } catch {
+            TransportError.UnknownSubscription => true
+            _ => ?
+        }
+
+        let replacement = listener.create_subscription<bros.std_msgs.msg.String>("/chatter", qos)?
+        defer replacement.destroy()?
+        assert replacement.take()?.is_none()
+        publisher.publish(message)?
+        publisher.destroy()?
+        let publish_rejected = try {
+            publisher.publish(message)?
+            false
+        } catch {
+            TransportError.UnknownPublisher => true
+            _ => ?
+        }
+        assert take_rejected && publish_rejected
+        assert replacement.take()? is .Some(sample) && sample.data == "queued"
+        assert replacement.take()?.is_none()
+    }
+}
+
+priv struct TestText { pub data: str }
+
+impl Message for TestText {
+    fn type_name() -> str { "bros_test/msg/Text" }
+
+    fn encode(message: TestText) -> Vec<u8> fails { std.Overflow, std.Malformed } {
+        encode_string(message.data)?
+    }
+
+    fn decode(payload: [u8]) -> TestText fails { std.Malformed } {
+        TestText { data: decode_string(payload)? }
+    }
+}
+
+test "a second Message implementation matches by its declared type even with identical wire bytes" {
+    provide { Transport.Memory } {
+        let talker = Node.new("talker", "/")?
+        let listener = Node.new("listener", "/")?
+        let qos = QoS.default()
+        let publisher = talker.create_publisher<TestText>("/chatter", qos)?
+        defer publisher.destroy()?
+        let matching = listener.create_subscription<TestText>("/chatter", qos)?
+        defer matching.destroy()?
+        let string = listener.create_subscription<bros.std_msgs.msg.String>("/chatter", qos)?
+        defer string.destroy()?
+
+        publisher.publish(TestText { data: "text" })?
+        assert matching.take()? is .Some(message) && message.data == "text"
+        assert string.take()?.is_none()
+    }
+}
