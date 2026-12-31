@@ -4,13 +4,40 @@ priv const MAX_DISCOVERY_PEERS: u64 = 8
 priv const MAX_DISCOVERY_DATAGRAMS: u64 = 256
 priv const SPDP_READER: u32 = 0x000100c7
 
+/// Open the domain multicast listener. The caller closes it through Net.
+pub service SpdpSocket {
+    fn open(domain: u32) -> std.os.Fd fails { std.sys.IoError, std.Overflow }
+}
+
+/// Linux UDP multicast participants must enable address reuse before bind.
+/// Pair this layer with Net.Live. It opens only the standard SPDP group.
+pub layer SpdpSocket.Live: SpdpSocket needs { std.os.Libc, std.sys.Net } {
+    fn open(domain: u32) -> std.os.Fd fails { std.sys.IoError, std.Overflow } {
+        let group = bros.addressing.multicast_destinations(domain.to_u64())?.discovery
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        if std.sys.Net.native_fd(fd).is_none() {
+            fail std.sys.IoError { kind: .Invalid, path: "SPDP requires a native socket" }
+        }
+        try {
+            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+            // Linux IPPROTO_IP / IP_MULTICAST_ALL: receive only our own memberships.
+            std.os.set_option(fd, 0, 49, 0)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "SPDP multicast listener" },
+        }
+        std.sys.Net.bind(fd, group)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        move fd
+    }
+}
+
 /// Listen passively on the DDS SPDP multicast address for domain_id, joining
 /// only on 127.0.0.1. Return distinct loopback slots in observation order for
 /// use with MultiLoopback. Stop after wait_ms, 256 datagrams, or eight slots.
-/// A zero wait returns immediately. No packets are sent. Net.Live may fail
-/// to bind when another participant already owns the multicast port.
+/// A zero wait returns immediately. No packets are sent.
 pub fn discover_loopback_peer_slots(domain_id: u32, local_slot: u64, wait_ms: u64)
-    -> Vec<u64> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Overflow } {
+    -> Vec<u64> needs { SpdpSocket, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Overflow } {
     let group = bros.addressing.multicast_destinations(domain_id.to_u64())?.discovery
     let _ = bros.addressing.unicast_ports(domain_id.to_u64(), local_slot)?
     let slots: Vec<u64> = []
@@ -19,7 +46,7 @@ pub fn discover_loopback_peer_slots(domain_id: u32, local_slot: u64, wait_ms: u6
     let .V4 { ip, .. } = group else {
         fail std.sys.IoError { kind: .Invalid, path: "SPDP multicast group" }
     }
-    let fd = bros.udp.bind(group)?
+    let fd = SpdpSocket.open(domain_id)?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.join_multicast_v4(fd, ip, std.sys.Ipv4Addr.LOCALHOST)?
 
@@ -70,6 +97,7 @@ priv fn loopback_spdp_slot(domain_id: u32, local_slot: u64, source: std.sys.Sock
         if reader != 0 && reader != SPDP_READER { continue }
         let .Some(data) = parse_live_data(sub)? else { continue }
         let (participant, _, domain) = decode_spdp_parameters(data.payload, true)?
+        if !bros.dds.supports_endpoint_discovery(participant.builtin_endpoint_set) { continue }
         if !std.bytes.eq(participant.participant_guid[..12], prefix) { continue }
         // A participant may omit PID_DOMAIN_ID; the multicast and unicast
         // ports are then the domain evidence.
