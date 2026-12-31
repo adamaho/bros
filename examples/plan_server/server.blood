@@ -1,0 +1,92 @@
+namespace plan_server
+
+priv const SERVICE: str = "/make_plan"
+priv const SERVICE_TYPE: str = "nav_msgs/srv/GetPlan"
+priv const SERVER_SLOT: u64 = 1
+priv const CLIENT_SLOT: u64 = 13
+priv const FOOTPRINT_RADIUS: f64 = 0.1
+
+priv fn room_grid() -> bros.nav_msgs.msg.OccupancyGrid {
+    bros.sim.room_map(bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })
+}
+
+priv fn nearest_clear_center(coordinate: f64, origin: f64, resolution: f64, size: u32) -> f64 {
+    // The room has one occupied border cell at each end of each axis.
+    // A disk must strictly clear that border, so index + 0.5 > 1 + radius / resolution.
+    let inset = (0.5 + FOOTPRINT_RADIUS / resolution).floor() + 1.0
+    let index = ((coordinate - origin) / resolution).floor()
+    origin + (std.f64.clamp(index, inset, size.to_f64() - 1.0 - inset) + 0.5) * resolution
+}
+
+priv fn plan_with_tolerance(grid: bros.nav_msgs.msg.OccupancyGrid, request: bros.nav_msgs.srv.GetPlanRequest)
+    -> bros.nav_msgs.msg.Path fails { bros.navigation.PlanError } {
+    let tolerance = request.tolerance.to_f64()
+    bros.navigation.plan(grid, request.start, request.goal, FOOTPRINT_RADIUS) catch {
+        bros.navigation.PlanError.GoalBlocked if tolerance > 0.0 => {
+            // Clear centers form a rectangle in this empty, axis-aligned room.
+            // Clamping each axis finds the nearest center without replanning through the border.
+            let goal = request.goal.pose.position
+            let info = grid.info
+            let origin = info.origin.position
+            let resolution = info.resolution.to_f64()
+            let x = nearest_clear_center(goal.x, origin.x, resolution, info.width)
+            let y = nearest_clear_center(goal.y, origin.y, resolution, info.height)
+            if std.f64.hypot(x - goal.x, y - goal.y) > tolerance { fail .GoalBlocked }
+            let adjusted = request.goal.clone()
+            adjusted.pose.position.x = x
+            adjusted.pose.position.y = y
+            bros.navigation.plan(grid, request.start, adjusted, FOOTPRINT_RADIUS)?
+        },
+        error => fail error,
+    }
+}
+
+priv fn respond(grid: bros.nav_msgs.msg.OccupancyGrid, request: bros.nav_msgs.srv.GetPlanRequest)
+    -> bros.nav_msgs.srv.GetPlanResponse {
+    let empty = bros.nav_msgs.msg.Path { header: grid.header.clone(), poses: [] }
+    if !request.tolerance.is_finite() || request.tolerance < 0.0 {
+        return bros.nav_msgs.srv.GetPlanResponse { plan: move empty }
+    }
+    let path = plan_with_tolerance(grid, request) ?? move empty
+    bros.nav_msgs.srv.GetPlanResponse { plan: move path }
+}
+
+pub linear struct Server {
+    priv wire: bros.services.SerializedServer
+    priv reply: bros.services.ReplyBuffer
+    priv grid: bros.nav_msgs.msg.OccupancyGrid
+}
+
+pub fn Server.open(domain: u32, blood_peer: bool) -> Server from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let peers: (u64, u64) = if blood_peer { (CLIENT_SLOT, CLIENT_SLOT + 1) } else { (0, 0) }
+    let (request_slot, reply_slot) = peers
+    let wire = bros.services.SerializedServer.open(domain, SERVER_SLOT, request_slot, reply_slot,
+        SERVICE, SERVICE_TYPE, 8)?
+    Server { wire: move wire, reply: bros.services.ReplyBuffer.new(), grid: room_grid() }
+}
+
+pub fn Server.close(move server: Server) needs { std.sys.Net } {
+    let Server { wire, reply: _, grid: _ } = move server
+    wire.close()
+}
+
+pub fn Server.poll(mut server: Server) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    if server.reply.is_pending() { return server.reply.flush(mut server.wire)? }
+    let incoming = server.wire.take_request() catch {
+        std.Malformed { .. } => return 0,
+        error => fail error,
+    }
+    let .Some(call) = move incoming else { return 0 }
+    let payload = try {
+        let request = bros.nav_msgs.srv.GetPlanRequest.decode(call.payload)?
+        respond(server.grid, request).encode()?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let _ = server.wire.discard_request(call.id)
+            return 0
+        },
+    }
+    server.reply.send(mut server.wire, call.id, move payload)?
+}

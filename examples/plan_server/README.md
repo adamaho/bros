@@ -1,0 +1,54 @@
+# ROS 2 GetPlan server
+
+This example serves `nav_msgs/srv/GetPlan` on `/make_plan` for 30 seconds.
+It uses the simulated room map, a 0.10 m circular footprint radius, and
+the [grid planner](../../navigation/README.md). Send planar poses in `odom`
+with unit yaw quaternions (`orientation: {w: 1.0}` for zero yaw).
+The Path and its cell-center waypoints use the map's `odom` frame and
+zero timestamp.
+
+Tolerance must be finite and nonnegative. The server first tries the
+requested goal. If the goal is inside the grid but blocked and tolerance is
+positive, the server tries the nearest footprint-clear cell center within
+that Euclidean distance (meters) of the requested position. Invalid poses,
+blocked starts, out-of-bounds endpoints, and unsuccessful planning return an
+empty `odom` Path. Malformed serialized requests are discarded.
+
+The server uses loopback slots 1 and 2 on domain 0. By default it expects
+stock Fast DDS on slot 0. With `--blood-peer`, it receives from slot 13
+and replies to slot 14. Open a Blood `SerializedClient` with domain 0,
+local slot 13, and peer slots 1 and 2.
+
+Build and test from the repository root:
+
+```sh
+mkdir -p .blood
+blood build plan_server.main -o .blood/plan-server
+blood test examples/plan_server/server_tests.blood
+```
+
+Run the server and stock ROS 2 Lyrical client in the same isolated
+container. The goal at `x: 1.975` is inside the room but too close to the
+wall for the robot. Tolerance `0.11` m reaches the center at `x ≈ 1.875`;
+`0.05` m is too small and returns `poses=[]`:
+
+```sh
+docker run --init --rm --network none -i \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/plan-server:/plan-server:ro" \
+  ros:lyrical-ros-base bash -se <<'SH'
+/plan-server &
+server=$!
+trap 'kill "$server" 2>/dev/null || true' EXIT
+call() {
+  timeout 12s ros2 service call --timeout 10 /make_plan nav_msgs/srv/GetPlan \
+    "{start: {header: {frame_id: odom}, pose: {position: {x: 1.825, y: 0.025}, orientation: {w: 1.0}}}, goal: {header: {frame_id: odom}, pose: {position: {x: $1, y: 0.025}, orientation: {w: 1.0}}}, tolerance: $2}"
+}
+call 1.875 0.0 > /tmp/get-plan-exact.txt
+grep "GetPlan_Response.*frame_id='odom'.*Point(x=1\.875" /tmp/get-plan-exact.txt
+call 1.975 0.11 > /tmp/get-plan-tolerant.txt
+grep "GetPlan_Response.*frame_id='odom'.*Point(x=1\.875" /tmp/get-plan-tolerant.txt
+call 1.975 0.05 > /tmp/get-plan-blocked.txt
+grep "GetPlan_Response.*frame_id='odom'.*poses=\[\]" /tmp/get-plan-blocked.txt
+SH
+```

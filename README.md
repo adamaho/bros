@@ -369,6 +369,8 @@ The [grid planner](navigation/README.md) finds a shortest four-connected
 path through free cell centers in the simulated room. It checks the
 robot's circular footprint at the endpoints and cell centers. Callers
 must check the short segments connecting exact poses to cell centers.
+The [plan server example](examples/plan_server/README.md) exposes this
+planner to stock ROS 2 clients as `/make_plan` (`nav_msgs/srv/GetPlan`).
 
 To inspect the robot's frames, pass the URDF string to
 [`bros.urdf.parse`](urdf/parse.blood). The returned tree provides
