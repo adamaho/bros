@@ -9,10 +9,24 @@ pub linear struct OwnedService {
 pub fn OwnedService.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
     name: str, type_name: str, depth: u64, owner: bros.EndpointOwner,
 ) -> OwnedService from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let peer_slots: Vec<u64> = if peer_request_slot == peer_reply_slot { [peer_request_slot] } else { [peer_request_slot, peer_reply_slot] }
+    let reply_peer: u64 = peer_slots.len() - 1
+    open_owned_service(domain, slot, peer_slots, .Some((0, reply_peer)), name, type_name, depth, owner)?
+}
+
+/// Match both service endpoints on each configured client participant.
+pub fn OwnedService.open_many(domain: u32, slot: u64, peer_slots: [u64],
+    name: str, type_name: str, depth: u64, owner: bros.EndpointOwner,
+) -> OwnedService from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    open_owned_service(domain, slot, peer_slots, .None, name, type_name, depth, owner)?
+}
+
+priv fn open_owned_service(domain: u32, slot: u64, peer_slots: [u64], fixed_legs: Option<(u64, u64)>,
+    name: str, type_name: str, depth: u64, owner: bros.EndpointOwner,
+) -> OwnedService from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
     if depth == 0 || depth > SERVICE_MAX_DEPTH { fail .InvalidDepth }
     bros.validate_node_name(owner.name) catch { _ => fail .Backend { message: "invalid service graph node name" } }
     bros.validate_namespace(owner.node_namespace) catch { _ => fail .Backend { message: "invalid service graph node namespace" } }
-    let peer_slots: Vec<u64> = if peer_request_slot == peer_reply_slot { [peer_request_slot] } else { [peer_request_slot, peer_reply_slot] }
     let slots = new_peer_slots(domain, slot, peer_slots)?
     let local = loopback_prefix(std.sync.next_unique_id())?
     local[11] |= 1
@@ -21,10 +35,11 @@ pub fn OwnedService.open(domain: u32, slot: u64, peer_request_slot: u64, peer_re
         std.Overflow { .. } => fail .Backend { message: "service participant is out of range" },
     }
     let config = bros.EndpointConfig { topic: name.clone(), type_name: type_name.clone(), qos: bros.QoS.keep_last(depth) }
-    let reply_peer = slots.peers.len() - 1
+    let (request_peer, reply_peer): (Option<u64>, Option<u64>) =
+        if fixed_legs is .Some((request, reply)) { (.Some(request), .Some(reply)) } else { (.None, .None) }
     try {
-        let _ = add_multi_endpoint(mut state, config, false, .Some(owner.clone()), .Some((.Request, 0)))?
-        let _ = add_multi_endpoint(mut state, config, true, .Some(owner.clone()), .Some((.Response, reply_peer)))?
+        let _ = add_multi_endpoint(mut state, config, false, .Some(owner.clone()), .Some(.Request), request_peer)?
+        let _ = add_multi_endpoint(mut state, config, true, .Some(owner.clone()), .Some(.Response), reply_peer)?
     } catch {
         std.Malformed { at } => fail .Backend { message: "service endpoint is invalid at byte $at" },
         std.Overflow { .. } => fail .Backend { message: "service endpoint is out of range" },
@@ -42,18 +57,38 @@ pub fn OwnedService.close(move service: OwnedService) needs { std.sys.Net } {
 pub fn OwnedService.poll(mut service: OwnedService) -> bool
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     poll_multi_participant(mut service.state, service.sockets)?
-    let request = service.state.endpoints[0].matches[0]
-    let reply = service.state.endpoints[1].session
-    request.acked() && !request.endpoints().is_empty()
-        && (reply.writer is .Some(writer) && !writer.readers.is_empty())
+    let requests: view MultiEndpoint = service.state.endpoints[0]
+    let reply: view Session = service.state.endpoints[1].session
+    let .Some(writer) = reply.writer else { return false }
+    if requests.service_peer is .Some(index) {
+        let request = requests.matches[index]
+        return request.acked() && !request.endpoints().is_empty() && !writer.readers.is_empty()
+    }
+    for request in requests.matches {
+        if !request.acked() || request.endpoints().is_empty() { continue }
+        if request.remote() is .Some(prefix)
+            && (writer.readers.any { reader => std.bytes.eq(reader.guid[..12], prefix) }) { return true }
+    }
+    false
 }
 
 pub fn OwnedService.take_request(mut service: OwnedService) -> Option<ReceivedSample> needs { std.sys.Clock } {
-    service.state.endpoints[0].session.reliable_inbox.take_sample_at(std.time.wall_ns())
+    let .Some(sample) = move service.state.endpoints[0].session.reliable_inbox.take_sample_at(std.time.wall_ns()) else {
+        return .None
+    }
+    // Single-participant clients cannot identify a reader in another
+    // participant. Fall back to the source writer's identity in that case.
+    if service.state.endpoints[0].service_peer.is_none() && sample.related is .Some(related)
+        && !std.bytes.eq(related.writer_guid[..12], sample.identity.writer_guid[..12]) {
+        sample.related = .None
+    }
+    .Some(move sample)
 }
 
 pub fn OwnedService.send_response(mut service: OwnedService, payload: [u8], related: bros.rtps.SampleIdentity)
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     validate_session_sample(service.state.endpoints[1].session, payload.len(), true)?
-    let _ = send_session_sample(mut service.state.endpoints[1].session, service.sockets.user, payload, .Some(related))?
+    let same_participant = service.state.endpoints[1].service_peer.is_none()
+    let _ = send_session_sample(mut service.state.endpoints[1].session, service.sockets.user, payload, .Some(related),
+        .None, .None, same_participant)?
 }

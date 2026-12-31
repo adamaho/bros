@@ -263,7 +263,8 @@ priv fn validate_session_sample(session: Session, size: u64, related: bool) fail
 }
 
 priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
-    peers: Option<[Peer]> = .None, deadline: Option<(std.time.Timer, u64)> = .None)
+    peers: Option<[Peer]> = .None, deadline: Option<(std.time.Timer, u64)> = .None,
+    response_to_source_participant: bool = false)
     -> Option<i64> needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     try {
         let remaining = WRITER_MAX_READERS
@@ -284,17 +285,21 @@ priv fn send_session_sample(mut session: Session, user: std.os.Fd, payload: [u8]
             if related.is_some() && writer.readers.is_empty() {
                 fail bros.TransportError.Backend { message: "DDS loopback service publish requires a matched reader" }
             }
-            let destination: Option<[u8; 16]> = .None
+            let destination: Option<WriterDestination> = .None
             if session.service_direction is .Some(.Response) && related is .Some(identity) {
                 let guid = identity.writer_guid
-                // Writer GUIDs are correlation-only for stock peers without a response reader GUID.
+                // With split client legs, a request writer GUID is correlation-only.
                 if guid[15] == 0x04 || guid[15] == 0x07 {
-                    if (writer.readers.find_index { reader => reader.guid == guid }).is_none() {
-                        fail bros.TransportError.Backend {
-                            message: "DDS loopback service response requires the intended reader to be matched",
-                        }
+                    destination = .Some(.Reader(guid))
+                } else if response_to_source_participant {
+                    let prefix: [u8; 12] = [0; 12]
+                    for i in 0..12 { prefix[i] = guid[i] }
+                    destination = .Some(.Participant(prefix))
+                }
+                if destination is .Some(target) && !(writer.readers.any { reader => writer_destination_includes(target, reader.guid) }) {
+                    fail bros.TransportError.Backend {
+                        message: "DDS loopback service response requires the intended reader to be matched",
                     }
-                    destination = .Some(guid)
                 }
             }
             let retention_time = if lifespan.is_some() { std.sys.Clock.now() } else { 0 }

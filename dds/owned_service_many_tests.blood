@@ -1,0 +1,83 @@
+namespace bros.dds
+
+priv fn owned_service_test_client(domain: u32, slot: u64, server_slot: u64, prefix: [u8; 12],
+    config: bros.EndpointConfig) -> (MultiParticipant, LoopbackSockets) from {}
+    needs { std.sys.Net } fails { bros.TransportError, std.Malformed, std.Overflow } {
+    let slots = new_peer_slots(domain, slot, [server_slot])?
+    let state = new_multi_participant(prefix, domain, slot, slots.clone())?
+    let _ = add_multi_endpoint(mut state, config, true, .None, .Some(.Request))?
+    let _ = add_multi_endpoint(mut state, config, false, .None, .Some(.Response))?
+    (move state, bind_multi_sockets(slots)?)
+}
+
+priv fn owned_test_reply(client: MultiParticipant, sample: ReceivedSample, byte: u8, sequence: i64, exact: bool) {
+    assert sample.payload[4] == byte
+    let guid = client.endpoints[if exact { 1 } else { 0 }].session.endpoint_guid()
+    assert sample.related is .Some(identity) && identity.sequence_number == sequence && identity.writer_guid == guid
+}
+
+priv fn owned_test_client_ready(client: MultiParticipant) -> bool from {} {
+    client.endpoints[0].session.writer is .Some(writer) && writer.readers.len() == 1
+}
+
+test "owned serialized service correlates concurrent clients with the same request sequence" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let slot: u64 = 128
+        let config = bros.EndpointConfig { topic: "/many", type_name: "nav_msgs/srv/GetPlan", qos: bros.QoS.keep_last(2) }
+        let owner = bros.EndpointOwner { name: "many", node_namespace: "/" }
+        let server = bros.services.SerializedServer.open_owned_many(domain, slot, [131, 132, 133, 134, 135, 136, 129, 130],
+            config.topic, config.type_name, 2, owner)?
+        defer server.close()
+        let (first, first_sockets) = move owned_service_test_client(domain, 129, slot, [1; 12], config)?
+        defer close_loopback_sockets(move first_sockets)
+        let (second, second_sockets) = move owned_service_test_client(domain, 130, slot, [2; 12], config)?
+        defer close_loopback_sockets(move second_sockets)
+
+        let ready = false
+        for _ in 0..32 {
+            poll_multi_participant(mut first, first_sockets)?
+            poll_multi_participant(mut second, second_sockets)?
+            ready = server.poll()?
+            if ready && owned_test_client_ready(first) && owned_test_client_ready(second) { break }
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        // The first six slots have no participant.
+        assert ready
+        let first_reader = bros.services.request_related_identity(first.endpoints[1].session.endpoint_guid())
+        let second_writer = bros.services.request_related_identity(second.endpoints[0].session.endpoint_guid())
+        assert send_session_sample(mut first.endpoints[0].session, first_sockets.user, [0, 1, 0, 0, 11], .Some(first_reader))? == .Some(1)
+        assert send_session_sample(mut second.endpoints[0].session, second_sockets.user, [0, 1, 0, 0, 22], .Some(second_writer))? == .Some(1)
+        assert send_session_sample(mut first.endpoints[0].session, first_sockets.user, [0, 1, 0, 0, 33], .Some(first_reader))? == .Some(2)
+
+        let first_call = server.take_request()?.get()?
+        let second_call = server.take_request()?.get()?
+        assert first_call.payload[4] == 11 && second_call.payload[4] == 22
+        assert first_call.id.sequence == 1 && second_call.id.sequence == 1
+        assert first_call.id.client != second_call.id.client
+        assert server.take_request()?.is_none()
+        server.send_response(second_call.id, second_call.payload)?
+        server.send_response(first_call.id, first_call.payload)?
+
+        for _ in 0..16 {
+            poll_multi_participant(mut first, first_sockets)?
+            poll_multi_participant(mut second, second_sockets)?
+            let _ = server.poll()?
+            std.sys.Clock.Test.advance(std.time.millis(50))
+        }
+        let first_reply = first.endpoints[1].session.reliable_inbox.take_sample().get()?
+        let second_reply = second.endpoints[1].session.reliable_inbox.take_sample().get()?
+        owned_test_reply(first, first_reply, 11, 1, true)
+        owned_test_reply(second, second_reply, 22, 1, false)
+        assert first.endpoints[1].session.reliable_inbox.take_sample().is_none()
+        assert second.endpoints[1].session.reliable_inbox.take_sample().is_none()
+
+        let queued = server.take_request()?.get()?
+        assert queued.id.sequence == 2 && queued.payload[4] == 33
+        server.send_response(queued.id, queued.payload)?
+        poll_multi_participant(mut first, first_sockets)?
+        let reply = first.endpoints[1].session.reliable_inbox.take_sample().get()?
+        owned_test_reply(first, reply, 33, 2, true)
+        assert server.take_request()?.is_none()
+    }
+}

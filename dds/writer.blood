@@ -38,7 +38,20 @@ priv struct WriterSample {
     info_timestamp: Vec<u8>
     payload: Vec<u8>
     related: Option<bros.rtps.SampleIdentity>
-    destination: Option<[u8; 16]>
+    destination: Option<WriterDestination>
+}
+
+@derive(Copy)
+priv enum WriterDestination {
+    Reader([u8; 16]),
+    Participant([u8; 12]),
+}
+
+priv fn writer_destination_includes(destination: WriterDestination, guid: [u8; 16]) -> bool {
+    match destination {
+        .Reader(reader) => reader == guid,
+        .Participant(prefix) => std.bytes.eq(guid[..12], prefix),
+    }
 }
 
 /// KeepLast history for one reliable user writer. Discovery owns the match
@@ -143,14 +156,14 @@ pub fn Writer.record_at(mut writer: Writer, payload: [u8], now_ns: u64, lifespan
 }
 
 priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
-    destination: Option<[u8; 16]>, info_timestamp: [u8] = [])
+    destination: Option<WriterDestination>, info_timestamp: [u8] = [])
     -> i64 fails { std.Malformed, std.Overflow } {
     writer_validate_record(writer, payload, related)?
     writer_retain(mut writer, payload, related, destination, .None, info_timestamp)
 }
 
 priv fn writer_record_at(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
-    destination: Option<[u8; 16]>, now_ns: u64, lifespan_ns: u64, info_timestamp: [u8] = [])
+    destination: Option<WriterDestination>, now_ns: u64, lifespan_ns: u64, info_timestamp: [u8] = [])
     -> i64 fails { std.Malformed, std.Overflow } {
     writer_validate_record(writer, payload, related)?
     writer.expire(now_ns, lifespan_ns)
@@ -175,7 +188,7 @@ priv fn writer_validate_record(writer: Writer, payload: [u8], related: Option<br
 }
 
 priv fn writer_retain(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>,
-    destination: Option<[u8; 16]>, recorded_ns: Option<u64>, info_timestamp: [u8]) -> i64 {
+    destination: Option<WriterDestination>, recorded_ns: Option<u64>, info_timestamp: [u8]) -> i64 {
     while writer.history.len() == writer.depth || writer.history_bytes + payload.len() > WRITER_MAX_HISTORY_BYTES {
         let .Some(evicted) = writer.history.pop_front() else { break }
         writer.history_bytes -= evicted.payload.len()
@@ -321,8 +334,13 @@ pub fn Writer.repair(writer: Writer, guid: [u8; 16]) -> Option<WriterRepair> fai
     if len == 0 && gaps == 0 && !request.heartbeat { return .None }
     let gap: Option<bros.rtps.Gap> = .None
     if gaps > 0 {
-        let list = bros.rtps.SequenceNumberSet.new(missing[0], missing[..gaps])?
-        gap = .Some(bros.rtps.Gap.new(writer_entity(guid), writer.entity, missing[0], list)?)
+        let start = missing[0]
+        let run: u64 = 1
+        while run < gaps && missing[run] == start + run.to_i64() { run += 1 }
+        // Fast DDS does not advance past the first unavailable change when
+        // that change is only marked in the bitmap of an otherwise empty GAP.
+        let list = bros.rtps.SequenceNumberSet.new(start + run.to_i64(), missing[run..gaps])?
+        gap = .Some(bros.rtps.Gap.new(writer_entity(guid), writer.entity, start, list)?)
     }
     .Some(WriterRepair {
         count, heartbeat: request.heartbeat, writer: packet_guid(writer.local, writer.entity),
@@ -381,7 +399,7 @@ priv fn writer_first_sn(writer: Writer, reader: WriterReader) -> i64 {
 priv fn writer_sample_for(writer: Writer, reader: WriterReader, sn: i64) -> Option<view WriterSample> {
     if sn < reader.first_sn { return .None }
     let .Some(sample) = writer_retained_sample(writer, sn) else { return .None }
-    if sample.destination is .Some(guid) && guid != reader.guid { return .None }
+    if sample.destination is .Some(target) && !writer_destination_includes(target, reader.guid) { return .None }
     .Some(sample)
 }
 
