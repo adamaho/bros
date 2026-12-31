@@ -1,0 +1,119 @@
+namespace bros_cli
+
+test "bag directory info and playback use the MCAP instead of metadata statistics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("bag-directory")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("recording")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let payload = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "actual sample" })?
+        let bytes = bros.bag.writer.write(
+            [bros.bag.writer.Schema { id: 1, name: "std_msgs/msg/String", definition: "string data\n" }],
+            [bros.bag.writer.Channel { id: 1, schema_id: 1, topic: "/actual" }],
+            [bros.bag.mcap.Message { channel_id: 1, sequence: 1, log_time_ns: 123, publish_time_ns: 99, data: payload }],
+        )?
+        std.sys.Fs.write("$dir/a sample.mcap", bytes)?
+        std.sys.write_text("$dir/metadata.yaml", """
+rosbag2_bagfile_information:
+  version: 9
+  storage_identifier: mcap
+  relative_file_paths:
+    - "a sample.mcap"
+  files:
+    - path: a sample.mcap
+      message_count: 0
+  message_count: 12345
+  starting_time: {nanoseconds_since_epoch: 54321}
+  topics_with_message_count: []
+""")?
+        let summary = bag_info("$dir/a sample.mcap")?
+        assert bag_info("$dir/./")? == summary
+        assert summary.starts_with("Messages: 1\nStart (Unix ns): 123\n")
+        assert summary.contains("\"/actual\" | Type: \"std_msgs/msg/String\" | Count: 1")
+        let _plan = plan_bag_playback(BagPlayback {
+            path: dir.clone(), topics: ["/actual"], start_offset_ns: .Some(0),
+        })?
+        let absent: Option<bros.bag.playback.Plan> = try plan_bag_playback(BagPlayback {
+            path: dir.clone(), topics: ["/absent"], start_offset_ns: .None,
+        })
+        assert absent.is_none()
+
+        std.sys.write_text("$dir/extra.MCAP", "")?
+        let extra = bag_info(dir) catch { BagError { message } => message, _ => ? }
+        assert extra.contains("directory must contain exactly one MCAP file")
+        assert bag_info("$dir/a sample.mcap")? == summary
+    }
+}
+
+test "bag metadata rejects non-MCAP storage and ambiguous or escaping file lists" {
+    let prefix = "rosbag2_bagfile_information:\n  storage_identifier: mcap\n"
+    assert parse_bag_metadata("${prefix}  relative_file_paths: ['stock.mcap']\n")? == "stock.mcap"
+    assert (try parse_bag_metadata("rosbag2_bagfile_information: {storage_identifier: sqlite3, relative_file_paths: [stock.mcap]}")).is_err()
+    for tail in [
+        "",
+        "  relative_file_paths: stock.mcap\n",
+        "  relative_file_paths: []\n",
+        "  relative_file_paths: [stock.mcap, stock.mcap]\n",
+        "  relative_file_paths: [stock.mcap, second.mcap]\n",
+        "  relative_file_paths: [stock.mcap]\n  relative_file_paths: [second.mcap]\n",
+        "  relative_file_paths: [stock.mcap]\n  !!str relative_file_paths: [second.mcap]\n",
+        "  relative_file_paths: [stock.mcap]\n  files: [{path: second.mcap}]\n",
+        "  relative_file_paths: [stock.mcap]\n  files: [{path: stock.mcap}, {path: stock.mcap}]\n",
+        "  relative_file_paths: [stock.mcap]\n  compression_mode: MESSAGE\n",
+        "  relative_file_paths: [stock.mcap]\n---\nother: x\n",
+    ] {
+        assert (try parse_bag_metadata("$prefix$tail")).is_err()
+    }
+    for name in ["../outside.mcap", "/outside.mcap", "sub/stock.mcap", "./stock.mcap",
+        "C:outside.mcap", "C:\\outside.mcap", "stock.db3"] {
+        assert (try parse_bag_metadata("${prefix}  relative_file_paths: ['$name']\n")).is_err()
+    }
+    assert (try parse_bag_metadata("${prefix}  relative_file_paths: [\"stock\\0.mcap\"]\n")).is_err()
+}
+
+test "bag directory requires bounded regular metadata and MCAP members without symlinks" {
+    if std.path.host_flavor() != .Posix { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("bag-directory-links")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("recording")?
+        let metadata = temp.join("other.yaml")?
+        let mcap = temp.join("outside.mcap")?
+        let alias = temp.join("alias")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let file = start_mcap()
+        finish_mcap(mut file)
+        std.sys.Fs.write(mcap, std.bytes.Bytes.into_vec(move file))?
+        std.sys.write_text(metadata, """
+rosbag2_bagfile_information:
+  storage_identifier: mcap
+  relative_file_paths: [inside.mcap]
+""")?
+        assert (bag_info(dir) ?? "").is_empty()
+        std.sys.Fs.write("$dir/inside.mcap", std.sys.Fs.read(mcap)?)?
+        std.sys.Fs.symlink(metadata, "$dir/metadata.yaml")?
+        assert (bag_info(dir) ?? "").is_empty()
+        std.sys.Fs.remove("$dir/metadata.yaml")?
+        std.sys.write_text("$dir/metadata.yaml", std.sys.Fs.read_text(metadata)?)?
+        assert bag_info(dir)? == bag_info(mcap)?
+        std.sys.Fs.remove("$dir/inside.mcap")?
+        std.sys.Fs.symlink(mcap, "$dir/inside.mcap")?
+        assert bag_info("$dir/inside.mcap")? == bag_info(mcap)?
+        assert (bag_info(dir) ?? "").is_empty()
+        std.sys.Fs.remove("$dir/inside.mcap")?
+        let missing = bag_info(dir) catch {
+            std.sys.IoError { kind: .NotFound, path } => path,
+            _ => ?,
+        }
+        assert missing == "$dir/inside.mcap"
+        std.sys.Fs.write("$dir/inside.mcap", std.sys.Fs.read(mcap)?)?
+        assert bag_info(dir)? == bag_info(mcap)?
+        std.sys.Fs.symlink(dir, alias)?
+        for path in [alias.clone(), "$alias/", "$alias/./"] {
+            assert (bag_info(path) ?? "").is_empty()
+        }
+        std.sys.write_text("$dir/metadata.yaml", std.text.repeat("x", BAG_METADATA_LIMIT + 1))?
+        let error = bag_info(dir) catch { BagError { message } => message, _ => ? }
+        assert error.contains("expected a regular bag file up to 1048576 bytes")
+    }
+}

@@ -662,7 +662,7 @@ ROS networking and returns the child's exit code (or `128 + signal`).
 ```sh
 .blood/bros bag record -o capture --topics /clock /chatter --duration 10
 ros2 bag info capture
-.blood/bros bag info capture/recording_0.mcap
+.blood/bros bag info capture
 ```
 
 `bag record` discovers publishers for 1–16 distinct, fully qualified topics
@@ -688,8 +688,8 @@ Filesystem writes and finalization can extend the command's wall time.
 Stock Lyrical's `-d` / `--max-bag-duration` splits and continues recording;
 Blood rejects those flags. `-o` / `--output` requires a new
 directory under an existing parent. The recorder writes `recording_0.mcap`
-and `metadata.yaml` there. Stock ROS accepts the directory; Blood's bag
-reader takes the `.mcap` file. `-s mcap` / `--storage mcap` is optional.
+and `metadata.yaml` there. Both stock ROS and Blood accept the directory.
+`-s mcap` / `--storage mcap` is optional.
 
 The recorder has no separate message cache (`--max-cache-size 0`, the only
 supported cache setting). The MCAP writer buffers up to 2 MiB of uncompressed
@@ -720,6 +720,7 @@ and the observing `ros2 topic echo` commands.
 
 ```sh
 .blood/bros bag info recording.mcap
+.blood/bros bag info capture
 ```
 
 `bag info` runs offline and ignores `ROS_DOMAIN_ID`. It reports the total
@@ -728,6 +729,15 @@ nanoseconds, and the elapsed duration in nanoseconds. It lists each
 topic and schema type with a message count, combining channels that
 share both. Channels without a schema are shown as `<unknown>`. An
 empty bag has no start or end time and a duration of zero.
+
+`PATH` can be a standalone MCAP file or a rosbag2 directory recorded by
+stock ROS or Blood. A directory must have a regular `metadata.yaml` up to
+1 MiB, declare `storage_identifier: mcap`, and list exactly one `.mcap`
+filename directly inside the directory. If metadata includes `files`, it
+must name that same file. Split bags, additional `.mcap` entries, rosbag2-level
+compression, and symbolic links at the bag directory or either of its required
+files are rejected. Counts, topic types, and timestamps come from the MCAP
+records.
 
 The command reads one regular MCAP file up to 64 MiB into memory. It
 supports direct records and chunks with no compression, Zstandard compression,
@@ -747,12 +757,12 @@ used by their messages. Files without these optional indexes are supported.
 
 ```sh
 .blood/bros bag play recording.mcap --topics /clock /odom /scan
-.blood/bros bag play recording.mcap --topics /clock /odom /scan --start-offset 12.5
+.blood/bros bag play capture --topics /clock /odom /scan --start-offset 12.5
 ```
 
-`bag play` uses the same bounded MCAP reader as `bag info`. It requires
-at least one fully qualified topic name after `--topics` and publishes
-only those topics. Before creating publishers it checks topic presence,
+`bag play` accepts the same standalone files and directories as `bag info`.
+It requires at least one fully qualified topic name after `--topics` and
+publishes only those topics. Before creating publishers it checks topic presence,
 schema names and CDR encapsulation. It forwards serialized message bodies
 without decoding them. Playback preserves the selected messages'
 log-time spacing and uses reliable, volatile KeepLast QoS (depth 10).

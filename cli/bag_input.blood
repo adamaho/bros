@@ -1,0 +1,159 @@
+namespace bros_cli
+
+priv const BAG_SIZE_LIMIT: u64 = 64 * 1024 * 1024
+priv const BAG_METADATA_LIMIT: u64 = 1024 * 1024
+
+priv struct BagError { message: str }
+
+priv fn read_bag(path: str) -> bros.bag.mcap.Bag
+    needs { std.sys.Fs, std.os.Libc } fails { BagError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, BAG_SIZE_LIMIT) catch {
+        std.sys.IoError { kind: .IsDir, .. } => return read_bag_directory(path)?,
+        std.sys.IoError { kind: .Invalid, .. } =>
+            fail BagError { message: "expected a regular MCAP file up to 64 MiB ($path)" },
+        _ => ?,
+    }
+    decode_bag(bytes, path)?
+}
+
+priv fn decode_bag(bytes: [u8], path: str) -> bros.bag.mcap.Bag fails { BagError } {
+    bros.bag.mcap.read(bytes) catch {
+        bros.bag.mcap.Error.Malformed { at } => fail BagError { message: "malformed MCAP at byte $at ($path)" },
+        bros.bag.mcap.Error.UnsupportedCompression { compression } => {
+            let label = if compression.len() <= 64 { std.json.encode(compression) } else { "<name too long>" }
+            fail BagError { message: "unsupported MCAP chunk compression: $label ($path)" }
+        },
+    }
+}
+
+priv fn metadata_map(doc: yaml.Doc, node: yaml.NodeId) fails { BagError } {
+    if doc.kind(node) != .Map || doc.tag(node).is_some() {
+        fail BagError { message: "expected a mapping in rosbag2 metadata" }
+    }
+    let child = doc.first_child(node)
+    while child is .Some(key_id) {
+        let key = metadata_scalar(doc, .Some(key_id))?
+        if key == "<<" { fail BagError { message: "metadata merge keys are unsupported" } }
+        let .Some(value) = doc.next_child(node, key_id) else { break }
+        child = doc.next_child(node, value)
+    }
+}
+
+priv fn metadata_scalar(doc: yaml.Doc, node: Option<yaml.NodeId>) -> str fails { BagError } {
+    if node is .Some(id) && doc.kind(id) is .Scalar && doc.tag(id).is_none() && !doc.is_null(id) {
+        if doc.as_str(id) is .Some(text) { return text }
+    }
+    fail BagError { message: "expected a scalar in rosbag2 metadata" }
+}
+
+priv fn single_metadata_item(doc: yaml.Doc, node: Option<yaml.NodeId>) -> yaml.NodeId fails { BagError } {
+    if node is .Some(id) && doc.kind(id) is .Seq && doc.tag(id).is_none() && doc.child_count(id) == 1 {
+        if doc.first_child(id) is .Some(item) { return item }
+    }
+    fail BagError { message: "rosbag2 metadata must list exactly one MCAP file" }
+}
+
+priv fn parse_bag_metadata(input: str) -> str fails { BagError } {
+    let doc = yaml.Doc.parse_with(input, yaml.Options {
+        max_input_bytes: BAG_METADATA_LIMIT, max_decoded_bytes: BAG_METADATA_LIMIT,
+        max_depth: 32, max_nodes: 65_536, allow_duplicate_keys: false,
+    }) catch {
+        yaml.Error { line, col, .. } => fail BagError { message: "invalid rosbag2 YAML at $line:$col" },
+    }
+    let .Some(root) = doc.root_id() else { fail BagError { message: "empty rosbag2 metadata" } }
+    metadata_map(doc, root)?
+    let .Some(metadata) = doc.get(root, "rosbag2_bagfile_information") else {
+        fail BagError { message: "missing rosbag2_bagfile_information" }
+    }
+    metadata_map(doc, metadata)?
+    if metadata_scalar(doc, doc.get(metadata, "storage_identifier"))? != "mcap" {
+        fail BagError { message: "rosbag2 storage_identifier must be mcap" }
+    }
+    for field in ["compression_mode", "compression_format"] {
+        if doc.get(metadata, field) is .Some(node) && metadata_scalar(doc, .Some(node))? != "" {
+            fail BagError { message: "rosbag2-level compression is unsupported" }
+        }
+    }
+
+    let item = single_metadata_item(doc, doc.get(metadata, "relative_file_paths"))?
+    let name = metadata_scalar(doc, .Some(item))?
+    if !has_mcap_suffix(name) || name.contains("/") || name.contains("\\") || name.contains(":") {
+        fail BagError { message: "rosbag2 file must be a single .mcap filename inside the bag directory" }
+    }
+    for index in 0..name.len() {
+        if name.byte(index) < 32 || name.byte(index) == 127 {
+            fail BagError { message: "rosbag2 filename contains a control character" }
+        }
+    }
+    // Older rosbag2 metadata has no per-file statistics. When present, its
+    // file list must agree with relative_file_paths; the statistics are ignored.
+    if doc.get(metadata, "files") is .Some(files) {
+        let file = single_metadata_item(doc, .Some(files))?
+        metadata_map(doc, file)?
+        if metadata_scalar(doc, doc.get(file, "path"))? != name {
+            fail BagError { message: "rosbag2 files and relative_file_paths disagree" }
+        }
+    }
+    name
+}
+
+priv fn has_mcap_suffix(name: [u8]) -> bool {
+    name.len >= 5 && std.bytes.eq_ignore_ascii_case(name, name.len - 5, name.len, ".mcap")
+}
+
+priv fn read_bag_member(dir: std.os.DirFd, path: str, name: str, limit: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.os.Libc } fails { BagError, std.sys.IoError } {
+    let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    defer std.os.close_quiet(move fd)
+    std.sys.Fs.read_regular_bounded_fd(fd, limit) catch {
+        std.sys.IoError { kind: .Invalid | .IsDir, .. } =>
+            fail BagError { message: "expected a regular bag file up to $limit bytes ($path)" },
+        error => fail error.with_path(path),
+    }
+}
+
+priv fn check_bag_members(dir: std.os.DirFd, path: str, name: str)
+    needs { std.os.Libc } fails { BagError, std.sys.IoError } {
+    let cursor = std.os.DirCursor.new()
+    let scratch = std.bytes.Bytes.new()
+    while true {
+        let entry = cursor.next(dir, mut scratch, 4096) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
+        let .Some(member) = entry else { break }
+        let raw = scratch.view_range(member.name_off, member.name_off + member.name_len)
+        if has_mcap_suffix(raw) && !std.bytes.eq(raw, name) {
+            fail BagError { message: "rosbag2 directory must contain exactly one MCAP file ($path)" }
+        }
+    }
+}
+
+priv fn read_bag_directory(path: str) -> bros.bag.mcap.Bag
+    needs { std.sys.Fs, std.os.Libc } fails { BagError, std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let directory = std.path.trim_dir_in(flavor, path)
+    // A trailing slash or '/.' would otherwise let the OS follow a link at
+    // the bag directory itself. Leave user-supplied ancestor paths intact.
+    while directory.ends_with("/.") || (flavor is .Windows && directory.ends_with("\\.")) {
+        directory = std.path.parent_in(flavor, directory) ?? "."
+    }
+    let dir = std.os.DirFd.open_dir_nofollow(directory) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+
+    let metadata_path = std.path.join(path, "metadata.yaml")
+    let metadata = read_bag_member(dir, metadata_path, "metadata.yaml", BAG_METADATA_LIMIT)?
+    let text = metadata.to_str() catch {
+        std.Malformed { .. } => fail BagError { message: "metadata.yaml is not valid UTF-8 ($metadata_path)" },
+    }
+    let name = parse_bag_metadata(text) catch {
+        BagError { message } => fail BagError { message: "$message ($metadata_path)" },
+    }
+    check_bag_members(dir, path, name)?
+    let file = std.path.join(path, name)
+    let bytes = read_bag_member(dir, file, name, BAG_SIZE_LIMIT)?
+    decode_bag(bytes, file)?
+}
