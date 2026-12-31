@@ -1,0 +1,48 @@
+namespace bros.tf
+
+/// Typed subscriptions to `/tf` and `/tf_static`. The caller drives polling
+/// and supplies the buffer that receives transforms.
+@derive(Copy)
+pub struct TransformListener {
+    priv dynamic_subscription: bros.Subscription<bros.tf2_msgs.msg.TFMessage>
+    priv static_subscription: bros.Subscription<bros.tf2_msgs.msg.TFMessage>
+}
+
+/// Use the ROS 2 listener defaults: reliable KeepLast(100), with volatile
+/// dynamic transforms and transient-local static transforms.
+pub fn TransformListener.new(node: bros.Node) -> TransformListener
+    needs { bros.Transport } fails { bros.NameError, bros.TransportError } {
+    let dynamic_qos = bros.QoS.keep_last(100)
+    let static_qos = bros.QoS { durability: .TransientLocal, ..dynamic_qos }
+    let dynamic_subscription = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", dynamic_qos)?
+    errdefer {
+        let _ = try dynamic_subscription.destroy()
+    }
+    let static_subscription = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf_static", static_qos)?
+    TransformListener { dynamic_subscription, static_subscription }
+}
+
+/// Consume up to one message from each topic, static first. Return the number
+/// of messages ingested. If a message fails, earlier transforms stay applied
+/// and later messages remain queued.
+pub fn TransformListener.poll(listener: TransformListener, mut buffer: Buffer) -> u64
+    needs { bros.Transport }
+    fails { bros.TransportError, std.Malformed, BufferError, TransformError, IngestError } {
+    let count: u64 = 0
+    if listener.static_subscription.take()? is .Some(message) {
+        buffer.ingest_static(message)?
+        count += 1
+    }
+    if listener.dynamic_subscription.take()? is .Some(message) {
+        buffer.ingest_dynamic(message)?
+        count += 1
+    }
+    count
+}
+
+/// Unsubscribe from both topics and discard their queued samples.
+pub fn TransformListener.destroy(listener: TransformListener)
+    needs { bros.Transport } fails { bros.TransportError } {
+    defer listener.dynamic_subscription.destroy()?
+    listener.static_subscription.destroy()?
+}

@@ -1,0 +1,86 @@
+namespace bros.tf
+
+priv fn stamped_translation(parent: str, child: str, sec: i32, nanosec: u32, x: f64)
+    -> bros.geometry_msgs.msg.TransformStamped {
+    bros.geometry_msgs.msg.TransformStamped {
+        header: bros.std_msgs.msg.Header {
+            frame_id: parent.clone(),
+            stamp: bros.builtin_interfaces.msg.Time { sec, nanosec },
+        },
+        child_frame_id: child.clone(),
+        transform: bros.geometry_msgs.msg.Transform {
+            translation: bros.geometry_msgs.msg.Vector3 { x, y: 0.0, z: 0.0 },
+            rotation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+}
+
+test "TF late listener receives one complete static snapshot and no old dynamic sample" {
+    provide { bros.Transport.Memory } {
+        let source = bros.Node.new("source", "/robot")?
+        let sink = bros.Node.new("sink", "/observer")?
+        let static_tf = StaticTransformBroadcaster.new(source)?
+        defer static_tf.destroy()?
+        let dynamic_tf = TransformBroadcaster.new(source)?
+        defer dynamic_tf.destroy()?
+
+        static_tf.send_transforms([stamped_translation("map", "base", 10, 0, 1.0)])?
+        static_tf.send_transforms([stamped_translation("base", "sensor", 20, 0, 2.0)])?
+        let rejected = try {
+            static_tf.send_transforms([
+                stamped_translation("map", "malformed", 0, 0, 100.0),
+                stamped_translation("map", "invalid\0", 0, 0, 100.0),
+            ])?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        static_tf.send_transforms([stamped_translation("map", "base", 30, 0, 4.0)])?
+        dynamic_tf.send_transforms([stamped_translation("base", "wheel", 20, 0, 5.0)])?
+
+        let listener = TransformListener.new(sink)?
+        defer listener.destroy()?
+        let buffer = Buffer.new()
+        assert listener.poll(mut buffer)? == 1
+        assert listener.poll(mut buffer)? == 0
+        let transform = buffer.lookup_transform_latest("map", "sensor")?
+        assert transform.stamp_ns == .None
+        assert transform.transform.translation()[0] == 6.0
+        assert (try buffer.lookup_transform("map", "wheel")) is .Err(.UnknownFrame { frame_id: "wheel" })
+        assert (try buffer.lookup_transform("map", "malformed")) is .Err(.UnknownFrame { frame_id: "malformed" })
+    }
+}
+
+test "TF listener composes a static edge and dynamic edges at their latest common time" {
+    provide { bros.Transport.Memory } {
+        let source = bros.Node.new("source", "/robot")?
+        let sink = bros.Node.new("sink", "/observer")?
+        let static_tf = StaticTransformBroadcaster.new(source)?
+        defer static_tf.destroy()?
+        let dynamic_tf = TransformBroadcaster.new(source)?
+        defer dynamic_tf.destroy()?
+        let listener = TransformListener.new(sink)?
+        defer listener.destroy()?
+        let buffer = Buffer.new()
+
+        static_tf.send_transforms([stamped_translation("base", "sensor", 99, 0, 2.0)])?
+        dynamic_tf.send_transforms([
+            stamped_translation("map", "odom", -1, 0, 0.0),
+            stamped_translation("odom", "base", -1, 500_000_000, 10.0),
+        ])?
+        dynamic_tf.send_transforms([
+            stamped_translation("map", "odom", 1, 0, 8.0),
+            stamped_translation("odom", "base", 0, 500_000_000, 14.0),
+        ])?
+
+        assert listener.poll(mut buffer)? == 2
+        assert listener.poll(mut buffer)? == 1
+        assert listener.poll(mut buffer)? == 0
+        let latest = buffer.lookup_transform_latest("map", "sensor")?
+        assert latest.stamp_ns == .Some(500_000_000)
+        assert latest.transform.translation()[0] == 22.0
+        assert buffer.lookup_transform_at("map", "sensor", 0)?.translation()[0] == 18.0
+    }
+}
