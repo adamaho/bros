@@ -528,6 +528,20 @@ an ordinary `HEARTBEAT` can still trigger whole-sample repair. The
 check ordered delivery through both paths. Service requests and replies
 still need to fit in a single datagram.
 
+`SerializedClient.open_owned` and `SerializedServer.open_owned` advertise
+both service endpoints under one ROS node on a single local DDS participant.
+Pass the same remote slot for both legs to talk to a stock participant, or
+distinct slots for a peer with separate request and reply participants.
+
+`SerializedServer.open_owned_many` accepts one to eight configured client
+slots. Each client must use one participant for both endpoints. The
+[GetPlan example](examples/plan_server/README.md#two-concurrent-stock-ros-2-callers)
+serves two concurrent callers. The server shares its pending-call limit
+across clients and skips queued requests whose reply route is missing.
+Keep polling: after five seconds of observed route loss the server drops
+those queued requests. Rediscovery resets the timer. A replacement reader
+on the same participant may have to wait for expiry and retransmission.
+
 For late subscribers, configure both endpoints with reliable,
 transient-local QoS. The writer can replay the samples still in its
 KeepLast history while it remains active and polling. Volatile and
