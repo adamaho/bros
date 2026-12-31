@@ -26,7 +26,7 @@ priv fn DriveCommand.velocity(command: DriveCommand, elapsed_ns: u64) -> (f64, f
     if elapsed_ns < command.expires_ns { (command.linear, command.angular) } else { (0.0, 0.0) }
 }
 
-priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
+priv fn simulate(publish_map: bool, publish_points: bool) -> str needs { bros.Transport, std.sys.Clock } fails {
     bros.NameError, bros.TransportError, std.Malformed, std.Overflow, bros.sim.DriveError,
 } {
     let robot = bros.Node.new("burger", "/")?
@@ -46,12 +46,28 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
     defer joints.destroy()?
     let clock = move bros.sim.SimulationClock.new(robot)?
     defer bros.sim.SimulationClock.destroy(move clock)?
-    let description_qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
-    let description = robot.create_publisher<bros.std_msgs.msg.String>("/robot_description", description_qos)?
+    let static_qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let description = robot.create_publisher<bros.std_msgs.msg.String>("/robot_description", static_qos)?
     defer description.destroy()?
+    let map: Option<bros.Publisher<bros.nav_msgs.msg.OccupancyGrid>> = if publish_map {
+        .Some(robot.create_publisher<bros.nav_msgs.msg.OccupancyGrid>("/map", static_qos)?)
+    } else { .None }
+    defer {
+        if map is .Some(publisher) { publisher.destroy()? }
+    }
+    let points: Option<bros.Publisher<bros.sensor_msgs.msg.PointCloud2>> = if publish_points {
+        .Some(robot.create_publisher<bros.sensor_msgs.msg.PointCloud2>("/points", bros.QoS.sensor_data())?)
+    } else { .None }
+    defer {
+        if points is .Some(publisher) { publisher.destroy()? }
+    }
 
     static_tf.send_transforms(bros.sim.fixed_transforms())?
     description.publish(bros.sim.robot_description())?
+    if map is .Some(publisher) {
+        let start = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+        publisher.publish(bros.sim.room_map(start))?
+    }
 
     let timer = std.time.Timer.start()
     let drive = bros.sim.Drive.new()
@@ -76,7 +92,11 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
         steps += 1
         if steps % SCAN_STEPS == 0 {
             // The scanner's fixed offset is vertical; use the drive's XY pose.
-            scan.publish(bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp))?
+            let sample = bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp)
+            scan.publish(sample)?
+            if points is .Some(publisher) {
+                publisher.publish(bros.laser_geometry.project_laser(sample)?)?
+            }
         }
 
         // Stay on the wall-clock cadence without racing to catch up after a delay.
@@ -89,10 +109,22 @@ priv fn simulate() -> str needs { bros.Transport, std.sys.Clock } fails {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let publish_map = false
+        let publish_points = false
+        for arg in std.os.args() {
+            match arg {
+                "--map" if !publish_map => publish_map = true,
+                "--points" if !publish_points => publish_points = true,
+                _ => {
+                    std.sys.Stdio.eprintln("Usage: burger_udp [--map] [--points]")
+                    return 2
+                },
+            }
+        }
         try {
             provide { bros.dds.Loopback(0, 1, 0) } {
-                std.sys.Stdio.write_out(simulate()?)?
+                std.sys.Stdio.write_out(simulate(publish_map, publish_points)?)?
             }
             0
         } catch {
