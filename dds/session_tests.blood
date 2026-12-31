@@ -33,16 +33,29 @@ priv fn session_test_endpoint(guid: [u8; 16], port: u16, reliability: bros.Relia
     }
 }
 
-// Seed the result of discovery so the user-socket test can substitute two
-// relay addresses and intentionally drop individual datagrams.
-priv fn session_test_match(mut session: Session, remote: [u8; 12], move endpoints: Vec<bros.rtps.SedpEndpoint>) {
+// Announce endpoints with test locators so the user-socket test can relay or
+// drop individual datagrams. Use Peer discovery to resolve the actual routes.
+priv fn session_test_match(mut session: Session, remote: [u8; 12], endpoints: [bros.rtps.SedpEndpoint])
+    fails { std.Malformed, std.Overflow } {
     let previous = session.peer.remote()
-    session.peer.remote_prefix = .Some(remote)
-    session.peer.announcement = .Acked
-    session.peer.matches.endpoints = move endpoints
+    if previous.is_none() {
+        let spdp = match_spdp(remote, 0x3c, SESSION_LOOPBACK, session.peer_meta.port())?
+        let _ = session.peer.observe(spdp)?
+        session.peer.announced()
+    }
+    let packet = directed_discovery_packet(remote, session.local)
+    let sn = session.peer.reader.next_expected().to_i64()
+    for i in 0..endpoints.len() {
+        packet.push_bytes(match_sedp(endpoints[i], !session.publisher, [0; 4], sn + i.to_i64())?)
+    }
+    let local_reader = if session.publisher { PEER_PUBLICATIONS_READER } else { PEER_SUBSCRIPTIONS_READER }
+    let local_writer = if session.publisher { PEER_PUBLICATIONS_WRITER } else { PEER_SUBSCRIPTIONS_WRITER }
+    packet.push_bytes(match_ack(local_reader, local_writer, 2, [])?)
+    let (reply, retired) = session.peer.observe_with_retirements(packet)?
+    assert reply.is_none() && session.peer.acked()
     session.next_spdp = std.u64.MAX
     session.next_sedp = std.u64.MAX
-    reconcile_session_matches(mut session, previous, [])
+    reconcile_session_matches(mut session, previous, retired)
 }
 
 priv fn session_test_datagram(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net }
@@ -75,10 +88,10 @@ test "DDS reliable sessions repair a lost sample and cumulative ACK on user sock
         let reader = Session.new(remote, 100, 1, 0, config, false)?
         session_test_match(mut writer, remote, [session_test_endpoint(
             sub_guid, std.sys.Net.local_port(sub_relay)?, .Reliable,
-        )])
+        )])?
         session_test_match(mut reader, local, [session_test_endpoint(
             packet_guid(local, SAMPLE_WRITER_ID), std.sys.Net.local_port(pub_relay)?, .Reliable,
-        )])
+        )])?
         writer.poll(meta, pub_user)?
         let empty = session_test_datagram(sub_relay)?
         let empty_beat = bros.rtps.parse_heartbeat(writer_test_sub(empty, sub_guid)?)?
@@ -159,7 +172,7 @@ test "DDS reliable sessions repair a lost sample and cumulative ACK on user sock
         assert reader.peer.remote().is_none()
         session_test_match(mut reader, local, [session_test_endpoint(
             packet_guid(local, SAMPLE_WRITER_ID), std.sys.Net.local_port(pub_relay)?, .Reliable,
-        )])
+        )])?
         bros.udp.send(sub_relay, sub_addr, data_packet(local, sub_guid, 1, [0, 1, 0, 0, 7])?)?
         assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 7])
     }
@@ -187,9 +200,9 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
         config.qos = bros.QoS.default()
         config.qos.depth = 1
         let writer = Session.new(local, 100, 0, 1, config, true)?
-        session_test_match(mut writer, remote, [])
+        session_test_match(mut writer, remote, [])?
         writer.publish(meta, pub_user, [0, 1, 0, 0, 1])?
-        session_test_match(mut writer, remote, [first_endpoint.clone(), best_effort_endpoint.clone()])
+        session_test_match(mut writer, remote, [first_endpoint.clone(), best_effort_endpoint])?
         writer.poll(meta, pub_user)?
         let first_beat = session_test_datagram(sub_user)?
         let beat = bros.rtps.parse_heartbeat(writer_test_sub(first_beat, first)?)?
@@ -201,7 +214,7 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
             assert sample.reader_id == writer_entity(guid) && sample.writer_sn == 2
         }
 
-        session_test_match(mut writer, remote, [first_endpoint.clone(), late_endpoint.clone(), best_effort_endpoint.clone()])
+        session_test_match(mut writer, remote, [late_endpoint])?
         writer.poll(meta, pub_user)?
         let late_beat = session_test_datagram(sub_user)?
         let beat = bros.rtps.parse_heartbeat(writer_test_sub(late_beat, late)?)?
@@ -241,7 +254,7 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
         std.sys.Clock.Test.advance(std.time.millis(5_000))
         writer.poll(meta, pub_user)?
         assert writer.peer.remote().is_none()
-        session_test_match(mut writer, remote, [first_endpoint.clone()])
+        session_test_match(mut writer, remote, [first_endpoint])?
         writer.poll(meta, pub_user)?
         let rematch_beat = session_test_datagram(sub_user)?
         let beat = bros.rtps.parse_heartbeat(writer_test_sub(rematch_beat, first)?)?
