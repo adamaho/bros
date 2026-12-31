@@ -5,6 +5,12 @@ pub struct ReaderReply {
     pub packet: Vec<u8>,
 }
 
+pub struct ReceivedSample {
+    pub identity: bros.rtps.SampleIdentity,
+    pub related: Option<bros.rtps.SampleIdentity>,
+    pub payload: Vec<u8>,
+}
+
 @derive(Copy)
 priv struct ReliableRoute {
     guid: [u8; 16],
@@ -21,7 +27,7 @@ pub struct ReliableInbox {
     priv depth: u64,
     priv string_type: bool,
     priv writers: Vec<ReliableWriter>,
-    priv samples: std.VecDeque<Vec<u8>>,
+    priv samples: std.VecDeque<ReceivedSample>,
 }
 
 pub fn ReliableInbox.new(depth: u64, type_name: str) -> ReliableInbox {
@@ -45,6 +51,12 @@ pub fn ReliableInbox.forget_writer(mut inbox: ReliableInbox, guid: [u8; 16]) {
 }
 
 pub fn ReliableInbox.take(mut inbox: ReliableInbox) -> Option<Vec<u8>> {
+    let .Some(sample) = inbox.take_sample() else { return .None }
+    .Some(std.mem.take(mut sample.payload))
+}
+
+/// Consumes the same KeepLast history as `take`, including the RTPS identities.
+pub fn ReliableInbox.take_sample(mut inbox: ReliableInbox) -> Option<ReceivedSample> {
     inbox.samples.pop_front()
 }
 
@@ -66,7 +78,7 @@ pub fn ReliableInbox.receive(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12
             addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
             continue
         }
-        if addressed_to_us { receive_reliable_change(mut inbox, sub, remote, routes)? }
+        if addressed_to_us { receive_reliable_change(mut inbox, sub, message.header, routes)? }
     }
 
     let replies: Vec<ReaderReply> = []
@@ -109,7 +121,7 @@ priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange
     }
 }
 
-priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submessage, source: [u8; 12],
+priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submessage, source: bros.rtps.Header,
     routes: [ReliableRoute]) fails { std.Malformed } {
     let .Some(change) = read_reliable_change(sub) ?? .None else { return }
     let (reader_id, writer_id) = match change {
@@ -118,11 +130,15 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
         .Heartbeat(beat) => (beat.reader_id, beat.writer_id),
     }
     if reader_id != SAMPLE_READER_ID && reader_id != [0; 4] { return }
-    let guid = packet_guid(source, writer_id)
+    let guid = packet_guid(source.guid_prefix, writer_id)
     if reliable_port(routes, guid).is_none() { return }
 
     let released = match change {
         .Data { data, retired } => {
+            let little = (sub.flags & 1) != 0
+            let related = bros.rtps.parse_related_sample_identity(data.inline_qos, little, source.vendor_id) catch {
+                std.Malformed { .. } => return
+            }
             let payload: [u8] = if retired {
                 // Reserve the empty payload to resolve lifecycle changes. Live
                 // DATA always includes at least its four-byte encapsulation.
@@ -133,7 +149,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
                 data.payload
             }
             let i = reliable_writer_slot(mut inbox, guid)
-            inbox.writers[i].reader.on_data(data.writer_sn, payload)
+            inbox.writers[i].reader.on_data_with_identity(data.writer_sn, payload, related)
         },
         .Gap(gap) => {
             let i = reliable_writer_slot(mut inbox, guid)
@@ -149,7 +165,11 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
     for sample in mut released {
         if sample.payload.is_empty() { continue }
         if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
-        inbox.samples.push_back(std.mem.take(mut sample.payload))
+        inbox.samples.push_back(ReceivedSample {
+            identity: bros.rtps.SampleIdentity { writer_guid: guid, sequence_number: sample.sn },
+            related: sample.related,
+            payload: std.mem.take(mut sample.payload),
+        })
     }
 }
 

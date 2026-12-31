@@ -160,6 +160,84 @@ test "reliable DDS inbox applies GAP before replying and rejects malformed packe
     assert inbox.take().is_none()
 }
 
+priv fn assert_rx_sample(sample: Option<ReceivedSample>, writer: [u8; 16], sn: i64, payload: [u8],
+    related: Option<bros.rtps.SampleIdentity>) {
+    let .Some(received) = sample else { assert false; return }
+    assert received.identity.writer_guid == writer
+    assert received.identity.sequence_number == sn
+    assert std.bytes.eq(received.payload, payload)
+    if related is .Some(expected) {
+        let .Some(actual) = received.related else { assert false; return }
+        assert actual.writer_guid == expected.writer_guid
+        assert actual.sequence_number == expected.sequence_number
+    } else {
+        assert received.related.is_none()
+    }
+}
+
+test "reliable DDS inbox keeps sample identities across GAP, repair and duplicates for two writers" {
+    let inbox = ReliableInbox.new(10, "example/msg/Sample")
+    let writers = [rx_writer(1), rx_writer(7)]
+    let second: [u8; 4] = [0, 0, 7, 3]
+    let two: [u8; 8] = [0, 1, 0, 0, 2, 0, 0, 0]
+    let three: [u8; 8] = [0, 1, 0, 0, 3, 0, 0, 0]
+    let four: [u8; 8] = [0, 1, 0, 0, 4, 0, 0, 0]
+    let vendor: [u8; 2] = [1, 15]
+    let fast_header = bros.rtps.encode_header(bros.rtps.Header { minor: 3, vendor_id: vendor, guid_prefix: RX_REMOTE })
+    let other_header = bros.rtps.encode_header(bros.rtps.Header { minor: 3, vendor_id: [1, 3], guid_prefix: RX_REMOTE })
+    let first_related = bros.rtps.SampleIdentity { writer_guid: [33; 16], sequence_number: 10 }
+    let last_related = bros.rtps.SampleIdentity { writer_guid: [44; 16], sequence_number: 0x1_0000_0002 }
+    let fast_qos = bros.rtps.encode_related_sample_identity(first_related, true, vendor)?
+    let legacy = fast_qos[28..]
+    let big_qos = bros.rtps.encode_related_sample_identity(last_related, false, [1, 3])?
+    let malformed = fast_qos.clone()
+    malformed[48] = 11 // Conflicting standard and legacy related sequence numbers.
+
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(fast_header)
+    packet.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 2, two, .Some(legacy))?)
+    packet.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 2, four, .None)?)
+    packet.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 3, three, .Some(malformed.view_of()))?)
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: [0; 4], writer_id: SAMPLE_WRITER_ID, writer_sn: 4, payload: four, inline_qos: .Some(big_qos.view_of()),
+    }, false)?)
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take_sample().is_none()
+
+    packet.clear()
+    packet.push_bytes(other_header)
+    packet.push_bytes(rx_data([0; 4], second, 1, three, .Some(legacy))?)
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert_rx_sample(inbox.take_sample(), writers[1].endpoint_guid, 1, three, .None)
+
+    packet.clear()
+    packet.push_bytes(fast_header)
+    packet.push_bytes([
+        bros.rtps.GAP, 0, 0, 28,
+        0, 0, 1, 4, 0, 0, 1, 3,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 2,
+        0, 0, 0, 0,
+    ])
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 4, 1)?)
+    let missing = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert missing.reader_sn_state.base() == 3 && missing.reader_sn_state.num_bits() == 1
+    assert missing.reader_sn_state.requests(3)
+    assert_rx_sample(inbox.take_sample(), writers[0].endpoint_guid, 2, two, .Some(first_related))
+    assert inbox.take_sample().is_none()
+
+    packet.clear()
+    packet.push_bytes(fast_header)
+    packet.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 3, three, .None)?)
+    packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 4, 2)?)
+    let complete = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert complete.final_flag && complete.reader_sn_state.base() == 5
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take() == .Some(three.to_vec())
+    assert_rx_sample(inbox.take_sample(), writers[0].endpoint_guid, 4, four, .Some(last_related))
+    assert inbox.take_sample().is_none()
+}
+
 priv fn rx_lifecycle(flags: u8, qos: [u8]) -> Vec<u8> {
     let payload: [u8] = if flags == 0 { [] } else { [0, 1, 0, 0, 1, 0, 0, 0] }
     let sub = std.bytes.Bytes.new()

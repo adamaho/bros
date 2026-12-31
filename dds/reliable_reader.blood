@@ -5,6 +5,7 @@ priv const MAX_RELIABLE_SAMPLE_BYTES: u64 = 65_507
 
 pub struct ReliableSample {
     pub sn: i64,
+    pub related: Option<SampleIdentity>,
     pub payload: Vec<u8>,
 }
 
@@ -13,14 +14,14 @@ pub struct ReliableSample {
 /// released samples immediately. Discard this state when the match is lost.
 pub struct ReliableReader {
     priv state: ReaderState,
-    priv pending: Vec<Option<Vec<u8>>>,
+    priv pending: Vec<Option<ReliableSample>>,
     priv heartbeat_count: Option<u32>,
     priv reply_allowed: bool,
     priv reply_required: bool,
 }
 
 pub fn ReliableReader.new() -> ReliableReader {
-    let pending: Vec<Option<Vec<u8>>> = Vec.with_capacity(READER_WINDOW)
+    let pending: Vec<Option<ReliableSample>> = Vec.with_capacity(READER_WINDOW)
     for _ in 0..READER_WINDOW { pending.push(.None) }
     ReliableReader {
         state: ReaderState.new(),
@@ -35,9 +36,15 @@ pub fn ReliableReader.new() -> ReliableReader {
 /// 256 sequences from the first unresolved sequence; payloads are limited to
 /// 65,507 bytes. Invalid, oversized, resolved, and out-of-window DATA are ignored.
 pub fn ReliableReader.on_data(mut reader: ReliableReader, sn: i64, payload: [u8]) -> Vec<ReliableSample> {
+    reader.on_data_with_identity(sn, payload, .None)
+}
+
+/// Accepts DATA with an already validated related sample identity.
+pub fn ReliableReader.on_data_with_identity(mut reader: ReliableReader, sn: i64, payload: [u8],
+    related: Option<SampleIdentity>) -> Vec<ReliableSample> {
     let previous_base = reader.state.base
     if payload.len() > MAX_RELIABLE_SAMPLE_BYTES || !reader.state.deliver(sn) { return [] }
-    reader.pending[sn.to_u64() % READER_WINDOW] = .Some(payload.to_vec())
+    reader.pending[sn.to_u64() % READER_WINDOW] = .Some(ReliableSample { sn, related, payload: payload.to_vec() })
     release_samples(mut reader, previous_base)
 }
 
@@ -84,8 +91,8 @@ priv fn release_samples(mut reader: ReliableReader, previous_base: u64) -> Vec<R
     // On a large history jump only slots in the previous window can own DATA.
     let end = std.num.min(reader.state.base, previous_base + READER_WINDOW)
     for sn in previous_base..end {
-        if std.mem.take(mut reader.pending[sn % READER_WINDOW]) is .Some(payload) {
-            released.push(ReliableSample { sn: sn.to_i64(), payload: move payload })
+        if std.mem.take(mut reader.pending[sn % READER_WINDOW]) is .Some(sample) {
+            released.push(move sample)
         }
     }
     released
