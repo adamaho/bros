@@ -1,0 +1,96 @@
+namespace bros.tf2_msgs.msg
+
+// Stock ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization
+// (docker --network none). Fast DDS can leave nonzero alignment padding.
+priv fn lyrical_dynamic_tf() -> [u8; 180] {
+    [
+        0, 1, 0, 0, 2, 0, 0, 0,
+        1, 0, 0, 0, 0x80, 0x17, 0xb4, 0x2c,
+        4, 0, 0, 0, 0x6d, 0x61, 0x70, 0,
+        5, 0, 0, 0, 0x62, 0x61, 0x73, 0x65, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0x40,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0xf0, 0x3f,
+        2, 0, 0, 0, 0x80, 0xb2, 0xe6, 0x0e,
+        4, 0, 0, 0, 0x6d, 0x61, 0x70, 0,
+        5, 0, 0, 0, 0x62, 0x61, 0x73, 0x65, 0, 0x2d, 0x70, 0x61, 0x63, 0x6b, 0x61, 0x67,
+        0, 0, 0, 0, 0, 0, 0x18, 0x40,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0xf0, 0x3f,
+    ]
+}
+
+priv fn lyrical_static_tf() -> [u8; 100] {
+    [
+        0, 1, 0, 0, 1, 0, 0, 0,
+        77, 0, 0, 0, 0xc8, 0x01, 0, 0,
+        5, 0, 0, 0, 0x62, 0x61, 0x73, 0x65, 0, 0, 0, 0,
+        6, 0, 0, 0, 0x6c, 0x69, 0x64, 0x61, 0x72, 0, 0x4d, 0x02, 0x52, 0x0a, 0x70, 0x0d,
+        0, 0, 0, 0, 0, 0, 0xf8, 0x3f,
+        0, 0, 0, 0, 0, 0, 0x02, 0xc0,
+        0, 0, 0, 0, 0, 0, 0x09, 0x40,
+        0, 0, 0, 0, 0, 0, 0xe0, 0x3f,
+        0, 0, 0, 0, 0, 0, 0xe0, 0xbf,
+        0, 0, 0, 0, 0, 0, 0xe0, 0x3f,
+        0, 0, 0, 0, 0, 0, 0xe0, 0x3f,
+    ]
+}
+
+test "stock ROS Lyrical TFMessage batches decode, encode and drive buffer lookups" {
+    let dynamic_bytes = lyrical_dynamic_tf()
+    let static_bytes = lyrical_static_tf()
+    let dynamic_message: TFMessage = bros.Message.decode(dynamic_bytes)?
+    let static_message: TFMessage = bros.Message.decode(static_bytes)?
+    assert dynamic_message.transforms.len() == 2
+    assert static_message.transforms.len() == 1
+    let encoded_dynamic = dynamic_message.encode()?
+    let encoded_static = static_message.encode()?
+    assert encoded_dynamic.view_of()[..117] == dynamic_bytes[..117]
+    assert encoded_dynamic.view_of()[117..124] == [0, 0, 0, 0, 0, 0, 0]
+    assert encoded_dynamic.view_of()[124..] == dynamic_bytes[124..]
+    assert encoded_static.view_of()[..38] == static_bytes[..38]
+    assert encoded_static.view_of()[38..44] == [0, 0, 0, 0, 0, 0]
+    assert encoded_static.view_of()[44..] == static_bytes[44..]
+
+    let buffer = bros.tf.Buffer.new()
+    buffer.ingest_static(static_message)?
+    buffer.ingest_dynamic(dynamic_message)?
+    let static_pose = buffer.lookup_transform_latest("base", "lidar")?
+    assert static_pose.stamp_ns == .None
+    assert static_pose.transform.translation() == [1.5, -2.25, 3.125]
+    assert static_pose.transform.rotation_xyzw() == [0.5, -0.5, 0.5, 0.5]
+    assert buffer.lookup_transform_at("map", "lidar", 1_750_000_000)?.translation() == [3.5, -2.25, 3.125]
+    assert buffer.lookup_transform_at("map", "lidar", 2_000_000_000)?.translation() == [5.5, -2.25, 3.125]
+    let latest = buffer.lookup_transform_latest("map", "lidar")?
+    assert latest.stamp_ns == .Some(2_250_000_000)
+    assert latest.transform.translation() == [7.5, -2.25, 3.125]
+}
+
+test "TFMessage rejects impossible counts, truncated entries and trailing bytes" {
+    let empty: [u8; 8] = [0, 1, 0, 0, 0, 0, 0, 0]
+    let empty_message: TFMessage = bros.Message.decode(empty)?
+    assert empty_message.transforms.is_empty()
+    assert empty_message.encode()?.view_of() == empty[..]
+    let huge_count: [u8; 8] = [0, 1, 0, 0, 0xff, 0xff, 0xff, 0xff]
+    let huge: Result<TFMessage, std.Malformed> = try bros.Message.decode(huge_count)
+    assert huge.is_err()
+
+    let fixture = lyrical_dynamic_tf()
+    for length in 0..fixture.len() {
+        let truncated: Result<TFMessage, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert truncated.is_err()
+    }
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes(fixture)
+    extra.push_byte(0)
+    let trailing: Result<TFMessage, std.Malformed> = try bros.Message.decode(extra)
+    assert trailing is .Err(std.Malformed { at: 180 })
+}
