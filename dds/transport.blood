@@ -10,6 +10,7 @@ priv linear struct LoopbackSockets {
 priv linear struct LoopbackEndpoint {
     id: u64
     publisher: bool
+    owner: Option<bros.EndpointOwner>
     session: Session
     extra: Option<LoopbackSockets>
 }
@@ -103,6 +104,7 @@ priv fn open_loopback_endpoint(
     peer_slot: u64,
     config: bros.EndpointConfig,
     publisher: bool,
+    owner: Option<bros.EndpointOwner>,
 ) -> u64 needs { std.sys.Random, std.sys.Net } fails { bros.TransportError } {
     validate_loopback_config(config)?
     let id = std.sync.next_unique_id()
@@ -120,11 +122,28 @@ priv fn open_loopback_endpoint(
             let .Some(sockets) = move bind_loopback_pair(ports, true)? else { continue }
             .Some(move sockets)
         }
-        let endpoint = LoopbackEndpoint { id, publisher, session: move session, extra: move extra }
+        let endpoint = LoopbackEndpoint { id, publisher, owner: owner.clone(), session: move session, extra: move extra }
         put_loopback_slot(mut active[offset], move endpoint)
         return id
     }
     fail .Backend { message: "loopback has no free participant slot in its $LOOPBACK_SLOT_COUNT-slot range" }
+}
+
+/// Snapshot of this participant's single endpoint, if a ROS node owns it.
+priv fn loopback_graph_snapshot(endpoint: LoopbackEndpoint) -> Option<bros.rmw_dds_common.msg.ParticipantEntitiesInfo> {
+    let .Some(owner) = endpoint.owner else { return .None }
+    let prefix = endpoint.session.local
+    let entity = if endpoint.publisher { SAMPLE_WRITER_ID } else { SAMPLE_READER_ID }
+    let gid = bros.rmw_dds_common.msg.Gid { data: packet_guid(prefix, entity) }
+    .Some(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: bros.rmw_dds_common.msg.Gid { data: packet_guid(prefix, [0, 0, 1, 0xc1]) },
+        node_entities_info_seq: [bros.rmw_dds_common.msg.NodeEntitiesInfo {
+            node_name: owner.name.clone(),
+            node_namespace: owner.node_namespace.clone(),
+            reader_gid_seq: if endpoint.publisher { [] } else { [gid] },
+            writer_gid_seq: if endpoint.publisher { [gid] } else { [] },
+        }],
+    })
 }
 
 priv fn find_loopback_endpoint(active: Vec<Option<LoopbackEndpoint>>, id: u64, publisher: bool) -> Option<u64> {
@@ -186,9 +205,9 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
     let state: std.sync.Shared<std.sync.Mutex<Vec<Option<LoopbackEndpoint>>>> = std.sync.Shared.new_mutex(loopback_empty_slots())
     defer close_loopback_state(move state)
 
-    fn advertise(config: bros.EndpointConfig) -> bros.PublisherId fails { bros.TransportError } {
+    fn advertise(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.PublisherId fails { bros.TransportError } {
         let value = std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
-            try open_loopback_endpoint(mut active, domain, slot, peer_slot, config, true)
+            try open_loopback_endpoint(mut active, domain, slot, peer_slot, config, true, owner)
         })?
         bros.PublisherId { value }
     }
@@ -202,9 +221,9 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64): bros.Transport
         if !removed { fail .UnknownPublisher }
     }
 
-    fn subscribe(config: bros.EndpointConfig) -> bros.SubscriptionId fails { bros.TransportError } {
+    fn subscribe(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.SubscriptionId fails { bros.TransportError } {
         let value = std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
-            try open_loopback_endpoint(mut active, domain, slot, peer_slot, config, false)
+            try open_loopback_endpoint(mut active, domain, slot, peer_slot, config, false, owner)
         })?
         bros.SubscriptionId { value }
     }

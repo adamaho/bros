@@ -88,8 +88,8 @@ test "loopback poll reports a session failure and still advances other endpoints
         std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
             try {
                 let config = loopback_test_config()
-                let publisher = open_loopback_endpoint(mut active, domain, 2, 3, config, true)?
-                let subscriber = open_loopback_endpoint(mut active, domain, 2, 3, config, false)?
+                let publisher = open_loopback_endpoint(mut active, domain, 2, 3, config, true, .None)?
+                let subscriber = open_loopback_endpoint(mut active, domain, 2, 3, config, false, .None)?
                 let .Some(endpoint) = move std.mem.take(mut active[0]) else { fail bros.TransportError.UnknownPublisher }
                 endpoint.session.spdp_sn = std.i64.MAX
                 put_loopback_slot(mut active[0], move endpoint)
@@ -100,6 +100,48 @@ test "loopback poll reports a session failure and still advances other endpoints
                 assert find_loopback_endpoint(active, subscriber, false) == .Some(2)
                 let .Some(reader) = active[2] else { fail bros.TransportError.UnknownSubscription }
                 assert reader.session.spdp_sn == 1
+            }
+        })?
+    }
+}
+
+test "loopback graph snapshots identify the owning node and the participant's own endpoint" {
+    provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+        let domain: u32 = 216
+        let primary = bind_loopback_primary(bros.addressing.unicast_ports(domain.to_u64(), 2)?)?
+        defer close_loopback_sockets(move primary)
+        let state = std.sync.Shared.new_mutex(loopback_empty_slots())
+        defer close_loopback_state(move state)
+        std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+            try {
+                let config = loopback_test_config()
+                let owner: Option<bros.EndpointOwner> = .Some(bros.EndpointOwner { name: "camera", node_namespace: "/robot/front" })
+                let publisher = open_loopback_endpoint(mut active, domain, 2, 3, config, true, owner)?
+                let subscriber = open_loopback_endpoint(mut active, domain, 2, 3, config, false, owner)?
+                let anonymous = open_loopback_endpoint(mut active, domain, 2, 3, config, false, .None)?
+
+                let .Some(writer_slot) = find_loopback_endpoint(active, publisher, true) else { fail bros.TransportError.UnknownPublisher }
+                let .Some(reader_slot) = find_loopback_endpoint(active, subscriber, false) else { fail bros.TransportError.UnknownSubscription }
+                let .Some(anonymous_slot) = find_loopback_endpoint(active, anonymous, false) else { fail bros.TransportError.UnknownSubscription }
+                let .Some(writer) = active[writer_slot] else { fail bros.TransportError.UnknownPublisher }
+                let .Some(reader) = active[reader_slot] else { fail bros.TransportError.UnknownSubscription }
+                let .Some(unowned) = active[anonymous_slot] else { fail bros.TransportError.UnknownSubscription }
+                let .Some(writer_graph) = loopback_graph_snapshot(writer) else { fail bros.TransportError.UnknownPublisher }
+                let .Some(reader_graph) = loopback_graph_snapshot(reader) else { fail bros.TransportError.UnknownSubscription }
+                assert loopback_graph_snapshot(unowned).is_none()
+                assert writer_graph.gid.data == packet_guid(writer.session.local, [0, 0, 1, 0xc1])
+                assert reader_graph.gid.data == packet_guid(reader.session.local, [0, 0, 1, 0xc1])
+                assert writer_graph.gid.data != reader_graph.gid.data
+                assert writer_graph.node_entities_info_seq.len() == 1
+                assert reader_graph.node_entities_info_seq.len() == 1
+                let writer_node = writer_graph.node_entities_info_seq[0]
+                let reader_node = reader_graph.node_entities_info_seq[0]
+                assert writer_node.node_name == "camera" && writer_node.node_namespace == "/robot/front"
+                assert reader_node.node_name == "camera" && reader_node.node_namespace == "/robot/front"
+                assert writer_node.reader_gid_seq.is_empty() && writer_node.writer_gid_seq.len() == 1
+                assert reader_node.writer_gid_seq.is_empty() && reader_node.reader_gid_seq.len() == 1
+                assert writer_node.writer_gid_seq[0].data == packet_guid(writer.session.local, [0, 0, 1, 3])
+                assert reader_node.reader_gid_seq[0].data == packet_guid(reader.session.local, [0, 0, 1, 4])
             }
         })?
     }
