@@ -132,6 +132,14 @@ across local endpoints and talks to slots 0 and 2 in domain 0. Configure
 one to eight distinct remote slots for loopback unicast, or pass `[]` and
 poll a [multicast listener](#live-discovery-probe) to discover peers as they arrive.
 
+On a live publisher or subscription, `get_topic_name()` returns the fully
+qualified ROS topic name after remapping, and `get_actual_qos()` returns its
+transport QoS profile, including the resolved history depth when zero was
+requested. Both use `bros.EndpointMetadata` in the same provider scope as
+the transport. `Memory`, `TimedMemory`, `Loopback`, `SharedLoopback` and
+`MultiLoopback` provide it; custom transports can opt in. Queries on destroyed
+handles fail with `UnknownPublisher` or `UnknownSubscription`.
+
 `spin_once_with_timer` dispatches a single subscription or timer.
 `Context.create_guard_condition` creates a shared local wakeup flag.
 `spin_once_with_guard` polls one subscription and one guard using the injected

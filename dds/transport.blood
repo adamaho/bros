@@ -161,6 +161,18 @@ priv fn find_loopback_endpoint(active: Vec<Option<LoopbackEndpoint>>, id: u64, p
     .None
 }
 
+priv fn loopback_metadata(state: std.sync.Shared<std.sync.Mutex<Vec<Option<LoopbackEndpoint>>>>,
+    id: u64, publisher: bool) -> bros.TopicEndpointMetadata fails { bros.TransportError } {
+    let unknown = if publisher { bros.TransportError.UnknownPublisher } else { bros.TransportError.UnknownSubscription }
+    std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {
+        try {
+            let .Some(offset) = find_loopback_endpoint(active, id, publisher) else { fail unknown }
+            let .Some(endpoint) = active[offset] else { fail unknown }
+            session_topic_metadata(endpoint.session)
+        }
+    })?
+}
+
 priv fn close_loopback_slot(move entry: Option<LoopbackEndpoint>) needs { std.sys.Net } {
     let .Some(endpoint) = move entry else { return }
     let LoopbackEndpoint { extra, .. } = move endpoint
@@ -265,7 +277,7 @@ priv fn take_loopback_matched(state: std.sync.Shared<std.sync.Mutex<Vec<Option<L
 /// Publish and take also poll other live endpoints opportunistically. An
 /// explicit poll attempts every live endpoint and returns the first error.
 pub layer Loopback(domain: u32, slot: u64, peer_slot: u64):
-    bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
+    bros.Transport, bros.EndpointMetadata, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
     bros.PublicationMatches, bros.SubscriptionMatches, bros.LivelinessEvents, bros.PublicationAcknowledgments, LoopbackReadiness
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
@@ -273,6 +285,14 @@ pub layer Loopback(domain: u32, slot: u64, peer_slot: u64):
     defer close_loopback_sockets(move primary)
     let state: std.sync.Shared<std.sync.Mutex<Vec<Option<LoopbackEndpoint>>>> = std.sync.Shared.new_mutex(loopback_empty_slots())
     defer close_loopback_state(move state)
+
+    fn publisher_metadata(id: bros.PublisherId) -> bros.TopicEndpointMetadata fails { bros.TransportError } {
+        loopback_metadata(state, id.value, true)?
+    }
+
+    fn subscription_metadata(id: bros.SubscriptionId) -> bros.TopicEndpointMetadata fails { bros.TransportError } {
+        loopback_metadata(state, id.value, false)?
+    }
 
     fn advertise(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.PublisherId fails { bros.TransportError } {
         let value = std.sync.Shared.with_mutex(state, |mut active: Vec<Option<LoopbackEndpoint>>| {

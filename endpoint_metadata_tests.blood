@@ -1,0 +1,63 @@
+namespace bros
+
+priv fn check_typed_endpoint_metadata()
+    needs { Transport, EndpointMetadata, std.r#test.Asserts }
+    fails { NameError, RemapError, TransportError } {
+    let node = Node.with_topic_remaps("camera", "/robot", ["~/out:=~/image", "~/in:=/sensors/image"])?
+    let offered = QoS {
+        depth: 0,
+        reliability: .Reliable,
+        durability: .TransientLocal,
+        lifespan_ns: .Some(1_000_000),
+        deadline_ns: .Some(2_000_000),
+        liveliness: .ManualByTopic,
+        liveliness_lease_duration_ns: .Some(3_000_000),
+    }
+    let requested = QoS { depth: 3, deadline_ns: .Some(4_000_000), ..QoS.sensor_data() }
+    let writer = node.create_publisher<bros.std_msgs.msg.String>("~/out", offered)?
+    let reader = node.create_subscription<bros.std_msgs.msg.String>("~/in", requested)?
+    let writer_copy = writer
+    let reader_copy = reader
+
+    assert writer.get_topic_name()? == "/robot/camera/image"
+    assert reader.get_topic_name()? == "/sensors/image"
+    let actual_offer = writer.get_actual_qos()?
+    assert actual_offer.depth == QoS.default().depth
+    assert actual_offer.reliability is .Reliable
+    assert actual_offer.durability is .TransientLocal
+    assert actual_offer.lifespan_ns == offered.lifespan_ns
+    assert actual_offer.deadline_ns == offered.deadline_ns
+    assert actual_offer.liveliness == offered.liveliness
+    assert actual_offer.liveliness_lease_duration_ns == offered.liveliness_lease_duration_ns
+    let actual_request = reader.get_actual_qos()?
+    assert actual_request.depth == requested.depth
+    assert actual_request.reliability is .BestEffort
+    assert actual_request.durability is .Volatile
+    assert actual_request.deadline_ns == requested.deadline_ns
+
+    writer.destroy()?
+    reader.destroy()?
+    let replacement = node.create_subscription<bros.std_msgs.msg.String>("~/in", QoS.keep_last(0))?
+    defer replacement.destroy()?
+    assert replacement.get_actual_qos()?.depth == QoS.default().depth
+    assert (try writer_copy.get_topic_name()) is .Err(.UnknownPublisher)
+    assert (try writer_copy.get_actual_qos()) is .Err(.UnknownPublisher)
+    assert (try reader_copy.get_topic_name()) is .Err(.UnknownSubscription)
+    assert (try reader_copy.get_actual_qos()) is .Err(.UnknownSubscription)
+}
+
+test "endpoint metadata follows live Memory endpoint state" {
+    provide { Transport.Memory } { check_typed_endpoint_metadata()? }
+}
+
+test "endpoint metadata follows live TimedMemory endpoint state" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } { check_typed_endpoint_metadata()? }
+}
+
+test "endpoint metadata follows live DDS loopback endpoint state on all three layers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        provide { bros.dds.Loopback(0, 0, 3) } { check_typed_endpoint_metadata()? }
+        provide { bros.dds.SharedLoopback(0, 0, 3) } { check_typed_endpoint_metadata()? }
+        provide { bros.dds.MultiLoopback(0, 0, [3, 4]) } { check_typed_endpoint_metadata()? }
+    }
+}
