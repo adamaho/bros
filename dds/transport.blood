@@ -10,7 +10,6 @@ priv linear struct LoopbackSockets {
 priv linear struct LoopbackEndpoint {
     id: u64
     publisher: bool
-    owner: Option<bros.EndpointOwner>
     session: Session
     extra: Option<LoopbackSockets>
 }
@@ -116,13 +115,16 @@ priv fn open_loopback_endpoint(
             std.Overflow { .. } => break,
         }
         let session = Session.new(prefix, domain, candidate, peer_slot, config, publisher)?
+        if loopback_graph_snapshot(session, owner) is .Some(snapshot) {
+            install_session_graph(mut session, snapshot)?
+        }
         let extra: Option<LoopbackSockets> = if offset == 0 {
             .None
         } else {
             let .Some(sockets) = move bind_loopback_pair(ports, true)? else { continue }
             .Some(move sockets)
         }
-        let endpoint = LoopbackEndpoint { id, publisher, owner: owner.clone(), session: move session, extra: move extra }
+        let endpoint = LoopbackEndpoint { id, publisher, session: move session, extra: move extra }
         put_loopback_slot(mut active[offset], move endpoint)
         return id
     }
@@ -130,18 +132,16 @@ priv fn open_loopback_endpoint(
 }
 
 /// Snapshot of this participant's single endpoint, if a ROS node owns it.
-priv fn loopback_graph_snapshot(endpoint: LoopbackEndpoint) -> Option<bros.rmw_dds_common.msg.ParticipantEntitiesInfo> {
-    let .Some(owner) = endpoint.owner else { return .None }
-    let prefix = endpoint.session.local
-    let entity = if endpoint.publisher { SAMPLE_WRITER_ID } else { SAMPLE_READER_ID }
-    let gid = bros.rmw_dds_common.msg.Gid { data: packet_guid(prefix, entity) }
+priv fn loopback_graph_snapshot(session: Session, owner: Option<bros.EndpointOwner>) -> Option<bros.rmw_dds_common.msg.ParticipantEntitiesInfo> {
+    let .Some(node) = owner else { return .None }
+    let gid = bros.rmw_dds_common.msg.Gid { data: session.endpoint_guid() }
     .Some(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
-        gid: bros.rmw_dds_common.msg.Gid { data: packet_guid(prefix, [0, 0, 1, 0xc1]) },
+        gid: bros.rmw_dds_common.msg.Gid { data: packet_guid(session.local, [0, 0, 1, 0xc1]) },
         node_entities_info_seq: [bros.rmw_dds_common.msg.NodeEntitiesInfo {
-            node_name: owner.name.clone(),
-            node_namespace: owner.node_namespace.clone(),
-            reader_gid_seq: if endpoint.publisher { [] } else { [gid] },
-            writer_gid_seq: if endpoint.publisher { [gid] } else { [] },
+            node_name: node.name.clone(),
+            node_namespace: node.node_namespace.clone(),
+            reader_gid_seq: if session.publisher { [] } else { [gid] },
+            writer_gid_seq: if session.publisher { [gid] } else { [] },
         }],
     })
 }

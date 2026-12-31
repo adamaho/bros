@@ -17,7 +17,7 @@ priv fn loopback_test_port_busy(port: u16) -> bool needs { std.sys.Net } {
     false
 }
 
-test "loopback poll advances all endpoints and repairs the final publication" {
+test "loopback poll advances all endpoints and repairs an owned publisher for an anonymous reader" {
     let domain: u32 = 205
     let config = bros.EndpointConfig {
         topic: "/samples",
@@ -37,7 +37,9 @@ test "loopback poll advances all endpoints and repairs the final publication" {
         provide { Loopback(domain, 2, 3) } {
             bros.Transport.poll()?
             let subscriber = bros.Transport.subscribe(config)?
-            let publisher = bros.Transport.advertise(config)?
+            let publisher = bros.Transport.advertise(config, .Some(bros.EndpointOwner {
+                name: "source", node_namespace: "/robot",
+            }))?
             bros.Transport.poll()?
             let datagram = std.bytes.Bytes.new()
             for port in [primary_ports.discovery, writer_ports.discovery] {
@@ -105,6 +107,15 @@ test "loopback poll reports a session failure and still advances other endpoints
     }
 }
 
+priv fn loopback_test_snapshot(session: Session) -> bros.rmw_dds_common.msg.ParticipantEntitiesInfo
+    fails { bros.TransportError } {
+    let .Some(graph) = session.graph else { fail .Backend { message: "missing graph writer" } }
+    let .Some(sample) = graph.writer.history.history.get(0) else { fail .Backend { message: "missing graph snapshot" } }
+    bros.rmw_dds_common.msg.ParticipantEntitiesInfo.decode(sample.payload) catch {
+        std.Malformed { at } => fail .Backend { message: "invalid graph snapshot at byte $at" },
+    }
+}
+
 test "loopback graph snapshots identify the owning node and the participant's own endpoint" {
     provide { std.sys.Net.Live, std.sys.Random.Fixed } {
         let domain: u32 = 216
@@ -126,9 +137,9 @@ test "loopback graph snapshots identify the owning node and the participant's ow
                 let .Some(writer) = active[writer_slot] else { fail bros.TransportError.UnknownPublisher }
                 let .Some(reader) = active[reader_slot] else { fail bros.TransportError.UnknownSubscription }
                 let .Some(unowned) = active[anonymous_slot] else { fail bros.TransportError.UnknownSubscription }
-                let .Some(writer_graph) = loopback_graph_snapshot(writer) else { fail bros.TransportError.UnknownPublisher }
-                let .Some(reader_graph) = loopback_graph_snapshot(reader) else { fail bros.TransportError.UnknownSubscription }
-                assert loopback_graph_snapshot(unowned).is_none()
+                 let writer_graph = loopback_test_snapshot(writer.session)?
+                 let reader_graph = loopback_test_snapshot(reader.session)?
+                 assert unowned.session.graph.is_none()
                 assert writer_graph.gid.data == packet_guid(writer.session.local, [0, 0, 1, 0xc1])
                 assert reader_graph.gid.data == packet_guid(reader.session.local, [0, 0, 1, 0xc1])
                 assert writer_graph.gid.data != reader_graph.gid.data

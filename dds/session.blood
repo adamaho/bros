@@ -42,11 +42,14 @@ pub struct Session {
     priv inbox: Inbox
     priv reliable_inbox: ReliableInbox
     priv writer: Option<SessionWriter>
+    priv graph: Option<GraphWriter>
     priv last_peer_spdp: Option<u64>
     priv next_spdp: u64
     priv next_sedp: u64
     priv spdp_sn: i64
     priv sedp_count: u32
+    priv next_graph_sedp: u64
+    priv graph_sedp_count: u32
     priv user_sn: i64
     priv bytes: std.bytes.Bytes
 }
@@ -96,9 +99,22 @@ priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, con
     Session {
         local, domain, slot, user_port: ports.user, peer_meta: std.sys.SocketAddr.localhost(peer_ports.discovery),
         config: config.clone(), publisher, service_direction, peer, inbox: Inbox.new(depth, config.type_name),
-        reliable_inbox: ReliableInbox.new(depth, config.type_name), writer: move writer,
+        reliable_inbox: ReliableInbox.new(depth, config.type_name), writer: move writer, graph: .None,
         last_peer_spdp: .None, next_spdp: 0, next_sedp: 0, spdp_sn: 0, sedp_count: 0, user_sn: 0,
+        next_graph_sedp: 0, graph_sedp_count: 0,
         bytes: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn install_session_graph(mut session: Session, snapshot: bros.rmw_dds_common.msg.ParticipantEntitiesInfo)
+    fails { bros.TransportError } {
+    try {
+        let graph = GraphWriter.new(session.local, session.peer_meta.port(), session.publisher)?
+        graph.record(snapshot)?
+        session.graph = .Some(move graph)
+    } catch {
+        std.Malformed { at } => fail .Backend { message: "DDS loopback graph: invalid snapshot at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback graph: snapshot out of range" },
     }
 }
 
@@ -274,6 +290,7 @@ priv fn observe_meta(mut session: Session, now: u64) -> (Option<bros.rtps.AckNac
                 session.last_peer_spdp = .Some(now)
                 session.next_spdp = 0
                 session.next_sedp = 0
+                session.next_graph_sedp = 0
                 return (reply, [])
             }
             // A repeat of the latest announcement still asserts liveness.
@@ -338,6 +355,8 @@ priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12
 priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let now = std.sys.Clock.now()
+    let graph = move std.mem.take(mut session.graph)
+    defer { session.graph = move graph }
     if session.last_peer_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
         let previous = session.peer.remote()
         session.peer = new_session_peer(session.local, session.peer_meta.port(), session.config, session.publisher,
@@ -345,6 +364,11 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         reconcile_session_matches(mut session, previous, [])
         session.last_peer_spdp = .None
         session.next_sedp = 0
+        session.next_graph_sedp = 0
+        if move std.mem.take(mut graph) is .Some(graph_writer) {
+            defer { graph = .Some(move graph_writer) }
+            graph_writer.reset_peer()
+        }
     }
     // Budget the sockets independently so a discovery flood can't starve data.
     for _ in 0..SESSION_POLL_BUDGET {
@@ -360,36 +384,33 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         // Apply each discovery datagram before reading the next one: the same
         // writer GUID can rematch before any datagram arrives on the user socket.
         reconcile_session_matches(mut session, previous, retired)
-        if reply is .Some(ack) && session.peer.remote() is .Some(prefix) {
+        let .Some(prefix) = session.peer.remote() else { continue }
+        if reply is .Some(ack) {
             let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, prefix, ack))?
+        }
+        if move std.mem.take(mut graph) is .Some(graph_writer) {
+            defer { graph = .Some(move graph_writer) }
+            if (graph_writer.observe_meta(session.bytes, prefix) ?? .None) is .Some(ack) {
+                let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, prefix, ack))?
+            }
         }
     }
 
     if now >= session.next_spdp {
         if session.spdp_sn == std.i64.MAX { fail std.Overflow {} }
         let next_sn = session.spdp_sn + 1
-        let packet = participant_packet(session.local, session.domain, session.slot, session.publisher, next_sn)?
+        let packet = if graph is .Some(graph_writer) {
+            graph_writer.participant_packet(session.domain, session.slot, next_sn)?
+        } else {
+            participant_packet(session.local, session.domain, session.slot, session.publisher, next_sn)?
+        }
         if send_session_packet(meta, session.peer_meta, packet)? {
             session.spdp_sn = next_sn
             session.next_spdp = now.saturating_add(ANNOUNCE_NS)
         }
     }
 
-    if session.peer.remote() is .Some(remote) && now >= session.next_sedp {
-        let count = if session.sedp_count == std.u32.MAX { 0 } else { session.sedp_count + 1 }
-        let packet = if session.service_direction is .Some(direction) {
-            service_endpoint_packet(session.local, remote, session.user_port, session.config, session.publisher,
-                count.to_i32(), direction)?
-        } else {
-            endpoint_packet(session.local, remote, session.user_port, session.config, session.publisher, count.to_i32())?
-        }
-        if send_session_packet(meta, session.peer_meta, packet)? {
-            session.peer.announced()
-            session.sedp_count = count
-            let interval = if session.peer.acked() { MATCHED_ANNOUNCE_NS } else { ANNOUNCE_NS }
-            session.next_sedp = now.saturating_add(interval)
-        }
-    }
+    announce_session_endpoints(mut session, mut graph, meta, now)?
 
     let writer = move std.mem.take(mut session.writer)
     defer { session.writer = move writer }
@@ -397,6 +418,10 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
         session.bytes.clear()
         let .Some(datagram) = bros.udp.receive(user, mut session.bytes, SESSION_MAX_DATAGRAM)? else { break }
         if datagram.addr.ip() != session.peer_meta.ip() { continue }
+        if move std.mem.take(mut graph) is .Some(graph_writer) {
+            defer { graph = .Some(move graph_writer) }
+            graph_writer.observe_user(session.bytes) ?? ()
+        }
         if move std.mem.take(mut writer) is .Some(tx) {
             defer { writer = .Some(move tx) }
             // UDP source ports can differ from the advertised receive locator.
@@ -420,6 +445,62 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     if move std.mem.take(mut writer) is .Some(tx) {
         defer { writer = .Some(move tx) }
         progress_session_writer(mut tx, user, now)?
+    }
+    if move std.mem.take(mut graph) is .Some(graph_writer) {
+        defer { graph = .Some(move graph_writer) }
+        graph_writer.progress(user, now)?
+    }
+}
+
+@overflow(wrap)
+priv fn next_sedp_count(count: u32) -> u32 { count + 1 }
+
+priv fn announce_session_endpoints(mut session: Session, mut graph: Option<GraphWriter>, meta: std.os.Fd, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let .Some(remote) = session.peer.remote() else { return }
+    if session.publisher {
+        if move std.mem.take(mut graph) is .Some(graph_writer) {
+            defer { graph = .Some(move graph_writer) }
+            if now < session.next_sedp { return }
+            let count = next_sedp_count(session.sedp_count)
+            let packet = graph_writer.announcement(remote, session.user_port, session.config, count.to_i32())?
+            if send_session_packet(meta, session.peer_meta, packet)? {
+                graph_writer.announced()
+                session.peer.announced_with_graph()
+                session.sedp_count = count
+                let interval = if graph_writer.acked() { MATCHED_ANNOUNCE_NS } else { ANNOUNCE_NS }
+                session.next_sedp = now.saturating_add(interval)
+            }
+            return
+        }
+    }
+
+    if now >= session.next_sedp {
+        let count = next_sedp_count(session.sedp_count)
+        let packet = if session.service_direction is .Some(direction) {
+            service_endpoint_packet(session.local, remote, session.user_port, session.config, session.publisher,
+                count.to_i32(), direction)?
+        } else {
+            endpoint_packet(session.local, remote, session.user_port, session.config, session.publisher, count.to_i32())?
+        }
+        if send_session_packet(meta, session.peer_meta, packet)? {
+            session.peer.announced()
+            session.sedp_count = count
+            let interval = if session.peer.acked() { MATCHED_ANNOUNCE_NS } else { ANNOUNCE_NS }
+            session.next_sedp = now.saturating_add(interval)
+        }
+    }
+    if move std.mem.take(mut graph) is .Some(graph_writer) {
+        defer { graph = .Some(move graph_writer) }
+        if graph_writer.discovery.remote().is_none() || now < session.next_graph_sedp { return }
+        let count = next_sedp_count(session.graph_sedp_count)
+        let packet = graph_writer.announcement(remote, session.user_port, session.config, count.to_i32())?
+        if send_session_packet(meta, session.peer_meta, packet)? {
+            graph_writer.announced()
+            session.graph_sedp_count = count
+            let interval = if graph_writer.acked() { MATCHED_ANNOUNCE_NS } else { ANNOUNCE_NS }
+            session.next_graph_sedp = now.saturating_add(interval)
+        }
     }
 }
 
