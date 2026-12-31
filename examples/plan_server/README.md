@@ -73,6 +73,47 @@ The path detours around the occupied cell and returns the start and goal
 cell centers as waypoints. The [Blood obstacle probe](../plan_client/README.md)
 also checks the short connectors from the exact poses to those centers.
 
+## Concurrent stock ROS 2 and Blood CLI callers
+
+On Linux, `--discover-peers` advertises `/make_plan` under `/plan_server`
+on slot 1 in DDS domain 0. It uses multicast discovery for up to eight
+loopback clients, each with its request writer and reply reader on one
+participant. It accepts `--obstacle` and is a separate mode from
+`--blood-peer`, `--multi-client`, and `--follower`.
+
+Build the Blood CLI with `blood build bros_cli.main -o .blood/bros`. Run
+both clients in the same isolated container. The stock caller makes a
+near-wall request while the Blood caller requests an obstacle detour.
+The script checks the last waypoint of each reply and checks that the
+detour leaves the starting row. These are planning calls only; they
+send no velocity commands.
+
+```sh
+docker run --init --rm --network none -i \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/plan-server:/plan-server:ro" -v "$PWD/.blood/bros:/bros:ro" \
+  ros:lyrical-ros-base timeout 20 bash -se <<'SH'
+set -o pipefail
+/plan-server --discover-peers --obstacle &
+server=$!
+trap 'kill "$server" ${stock:-} 2>/dev/null || true' EXIT
+request() {
+  printf '{start: {header: {frame_id: odom}, pose: {position: {x: %s, y: 0.025}, orientation: {w: 1.0}}}, goal: {header: {frame_id: odom}, pose: {position: {x: %s, y: 0.025}, orientation: {w: 1.0}}}, tolerance: %s}' "$@"
+}
+ros2 service call --timeout 10 /make_plan nav_msgs/srv/GetPlan \
+  "$(request 1.825 1.975 0.11)" >/tmp/get-plan-stock.txt &
+stock=$!
+/bros service call /make_plan nav_msgs/srv/GetPlan --discover-peers --timeout 10 \
+  "$(request 0.025 0.525 0.0)" >/tmp/get-plan-blood.txt
+wait "$stock"
+unset stock
+sed -n "/GetPlan_Response.*frame_id='odom'/s/.*Point(x=//p" /tmp/get-plan-stock.txt |
+  grep -E '^1\.875[0-9]*, y=0\.02[45][0-9]*,'
+grep -E "GetPlan_Response.*frame_id='odom'.*y=-?0\.[1-9][0-9]*," /tmp/get-plan-blood.txt |
+  sed 's/.*Point(x=//' | grep -E '^0\.525[0-9]*, y=0\.02[45][0-9]*,'
+SH
+```
+
 ## Two concurrent stock ROS 2 callers
 
 `--multi-client` runs `/plan_server` on one DDS participant (slot 2, domain 0)
