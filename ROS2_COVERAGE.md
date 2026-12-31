@@ -215,6 +215,11 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   `/points` and `/scan`, and one each on `/map`, `/robot_description` and
   `/tf_static`. A second run with explicit QoS overrides matched the same
   per-topic counts. Neither run compared payloads.
+- **Static TF discovery:** With the [Blood static publisher](tools/static_transform_publisher/README.md)
+  running `--discover-peers`, stock Lyrical `tf2_echo` resolved `map` → `lidar`
+  at `(1.25, -2, 3)` m. A second, late `ros2 topic echo` reader requested
+  reliable transient-local delivery and received exactly one matching
+  transform during five seconds of observation.
 - **Late TF listeners at `359b617`:** The [recorded turn](README.md#check-transformed-clouds-during-a-turn)
   contained 973 messages, including one `/tf_static` sample. With only
   `/tf` and `/tf_static` selected, both Blood and stock `tf2_echo` joined
