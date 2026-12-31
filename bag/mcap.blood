@@ -47,9 +47,9 @@ pub enum Error {
 
 /// Read a complete MCAP file with uncompressed, Zstandard, or LZ4 frame chunks.
 /// Decompressed output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
-/// message bytes. Schema definitions and channel metadata are checked while
-/// reading and are not returned. Nonzero chunk, data section, and summary CRCs
-/// are checked. Indexes and attachment CRCs are skipped. Malformed offsets are
+/// message bytes. Schema definitions, channel metadata, and attachments are
+/// checked while reading and are not returned. Nonzero chunk, attachment, data
+/// section, and summary CRCs are checked. Indexes are skipped. Malformed offsets are
 /// relative to the start of the file. CRC mismatches point to the CRC field;
 /// errors within decompressed records point to the start of the compressed payload.
 pub fn read(bytes: [u8]) -> Bag fails { Error } {
@@ -92,6 +92,7 @@ priv fn read_with_decompression_budget(bytes: [u8], budget: u64) -> Bag fails { 
         }
         match record.opcode {
             0x06 => read_chunk(mut state, record.body)?,
+            0x09 => validate_attachment(record.body)?,
             0x01 | 0x02 | 0x08 | 0x0a | 0x0b | 0x0d | 0x0e => fail .Malformed { at: record.body.offset - 9 },
             _ => read_data_record(mut state, record, .Data)?,
         }
@@ -123,6 +124,21 @@ priv fn read_with_decompression_budget(bytes: [u8], budget: u64) -> Bag fails { 
             0x01 | 0x05 | 0x06 | 0x07 | 0x09 | 0x0c | 0x0f => fail .Malformed { at: record.body.offset - 9 },
             _ => (),
         }
+    }
+}
+
+priv fn validate_attachment(body: Cursor) fails { Error } {
+    let cursor = body
+    let _times = cursor.take(16)?
+    cursor.skip_string()?
+    cursor.skip_string()?
+    let size = cursor.u64_le()?
+    let _data = cursor.take(size)?
+    let crc_offset = cursor.pos()
+    let crc = cursor.u32_le()?
+    // The CRC covers only the preceding body fields; trailing extensions are ignored.
+    if crc != 0 && std.hash.crc32(body.bytes.view_of()[..crc_offset - body.offset]) != crc {
+        fail .Malformed { at: crc_offset }
     }
 }
 
@@ -333,6 +349,15 @@ priv fn Cursor.string(mut cursor: Cursor) -> str fails { Error } {
     let start = cursor.pos()
     let bytes = cursor.take(size)?
     std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => fail .Malformed { at: start + at },
+    }
+}
+
+priv fn Cursor.skip_string(mut cursor: Cursor) fails { Error } {
+    let size = cursor.u32_le()?.to_u64()
+    let start = cursor.pos()
+    let bytes = cursor.take(size)?
+    std.bytes.validate_utf8(bytes) catch {
         std.Malformed { at } => fail .Malformed { at: start + at },
     }
 }

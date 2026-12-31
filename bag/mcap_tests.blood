@@ -291,6 +291,85 @@ priv fn malformed_at(bytes: [u8], offset: u64) -> bool {
     }
 }
 
+priv fn attachment_fields() -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_le(120)
+    body.push_u64_le(110)
+    append_string(mut body, "scene.jpg")
+    append_string(mut body, "image/jpeg")
+    body.push_u64_le(3)
+    body.push_bytes([0, 255, 128])
+    body
+}
+
+test "MCAP validates nonzero attachment CRCs and skips attachment content" {
+    let bytes = file_header()
+    append_channel(mut bytes, 0)
+    append_message(mut bytes, 100, [42])
+    let attachment_offset = bytes.len() + 9
+    let body = attachment_fields()
+    let crc = std.hash.crc32(body)
+    assert crc != 0
+    let crc_offset = attachment_offset + body.len()
+    body.push_u32_le(crc)
+    body.push_byte(255) // A future extension is outside the checksum.
+    append_record(mut bytes, 0x09, body)
+    append_record(mut bytes, 0x09, [0; 36]) // Empty fields, no checksum.
+    append_message(mut bytes, 200, [43])
+    finish_file(mut bytes)
+
+    let bag = read(bytes)?
+    assert bag.messages.len() == 2
+    assert bag.messages[0].data == [42]
+    assert bag.messages[1].data == [43]
+    for offset in [attachment_offset, attachment_offset + 20, crc_offset - 1] {
+        let altered = bytes.view_of().to_vec()
+        altered[offset] ^= 1
+        assert malformed_at(altered, crc_offset)
+    }
+    let unchecked = bytes.view_of().to_vec()
+    unchecked[crc_offset - 1] ^= 1
+    for i in crc_offset..crc_offset + 4 {
+        unchecked[i] = 0
+    }
+    assert read(unchecked)?.messages.len() == 2
+}
+
+test "MCAP bounds attachment fields to the record and rejects invalid UTF-8" {
+    let body = attachment_fields()
+    body.push_u32_le(0)
+    for size in 0..body.len() {
+        let bytes = file_header()
+        append_record(mut bytes, 0x09, body.view_of()[..size])
+        finish_file(mut bytes)
+        assert (try read(bytes)).is_err()
+    }
+
+    let name_size: u64 = 16
+    let media_type_size = name_size + 4 + "scene.jpg".len()
+    let data_size = media_type_size + 4 + "image/jpeg".len()
+    for (offset, width) in [(name_size, 4u64), (media_type_size, 4u64), (data_size, 8u64)] {
+        let oversized = body.view_of().to_vec()
+        for i in offset..offset + width {
+            oversized[i] = 255
+        }
+        let bytes = file_header()
+        let body_offset = bytes.len() + 9
+        append_record(mut bytes, 0x09, oversized)
+        finish_file(mut bytes)
+        assert malformed_at(bytes, body_offset + offset + width)
+    }
+    for offset in [name_size + 4, media_type_size + 4] {
+        let invalid = body.view_of().to_vec()
+        invalid[offset] = 255
+        let bytes = file_header()
+        let body_offset = bytes.len() + 9
+        append_record(mut bytes, 0x09, invalid)
+        finish_file(mut bytes)
+        assert malformed_at(bytes, body_offset + offset)
+    }
+}
+
 test "MCAP validates data and summary CRCs over their serialized byte ranges" {
     let bytes = file_header()
     append_channel(mut bytes, 0)
