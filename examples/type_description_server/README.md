@@ -1,6 +1,7 @@
 # Type description server
 
-The example registers `std_msgs/msg/String` and serves its typed description
+The example parses the `std_msgs/msg/String` source and computes its RIHS01
+hash and typed description from the same schema. It serves the description
 and `.msg` source on `/demo/schema_demo/get_type_description`. The registry
 matches requests by RIHS01 hash, as ROS 2 Lyrical does. It holds at most
 `bros.TYPE_DESCRIPTION_MAX_ENTRIES` entries and rejects any registration whose
