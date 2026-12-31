@@ -1,0 +1,91 @@
+namespace bros_cli
+
+test "service echo requires a supported explicit type and a bounded timeout" {
+    let .ServiceEcho(map) = parse_command(["service", "echo", "robot/map", "nav_msgs/srv/GetMap",
+        "--timeout", ".25"])? else { assert false; return }
+    assert map.config.topic == "/robot/map/_service_event"
+    assert map.config.type_name == "nav_msgs/srv/GetMap_Event"
+    assert map.timeout_ns == 250_000_000 && !map.discover_peers
+    assert map.config.qos.reliability is .Reliable && map.config.qos.durability is .Volatile
+    let .ServiceEcho(plan) = parse_command(["service", "echo", "/make_plan", "nav_msgs/srv/GetPlan",
+        "--discover-peers", "--timeout=60"])? else { assert false; return }
+    assert plan.config.type_name == "nav_msgs/srv/GetPlan_Event"
+    assert plan.timeout_ns == 60_000_000_000 && plan.discover_peers
+
+    let invalid_args: Vec<Vec<str>> = [
+        ["/map", "--timeout=1"],
+        ["/map", "nav_msgs/srv/GetMap"],
+        ["/map", "nav_msgs/srv/GetMap", "--timeout=1e-10"],
+        ["/map", "nav_msgs/srv/GetMap", "--timeout=61"],
+        ["/map", "nav_msgs/srv/GetMap", "--timeout=1", "--timeout=2"],
+        ["/map", "nav_msgs/srv/GetMap", "--timeout=1", "--discover-peers", "--discover-peers"],
+        ["/map", "nav_msgs/srv/GetMap", "--timeout=1", "--once"],
+        ["/map", "std_srvs/srv/Trigger", "--timeout=1"],
+        ["/map/", "nav_msgs/srv/GetMap", "--timeout=1"],
+    ]
+    for args in invalid_args {
+        assert (try parse_service_echo(args)).is_err()
+    }
+}
+
+test "service echo follows Lyrical field order and preserves all GID bytes and the signed sequence" {
+    let info = bros.service_msgs.msg.ServiceEventInfo {
+        event_type: bros.service_msgs.msg.REQUEST_RECEIVED,
+        stamp: bros.builtin_interfaces.msg.Time { sec: -2, nanosec: 123 },
+        client_gid: [0, 255, 2, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0],
+        sequence_number: -5,
+    }
+    let expected = """
+info:
+  event_type: REQUEST_RECEIVED
+  stamp:
+    sec: -2
+    nanosec: 123
+  client_gid:
+  - 0
+  - 255
+  - 2
+  - 2
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  - 12
+  - 13
+  - 14
+  - 0
+  sequence_number: -5
+request: []
+response: []
+---
+"""
+    let map = bros.nav_msgs.srv.GetMap_Event { info }.encode()?
+    let plan = bros.nav_msgs.srv.GetPlan_Event { info }.encode()?
+    assert service_event_yaml(map)? == "$expected\n"
+    assert service_event_yaml(plan)? == "$expected\n"
+
+    let truncated = try {
+        let _ = service_event_yaml(map[..51])?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        _ => ?,
+    }
+    assert truncated
+    for offset in [44u64, 48u64] {
+        let nonempty = map.clone()
+        nonempty[offset] = 1
+        let rejected = try {
+            let _ = service_event_yaml(nonempty)?
+            false
+        } catch {
+            bros.TransportError.Backend { message } => message.contains("nonempty request or response"),
+            _ => ?,
+        }
+        assert rejected
+    }
+}

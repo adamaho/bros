@@ -1,0 +1,93 @@
+namespace bros_cli
+
+priv struct ServiceEcho {
+    config: bros.EndpointConfig,
+    timeout_ns: u64,
+    discover_peers: bool,
+}
+
+priv fn parse_service_echo(args: [str]) -> ServiceEcho fails { UsageError } {
+    let usage = UsageError { message: "expected service echo NAME TYPE --timeout SECONDS [--discover-peers]" }
+    if args.len() < 3 { fail usage }
+    let name = args[0]
+    let absolute = if name.starts_with("/") { name.clone() } else { "/$name" }
+    let topic = "$absolute/_service_event"
+    bros.validate_full_topic_name(topic) catch {
+        _ => fail UsageError { message: "invalid service event topic for service name: ${std.json.encode(name)}" },
+    }
+    let type_name = match args[1] {
+        "nav_msgs/srv/GetMap" => bros.nav_msgs.srv.GetMap_Event.type_name(),
+        "nav_msgs/srv/GetPlan" => bros.nav_msgs.srv.GetPlan_Event.type_name(),
+        _ => fail UsageError { message: "unsupported service echo type: ${std.json.encode(args[1])}" },
+    }
+    let timeout: Option<u64> = .None
+    let discover_peers = false
+    let at: u64 = 2
+    while at < args.len() {
+        let flag = args[at]
+        if is_timeout_option(flag) && timeout.is_none() {
+            timeout = .Some(parse_timeout(args, mut at)?)
+            continue
+        }
+        if flag != "--discover-peers" || discover_peers { fail usage }
+        discover_peers = true
+        at += 1
+    }
+    let .Some(timeout_ns) = timeout else { fail usage }
+    if timeout_ns == 0 { fail UsageError { message: "--timeout must be at least one nanosecond" } }
+    ServiceEcho {
+        config: bros.EndpointConfig { topic: move topic, type_name: move type_name, qos: bros.QoS.keep_last(10) },
+        timeout_ns, discover_peers,
+    }
+}
+
+priv fn service_event_yaml(payload: [u8]) -> str fails { std.Malformed, bros.TransportError } {
+    let reader = bros.cdr.Reader.new(payload)?
+    let info = bros.service_msgs.msg.ServiceEventInfo.read_cdr(mut reader)?
+    // Both event types share this layout in metadata mode. Check the counts
+    // before decoding or allocating any service-specific contents.
+    if reader.read_u32()? != 0 || reader.read_u32()? != 0 {
+        fail bros.TransportError.Backend { message: "service echo supports metadata only; nonempty request or response sequences are unsupported" }
+    }
+    reader.finish()?
+
+    let event_type = match info.event_type {
+        bros.service_msgs.msg.REQUEST_SENT => "REQUEST_SENT",
+        bros.service_msgs.msg.REQUEST_RECEIVED => "REQUEST_RECEIVED",
+        bros.service_msgs.msg.RESPONSE_SENT => "RESPONSE_SENT",
+        bros.service_msgs.msg.RESPONSE_RECEIVED => "RESPONSE_RECEIVED",
+        _ => fail bros.TransportError.Backend { message: "unknown service event type: ${info.event_type}" },
+    }
+    let out = "info:\n  event_type: $event_type\n  stamp:\n    sec: ${info.stamp.sec}\n    nanosec: ${info.stamp.nanosec}\n  client_gid:\n"
+    for byte in info.client_gid {
+        out.push("  - $byte\n")
+    }
+    out.push("  sequence_number: ${info.sequence_number}\nrequest: []\nresponse: []\n---\n")
+    out
+}
+
+priv fn service_echo(command: ServiceEcho)
+    needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { UsageError, bros.TransportError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
+    let wait = EchoWait { timer: std.time.Timer.start(), timeout_ns: .Some(command.timeout_ns), once: false }
+    let node = "bros_service_echo"
+    if command.discover_peers {
+        let local: u64 = 9
+        validate_local_slot(domain, local, true)?
+        provide { bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(domain, local, []) } {
+            let listener = bros.rtps.LoopbackSpdpListener.open(domain, local)?
+            defer bros.rtps.LoopbackSpdpListener.close(move listener)
+            bros.dds.enable_shared_spdp_multicast()?
+            echo_sample(command.config, wait, || {
+                try bros.dds.MultiDiscovery.poll_peers(mut listener)
+            }, service_event_yaml, node)?
+        }
+    } else {
+        validate_slots(domain, 0, 1)?
+        provide { bros.dds.SharedLoopback(domain, 0, 1) } {
+            bros.dds.enable_shared_spdp_multicast()?
+            echo_sample(command.config, wait, fixed_echo_peers, service_event_yaml, node)?
+        }
+    }
+}

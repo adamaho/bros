@@ -914,6 +914,34 @@ and append the flag to the corresponding command above. Run calls
 sequentially because they share the client slots. Service samples must fit in a
 single UDP datagram; this limits `GetMap`, `GetPlan`, and `FrameGraph` responses.
 
+## Observe service introspection
+
+Start the [map server](../examples/map_server/README.md) or
+[plan server](../examples/plan_server/README.md) with `--introspection`,
+then start an observer before calling the service:
+
+```sh
+.blood/bros service echo /map nav_msgs/srv/GetMap --timeout 10 --discover-peers
+.blood/bros service echo /make_plan nav_msgs/srv/GetPlan --timeout 10 --discover-peers
+```
+
+`service echo` subscribes to `NAME/_service_event`; it sends no service
+requests and does not enable introspection on the server or client.
+It requires an explicit `GetMap` or `GetPlan` type and a finite timeout
+from one nanosecond to 60 seconds, including discovery. It prints each
+received metadata event in Lyrical's default YAML format, including the
+symbolic event type, the full 16-byte `client_gid`, and the signed sequence
+number. Correlate events by both `client_gid` and `sequence_number`.
+Metadata events have empty `request` and `response` arrays. Events carrying
+request or response contents produce an error and exit 1. Expiry exits 0,
+including when there are no events.
+
+The observer uses reliable, volatile QoS with depth 10 and Linux UDPv4
+loopback in `ROS_DOMAIN_ID`. By default it uses local slot 0, matches peer
+slot 1, and announces itself via multicast so a server can discover it.
+`--discover-peers` uses local slot 9 and discovers loopback peers throughout
+the timeout. Run one observer per local slot.
+
 ## Read and change a node's lifecycle state
 
 ```sh
