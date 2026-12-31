@@ -1,6 +1,6 @@
 namespace typed_loopback
 
-// Run a matching volatile, best-effort peer in domain 0, slot 0.
+// Run a matching volatile peer in domain 0, slot 0.
 priv const RUN_MS: u64 = 10_000
 priv const SEND_MS: u64 = 50
 priv const POLL_MS: u64 = 10
@@ -8,11 +8,11 @@ priv const POLL_MS: u64 = 10
 @derive(Copy)
 priv enum Mode { Send, Receive, SendTwist, ReceiveTwist }
 
-priv fn send<M: bros.Message>(topic: str, sample: (u64) -> M)
+priv fn send<M: bros.Message>(topic: str, qos: bros.QoS, sample: (u64) -> M)
     needs { bros.Transport, std.sys.Clock }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow } {
     let node = bros.Node.new("typed_talker", "/")?
-    let publisher = node.create_publisher<M>(topic, bros.QoS.sensor_data())?
+    let publisher = node.create_publisher<M>(topic, qos)?
     defer publisher.destroy()?
 
     let timer = std.time.Timer.start()
@@ -30,11 +30,11 @@ priv fn send<M: bros.Message>(topic: str, sample: (u64) -> M)
     }
 }
 
-priv fn receive<M: bros.Message>(topic: str, format: (M) -> str)
+priv fn receive<M: bros.Message>(topic: str, qos: bros.QoS, format: (M) -> str)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
     let node = bros.Node.new("typed_listener", "/")?
-    let subscription = node.create_subscription<M>(topic, bros.QoS.sensor_data())?
+    let subscription = node.create_subscription<M>(topic, qos)?
     defer subscription.destroy()?
 
     let timer = std.time.Timer.start()
@@ -68,28 +68,36 @@ priv fn format_twist(message: bros.geometry_msgs.msg.Twist) -> str {
 
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
-        let extra = std.sys.Env.arg(1).is_some()
-        let mode = match std.sys.Env.arg(0) {
-            .Some(arg) if arg == "--send" && !extra => Mode.Send,
-            .Some(arg) if arg == "--receive" && !extra => Mode.Receive,
-            .Some(arg) if arg == "--send-twist" && !extra => Mode.SendTwist,
-            .Some(arg) if arg == "--receive-twist" && !extra => Mode.ReceiveTwist,
+        let args = std.os.args()
+        let reliable = args.len() == 2 && args.contains("--reliable")
+        let mode_arg = match args.len() {
+            1 => args[0],
+            2 if reliable && args[0] == "--reliable" => args[1],
+            2 if reliable => args[0],
+            _ => "",
+        }
+        let mode = match mode_arg {
+            "--send" => Mode.Send,
+            "--receive" => Mode.Receive,
+            "--send-twist" => Mode.SendTwist,
+            "--receive-twist" => Mode.ReceiveTwist,
             _ => {
-                std.sys.Stdio.eprintln("Usage: typed-loopback --send|--receive|--send-twist|--receive-twist")
+                std.sys.Stdio.eprintln("Usage: typed-loopback [--reliable] (--send|--receive|--send-twist|--receive-twist)")
                 return 2
             },
         }
+        let qos = if reliable { bros.QoS.default() } else { bros.QoS.sensor_data() }
         try {
             provide { bros.dds.Loopback(0, 1, 0) } {
                 match mode {
-                    .Send => send<bros.std_msgs.msg.String>("/chatter", |sequence: u64| {
+                    .Send => send<bros.std_msgs.msg.String>("/chatter", qos, |sequence: u64| {
                         bros.std_msgs.msg.String { data: "hello $sequence" }
                     })?,
                     .Receive => receive<bros.std_msgs.msg.String>(
-                        "/chatter", |message: bros.std_msgs.msg.String| message.data.clone(),
+                        "/chatter", qos, |message: bros.std_msgs.msg.String| message.data.clone(),
                     )?,
-                    .SendTwist => send<bros.geometry_msgs.msg.Twist>("/cmd_vel", twist_sample)?,
-                    .ReceiveTwist => receive<bros.geometry_msgs.msg.Twist>("/cmd_vel", format_twist)?,
+                    .SendTwist => send<bros.geometry_msgs.msg.Twist>("/cmd_vel", qos, twist_sample)?,
+                    .ReceiveTwist => receive<bros.geometry_msgs.msg.Twist>("/cmd_vel", qos, format_twist)?,
                 }
             }
             0
