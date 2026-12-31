@@ -131,8 +131,8 @@ not capture repair traffic.
 
 ### Concurrent observers and action clients
 
-In an isolated Lyrical container, `burger_udp --multi-peer` received 20
-stamped commands at 10 Hz from one stock process while another read
+In an isolated Lyrical container running `burger_udp --multi-peer`, one
+stock publisher was configured for 20 stamped commands at 10 Hz while another process read
 `/odom`. The observer saw x rise from 0.002 m to 0.242 m and hold there.
 The simulator independently reported x = 0.242 m and zero final velocity.
 The exact distance depends on arrival times and the 500 ms command timeout.
