@@ -84,6 +84,13 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   the simulator without configured peers. Lyrical read 815 messages on ten
   topics, including one each on `/map`, `/tf_static` and `/robot_description`.
   Stock playback delivered the occupied map cell at index 3407 (`100`).
+  Stock rosbag2 also recorded all 815 messages during Blood playback at
+  1× and 0.5×. The [replay test](cli/bag_burger_replay_tests.blood) verified
+  the 1× recording against the original by topic, ROS type, message order
+  within each topic and exact CDR bytes. It ignores receipt times and order
+  across topics. To compare two ten-topic captures, set `BROS_BURGER_MCAP`
+  to the original MCAP file and `BROS_BURGER_RERECORDED_MCAP` to the stock
+  re-recording, then run `blood test --engine native cli/bag_burger_replay_tests.blood`.
   In another run, stock `ros2 bag info` reported the same counts from the
   directory and MCAP file: 22 `/chatter` and 10 `/clock` messages from two
   stock publishers. Counts vary with startup and scheduling.
