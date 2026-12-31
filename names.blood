@@ -1,0 +1,199 @@
+namespace bros
+
+/// ROS name errors carry a zero-based byte offset into the offending string.
+@derive(Copy)
+pub enum NameError {
+    InvalidNodeName { at: u64 },
+    InvalidNamespace { at: u64 },
+    InvalidTopicName { at: u64 },
+    UnknownSubstitution { at: u64 },
+}
+
+// Lyrical RMW reserves eight bytes for middleware topic prefixes, and
+// another two bytes in a namespace for the shortest topic suffix ("/x").
+priv const NODE_NAME_MAX: u64 = 255
+priv const TOPIC_NAME_MAX: u64 = 255 - 8
+priv const NAMESPACE_MAX: u64 = TOPIC_NAME_MAX - 2
+
+priv fn is_name_char(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_'
+}
+
+pub fn validate_node_name(name: str) -> () fails { NameError } {
+    if name.is_empty() { fail .InvalidNodeName { at: 0 } }
+    for at in 0..name.len() {
+        if !is_name_char(name.byte(at)) { fail .InvalidNodeName { at } }
+    }
+    if std.text.is_ascii_digit(name.byte(0)) { fail .InvalidNodeName { at: 0 } }
+    if name.len() > NODE_NAME_MAX { fail .InvalidNodeName { at: NODE_NAME_MAX - 1 } }
+}
+
+priv fn validate_absolute_path(name: str, max_length: u64) -> () fails { std.Malformed } {
+    if !name.starts_with("/") { fail std.Malformed { at: 0 } }
+    if name.ends_with("/") { fail std.Malformed { at: name.len() - 1 } }
+    for at in 1..name.len() {
+        let c = name.byte(at)
+        if c != '/' && !is_name_char(c) { fail std.Malformed { at } }
+    }
+    for at in 1..name.len() {
+        let c = name.byte(at)
+        if name.byte(at - 1) == '/' && (c == '/' || std.text.is_ascii_digit(c)) {
+            fail std.Malformed { at }
+        }
+    }
+    if name.len() > max_length { fail std.Malformed { at: max_length - 1 } }
+}
+
+/// Validate a canonical absolute node namespace, with "/" as the root.
+pub fn validate_namespace(node_namespace: str) -> () fails { NameError } {
+    if node_namespace == "/" { return }
+    validate_absolute_path(node_namespace, NAMESPACE_MAX) catch {
+        std.Malformed { at } => fail .InvalidNamespace { at }
+    }
+}
+
+/// Validate a fully qualified topic before passing it to middleware.
+pub fn validate_full_topic_name(topic: str) -> () fails { NameError } {
+    validate_absolute_path(topic, TOPIC_NAME_MAX) catch {
+        std.Malformed { at } => fail .InvalidTopicName { at }
+    }
+}
+
+priv fn validate_topic_input(topic: str) -> () fails { NameError } {
+    if topic.is_empty() || std.text.is_ascii_digit(topic.byte(0)) {
+        fail .InvalidTopicName { at: 0 }
+    }
+    if topic.ends_with("/") { fail .InvalidTopicName { at: topic.len() - 1 } }
+    let opening: Option<u64> = .None
+    for at in 0..topic.len() {
+        let c = topic.byte(at)
+        if opening is .Some(start) {
+            if c == '}' {
+                // Lyrical rcl leaves "{}" to the substitution lookup.
+                opening = .None
+            } else if !is_name_char(c) || (at == start + 1 && std.text.is_ascii_digit(c)) {
+                fail .InvalidTopicName { at }
+            }
+        } else if c == '{' {
+            opening = .Some(at)
+        } else if !is_name_char(c) && c != '/' && !(at == 0 && c == '~') {
+            fail .InvalidTopicName { at }
+        }
+    }
+    if opening is .Some(at) { fail .InvalidTopicName { at } }
+
+    // Lyrical rcl skips the final byte when checking what follows '~'.
+    if topic.starts_with("~") && topic.len() > 2 && !topic.starts_with("~/") {
+        fail .InvalidTopicName { at: 1 }
+    }
+
+    // Repeated slashes are checked on the fully qualified result, like RMW.
+    for at in 1..topic.len() {
+        if topic.byte(at - 1) == '/' && std.text.is_ascii_digit(topic.byte(at)) {
+            fail .InvalidTopicName { at }
+        }
+    }
+}
+
+/// Expand a ROS topic with the standard {node}, {ns} and {namespace} substitutions.
+/// Call validate_full_topic_name on the result before using it as an endpoint name.
+pub fn expand_topic_name(topic: str, node_name: str, node_namespace: str) -> str fails { NameError } {
+    validate_topic_input(topic)?
+    validate_node_name(node_name)?
+    validate_namespace(node_namespace)?
+
+    let prefix = if node_namespace == "/" { "/" } else { "$node_namespace/" }
+    let expanded = ""
+    let cursor: u64 = 0
+    if topic.starts_with("~") {
+        expanded.push(prefix)
+        expanded.push(node_name)
+        cursor = 1
+    }
+    while cursor < topic.len() {
+        let start = topic.find_from("{", cursor) ?? topic.len()
+        expanded.push(topic[cursor..start])
+        if start == topic.len() { break }
+        let end = topic.find_from("}", start + 1) catch {
+            std.NotFound { .. } => fail .InvalidTopicName { at: start }
+        }
+        let key = topic[(start + 1)..end]
+        if key == "node" {
+            expanded.push(node_name)
+        } else if key == "ns" || key == "namespace" {
+            expanded.push(node_namespace)
+        } else {
+            fail .UnknownSubstitution { at: start }
+        }
+        cursor = end + 1
+    }
+    if expanded.starts_with("/") { return expanded }
+    "$prefix$expanded"
+}
+
+test "ROS node names and namespaces" {
+    validate_node_name("_Camera__2")?
+    validate_namespace("/")?
+    validate_namespace("/_robot/Camera2")?
+    for name in ["", "2camera", "foo/bar", "node-name", "café", "node\0name"] {
+        assert (try validate_node_name(name)).is_err()
+    }
+    for name in ["", "robot", "/robot/", "/robot//camera", "/robot/2camera", "/~robot"] {
+        assert (try validate_namespace(name)).is_err()
+    }
+}
+
+test "ROS topic expansion resolves names and standard substitutions literally" {
+    assert expand_topic_name("chatter", "node", "/")? == "/chatter"
+    assert expand_topic_name("chatter", "node", "/robot")? == "/robot/chatter"
+    assert expand_topic_name("/chatter", "node", "/robot")? == "/chatter"
+    assert expand_topic_name("~/chatter", "node", "/")? == "/node/chatter"
+    assert expand_topic_name("~", "node", "/robot")? == "/robot/node"
+    assert expand_topic_name("~x", "node", "/robot")? == "/robot/nodex"
+    assert expand_topic_name("{ns}/{node}{node}", "node", "/robot")? == "/robot/nodenode"
+    assert expand_topic_name("{namespace}/{node}/chatter", "node", "/robot")? == "/robot/node/chatter"
+    assert expand_topic_name("~/{node}", "node", "/robot")? == "/robot/node/node"
+}
+
+test "ROS topic expansion rejects malformed input and invalid node context" {
+    for topic in ["", "/", "1foo", "/foo/2bar", "foo/", "white space", "foo/~", "~xy",
+        "foo/{bar", "foo/bar}", "foo/{{node}}", "foo/{4bar}", "foo/{bar/baz}"] {
+        let result = try expand_topic_name(topic, "node", "/robot")
+        assert result.err() is .Some(.InvalidTopicName { .. })
+    }
+    let unknown = try expand_topic_name("foo/{unknown}", "node", "/robot")
+    assert unknown.err() is .Some(.UnknownSubstitution { at: 4 })
+    let empty = try expand_topic_name("{}", "node", "/robot")
+    assert empty.err() is .Some(.UnknownSubstitution { at: 0 })
+    assert (try expand_topic_name("/foo", "/node", "/robot")).is_err()
+    assert (try expand_topic_name("/foo", "node", "robot")).is_err()
+}
+
+test "ROS middleware validation catches invalid expanded names" {
+    validate_full_topic_name("/_robot/_camera__2")?
+    let expanded = expand_topic_name("/foo/{namespace}", "node", "/robot")?
+    assert expanded == "/foo//robot"
+    let result = try validate_full_topic_name(expanded)
+    assert result.err() is .Some(.InvalidTopicName { at: 5 })
+    let root = expand_topic_name("{ns}", "node", "/")?
+    assert root == "/"
+    for topic in [root, "relative", "/foo/", "/foo/2bar", "/foo/é", "/{node}"] {
+        assert (try validate_full_topic_name(topic)).is_err()
+    }
+}
+
+test "ROS name byte limits apply at the RMW boundaries" {
+    let token = ""
+    for _ in 0..244 { token.push("a") }
+    let namespace_at_limit = "/$token"
+    validate_namespace(namespace_at_limit)?
+    assert (try validate_namespace("${namespace_at_limit}a")).is_err()
+
+    let topic_at_limit = expand_topic_name("a", "node", namespace_at_limit)?
+    validate_full_topic_name(topic_at_limit)?
+    assert (try validate_full_topic_name("${topic_at_limit}a")).is_err()
+
+    for _ in 0..11 { token.push("a") }
+    validate_node_name(token)?
+    assert (try validate_node_name("${token}a")).is_err()
+}
