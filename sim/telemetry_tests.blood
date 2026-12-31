@@ -11,14 +11,23 @@ test "stock Burger MCAP preserves room telemetry" {
         assert bag.header.profile == "ros2"
 
         let saw_map = false
+        let saw_static_tf = false
+        let saw_description = false
         let first_clock: i64 = -1
         let last_clock: i64 = -1
         let first_odom: i64 = -1
         let last_odom: i64 = -1
         let last_scan: i64 = -1
         let last_cloud: i64 = -1
+        let last_tf: i64 = -1
+        let last_imu: i64 = -1
+        let last_joints: i64 = -1
         let scans = Map.new<i64, bros.sensor_msgs.msg.LaserScan>()
         let clouds: Vec<bros.sensor_msgs.msg.PointCloud2> = []
+        let odometry = Map.new<i64, bros.nav_msgs.msg.Odometry>()
+        let transforms: Vec<bros.geometry_msgs.msg.TransformStamped> = []
+        let imus: Vec<bros.sensor_msgs.msg.Imu> = []
+        let joint_states: Vec<bros.sensor_msgs.msg.JointState> = []
 
         // Recorder receipt times and first samples can differ by topic.
         // Use simulated stamps from the payloads and check order per stream.
@@ -60,8 +69,61 @@ test "stock Burger MCAP preserves room telemetry" {
                     assert odom.header.frame_id == "odom" && odom.child_frame_id == "base_footprint"
                     let pose = odom.pose.pose
                     assert pose.position.x.is_finite() && pose.position.y.is_finite() && pose.position.z == 0.0
-                    let q = pose.orientation
-                    assert q.x == 0.0 && q.y == 0.0 && (q.z * q.z + q.w * q.w - 1.0).abs() < 0.000_001
+                    assert_planar_rotation(pose.orientation)
+                    odometry.insert(stamp, move odom)
+                },
+                "/tf" => {
+                    let tf = decode_telemetry<bros.tf2_msgs.msg.TFMessage>(bag.schemas, channel, message.data)?
+                    assert tf.transforms.len() == 1
+                    let transform = tf.transforms[0]
+                    let stamp = transform.header.stamp.to_ns()?
+                    assert stamp > last_tf
+                    last_tf = stamp
+                    assert transform.header.frame_id == "odom" && transform.child_frame_id == "base_footprint"
+                    let t = transform.transform.translation
+                    assert t.x.is_finite() && t.y.is_finite() && t.z == 0.0
+                    assert_planar_rotation(transform.transform.rotation)
+                    transforms.push(transform.clone())
+                },
+                "/tf_static" => {
+                    let tf = decode_telemetry<bros.tf2_msgs.msg.TFMessage>(bag.schemas, channel, message.data)?
+                    assert_burger_static_transforms(tf.transforms)
+                    saw_static_tf = true
+                },
+                "/robot_description" => {
+                    let description = decode_telemetry<bros.std_msgs.msg.String>(bag.schemas, channel, message.data)?
+                    assert description.data == robot_description().data
+                    saw_description = true
+                },
+                "/imu" => {
+                    let imu = decode_telemetry<bros.sensor_msgs.msg.Imu>(bag.schemas, channel, message.data)?
+                    let stamp = imu.header.stamp.to_ns()?
+                    assert stamp > last_imu
+                    last_imu = stamp
+                    assert imu.header.frame_id == "imu_link"
+                    assert_planar_rotation(imu.orientation)
+                    let gyro = imu.angular_velocity
+                    assert gyro.x == 0.0 && gyro.y == 0.0 && gyro.z.is_finite()
+                    let accel = imu.linear_acceleration
+                    assert accel.x == 0.0 && accel.y.is_finite() && accel.z == 9.80665
+                    let unknown: [f64; 9] = [0.0; 9]
+                    assert imu.orientation_covariance == unknown
+                    assert imu.angular_velocity_covariance == unknown
+                    assert imu.linear_acceleration_covariance == unknown
+                    imus.push(move imu)
+                },
+                "/joint_states" => {
+                    let joints = decode_telemetry<bros.sensor_msgs.msg.JointState>(bag.schemas, channel, message.data)?
+                    let stamp = joints.header.stamp.to_ns()?
+                    assert stamp > last_joints
+                    last_joints = stamp
+                    assert joints.header.frame_id == ""
+                    assert joints.name.view_of() == ["wheel_left_joint", "wheel_right_joint"]
+                    assert joints.position.len() == 2 && joints.velocity.len() == 2 && joints.effort.is_empty()
+                    for i in 0..2 {
+                        assert joints.position[i].is_finite() && joints.velocity[i].is_finite()
+                    }
+                    joint_states.push(move joints)
                 },
                 "/clock" => {
                     let clock = decode_telemetry<bros.rosgraph_msgs.msg.Clock>(bag.schemas, channel, message.data)?
@@ -78,17 +140,50 @@ test "stock Burger MCAP preserves room telemetry" {
         assert clouds.len() > 1
         assert first_odom >= 0 && last_odom > first_odom
         assert first_clock >= 0 && last_clock > first_clock
+        assert saw_static_tf && saw_description
+        assert transforms.len() > 1 && imus.len() > 1 && joint_states.len() > 1
 
-        // Best-effort topics can drop independently, and a cloud can arrive before its scan.
-        let matched = false
+        // Compare only shared payload stamps; streams can drop independently or arrive out of order across topics.
+        let matched_scan = false
         for cloud in clouds {
             let stamp = cloud.header.stamp.to_ns()?
             if scans.get_view(stamp) is .Some(scan) {
                 assert_projected_scan(scan, cloud)
-                matched = true
+                matched_scan = true
             }
         }
-        assert matched
+        assert matched_scan
+
+        let matched_tf = false
+        for tf in transforms {
+            let stamp = tf.header.stamp.to_ns()?
+            if odometry.get_view(stamp) is .Some(odom) {
+                let position = odom.pose.pose.position
+                let translation = tf.transform.translation
+                assert (translation.x, translation.y, translation.z) == (position.x, position.y, position.z)
+                assert_same_rotation(tf.transform.rotation, odom.pose.pose.orientation)
+                matched_tf = true
+            }
+        }
+        assert matched_tf
+
+        for imu in imus {
+            let stamp = imu.header.stamp.to_ns()?
+            if odometry.get_view(stamp) is .Some(odom) {
+                let twist = odom.twist.twist
+                assert_same_rotation(imu.orientation, odom.pose.pose.orientation)
+                assert imu.angular_velocity.z == twist.angular.z
+                assert imu.linear_acceleration.y == twist.linear.x * twist.angular.z
+            }
+        }
+        for joints in joint_states {
+            let stamp = joints.header.stamp.to_ns()?
+            if odometry.get_view(stamp) is .Some(odom) {
+                let twist = odom.twist.twist
+                let (left, right) = wheel_velocities(twist.linear.x, twist.angular.z)
+                assert joints.velocity[0] == left && joints.velocity[1] == right
+            }
+        }
     }
 }
 
@@ -99,6 +194,32 @@ priv fn decode_telemetry<M: bros.Message>(
     assert schema.name == M.type_name() && schema.encoding == "ros2msg"
     assert channel.message_encoding == "cdr"
     bros.Message.decode(data)?
+}
+
+priv fn assert_planar_rotation(q: bros.geometry_msgs.msg.Quaternion) {
+    assert q.x == 0.0 && q.y == 0.0 && (q.z * q.z + q.w * q.w - 1.0).abs() < 0.000_001
+}
+
+priv fn assert_same_rotation(a: bros.geometry_msgs.msg.Quaternion, b: bros.geometry_msgs.msg.Quaternion) {
+    assert (a.x, a.y, a.z, a.w) == (b.x, b.y, b.z, b.w)
+}
+
+priv fn assert_burger_static_transforms(transforms: [bros.geometry_msgs.msg.TransformStamped]) {
+    assert transforms.len() == 3
+    let children = std.Set.new<str>()
+    for tf in transforms {
+        let child = tf.child_frame_id
+        assert children.insert(child.clone())
+        let t = tf.transform.translation
+        let q = tf.transform.rotation
+        assert tf.header.stamp.sec == 0 && tf.header.stamp.nanosec == 0
+        assert t.x == 0.0 && t.y == 0.0
+        assert (q.x, q.y, q.z, q.w) == (0.0, 0.0, 0.0, 1.0)
+        let parent = tf.header.frame_id
+        assert (child == "base_link" && parent == "base_footprint" && t.z == 0.033) ||
+            (child == "base_scan" && parent == "base_link" && t.z == 0.11) ||
+            (child == "imu_link" && parent == "base_link" && t.z == 0.025)
+    }
 }
 
 priv fn assert_room_occupancy(grid: bros.nav_msgs.msg.OccupancyGrid) fails { bros.builtin_interfaces.msg.NanosecondsError } {
