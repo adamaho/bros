@@ -5,6 +5,7 @@ priv const ECHO_NODE: str = "bros_topic_echo"
 priv const ECHO_DISCOVERY_NS: u64 = 2_000_000_000
 priv const ECHO_TIMEOUT_NS: u64 = 10_000_000_000
 priv const ECHO_POLL_NS: u64 = 10_000_000
+priv const ECHO_LOOKUP_NS: u64 = 50_000_000
 
 @derive(Copy)
 priv struct EchoWait {
@@ -157,27 +158,26 @@ priv fn discover_fixed_echo_endpoints(command: TopicCommand, domain: u32, timer:
 priv fn discover_dynamic_echo_endpoints(command: TopicCommand, wait: EchoWait, spin_ns: u64,
     poll: () -> Result<(), bros.TransportError>)
     -> Vec<bros.rtps.SedpEndpoint>
-    needs { bros.dds.TopicEndpoints, std.sys.Clock } fails { bros.TransportError } {
+    needs { bros.dds.TopicEndpointLookup, std.sys.Clock } fails { bros.TransportError } {
     let dds_topic = bros.dds.topic_to_dds(command.topic) catch {
         std.Malformed { .. } => fail .Backend { message: "invalid topic name '${command.topic}'" },
     }
-    let topic_filter: Option<str> = .Some(move dds_topic)
     let limit = if command.action is .DiscoverEcho { output, .. } && !output.raw {
         wait.timeout_ns ?? ECHO_TIMEOUT_NS
     } else { spin_ns }
     let check_at = spin_ns
     let waiting_for_type = false
     loop {
-        let elapsed = wait.timer.elapsed_ns()
-        if elapsed >= check_at {
-            let endpoints = bros.dds.TopicEndpoints.topic_endpoints(topic_filter)?
+        if wait.timer.elapsed_ns() >= check_at {
+            let endpoints = bros.dds.TopicEndpointLookup.endpoints_for_topic(dds_topic)?
+            let elapsed = wait.timer.elapsed_ns()
             if elapsed >= limit { return move endpoints }
             let found = endpoints.any { endpoint => is_single_line_text(endpoint.type_name) }
             if found && !waiting_for_type { return move endpoints }
-            // A late type gets the same settling window, even if first seen
-            // on a subscriber. Re-read the live offers before adapting QoS.
+            // Leave at least half the remaining time for receiving a sample.
+            // Re-read the live offers after settling, even for a subscriber-only type.
             waiting_for_type = !found
-            let interval = if found { ECHO_DISCOVERY_NS } else { ECHO_POLL_NS }
+            let interval = if found { std.num.min(ECHO_DISCOVERY_NS, (limit - elapsed) / 2) } else { ECHO_LOOKUP_NS }
             check_at = std.num.min(limit, elapsed.saturating_add(interval))
         }
         poll()?
