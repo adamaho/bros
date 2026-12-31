@@ -35,6 +35,13 @@ After motion, zero twist is accepted only within 0.015 m of (0.50, 0)
 and 0.05 rad of yaw zero. The observer requires 200 ms of consecutive
 stopped samples there.
 
+For the supervised service-planned detour, `burger_launch` supplies
+`--ready-file PATH` along with `--verify-detour`. The observer creates this
+file once it has checked a stationary `/odom` baseline near the origin
+and compared a matching wheel-derived pose and twist after alignment.
+The launcher waits for this signal before starting the follower.
+Standalone `--verify-detour` needs no readiness file.
+
 From the workspace root on Linux:
 
 ```sh
@@ -44,17 +51,12 @@ blood build burger_launch.main -o .blood/observer/burger_launch
 blood build burger_udp.main -o .blood/observer/burger_udp
 blood build burger_drive.main -o .blood/observer/burger_drive
 blood build burger_follow.main -o .blood/observer/burger_follow
+blood build plan_server.main -o .blood/observer/plan_server
 
-docker run --init --rm --network none \
-  -v "$PWD/.blood/observer:/demo:ro" ubuntu:26.04 sh -ec '
-    cd /demo
-    ./burger_observer --verify-detour & observer=$!
-    ./burger_udp --multi-peer --map --obstacle & sim=$!
-    sleep 0.5
-    ./burger_follow --simulate
-    wait "$observer"
-    wait "$sim"
-  '
+docker run --rm --network none \
+  -v "$PWD/.blood/observer:/demo:ro" ubuntu:26.04 \
+  /demo/burger_launch /demo/burger_udp /demo/burger_follow /demo/plan_server \
+  --plan-service --simulate --verify-detour /demo/burger_observer
 
 run_observer() {
     docker run --rm --network none \

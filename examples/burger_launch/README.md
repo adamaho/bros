@@ -18,9 +18,12 @@ starts the simulator with the obstacle map, runs `plan_server --follower`,
 and runs `burger_follow --plan-service`. It defaults to a dry run: the
 follower validates the service response without sending velocity commands.
 With `--simulate`, you can add `--verify-detour /path/to/burger_observer`.
-The launcher starts that observer with `--verify-detour` and gives it
-half a second to discover the simulator and see stationary odometry
-before starting the follower.
+The launcher starts that observer with `--verify-detour` and waits up to
+two seconds for a readiness file in a private directory created for that
+run. The observer writes it after validating stationary odometry and
+matching it against the wheel-derived pose and twist. If readiness never
+arrives or the observer exits first, the launcher fails without starting
+the follower. The readiness directory is removed on exit.
 
 Run each mode on Linux in a fresh `ubuntu:26.04` container with
 `--network none`. The programs use DDS domain 0 and communicate over the
