@@ -1,0 +1,92 @@
+namespace bros.logging
+
+priv layer WallClock(ns: i64): std.sys.Clock {
+    fn now() -> u64 { 37 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv service Captured {
+    fn take() -> Option<bros.rcl_interfaces.msg.Log>
+}
+
+priv layer Capture(): Output, Captured {
+    let records: std.sync.Shared<std.sync.Mutex<std.VecDeque<bros.rcl_interfaces.msg.Log>>> =
+        std.sync.Shared.new_mutex(std.VecDeque.new())
+
+    fn write(record: bros.rcl_interfaces.msg.Log) {
+        std.sync.Shared.with_mutex(records, |mut queue: std.VecDeque<bros.rcl_interfaces.msg.Log>| {
+            queue.push_back(record.clone())
+        })
+    }
+
+    fn take() -> Option<bros.rcl_interfaces.msg.Log> {
+        std.sync.Shared.with_mutex(records, |mut queue: std.VecDeque<bros.rcl_interfaces.msg.Log>| {
+            queue.pop_front()
+        })
+    }
+}
+
+test "ROS logger uses the node name, local output and inclusive configurable severity" {
+    let node = bros.Node.new("camera", "/")?
+    let logger = node.logger()
+    assert logger.name() == "camera"
+
+    provide { Capture, WallClock(std.i64.MAX) } {
+        // An invalid wall stamp is never consulted for a filtered record.
+        logger.log(.Debug, "filtered")?
+        assert Captured.take().is_none()
+        assert (try logger.log(.Info, "accepted")) is .Err(std.Overflow {})
+        assert Captured.take().is_none()
+    }
+
+    provide { Capture, WallClock(-1) } {
+        logger.set_level(.Warn)
+        logger.log(.Info, "filtered")?
+        logger.log(.Warn, "accepted")?
+        assert Captured.take() is .Some(record) && record.name == "camera" &&
+            record.level == 30 && record.msg == "accepted" &&
+            record.stamp.sec == -1 && record.stamp.nanosec == 999_999_999
+        assert Captured.take().is_none()
+    }
+}
+
+test "ROS logger writes the same stamped record locally and to a late rosout reader" {
+    provide { bros.Transport.Memory, Capture, WallClock(2_123_456_789) } {
+        let talker = bros.Node.new("camera", "/lab/robot")?
+        let listener = bros.Node.new("listener", "/unrelated")?
+        let logger = RosoutLogger.new(talker)?
+        logger.set_level(.Error)
+        logger.log(.Warn, "filtered")?
+        logger.log(.Error, "signal lost")?
+
+        let qos = rosout_qos()
+        assert qos.depth == 1000 && qos.reliability is .Reliable && qos.durability is .TransientLocal
+        let reader = listener.create_subscription<bros.rcl_interfaces.msg.Log>("/rosout", qos)?
+        defer reader.destroy()?
+        let volatile = listener.create_subscription<bros.rcl_interfaces.msg.Log>("/rosout", bros.QoS.default())?
+        defer volatile.destroy()?
+        let .Some(record) = reader.take()? else {
+            assert false
+            return
+        }
+        let .Some(local) = Captured.take() else {
+            assert false
+            return
+        }
+        assert record.name == "lab.robot.camera" && record.msg == "signal lost" && record.level == 40
+        assert record.stamp.sec == 2 && record.stamp.nanosec == 123_456_789
+        assert record.file == "" && record.function == "" && record.line == 0
+        assert record.encode()? == local.encode()?
+        assert Captured.take().is_none()
+        assert reader.take()?.is_none() && volatile.take()?.is_none()
+
+        logger.log(.Fatal, "shutdown")?
+        assert volatile.take()? is .Some(live) && live.level == 50 && live.msg == "shutdown"
+        logger.destroy()?
+        let after_destroy = listener.create_subscription<bros.rcl_interfaces.msg.Log>("/rosout", qos)?
+        defer after_destroy.destroy()?
+        assert after_destroy.take()?.is_none()
+    }
+}

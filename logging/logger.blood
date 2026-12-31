@@ -1,0 +1,138 @@
+namespace bros.logging
+
+@derive(Copy)
+pub enum Severity {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+pub fn Severity.code(level: Severity) -> u8 {
+    match level {
+        .Debug => bros.rcl_interfaces.msg.LOG_DEBUG,
+        .Info => bros.rcl_interfaces.msg.LOG_INFO,
+        .Warn => bros.rcl_interfaces.msg.LOG_WARN,
+        .Error => bros.rcl_interfaces.msg.LOG_ERROR,
+        .Fatal => bros.rcl_interfaces.msg.LOG_FATAL,
+    }
+}
+
+/// The local destination for records accepted by a logger.
+pub service Output {
+    fn write(record: bros.rcl_interfaces.msg.Log)
+}
+
+pub layer Output.Stderr: Output needs { std.sys.Stdio } {
+    fn write(record: bros.rcl_interfaces.msg.Log) {
+        let level = match record.level {
+            bros.rcl_interfaces.msg.LOG_DEBUG => "DEBUG",
+            bros.rcl_interfaces.msg.LOG_INFO => "INFO",
+            bros.rcl_interfaces.msg.LOG_WARN => "WARN",
+            bros.rcl_interfaces.msg.LOG_ERROR => "ERROR",
+            bros.rcl_interfaces.msg.LOG_FATAL => "FATAL",
+            _ => "${record.level}",
+        }
+        std.sys.Stdio.eprintln("[$level] [${record.name}]: ${record.msg}")
+    }
+}
+
+/// A named local logger with an inclusive minimum severity.
+pub struct Logger {
+    priv name: str
+    priv level: Severity
+}
+
+/// Create a logger with the ROS default minimum severity, Info.
+pub fn Logger.new(name: str) -> Logger {
+    Logger { name: name.clone(), level: .Info }
+}
+
+pub fn Logger.name(logger: Logger) -> str {
+    logger.name.clone()
+}
+
+pub fn Logger.set_level(mut logger: Logger, level: Severity) {
+    logger.level = level
+}
+
+priv fn Logger.record(logger: Logger, level: Severity, msg: str) -> Option<bros.rcl_interfaces.msg.Log>
+    needs { std.sys.Clock } fails { std.Overflow } {
+    let code = level.code()
+    if code < logger.level.code() { return .None }
+
+    // rcutils timestamps logs using system time even when a node uses ROS time.
+    let ns = std.sys.Clock.wall().ns
+    let sec = ns / 1_000_000_000
+    let nanosec = ns % 1_000_000_000
+    if nanosec < 0 {
+        sec -= 1
+        nanosec += 1_000_000_000
+    }
+    if sec < std.i32.MIN.to_i64() || sec > std.i32.MAX.to_i64() {
+        fail std.Overflow {}
+    }
+    .Some(bros.rcl_interfaces.msg.Log {
+        stamp: bros.builtin_interfaces.msg.Time { sec: sec.to_i32(), nanosec: nanosec.to_u32() },
+        level: code,
+        name: logger.name.clone(),
+        msg: msg.clone(),
+        file: "",
+        function: "",
+        line: 0,
+    })
+}
+
+pub fn Logger.log(logger: Logger, level: Severity, msg: str)
+    needs { std.sys.Clock, Output } fails { std.Overflow } {
+    if logger.record(level, msg)? is .Some(record) {
+        Output.write(record)
+    }
+}
+
+/// The policies supported by `bros.QoS` from ROS 2 Lyrical's rosout profile.
+/// The stock profile also has a ten-second lifespan, which `bros.QoS` does not model.
+pub fn rosout_qos() -> bros.QoS {
+    bros.QoS { depth: 1000, reliability: .Reliable, durability: .TransientLocal }
+}
+
+/// A logger with a typed `/rosout` publisher. Destroy it on its creating transport.
+pub struct RosoutLogger {
+    priv local: Logger
+    priv publisher: bros.Publisher<bros.rcl_interfaces.msg.Log>
+}
+
+pub fn RosoutLogger.new(node: bros.Node) -> RosoutLogger
+    needs { bros.Transport } fails { bros.NameError, bros.TransportError } {
+    let local = node.logger()
+    let publisher = node.create_publisher<bros.rcl_interfaces.msg.Log>("/rosout", rosout_qos())?
+    RosoutLogger { local, publisher }
+}
+
+pub fn RosoutLogger.set_level(mut logger: RosoutLogger, level: Severity) {
+    logger.local.set_level(level)
+}
+
+/// Write locally before publishing the same stamped record. A publish failure
+/// is returned to the caller after the local write.
+pub fn RosoutLogger.log(logger: RosoutLogger, level: Severity, msg: str)
+    needs { std.sys.Clock, Output, bros.Transport } fails { std.Overflow, std.Malformed, bros.TransportError } {
+    let .Some(record) = logger.local.record(level, msg)? else { return }
+    Output.write(record)
+    logger.publisher.publish(record)?
+}
+
+pub fn RosoutLogger.destroy(logger: RosoutLogger) needs { bros.Transport } fails { bros.TransportError } {
+    logger.publisher.destroy()?
+}
+
+namespace bros
+
+/// Create a local logger named like a stock ROS logger: `namespace.node`,
+/// with namespace separators replaced by dots and the root slash omitted.
+pub fn Node.logger(node: Node) -> logging.Logger {
+    if node.node_namespace == "/" { return logging.Logger.new(node.name) }
+    let prefix = node.node_namespace.replace("/", ".")
+    logging.Logger.new("${prefix[1..prefix.len()]}.${node.name}")
+}
