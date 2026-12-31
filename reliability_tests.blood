@@ -1,0 +1,142 @@
+namespace bros.rtps
+
+// Hand-written DDSI-RTPS 2.5 §9.4.5.7 fixture: SEDP Publications
+// HEARTBEAT followed by PAD. SequenceNumber words are high then low.
+priv fn heartbeat_packet() -> Vec<u8> {
+    [
+        0x52, 0x54, 0x50, 0x53, 2, 5, 1, 15,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        0x07, 7, 28, 0,
+        0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        1, 0, 0, 0, 0x78, 0x56, 0x34, 0x12,
+        2, 0, 0, 0, 0x44, 0x33, 0x22, 0x11,
+        0x04, 0x03, 0x02, 0x81,
+        1, 1, 0, 0,
+    ]
+}
+
+test "little-endian SEDP HEARTBEAT parses within the RTPS envelope" {
+    let raw = heartbeat_packet()
+    let message = parse_message(raw)?
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 20 } }
+    let beat = parse_heartbeat(sub)?
+    assert std.bytes.load_u32_be(beat.reader_id, 0) == 0x000003c7
+    assert std.bytes.load_u32_be(beat.writer_id, 0) == 0x000003c2
+    assert beat.first_sn == 0x0000000112345678
+    assert beat.last_sn == 0x0000000211223344
+    assert beat.count == -0x7efdfcfc
+    assert beat.final_flag && beat.liveliness
+    let .Some(pad) = message.next()? else { fail std.Malformed { at: 52 } }
+    assert pad.id == 1 && pad.body.len() == 0
+    assert message.next()?.is_none()
+}
+
+test "big-endian HEARTBEAT accepts both forms of an empty writer history" {
+    let body: Vec<u8> = [
+        0, 0, 0, 0, 0, 0, 4, 0xc2,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        1, 2, 3, 4,
+    ]
+    let initial = parse_heartbeat(Submessage { id: HEARTBEAT, flags: 0, body })?
+    assert initial.first_sn == 1 && initial.last_sn == 0
+    assert initial.count == 0x01020304
+    assert !initial.final_flag && !initial.liveliness
+    assert std.bytes.load_u32_be(initial.reader_id, 0) == 0
+    body[15] = 11
+    body[23] = 10
+    let drained = parse_heartbeat(Submessage { id: HEARTBEAT, flags: 2, body })?
+    assert drained.first_sn == 11 && drained.last_sn == 10
+    assert drained.final_flag && !drained.liveliness
+}
+
+test "malformed or unsupported HEARTBEATs are rejected" {
+    let raw = heartbeat_packet()
+    let body = raw.slice(24, 52)
+    assert (try parse_heartbeat(Submessage { id: HEARTBEAT, flags: 1, body: body[..27] })).is_err()
+    assert (try parse_heartbeat(Submessage { id: ACKNACK, flags: 1, body })).is_err()
+    assert (try parse_heartbeat(Submessage { id: HEARTBEAT, flags: 9, body })).is_err()
+
+    body[11] = 0x80
+    assert (try parse_heartbeat(Submessage { id: HEARTBEAT, flags: 1, body })).is_err()
+    body[11] = 0
+    body[19] = 0x80
+    assert (try parse_heartbeat(Submessage { id: HEARTBEAT, flags: 1, body })).is_err()
+    body[19] = 0
+    body[16] = 1
+    assert (try parse_heartbeat(Submessage { id: HEARTBEAT, flags: 1, body })).is_err()
+
+    for at in 8..16 { body[at] = 0 }
+    assert (try parse_heartbeat(Submessage { id: HEARTBEAT, flags: 1, body })).is_err()
+}
+
+test "empty big-endian ACKNACK has no bitmap words and a final flag" {
+    let empty: [i64; 0] = []
+    let ack = AckNack {
+        reader_id: [0, 0, 4, 0xc7],
+        writer_id: [0, 0, 4, 0xc2],
+        reader_sn_state: SequenceNumberSet.new(0x0000000211223344, empty)?,
+        count: 0x01020304,
+        final_flag: true,
+    }
+    // Hand-written §9.4.5.3 fixture: count follows the zero numBits.
+    let expected: Vec<u8> = [
+        0x06, 2, 0, 24,
+        0, 0, 4, 0xc7, 0, 0, 4, 0xc2,
+        0, 0, 0, 2, 0x11, 0x22, 0x33, 0x44,
+        0, 0, 0, 0, 1, 2, 3, 4,
+    ]
+    assert encode_acknack(ack, false) == expected
+}
+
+test "ACKNACK bitmap uses MSB-first bits in both byte orders through bit 255" {
+    let base: i64 = 0x00000001fffffffe
+    let missing: [i64; 6] = [base + 255, base + 32, base, base + 31, base + 2, base + 32]
+    let ack = AckNack {
+        reader_id: [0, 0, 3, 0xc7],
+        writer_id: [0, 0, 3, 0xc2],
+        reader_sn_state: SequenceNumberSet.new(base, missing)?,
+        count: -2,
+        final_flag: false,
+    }
+    // Hand-written fixtures: words 0, 1 and 7 are 0xa0000001, 0x80000000 and 1.
+    let little: Vec<u8> = [
+        0x06, 1, 56, 0,
+        0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0, 1, 0, 0,
+        1, 0, 0, 0xa0, 0, 0, 0, 0x80,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff,
+    ]
+    let big: Vec<u8> = [
+        0x06, 0, 0, 56,
+        0, 0, 3, 0xc7, 0, 0, 3, 0xc2,
+        0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe, 0, 0, 1, 0,
+        0xa0, 0, 0, 1, 0x80, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 0xff, 0xff, 0xff, 0xfe,
+    ]
+    assert encode_acknack(ack, true) == little
+    assert encode_acknack(ack, false) == big
+
+    // Bit 32 alone still needs two words and exactly 33 significant bits.
+    let one: [i64; 1] = [base + 32]
+    ack.reader_sn_state = SequenceNumberSet.new(base, one)?
+    let partial = encode_acknack(ack, false)
+    assert partial.len() == 36
+    assert std.bytes.load_u32_be(partial, 20) == 33
+    assert std.bytes.load_u32_be(partial, 24) == 0
+    assert std.bytes.load_u32_be(partial, 28) == 0x80000000
+}
+
+test "ACKNACK rejects invalid base and offsets without overflowing sequence arithmetic" {
+    let empty: [i64; 0] = []
+    assert (try SequenceNumberSet.new(0, empty)).is_err()
+    assert (try SequenceNumberSet.new(-1, empty)).is_err()
+    let far: [i64; 1] = [257]
+    assert (try SequenceNumberSet.new(1, far)).is_err()
+    let below: [i64; 1] = [std.i64.MIN]
+    assert (try SequenceNumberSet.new(std.i64.MAX, below)).is_err()
+    let last: [i64; 1] = [std.i64.MAX]
+    assert (try SequenceNumberSet.new(std.i64.MAX, last)).is_ok()
+}

@@ -1,0 +1,118 @@
+namespace bros.rtps
+
+// OMG DDSI-RTPS 2.5, §§8.3.8.1, 8.3.8.6 and 9.4.5.
+pub const ACKNACK: u8 = 0x06
+pub const HEARTBEAT: u8 = 0x07
+priv const HEARTBEAT_BODY_SIZE: u64 = 28
+priv const ACKNACK_FIXED_BODY_SIZE: u64 = 24
+priv const MAX_BITMAP_BITS: i64 = 256
+
+@derive(Copy)
+pub struct Heartbeat {
+    pub reader_id: [u8; 4],
+    pub writer_id: [u8; 4],
+    pub first_sn: i64,
+    pub last_sn: i64,
+    pub count: i32,
+    pub final_flag: bool,
+    pub liveliness: bool,
+}
+
+@derive(Copy)
+pub struct SequenceNumberSet {
+    priv base: i64,
+    priv num_bits: u32,
+    priv bitmap: [u32; 8],
+}
+
+@derive(Copy)
+pub struct AckNack {
+    pub reader_id: [u8; 4],
+    pub writer_id: [u8; 4],
+    pub reader_sn_state: SequenceNumberSet,
+    pub count: i32,
+    pub final_flag: bool,
+}
+
+/// Parses the ordinary HEARTBEAT used by builtin discovery endpoints.
+/// GroupInfo HEARTBEATs are unsupported. Error offsets are relative to the body.
+pub fn parse_heartbeat(sub: Submessage) -> Heartbeat fails { std.Malformed } {
+    if sub.id != HEARTBEAT || (sub.flags & 8) != 0 { fail std.Malformed { at: 0 } }
+    let body = sub.body
+    if body.len() < HEARTBEAT_BODY_SIZE { fail std.Malformed { at: body.len() } }
+    let little = (sub.flags & 1) != 0
+    let first_sn = read_sequence_number(body, 8, little)
+    if first_sn <= 0 { fail std.Malformed { at: 8 } }
+    let last_sn = read_sequence_number(body, 16, little)
+    // An empty writer history is represented by lastSN == firstSN - 1.
+    if last_sn < first_sn - 1 { fail std.Malformed { at: 16 } }
+    Heartbeat {
+        reader_id: [body[0], body[1], body[2], body[3]],
+        writer_id: [body[4], body[5], body[6], body[7]],
+        first_sn,
+        last_sn,
+        count: read_u32(body, 24, little).to_i32(),
+        final_flag: (sub.flags & 2) != 0,
+        liveliness: (sub.flags & 4) != 0,
+    }
+}
+
+/// Acknowledges sequence numbers below base and requests the listed missing numbers.
+/// Missing numbers may be unordered or repeated but must be in [base, base + 255].
+/// Pass an empty slice to send a zero-bit reader state. Errors point to the base
+/// or numBits field in the ACKNACK body.
+pub fn SequenceNumberSet.new(base: i64, missing: [i64]) -> SequenceNumberSet fails { std.Malformed } {
+    if base <= 0 { fail std.Malformed { at: 8 } }
+    let num_bits: u32 = 0
+    let bitmap: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for sn in missing {
+        if sn < base { fail std.Malformed { at: 16 } }
+        let delta = sn - base
+        if delta >= MAX_BITMAP_BITS { fail std.Malformed { at: 16 } }
+        let word = (delta / 32).to_u64()
+        // RTPS uses MSB-first numbering within each word, regardless of byte order.
+        let bit: u32 = 1 << (31 - delta % 32).to_u32()
+        bitmap[word] = bitmap[word] | bit
+        num_bits = std.num.max(num_bits, delta.to_u32() + 1)
+    }
+    SequenceNumberSet { base, num_bits, bitmap }
+}
+
+/// Encodes a framed ACKNACK submessage to append after the RTPS message header
+/// or other submessages.
+pub fn encode_acknack(ack: AckNack, little_endian: bool) -> Vec<u8> {
+    let state = ack.reader_sn_state
+    let words = (state.num_bits.to_u64() + 31) / 32
+    let length = ACKNACK_FIXED_BODY_SIZE + 4 * words
+    let out = std.bytes.Bytes.with_capacity(4 + length)
+    out.push_byte(ACKNACK)
+    let endian_flag: u8 = if little_endian { 1 } else { 0 }
+    let final_flag: u8 = if ack.final_flag { 2 } else { 0 }
+    out.push_byte(endian_flag | final_flag)
+    if little_endian {
+        out.push_u16_le(length.to_u16())
+    } else {
+        out.push_u16_be(length.to_u16())
+    }
+    out.push_bytes(ack.reader_id)
+    out.push_bytes(ack.writer_id)
+    let base = state.base.to_u64()
+    push_word(mut out, (base >> 32).to_u32(), little_endian)
+    push_word(mut out, (base & 0xffffffff).to_u32(), little_endian)
+    push_word(mut out, state.num_bits, little_endian)
+    for word in 0..words {
+        push_word(mut out, state.bitmap[word], little_endian)
+    }
+    push_word(mut out, ack.count.to_u32(), little_endian)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_sequence_number(body: [u8], at: u64, little: bool) -> i64 {
+    let high = read_u32(body, at, little).to_i32().to_i64()
+    let low = read_u32(body, at + 4, little).to_i64()
+    (high << 32) | low
+}
+
+priv fn push_word(mut out: std.bytes.Bytes, word: u32, little: bool) {
+    if little { out.push_u32_le(word) } else { out.push_u32_be(word) }
+}
