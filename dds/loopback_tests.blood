@@ -1,0 +1,89 @@
+namespace bros.dds
+
+priv const LOOPBACK_STRINGS: [str; 4] = ["a", "hello DDS", "", "café"]
+priv const LOOPBACK_DEADLINE_MS: u64 = 5_000
+
+priv fn send_loopback_strings(domain: u32, writer_slot: u64, reader_slot: u64, received: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bros.TransportError } {
+    try {
+        provide { Loopback(domain, writer_slot, reader_slot) } {
+            let node = bros.Node.new("writer", "/blood_loopback")?
+            let publisher = node.create_publisher<bros.std_msgs.msg.String>("chatter", bros.QoS.sensor_data())?
+            let timer = std.time.Timer.start()
+            while timer.elapsed_ms() < LOOPBACK_DEADLINE_MS {
+                let next = received.load(.Acquire)
+                if next == LOOPBACK_STRINGS.len() {
+                    publisher.destroy()?
+                    return
+                }
+                publisher.publish(bros.std_msgs.msg.String { data: LOOPBACK_STRINGS[next].clone() })?
+                std.tasks.sleep(std.time.millis(5)) ?? return
+            }
+            fail bros.TransportError.Backend { message: "loopback writer timed out waiting for samples to be received" }
+        }
+    } catch {
+        bros.NameError.InvalidNodeName { .. } | bros.NameError.InvalidNamespace { .. } |
+            bros.NameError.InvalidTopicName { .. } | bros.NameError.UnknownSubstitution { .. } =>
+            fail .Backend { message: "invalid loopback writer test name" },
+        std.Overflow { .. } | std.Malformed { .. } => fail .Backend { message: "could not encode loopback test String" },
+        err => fail err,
+    }
+}
+
+priv fn receive_loopback_strings(domain: u32, writer_slot: u64, reader_slot: u64, received: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bros.TransportError } {
+    try {
+        provide { Loopback(domain, reader_slot, writer_slot) } {
+            let node = bros.Node.new("reader", "/blood_loopback")?
+            let reader = node.create_subscription<bros.std_msgs.msg.String>("chatter", bros.QoS.sensor_data())?
+            let timer = std.time.Timer.start()
+            let next: u64 = 0
+            while next < LOOPBACK_STRINGS.len() && timer.elapsed_ms() < LOOPBACK_DEADLINE_MS {
+                if reader.take()? is .Some(message) {
+                    if message.data == LOOPBACK_STRINGS[next] {
+                        next += 1
+                        received.store(next, .Release)
+                    } else if next == 0 || message.data != LOOPBACK_STRINGS[next - 1] {
+                        fail bros.TransportError.Backend { message: "unexpected loopback String at index $next: ${message.data}" }
+                    }
+                }
+                if next < LOOPBACK_STRINGS.len() { std.tasks.sleep(std.time.millis(5)) ?? return }
+            }
+            if next != LOOPBACK_STRINGS.len() {
+                fail bros.TransportError.Backend { message: "loopback reader timed out after $next samples" }
+            }
+            reader.destroy()?
+        }
+    } catch {
+        bros.NameError.InvalidNodeName { .. } | bros.NameError.InvalidNamespace { .. } |
+            bros.NameError.InvalidTopicName { .. } | bros.NameError.UnknownSubstitution { .. } =>
+            fail .Backend { message: "invalid loopback reader test name" },
+        std.Malformed { .. } => fail .Backend { message: "could not decode loopback test String" },
+        err => fail err,
+    }
+}
+
+test "two Blood loopback nodes exchange repeated typed Strings over UDP" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Use domain 216–231 and choose an adjacent slot pair below the next
+        // domain's port range. Retry only if a provider could not bind.
+        for attempt in 0..4 {
+            let pair = std.rand.below(960)?
+            let domain = (216 + pair / 60).to_u32()
+            let writer_slot = (pair % 60) * 2
+            let reader_slot = writer_slot + 1
+            let received = std.sync.Atomic.new(0u64)
+            try {
+                let _ = all {
+                    receive_loopback_strings(domain, writer_slot, reader_slot, received)?,
+                    send_loopback_strings(domain, writer_slot, reader_slot, received)?,
+                }
+            } catch {
+                bros.TransportError.Backend { message } if attempt < 3 && message.starts_with("loopback bind on port ") => continue,
+                err => fail err,
+            }
+            assert received.load(.Acquire) == LOOPBACK_STRINGS.len()
+            return
+        }
+    }
+}
