@@ -5,12 +5,14 @@ priv const RUN_MS: u64 = 30_000
 priv const POLL_MS: i64 = 10
 priv const MAX_REQUESTS: u64 = 8
 
-priv fn serve() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn serve(blood_peer: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { bros.TransportError, bros.services.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
     let response = bros.nav_msgs.srv.GetMapResponse { map: bros.sim.room_map(stamp) }.encode()?
     // The stock Fast DDS caller uses slot 0 for both service legs.
-    let server = bros.services.SerializedServer.open(0, 1, 0, 0, SERVICE, "nav_msgs/srv/GetMap", MAX_REQUESTS)?
+    let (request_slot, reply_slot): (u64, u64) = if blood_peer { (13, 14) } else { (0, 0) }
+    let server = bros.services.SerializedServer.open(0, 1, request_slot, reply_slot,
+        SERVICE, "nav_msgs/srv/GetMap", MAX_REQUESTS)?
     defer server.close()
 
     std.sys.Stdio.write_out("Serving $SERVICE for ${RUN_MS / 1000}s\n")?
@@ -32,9 +34,15 @@ priv fn serve() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdi
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let blood_peer = args.len() == 1 && args[0] == "--blood-peer"
+        if !args.is_empty() && !blood_peer {
+            std.sys.Stdio.eprintln("Usage: map-server [--blood-peer]")
+            return 2
+        }
         try {
-            serve()?
+            serve(blood_peer)?
             0
         } catch {
             bros.TransportError.Backend { message } => {

@@ -4,7 +4,9 @@ This Blood example serves `nav_msgs/srv/GetMap` on `/map` for 30 seconds.
 It returns the simulator's static 82×82 room map in `odom`, with 5 cm cells,
 zero simulation timestamps, a free interior, and a one-cell occupied border.
 It uses DDS domain 0 and loopback slots 1 and 2; the stock Fast DDS caller
-uses slot 0.
+uses slot 0. With `--blood-peer`, the server instead accepts requests
+from a Blood `SerializedClient` on slot 13 and sends replies to slot 14.
+Open that client with domain 0, local slot 13 and peer slots 1 and 2.
 
 Build from the repository root:
 

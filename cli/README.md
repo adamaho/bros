@@ -269,7 +269,8 @@ and 256 MiB across the file. Malformed records detected by
 the MCAP reader, unsupported compression, file errors, and summaries that
 would exceed 4 MiB exit 1 without printing a summary. The reader verifies
 nonzero chunk CRCs against uncompressed records and checks nonzero data section
-and summary CRCs. It skips attachment CRCs and indexes.
+and summary CRCs. It validates attachment lengths and nonzero attachment
+CRCs without returning attachment contents. It skips indexes.
 
 ## Play selected topics from an MCAP bag
 
