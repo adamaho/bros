@@ -40,32 +40,53 @@ priv fn validate_service_name(name: str, offset: u64) fails { std.Malformed } {
     }
 }
 
+priv fn validate_service_type(package_name: str, resource: str, offset: u64, is_action: bool)
+    fails { std.Malformed } {
+    if is_action {
+        let suffix = if resource.ends_with(SEND_GOAL_TYPE_SUFFIX) {
+            SEND_GOAL_TYPE_SUFFIX
+        } else {
+            GET_RESULT_TYPE_SUFFIX
+        }
+        validate_generated_action_type(package_name, resource, offset, suffix)?
+    } else {
+        validate_message_parts(package_name, resource, offset)?
+    }
+}
+
 /// Map a fully qualified ROS service name and canonical `package/srv/Type`
-/// to both DDS topic/type pairs. Names exceeding the DDS discovery limit
-/// after adding the wire prefixes and suffixes fail with `std.Overflow`.
+/// or generated `package/action/Type_SendGoal` or `package/action/Type_GetResult`
+/// to both DDS topic/type pairs. Names exceeding the DDS discovery limit after
+/// adding the wire prefixes and suffixes fail with `std.Overflow`.
 pub fn service_to_dds(service_name: str, service_type: str) -> ServiceNames
     fails { std.Malformed, std.Overflow } {
+    let is_action = service_type.contains(ROS_ACTION_SCOPE)
+    let (ros_scope, dds_scope) = if is_action {
+        (ROS_ACTION_SCOPE, DDS_ACTION_SCOPE)
+    } else {
+        (ROS_SERVICE_SCOPE, DDS_SERVICE_SCOPE)
+    }
     let topic_overhead = REQUEST_PREFIX.len() + REQUEST_TOPIC_SUFFIX.len()
-    let type_overhead = DDS_SERVICE_SCOPE.len() + RESPONSE_TYPE_SUFFIX.len() - ROS_SERVICE_SCOPE.len()
+    let type_overhead = dds_scope.len() + RESPONSE_TYPE_SUFFIX.len() - ros_scope.len()
     if service_name.len() > DDS_NAME_MAX - topic_overhead || service_type.len() > DDS_NAME_MAX - type_overhead {
         fail std.Overflow {}
     }
     validate_service_name(service_name, 0)?
-    let scope = service_type.find(ROS_SERVICE_SCOPE) catch {
+    let scope = service_type.find(ros_scope) catch {
         std.NotFound { .. } => fail std.Malformed { at: 0 }
     }
-    let name_offset = scope + ROS_SERVICE_SCOPE.len()
+    let name_offset = scope + ros_scope.len()
     let package_name = service_type[0..scope]
     let resource = service_type[name_offset..service_type.len()]
-    validate_message_parts(package_name, resource, name_offset)?
+    validate_service_type(package_name, resource, name_offset, is_action)?
     ServiceNames {
         request: ServiceEndpointNames {
             topic_name: "$REQUEST_PREFIX$service_name$REQUEST_TOPIC_SUFFIX",
-            type_name: "$package_name$DDS_SERVICE_SCOPE$resource$REQUEST_TYPE_SUFFIX",
+            type_name: "$package_name$dds_scope$resource$REQUEST_TYPE_SUFFIX",
         },
         response: ServiceEndpointNames {
             topic_name: "$RESPONSE_PREFIX$service_name$RESPONSE_TOPIC_SUFFIX",
-            type_name: "$package_name$DDS_SERVICE_SCOPE$resource$RESPONSE_TYPE_SUFFIX",
+            type_name: "$package_name$dds_scope$resource$RESPONSE_TYPE_SUFFIX",
         },
     }
 }
@@ -93,18 +114,24 @@ pub fn service_from_dds(topic_name: str, type_name: str) -> ParsedServiceEndpoin
     validate_service_name(service_name, prefix.len())?
 
     if !type_name.ends_with(type_suffix) { fail std.Malformed { at: type_name.len() } }
-    let scope = type_name.find(DDS_SERVICE_SCOPE) catch {
+    let is_action = type_name.contains(DDS_ACTION_SCOPE)
+    let (ros_scope, dds_scope) = if is_action {
+        (ROS_ACTION_SCOPE, DDS_ACTION_SCOPE)
+    } else {
+        (ROS_SERVICE_SCOPE, DDS_SERVICE_SCOPE)
+    }
+    let scope = type_name.find(dds_scope) catch {
         std.NotFound { .. } => fail std.Malformed { at: 0 }
     }
-    let name_offset = scope + DDS_SERVICE_SCOPE.len()
+    let name_offset = scope + dds_scope.len()
     let name_end = type_name.len() - type_suffix.len()
     if name_end < name_offset { fail std.Malformed { at: name_end } }
     let package_name = type_name[0..scope]
     let resource = type_name[name_offset..name_end]
-    validate_message_parts(package_name, resource, name_offset)?
+    validate_service_type(package_name, resource, name_offset, is_action)?
     ParsedServiceEndpoint {
         service_name: service_name.clone(),
-        service_type: "$package_name$ROS_SERVICE_SCOPE$resource",
+        service_type: "$package_name$ros_scope$resource",
         direction,
     }
 }

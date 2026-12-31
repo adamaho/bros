@@ -1,0 +1,107 @@
+namespace bros.dds
+
+// SEDP from a stock ros:lyrical-ros-base action server and client using
+// tf2_msgs/action/LookupTransform and rmw_fastrtps_cpp over UDP loopback.
+test "Lyrical action expands to five Fast DDS endpoints and round trips" {
+    let names = action_to_dds("/robot/lookup_transform", "tf2_msgs/action/LookupTransform")?
+    let prefix = "/robot/lookup_transform/_action"
+    for (service, name, ros_type, dds_type) in [
+        (names.send_goal, "send_goal", "tf2_msgs/action/LookupTransform_SendGoal",
+            "tf2_msgs::action::dds_::LookupTransform_SendGoal"),
+        (names.get_result, "get_result", "tf2_msgs/action/LookupTransform_GetResult",
+            "tf2_msgs::action::dds_::LookupTransform_GetResult"),
+        (names.cancel_goal, "cancel_goal", "action_msgs/srv/CancelGoal",
+            "action_msgs::srv::dds_::CancelGoal"),
+    ] {
+        assert service.request.topic_name == "rq$prefix/${name}Request"
+        assert service.request.type_name == "${dds_type}_Request_"
+        assert service.response.topic_name == "rr$prefix/${name}Reply"
+        assert service.response.type_name == "${dds_type}_Response_"
+
+        let request = service_from_dds(service.request.topic_name, service.request.type_name)?
+        assert request.service_name == "$prefix/$name"
+        assert request.service_type == ros_type
+        assert request.direction == .Request
+        let response = service_from_dds(service.response.topic_name, service.response.type_name)?
+        assert response.service_name == "$prefix/$name"
+        assert response.service_type == ros_type
+        assert response.direction == .Response
+    }
+
+    assert names.feedback.topic_name == "rt$prefix/feedback"
+    assert names.feedback.type_name == "tf2_msgs::action::dds_::LookupTransform_FeedbackMessage_"
+    assert topic_from_dds(names.feedback.topic_name)? == "$prefix/feedback"
+    assert type_from_dds(names.feedback.type_name)? == "tf2_msgs/action/LookupTransform_FeedbackMessage"
+
+    assert names.status.topic_name == "rt$prefix/status"
+    assert names.status.type_name == "action_msgs::msg::dds_::GoalStatusArray_"
+    assert topic_from_dds(names.status.topic_name)? == "$prefix/status"
+    assert type_from_dds(names.status.type_name)? == "action_msgs/msg/GoalStatusArray"
+}
+
+test "DDS action expansion requires a fully qualified name and canonical base type" {
+    for name in ["", "/", "lookup_transform", "/robot//lookup_transform", "/robot/lookup_transform/",
+        "//lookup_transform", "/2lookup_transform", "/{node}", "/~lookup_transform", "/café", "/look\0up"] {
+        let converted: Option<ActionNames> = try action_to_dds(name, "tf2_msgs/action/LookupTransform")
+        assert converted.is_none()
+    }
+    for type_name in ["", "tf2_msgs/LookupTransform", "tf2_msgs/msg/LookupTransform",
+        "tf2_msgs/action/", "tf2_msgs/action/lookupTransform", "tf2_msgs/action/Lookup_Transform",
+        "tf2_msgs/action/LookupTransform_SendGoal", "tf2_msgs/action/LookupTransform_FeedbackMessage",
+        "tf2_msgs/action/LookupTransform/Extra", "Tf2_msgs/action/LookupTransform",
+        "tf2__msgs/action/LookupTransform", "tf2_msgs/action/LooküpTransform"] {
+        let converted: Option<ActionNames> = try action_to_dds("/lookup_transform", type_name)
+        assert converted.is_none()
+    }
+}
+
+test "DDS service helpers accept only generated send-goal and get-result action types" {
+    for resource in ["", "LookupTransform", "LookupTransform_Get_Result", "LookupTransform_CancelGoal",
+        "LookupTransform_SendGoal_Request", "LookupTransform_FeedbackMessage", "_SendGoal",
+        "Look_up_SendGoal", "lookupTransform_GetResult", "LookupTransform_GetResult_SendGoal"] {
+        let encoded: Option<ServiceNames> = try service_to_dds(
+            "/lookup_transform/_action/send_goal", "tf2_msgs/action/$resource")
+        let decoded: Option<ParsedServiceEndpoint> = try service_from_dds(
+            "rq/lookup_transform/_action/send_goalRequest", "tf2_msgs::action::dds_::${resource}_Request_")
+        assert encoded.is_none()
+        assert decoded.is_none()
+    }
+    let mismatched: Option<ParsedServiceEndpoint> = try service_from_dds(
+        "rr/lookup_transform/_action/send_goalReply", "tf2_msgs::action::dds_::LookupTransform_SendGoal_Request_")
+    assert mismatched.is_none()
+}
+
+test "DDS topic type helpers accept only generated action feedback envelope types" {
+    for resource in ["", "LookupTransform", "LookupTransform_Goal", "LookupTransform_Result",
+        "LookupTransform_Feedback", "LookupTransform_SendGoal_Request", "_FeedbackMessage",
+        "Look_up_FeedbackMessage", "lookupTransform_FeedbackMessage", "LookupTransform_FeedbackMessage_"] {
+        let encoded: Option<str> = try type_to_dds("tf2_msgs/action/$resource")
+        let decoded: Option<str> = try type_from_dds("tf2_msgs::action::dds_::${resource}_")
+        assert encoded.is_none()
+        assert decoded.is_none()
+    }
+    let wrong_ros_scope: Option<str> = try type_to_dds("tf2_msgs/msg/LookupTransform_FeedbackMessage")
+    let wrong_dds_scope: Option<str> = try type_from_dds("tf2_msgs::msg::dds_::LookupTransform_FeedbackMessage_")
+    assert wrong_ros_scope.is_none()
+    assert wrong_dds_scope.is_none()
+}
+
+test "DDS action expansion counts endpoint decorations toward wire bounds" {
+    let action_name = "/"
+    for _ in 0..225 { action_name.push("a") }
+    let action_type = "p/action/T"
+    for _ in 0..217 { action_type.push("a") }
+    let names = action_to_dds(action_name, action_type)?
+    assert names.cancel_goal.request.topic_name.len() == 255
+    assert names.get_result.response.type_name.len() == 255
+    for (name, type_name) in [("${action_name}a", action_type.clone()), (action_name, "${action_type}a")] {
+        let overflows = try {
+            action_to_dds(name, type_name)?
+            false
+        } catch {
+            std.Malformed { .. } => false,
+            std.Overflow { .. } => true,
+        }
+        assert overflows
+    }
+}
