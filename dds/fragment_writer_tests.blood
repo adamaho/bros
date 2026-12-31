@@ -48,6 +48,7 @@ test "DDS Session publishes DATA through the UDP limit and reassemblable DATA_FR
             let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
             let frag = bros.rtps.parse_data_frag(sub)?
             assert frag.reader_id == [0, 0, 1, 4]
+            assert frag.writer_id == SAMPLE_WRITER_ID
             assert frag.writer_sn == writer.user_sn
             assert frag.fragment_starting_num == number.to_u32()
             assert frag.fragments_in_submessage == 1
@@ -63,5 +64,46 @@ test "DDS Session publishes DATA through the UDP limit and reassemblable DATA_FR
         }
         wire.clear()
         assert bros.udp.receive(sub_user, mut wire, SESSION_MAX_DATAGRAM)?.is_none()
+    }
+}
+
+test "DDS best-effort send uses the supplied writer entity in DATA and every DATA_FRAG" {
+    provide { std.sys.Net.Live } {
+        let sender = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let receiver = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(receiver)?)
+        let local: [u8; 12] = [10; 12]
+        let remote: [u8; 12] = [20; 12]
+        let reader = packet_guid(remote, SAMPLE_READER_ID)
+        let writer_id: [u8; 4] = [0, 0, 2, 3]
+
+        send_user_sample(sender, addr, local, reader, 1, [0, 1, 0, 0], writer_id)?
+        let data_wire = std.bytes.Bytes.new()
+        assert bros.udp.receive(receiver, mut data_wire, SESSION_MAX_DATAGRAM)?.is_some()
+        let data_message = bros.rtps.parse_message(data_wire)?
+        let .Some(data_destination) = data_message.next()? else { fail std.Malformed { at: 20 } }
+        assert data_destination.id == 0x0e && std.bytes.eq(data_destination.body, remote)
+        let .Some(data_sub) = data_message.next()? else { fail std.Malformed { at: 36 } }
+        let data = bros.rtps.parse_data(data_sub)?
+        assert data.writer_id == writer_id
+        assert std.bytes.eq(data.payload, [0, 1, 0, 0])
+
+        let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
+        send_user_sample(sender, addr, local, reader, 2, payload, writer_id)?
+        let wire = std.bytes.Bytes.new()
+        for number in 1..=2 {
+            wire.clear()
+            assert bros.udp.receive(receiver, mut wire, SESSION_MAX_DATAGRAM)?.is_some()
+            let message = bros.rtps.parse_message(wire)?
+            let .Some(destination) = message.next()? else { fail std.Malformed { at: 20 } }
+            assert destination.id == 0x0e && std.bytes.eq(destination.body, remote)
+            let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+            let frag = bros.rtps.parse_data_frag(sub)?
+            assert frag.writer_id == writer_id
+            assert frag.fragment_starting_num == number.to_u32()
+            assert !frag.payload.is_empty()
+        }
     }
 }
