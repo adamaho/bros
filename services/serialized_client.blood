@@ -1,0 +1,91 @@
+namespace bros.services
+
+/// An independently owned loopback UDP client with bounded in-flight requests.
+pub linear struct SerializedClient {
+    priv client: Client
+    priv sessions: ServiceSessions
+    priv calls: ClientCorrelation
+    priv writer: ServiceSockets
+    priv reader: ServiceSockets
+    priv last_request_sequence: i64
+}
+
+/// Bind the request leg at `slot` and the reply leg at `slot + 1`.
+/// Use disjoint local slot pairs for simultaneous clients. Both peer slots can
+/// be equal for a remote peer using a single DDS participant. Use a fully
+/// qualified ROS name and canonical service or generated action service type.
+pub fn SerializedClient.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    name: str, type_name: str, max_pending: u64,
+) -> SerializedClient from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let config = service_loopback_config(domain, slot, peer_request_slot, peer_reply_slot, .Client, max_pending)?
+    let client = Client { id: std.sync.next_unique_id() }
+    let sessions = new_service_sessions(config, client.id, name, type_name)?
+    let writer = bind_service_leg(config, true)?
+    errdefer close_service_sockets(move writer)
+    let reader = bind_service_leg(config, false)?
+    SerializedClient {
+        client, sessions: move sessions, calls: ClientCorrelation.new(max_pending),
+        writer: move writer, reader: move reader, last_request_sequence: 0,
+    }
+}
+
+/// Release both socket pairs and discard all outstanding calls.
+pub fn SerializedClient.close(move client: SerializedClient) needs { std.sys.Net } {
+    let SerializedClient { client: _, sessions: _, calls: _, writer, reader, last_request_sequence: _ } = move client
+    close_service_sockets(move reader)
+    close_service_sockets(move writer)
+}
+
+/// Pump discovery and reliable traffic on both legs. Returns true when both
+/// endpoints are matched. Any received responses are retained for their calls.
+pub fn SerializedClient.poll(mut client: SerializedClient) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    poll_service(mut client.sessions, client.writer, client.reader)?
+}
+
+/// Send a CDR payload including encapsulation. A call occupies one pending
+/// entry until its reply is taken or the call is cancelled.
+pub fn SerializedClient.send_request(mut client: SerializedClient, payload: [u8]) -> RequestId
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if client.calls.requests.len() == client.calls.max_pending { fail .PendingLimit }
+    if client.last_request_sequence == std.i64.MAX - 1 { fail .SequenceExhausted }
+    if !client.poll()? { fail .Unavailable }
+    let related = request_related_identity(client.sessions.reader.endpoint_guid())
+    let identity = client.sessions.writer.publish_related(client.writer.meta, client.writer.user, payload, related) catch {
+        _ => fail .Unavailable,
+    }
+    client.last_request_sequence = identity.sequence_number
+    let tracked = client.calls.track_request(client.client, identity, related.writer_guid) catch {
+        std.Malformed { .. } => fail .Unavailable,
+        err => fail err,
+    }
+    let .Some(id) = tracked else { fail .Unavailable }
+    if !client.sessions.reader.expect_reply(identity) {
+        let _ = client.calls.remove_request(client.client, id)
+        fail .Unavailable
+    }
+    id
+}
+
+/// Take the reply for one pending request, as CDR bytes including encapsulation.
+/// Other replies stay buffered. Returns None while waiting and UnknownRequest
+/// for a foreign, completed, or cancelled request.
+pub fn SerializedClient.take_response(mut client: SerializedClient, id: RequestId) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if (client.calls.requests.find_index { call => call.id == id }).is_none() { fail .UnknownRequest }
+    client.sessions.writer.poll(client.writer.meta, client.writer.user) catch { _ => fail .Unavailable }
+    let incoming = client.sessions.reader.take_reply(client.reader.meta, client.reader.user, id.sequence.to_i64()) catch {
+        _ => fail .Unavailable,
+    }
+    let .Some(sample) = move incoming else { return .None }
+    if client.calls.match_response(client.client, sample.related) != .Some(id) { return .None }
+    let _ = client.remove_pending_request(id)
+    .Some(move sample.payload)
+}
+
+/// Cancel a call locally, releasing its entry and discarding its reply even
+/// if the server has already replied. The server may still process the request.
+pub fn SerializedClient.remove_pending_request(mut client: SerializedClient, id: RequestId) -> bool {
+    if !client.calls.remove_request(client.client, id) { return false }
+    client.sessions.reader.forget_reply(id.sequence.to_i64())
+    true
+}
