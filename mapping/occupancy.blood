@@ -1,0 +1,207 @@
+namespace bros.mapping
+
+priv const MAX_AXIS: u64 = 1024
+priv const MAX_CELLS: u64 = 65_536
+priv const MAX_BEAMS: u64 = 4096
+priv const MAX_RAY_COORDINATE: f64 = 67_108_864.0
+priv const ANGLE_TOLERANCE: f64 = 8.0 * std.f32.EPSILON.to_f64()
+priv const FREE: i8 = 0
+priv const OCCUPIED: i8 = 100
+priv const UNKNOWN: i8 = -1
+
+/// Pose of the scan's sensor frame in the map's fixed frame at the scan stamp.
+@derive(Copy)
+pub struct SensorPose {
+    pub x: f64
+    pub y: f64
+    pub yaw: f64
+}
+
+/// Axis-aligned grid with a lower-left corner in the named fixed frame.
+pub struct GridConfig {
+    pub frame_id: str
+    pub resolution: f32
+    pub width: u32
+    pub height: u32
+    pub origin_x: f64
+    pub origin_y: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum MappingError {
+    InvalidGrid
+    InvalidPose
+    InvalidScan
+    Limit
+}
+
+/// A persistent occupancy grid built exclusively from supplied measurements.
+pub struct Mapper {
+    priv grid: bros.nav_msgs.msg.OccupancyGrid
+}
+
+pub fn Mapper.new(config: GridConfig, load_time: bros.builtin_interfaces.msg.Time) -> Mapper fails { MappingError } {
+    let width = config.width.to_u64()
+    let height = config.height.to_u64()
+    let resolution = config.resolution.to_f64()
+    let origin = std.f64.max(config.origin_x.abs(), config.origin_y.abs())
+    if config.frame_id.is_empty() || width == 0 || height == 0 ||
+        !resolution.is_finite() || resolution <= 0.0 ||
+        !config.origin_x.is_finite() || !config.origin_y.is_finite() ||
+        origin * std.f64.EPSILON > resolution / 16.0 {
+        fail .InvalidGrid
+    }
+    if width > MAX_AXIS || height > MAX_AXIS || width * height > MAX_CELLS { fail .Limit }
+    Mapper {
+        grid: bros.nav_msgs.msg.OccupancyGrid {
+            header: bros.std_msgs.msg.Header { stamp: load_time, frame_id: config.frame_id.clone() },
+            info: bros.nav_msgs.msg.MapMetaData {
+                map_load_time: load_time,
+                resolution: config.resolution,
+                width: config.width,
+                height: config.height,
+                origin: bros.geometry_msgs.msg.Pose {
+                    position: bros.geometry_msgs.msg.Point { x: config.origin_x, y: config.origin_y, z: 0.0 },
+                    orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                },
+            },
+            data: Vec.filled(width * height, UNKNOWN),
+        },
+    }
+}
+
+/// Copy the current map with its fixed frame and last accepted scan stamp.
+pub fn Mapper.snapshot(mapper: Mapper) -> bros.nav_msgs.msg.OccupancyGrid {
+    mapper.grid.clone()
+}
+
+/// Integrate one scan with a known planar pose. All fallible validation precedes
+/// writes; a rejected scan leaves both the grid and its stamp unchanged.
+pub fn Mapper.integrate(mut mapper: Mapper, scan: bros.sensor_msgs.msg.LaserScan, pose: SensorPose)
+    fails { MappingError } {
+    let beam_count = scan.ranges.len()
+    if beam_count > MAX_BEAMS { fail .Limit }
+    validate_scan(scan, beam_count)?
+
+    let info = mapper.grid.info
+    let resolution = info.resolution.to_f64()
+    let x = (pose.x - info.origin.position.x) / resolution
+    let y = (pose.y - info.origin.position.y) / resolution
+    if !(x.abs() <= MAX_RAY_COORDINATE && y.abs() <= MAX_RAY_COORDINATE) || !pose.yaw.is_finite() {
+        fail .InvalidPose
+    }
+    let minimum = scan.range_min.to_f64() / resolution
+    let maximum = scan.range_max.to_f64() / resolution
+    if maximum > MAX_RAY_COORDINATE { fail .Limit }
+
+    let width = info.width.to_u64()
+    let height = info.height.to_u64()
+    let (sin_yaw, cos_yaw) = pose.yaw.sin_cos()
+    // Apply all hits after carving so a hit wins over a clearing beam in the
+    // same scan regardless of beam order, even at grazing intersections.
+    let hits = Vec.with_capacity<u64>(beam_count)
+    for i in 0..beam_count {
+        let range = scan.ranges[i]
+        let hit = range >= scan.range_min && range <= scan.range_max
+        if !hit && range != std.f32.INFINITY { continue }
+        let distance = if hit { range.to_f64() / resolution } else { maximum }
+        let angle = scan.angle_min.to_f64() + i.to_f64() * scan.angle_increment.to_f64()
+        let (sin_beam, cos_beam) = angle.sin_cos()
+        let ray = Ray {
+            x, y,
+            dx: cos_yaw * cos_beam - sin_yaw * sin_beam,
+            dy: sin_yaw * cos_beam + cos_yaw * sin_beam,
+        }
+        ray.carve(mut mapper.grid.data, width, height, minimum, distance)
+        if hit {
+            let end_x = x + ray.dx * distance
+            let end_y = y + ray.dy * distance
+            if end_x >= 0.0 && end_x < width.to_f64() && end_y >= 0.0 && end_y < height.to_f64() {
+                hits.push(end_y.floor().to_u64() * width + end_x.floor().to_u64())
+            }
+        }
+    }
+    for index in hits {
+        mapper.grid.data[index] = OCCUPIED
+    }
+    mapper.grid.header.stamp = scan.header.stamp
+}
+
+priv fn validate_scan(scan: bros.sensor_msgs.msg.LaserScan, count: u64) fails { MappingError } {
+    let first = scan.angle_min.to_f64()
+    let last = scan.angle_max.to_f64()
+    let increment = scan.angle_increment.to_f64()
+    if !first.is_finite() || !last.is_finite() || !increment.is_finite() ||
+        !scan.range_min.is_finite() || !scan.range_max.is_finite() ||
+        scan.range_min < 0.0 || scan.range_max <= scan.range_min {
+        fail .InvalidScan
+    }
+    // Require a single sweep. Also bound raw angles to keep the f32 heading
+    // metadata meaningful when it is combined with a small beam increment.
+    if first.abs() > std.f64.TAU + ANGLE_TOLERANCE || last.abs() > std.f64.TAU + ANGLE_TOLERANCE ||
+        increment.abs() > std.f64.TAU + ANGLE_TOLERANCE {
+        fail .InvalidScan
+    }
+    if count == 0 { return }
+    let span = (count - 1).to_f64() * increment
+    let tolerance = ANGLE_TOLERANCE * std.f64.max(1.0, std.f64.max(first.abs(), last.abs()))
+    if (count > 1 && increment == 0.0) || span.abs() > std.f64.TAU + tolerance ||
+        (first + span - last).abs() > tolerance {
+        fail .InvalidScan
+    }
+}
+
+@derive(Copy)
+priv struct Ray {
+    x: f64
+    y: f64
+    dx: f64
+    dy: f64
+}
+
+priv fn slab_interval(origin: f64, direction: f64, size: f64) -> (f64, f64) {
+    if direction == 0.0 {
+        if origin >= 0.0 && origin < size { return (-std.f64.INFINITY, std.f64.INFINITY) }
+        return (std.f64.INFINITY, -std.f64.INFINITY)
+    }
+    let low = -origin / direction
+    let high = (size - origin) / direction
+    (std.f64.min(low, high), std.f64.max(low, high))
+}
+
+priv fn boundary_distance(origin: f64, direction: f64, cell: i64) -> f64 {
+    if direction == 0.0 { return std.f64.INFINITY }
+    let edge = if direction > 0.0 { cell + 1 } else { cell }
+    (edge.to_f64() - origin) / direction
+}
+
+priv fn Ray.carve(ray: Ray, mut data: Vec<i8>, width: u64, height: u64, minimum: f64, distance: f64) {
+    let (enter_x, exit_x) = slab_interval(ray.x, ray.dx, width.to_f64())
+    let (enter_y, exit_y) = slab_interval(ray.y, ray.dy, height.to_f64())
+    let start = std.f64.max(minimum, std.f64.max(enter_x, enter_y))
+    let end = std.f64.min(distance, std.f64.min(exit_x, exit_y))
+    if start >= end { return }
+
+    // Clamp the entry cell because the clipped entry can be on the open
+    // upper grid edge, or a tiny bit outside from floating-point rounding.
+    let column = std.f64.clamp(ray.x + ray.dx * start, 0.0, (width - 1).to_f64()).floor().to_i64()
+    let row = std.f64.clamp(ray.y + ray.dy * start, 0.0, (height - 1).to_f64()).floor().to_i64()
+    let step_x: i64 = if ray.dx > 0.0 { 1 } else { -1 }
+    let step_y: i64 = if ray.dy > 0.0 { 1 } else { -1 }
+    let seen = start
+    let tolerance = 8.0 * std.f64.EPSILON *
+        std.f64.max(1.0, std.f64.max(end, std.f64.max(ray.x.abs(), ray.y.abs())))
+    while column >= 0 && column < width.to_i64() && row >= 0 && row < height.to_i64() {
+        let next_x = boundary_distance(ray.x, ray.dx, column)
+        let next_y = boundary_distance(ray.y, ray.dy, row)
+        let next = std.f64.min(next_x, next_y)
+        // A corner-only or boundary-endpoint contact is not free evidence.
+        if std.f64.min(end, next) - seen > tolerance {
+            data[row.to_u64() * width + column.to_u64()] = FREE
+        }
+        if next >= end { break }
+        if next_x <= next_y { column += step_x }
+        if next_y <= next_x { row += step_y }
+        seen = std.f64.max(seen, next)
+    }
+}

@@ -1,0 +1,219 @@
+namespace bros.mapping
+
+priv fn grid_config(width: u32, height: u32) -> GridConfig {
+    GridConfig { frame_id: "map", resolution: 1.0, width, height, origin_x: 0.0, origin_y: 0.0 }
+}
+
+priv fn scan_at(move ranges: Vec<f32>, increment: f32) -> bros.sensor_msgs.msg.LaserScan {
+    let angle_max = if ranges.is_empty() { 0.0 } else { (ranges.len() - 1).to_f32() * increment }
+    bros.sensor_msgs.msg.LaserScan {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 3, nanosec: 7 },
+            frame_id: "laser",
+        },
+        angle_min: 0.0,
+        angle_max,
+        angle_increment: increment,
+        time_increment: 0.0,
+        scan_time: 0.0,
+        range_min: 0.0,
+        range_max: 10.0,
+        ranges,
+        intensities: [],
+    }
+}
+
+priv fn load_stamp() -> bros.builtin_interfaces.msg.Time {
+    bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 2 }
+}
+
+test "occupancy grid starts unknown and uses scan stamps in the configured frame" {
+    let config = grid_config(6, 2)
+    config.origin_x = 10.0
+    config.origin_y = -8.0
+    let mapper = Mapper.new(config, load_stamp())?
+    let initial = mapper.snapshot()
+    assert initial.data.view_of() == [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+    assert initial.header.stamp.sec == 1 && initial.header.stamp.nanosec == 2
+    let scan = scan_at([3.0], 0.0)
+    mapper.integrate(scan, SensorPose { x: 10.5, y: -6.5, yaw: 0.0 })?
+    let grid = mapper.snapshot()
+    assert grid.header.frame_id == "map"
+    assert grid.header.stamp.sec == 3 && grid.header.stamp.nanosec == 7
+    assert grid.info.map_load_time.sec == 1 && grid.info.map_load_time.nanosec == 2
+    assert grid.info.origin.position.x == 10.0 && grid.info.origin.position.y == -8.0
+    assert grid.info.origin.position.z == 0.0 && grid.info.origin.orientation.w == 1.0
+    assert grid.info.width == 6 && grid.info.height == 2 && grid.info.resolution == 1.0
+    assert grid.has_consistent_dimensions()
+    assert grid.data.view_of() == [-1, -1, -1, -1, -1, -1, 0, 0, 0, 100, -1, -1]
+    assert initial.data[9] == -1
+}
+
+test "occupancy carving follows shallow rays and excludes diagonal corner contacts" {
+    let mapper = Mapper.new(grid_config(4, 4), load_stamp())?
+    let scan = scan_at([3.0], 0.0)
+    mapper.integrate(scan, SensorPose { x: 0.5, y: 0.5, yaw: std.f64.PI / 4.0 })?
+    assert mapper.snapshot().data.view_of() == [
+        0, -1, -1, -1,
+        -1, 0, -1, -1,
+        -1, -1, 100, -1,
+        -1, -1, -1, -1,
+    ]
+
+    let shallow = Mapper.new(grid_config(4, 2), load_stamp())?
+    shallow.integrate(scan, SensorPose { x: 0.1, y: 0.9, yaw: 0.2 })?
+    assert shallow.snapshot().data.view_of() == [0, -1, -1, -1, 0, 0, 0, 100]
+}
+
+test "occupancy clips through the grid without adding a hit at a clipped edge" {
+    let mapper = Mapper.new(grid_config(4, 2), load_stamp())?
+    let through = scan_at([6.0], 0.0)
+    mapper.integrate(through, SensorPose { x: -1.0, y: 0.5, yaw: 0.0 })?
+    let blind = scan_at([2.5], 0.0)
+    mapper.integrate(blind, SensorPose { x: -1.0, y: 2.0, yaw: 0.0 })?
+    assert mapper.snapshot().data.view_of() == [0, 0, 0, 0, -1, -1, -1, -1]
+
+    let entered = scan_at([2.5], 0.0)
+    mapper.integrate(entered, SensorPose { x: 5.0, y: 1.5, yaw: std.f64.PI })?
+    assert mapper.snapshot().data.view_of() == [0, 0, 0, 0, -1, -1, 100, 0]
+}
+
+test "occupancy treats infinite returns as clearing only and ignores invalid samples" {
+    let mapper = Mapper.new(grid_config(7, 1), load_stamp())?
+    let pose = SensorPose { x: 0.5, y: 0.5, yaw: 0.0 }
+    let hit = scan_at([3.0], 0.0)
+    hit.range_min = 1.0
+    hit.range_max = 3.0
+    mapper.integrate(hit, pose)?
+    assert mapper.snapshot().data.view_of() == [-1, 0, 0, 100, -1, -1, -1]
+    let invalid = scan_at([std.f32.NAN, -std.f32.INFINITY, 0.5, 5.0], -0.001)
+    invalid.range_min = 1.0
+    invalid.range_max = 4.5
+    mapper.integrate(invalid, pose)?
+    assert mapper.snapshot().data.view_of() == [-1, 0, 0, 100, -1, -1, -1]
+    let miss = scan_at([std.f32.INFINITY], 0.0)
+    miss.range_min = 1.0
+    miss.range_max = 4.5
+    mapper.integrate(miss, pose)?
+    assert mapper.snapshot().data.view_of() == [-1, 0, 0, 0, 0, -1, -1]
+}
+
+test "occupancy assigns boundary hits to their half-open cells without clearing point contacts" {
+    let mapper = Mapper.new(grid_config(4, 2), load_stamp())?
+    let minimum = scan_at([1.0], 0.0)
+    minimum.range_min = 1.0
+    mapper.integrate(minimum, SensorPose { x: 0.0, y: 0.5, yaw: 0.0 })?
+    let upper_edge = scan_at([4.0], 0.0)
+    mapper.integrate(upper_edge, SensorPose { x: 0.0, y: 1.5, yaw: 0.0 })?
+    assert mapper.snapshot().data.view_of() == [-1, 100, -1, -1, 0, 0, 0, 0]
+}
+
+test "occupancy gives same-scan hits priority, with stable repeated evidence" {
+    let mapper = Mapper.new(grid_config(6, 2), load_stamp())?
+    let pose = SensorPose { x: 0.5, y: 0.5, yaw: 0.0 }
+    let scan = scan_at([2.0, std.f32.INFINITY], 0.01)
+    mapper.integrate(scan, pose)?
+    let first = mapper.snapshot().encode()?
+    assert mapper.snapshot().data.view_of() == [0, 0, 100, 0, 0, 0, -1, -1, -1, -1, -1, -1]
+    mapper.integrate(scan, pose)?
+    assert mapper.snapshot().encode()?.view_of() == first.view_of()
+    let reversed = scan_at([std.f32.INFINITY, 2.0], -0.01)
+    reversed.angle_min = scan.angle_max
+    reversed.angle_max = scan.angle_min
+    let other = Mapper.new(grid_config(6, 2), load_stamp())?
+    other.integrate(reversed, pose)?
+    assert other.snapshot().encode()?.view_of() == first.view_of()
+}
+
+test "occupancy rejects invalid geometry and work limits without partial mutation" {
+    let config = grid_config(257, 256)
+    assert (try Mapper.new(config, load_stamp())) is .Err(.Limit)
+    config.width = 7
+    config.resolution = std.f32.NAN
+    assert (try Mapper.new(config, load_stamp())) is .Err(.InvalidGrid)
+    config.resolution = 1.0
+    config.origin_x = 1e20
+    assert (try Mapper.new(config, load_stamp())) is .Err(.InvalidGrid)
+
+    let mapper = Mapper.new(grid_config(6, 2), load_stamp())?
+    let pose = SensorPose { x: 0.5, y: 0.5, yaw: 0.0 }
+    mapper.integrate(scan_at([2.0], 0.0), pose)?
+    let before = mapper.snapshot().encode()?
+    let scan = scan_at([std.f32.INFINITY, 1.0], 0.1)
+    scan.header.stamp.sec = 9
+    scan.angle_max = 0.2
+    assert (try mapper.integrate(scan, pose)) is .Err(.InvalidScan)
+    scan.angle_max = 0.1
+    scan.range_max = std.f32.INFINITY
+    assert (try mapper.integrate(scan, pose)) is .Err(.InvalidScan)
+    scan.range_max = 1e9
+    assert (try mapper.integrate(scan, pose)) is .Err(.Limit)
+    scan.range_max = 10.0
+    assert (try mapper.integrate(scan, SensorPose { x: std.f64.NAN, y: 0.5, yaw: 0.0 })) is .Err(.InvalidPose)
+    assert (try mapper.integrate(scan, SensorPose { x: 0.5, y: 0.5, yaw: std.f64.INFINITY })) is .Err(.InvalidPose)
+    let oversized = scan_at(Vec.filled(4097, 3.0), 0.001)
+    assert (try mapper.integrate(oversized, pose)) is .Err(.Limit)
+    assert mapper.snapshot().encode()?.view_of() == before.view_of()
+}
+
+priv fn observation_mapper() -> Mapper fails { MappingError } {
+    // Shift a half cell from the simulator's oracle so wall hits do not land
+    // on mapper cell boundaries, where float32 scan rounding can choose a side.
+    Mapper.new(GridConfig {
+        frame_id: "odom", resolution: 0.05, width: 83, height: 83,
+        origin_x: -2.075, origin_y: -2.075,
+    }, load_stamp())?
+}
+
+test "occupancy reconstructs observed simulator room walls and leaves exterior unknown" {
+    let pose = SensorPose { x: 0.0, y: 0.0, yaw: 0.15 }
+    let scan = bros.sim.room_scan(pose.x, pose.y, pose.yaw, load_stamp())
+    let mapper = observation_mapper()?
+    mapper.integrate(scan, pose)?
+    let room = mapper.snapshot()
+    let oracle = bros.sim.room_map(load_stamp())
+
+    let occupied: u64 = 0
+    for y in 1..82 {
+        for x in 1..82 {
+            if room.data[y * 83 + x] != 100 { continue }
+            occupied += 1
+            // Each reconstructed cell is at most one cell from the occupied
+            // band in the oracle: the lidar sees its inner surface.
+            let oracle_x = x - 1
+            let oracle_y = y - 1
+            assert oracle.data[oracle_y * 82 + oracle_x] == 100 ||
+                oracle.data[oracle_y * 82 + x] == 100 ||
+                oracle.data[y * 82 + oracle_x] == 100 ||
+                oracle.data[y * 82 + x] == 100
+        }
+    }
+    assert occupied >= 270
+    assert room.data[41 * 83 + 1] == 100 && room.data[41 * 83 + 81] == 100
+    assert room.data[1 * 83 + 41] == 100 && room.data[81 * 83 + 41] == 100
+    assert room.data[41 * 83 + 51] == 0 && oracle.data[41 * 82 + 51] == 0
+    for i in 0..83 {
+        assert room.data[i] == -1 && room.data[82 * 83 + i] == -1
+        assert room.data[i * 83] == -1 && room.data[i * 83 + 82] == -1
+    }
+}
+
+test "occupancy observes the demo obstacle, leaving its shadow unknown" {
+    let oracle = bros.sim.room_map(load_stamp())
+    let obstacle = bros.sim.add_demo_obstacle(mut oracle)?
+    let obstacles = [obstacle]
+    let pose = SensorPose { x: 0.0, y: 0.02, yaw: 0.0 }
+    let scan = bros.sim.room_scan_with_obstacles(pose.x, pose.y, pose.yaw, load_stamp(), obstacles[..])?
+    let mapper = observation_mapper()?
+    mapper.integrate(scan, pose)?
+    let first = mapper.snapshot()
+
+    let column = bros.sim.DEMO_OBSTACLE_COLUMN
+    let row = bros.sim.DEMO_OBSTACLE_ROW
+    assert oracle.data[row * 82 + column] == 100 && first.data[row * 83 + column] == 100
+    assert first.data[row * 83 + column - 1] == 0
+    assert oracle.data[row * 82 + column + 6] == 0 && first.data[row * 83 + column + 6] == -1
+    assert first.data[(row + 5) * 83 + column + 6] == 0
+    mapper.integrate(scan, pose)?
+    assert mapper.snapshot().data.view_of() == first.data.view_of()
+}
