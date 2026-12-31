@@ -97,6 +97,7 @@ Times are medians of four run medians, with their ranges in parentheses.
 | All channels | 1,080 | 19.84 (19.74–19.87) | 19.26 (19.02–19.82) | 32,928 | 43,728 |
 
 The single-pass median was 1.1–4.6% lower, with three of four pairs faster
-in each case. Cumulative heap bytes rose 5–33% on these fixtures. The
-bounded prefix count stays in place: the measured time savings do not
-justify reserving up to 80 KiB for one hit in a sparse scan.
+in each case. The timing ranges overlapped in all four comparisons, so
+the speedup is uncertain. Cumulative heap bytes rose 5–33% on these
+fixtures. We kept the bounded prefix count to avoid reserving up to
+80 KiB for one hit in a sparse scan.
