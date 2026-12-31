@@ -1,0 +1,89 @@
+namespace bros_cli
+
+test "topic echo without a type resolves fields and uses the configured slots" {
+    let inferred = parse_topic_command(["topic", "echo", "scan", "--once", "--no-arr",
+        "--field", "ranges.[7]", "--peer-slot", "1"])?
+    assert inferred.topic == "/scan" && inferred.local_slot == 0 && inferred.peer_slot == 1
+    let writer = query_endpoint("rt/scan", "sensor_msgs::msg::dds_::LaserScan_", 1, 0x03)
+    writer.reliability = .Reliable
+    writer.durability = .TransientLocal
+    let selected = resolve_topic_echo(inferred, [writer.clone()])?
+    assert selected.action is .EchoLaserScan(LaserScanEcho { field: .Some(.Ranges(.Some(7))), no_arr: true })
+    assert selected.qos.reliability is .Reliable && selected.qos.durability is .TransientLocal
+    let overridden = parse_topic_command(["topic", "echo", "/scan", "--once",
+        "--qos-reliability", "best_effort", "--qos-depth", "2"])?
+    let custom = resolve_topic_echo(overridden, [writer])?
+    assert custom.qos.reliability is .BestEffort && custom.qos.durability is .Volatile && custom.qos.depth == 2
+}
+
+test "topic echo without a type distinguishes missing, ambiguous, and unsupported types" {
+    let command = parse_topic_command(["topic", "echo", "/_probe", "--once"])?
+    let string = query_endpoint("rt/_probe", "std_msgs::msg::dds_::String_", 1, 0x03)
+    let other_topic = query_endpoint("rt/other", "std_msgs::msg::dds_::String_", 2, 0x03)
+    let unsupported = query_endpoint("rt/_probe", "example_msgs::msg::dds_::Reading_", 3, 0x04)
+    let cases: Vec<(Vec<bros.rtps.SedpEndpoint>, str)> = [
+        ([other_topic], "Could not discover the type of topic '/_probe'"),
+        ([string, unsupported.clone()], "Cannot echo topic '/_probe', as it contains more than one type: [example_msgs/msg/Reading, std_msgs/msg/String]"),
+        ([unsupported], "Cannot echo topic '/_probe': unsupported message type 'example_msgs/msg/Reading'"),
+    ]
+    for (endpoints, expected) in cases {
+        let message = try {
+            let _ = resolve_topic_echo(command, endpoints)?
+            ""
+        } catch {
+            bros.TransportError.Backend { message } => message,
+            _ => ?,
+        }
+        assert message == expected
+    }
+}
+
+test "topic echo infers scalar fields and reports scalar field errors without usage" {
+    let reading = parse_topic_command(["topic", "echo", "/reading", "--once", "--field", "data"])?
+    let uint = query_endpoint("rt/reading", "std_msgs::msg::dds_::UInt64_", 1, 0x03)
+    let selected = resolve_topic_echo(reading, [uint])?
+    assert selected.action is .EchoScalar(.UInt64, true)
+
+    let invalid = parse_topic_command(["topic", "echo", "/reading", "--once", "--field", "other"])?
+    let float = query_endpoint("rt/reading", "std_msgs::msg::dds_::Float32_", 1, 0x03)
+    let message = try {
+        let _ = resolve_topic_echo(invalid, [float])?
+        ""
+    } catch {
+        TopicFieldError { message } => message,
+        _ => ?,
+    }
+    assert message == "Invalid field 'other': 'Float32' object has no attribute 'other'"
+}
+
+test "topic echo validates deferred options against the discovered type" {
+    let writer = query_endpoint("rt/chatter", "std_msgs::msg::dds_::String_", 1, 0x03)
+    let command = parse_topic_command(["topic", "echo", "/chatter", "--once", "--field", "data"])?
+    let rejected = try {
+        let _ = resolve_topic_echo(command, [writer])?
+        false
+    } catch {
+        UsageError { message } => message.contains("--field"),
+        _ => ?,
+    }
+    assert rejected
+    assert (try parse_topic_command(["topic", "echo", "/chatter", "--field", "data"])).is_err()
+    assert (try parse_topic_command(["topic", "echo", "/chatter", "--once", "--field"])).is_err()
+    assert (try parse_topic_command(["topic", "echo", "/chatter", "--once", "--no-arr", "--no-arr"])).is_err()
+}
+
+test "topic echo only waits for a sample within the remaining overall budget" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let timer = std.time.Timer.start()
+        std.sys.Clock.Test.advance(std.time.nanos(ECHO_TIMEOUT_NS - 1))
+        let path = try {
+            echo<bros.std_msgs.msg.String>("/chatter", bros.QoS.sensor_data(), timer) { message => message.data.clone() }?
+            ""
+        } catch {
+            std.sys.IoError { kind: .TimedOut, path } => path,
+            _ => ?,
+        }
+        assert path == "waiting for a sample on /chatter"
+        assert timer.elapsed_ns() == ECHO_TIMEOUT_NS
+    }
+}

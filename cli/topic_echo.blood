@@ -1,0 +1,118 @@
+namespace bros_cli
+
+priv const ECHO_NODE: str = "bros_topic_echo"
+// Allow time for both SEDP directions before deciding whether the type is unique.
+priv const ECHO_DISCOVERY_NS: u64 = 2_000_000_000
+priv const ECHO_TIMEOUT_NS: u64 = 10_000_000_000
+priv const ECHO_POLL_NS: u64 = 10_000_000
+
+priv struct EchoOutput {
+    field: Option<str>,
+    no_arr: bool,
+}
+
+priv fn typed_topic_action(type_name: str) -> Option<Action> {
+    match type_name {
+        "std_msgs/msg/String" => .Some(.Echo),
+        "nav_msgs/msg/Odometry" => .Some(.EchoOdometry(.None)),
+        "geometry_msgs/msg/Twist" => .Some(.EchoTwist(.None)),
+        "geometry_msgs/msg/TwistStamped" => .Some(.EchoTwistStamped(.None)),
+        "sensor_msgs/msg/LaserScan" => .Some(.EchoLaserScan(LaserScanEcho { field: .None, no_arr: false })),
+        "rosgraph_msgs/msg/Clock" => .Some(.EchoClock(.None)),
+        "sensor_msgs/msg/JointState" => .Some(.EchoJointState(JointStateEcho { field: .None, no_arr: false })),
+        _ => {
+            let .Some(kind) = parse_scalar_echo_type(type_name) else { return .None }
+            .Some(.EchoScalar(kind, false))
+        },
+    }
+}
+
+priv fn echo_with_field(action: Action, type_name: str, field: Option<str>) -> Action
+    fails { UsageError, TopicFieldError } {
+    if !(action is .EchoOdometry(.None) || action is .EchoTwist(.None) || action is .EchoTwistStamped(.None) ||
+        action is .EchoLaserScan(LaserScanEcho { field: .None, .. }) || action is .EchoClock(.None) ||
+        action is .EchoJointState(JointStateEcho { field: .None, .. }) || action is .EchoScalar(_, false) ||
+        action is .DiscoverEcho { output: EchoOutput { field: .None, .. }, .. }) {
+        fail UsageError { message: "unexpected or repeated option: --field" }
+    }
+    let .Some(path) = field else { fail UsageError { message: "--field requires a field path" } }
+    match action {
+        .EchoScalar(kind, _) => {
+            validate_scalar_echo_field(kind, type_name, path)?
+            .EchoScalar(kind, true)
+        },
+        .EchoOdometry(_) => .EchoOdometry(.Some(parse_odometry_field(path)?)),
+        .EchoTwist(_) => .EchoTwist(.Some(parse_twist_field(path, "")?)),
+        .EchoTwistStamped(_) => .EchoTwistStamped(.Some(parse_twist_field(path, "twist.")?)),
+        .EchoLaserScan(scan) => .EchoLaserScan(LaserScanEcho { field: .Some(parse_laser_scan_field(path)?), ..scan }),
+        .EchoClock(_) => .EchoClock(.Some(parse_clock_field(path)?)),
+        .EchoJointState(joints) => .EchoJointState(JointStateEcho { field: .Some(parse_joint_state_field(path)?), ..joints }),
+        .DiscoverEcho { output, adapt_qos } => {
+            if path.is_empty() { fail UsageError { message: "--field requires a field path" } }
+            .DiscoverEcho { output: EchoOutput { field: .Some(path.clone()), ..output }, adapt_qos }
+        },
+        _ => fail UsageError { message: "unexpected or repeated option: --field" },
+    }
+}
+
+priv fn echo_without_arrays(action: Action) -> Action fails { UsageError } {
+    match action {
+        .EchoLaserScan(LaserScanEcho { field, no_arr: false }) => .EchoLaserScan(LaserScanEcho { field, no_arr: true }),
+        .EchoJointState(JointStateEcho { field, no_arr: false }) => .EchoJointState(JointStateEcho { field, no_arr: true }),
+        .DiscoverEcho { output: EchoOutput { field, no_arr: false }, adapt_qos } =>
+            .DiscoverEcho { output: EchoOutput { field: field.clone(), no_arr: true }, adapt_qos },
+        _ => fail UsageError { message: "unexpected or repeated option: --no-arr" },
+    }
+}
+
+priv fn parse_echo_action(type_name: str, output: EchoOutput) -> Option<Action>
+    fails { UsageError, TopicFieldError } {
+    let .Some(action) = typed_topic_action(type_name) else { return .None }
+    if output.field.is_some() { action = echo_with_field(action, type_name, output.field)? }
+    if output.no_arr { action = echo_without_arrays(action)? }
+    .Some(action)
+}
+
+priv fn resolve_topic_echo(command: TopicCommand, endpoints: [bros.rtps.SedpEndpoint]) -> TopicCommand
+    fails { UsageError, TopicFieldError, bros.TransportError } {
+    let .DiscoverEcho { output, adapt_qos } = command.action else { return command.clone() }
+    let config = discovered_topic_subscription(command.topic, endpoints, "echo")?
+    let .Some(action) = parse_echo_action(config.type_name, output)? else {
+        fail bros.TransportError.Backend {
+            message: "Cannot echo topic '${command.topic}': unsupported message type '${config.type_name}'",
+        }
+    }
+    let qos = if adapt_qos { config.qos } else { command.qos }
+    TopicCommand { topic: command.topic.clone(), action, qos, local_slot: command.local_slot, peer_slot: command.peer_slot }
+}
+
+priv fn discover_topic_echo(command: TopicCommand, domain: u32, timer: std.time.Timer) -> TopicCommand
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { UsageError, TopicFieldError, bros.TransportError } {
+    let options = GraphListOptions {
+        spin_ns: std.num.min(ECHO_DISCOVERY_NS, ECHO_TIMEOUT_NS.saturating_sub(timer.elapsed_ns())),
+        include_hidden: true, show_types: false, count: false,
+        peer_slots: [command.peer_slot], local_slot: command.local_slot,
+    }
+    let endpoints = discover_graph_endpoints(domain, options)?
+    resolve_topic_echo(command, endpoints)?
+}
+
+priv fn echo<M: bros.Message>(topic: str, qos: bros.QoS, timer: std.time.Timer, format: (M) -> str fails E)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, E } {
+    let node = bros.Node.new(ECHO_NODE, "/")?
+    let subscription = node.create_subscription<M>(topic, qos)?
+    defer subscription.destroy()?
+
+    while timer.elapsed_ns() < ECHO_TIMEOUT_NS {
+        let sample = subscription.take()?
+        let remaining = ECHO_TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
+        if remaining == 0 { break }
+        if sample is .Some(message) {
+            std.sys.Stdio.write_out(format(message)?)?
+            return
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(ECHO_POLL_NS, remaining)))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "waiting for a sample on $topic" }
+}

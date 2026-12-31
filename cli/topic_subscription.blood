@@ -1,0 +1,44 @@
+namespace bros_cli
+
+priv fn is_topic_publisher(endpoint: bros.rtps.SedpEndpoint) -> bool {
+    endpoint.endpoint_guid[15] == 0x02 || endpoint.endpoint_guid[15] == 0x03
+}
+
+priv fn discovered_topic_subscription(topic: str, endpoints: [bros.rtps.SedpEndpoint], verb: str)
+    -> bros.EndpointConfig fails { bros.TransportError } {
+    let dds_topic = bros.dds.topic_to_dds(topic) catch {
+        std.Malformed { .. } => fail .Backend { message: "invalid topic name '$topic'" },
+    }
+    let types: Vec<str> = []
+    let saw_publisher = false
+    let all_reliable = true
+    let all_transient = true
+    for endpoint in endpoints {
+        if endpoint.topic_name != dds_topic || !valid_discovered_type(endpoint.type_name) { continue }
+        if !types.contains(endpoint.type_name) { types.push(endpoint.type_name.clone()) }
+        if is_topic_publisher(endpoint) {
+            saw_publisher = true
+            if endpoint.reliability is .BestEffort { all_reliable = false }
+            if endpoint.durability is .Volatile { all_transient = false }
+        }
+    }
+    if types.is_empty() {
+        fail .Backend { message: "Could not discover the type of topic '$topic'" }
+    }
+    if types.len() > 1 {
+        let names: Vec<str> = []
+        for type_name in types { names.push(topic_list_type(type_name)) }
+        names.sort()
+        let listed = std.text.join(names, ", ")
+        fail .Backend { message: "Cannot $verb topic '$topic', as it contains more than one type: [$listed]" }
+    }
+    let dds_type = types[0]
+    let type_name = bros.dds.type_from_dds(dds_type) catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail .Backend { message: "Unsupported DDS type '$dds_type' for topic '$topic'" },
+    }
+    let qos = bros.QoS.sensor_data()
+    if saw_publisher && all_reliable { qos.reliability = .Reliable }
+    if saw_publisher && all_transient { qos.durability = .TransientLocal }
+    bros.EndpointConfig { topic: topic.clone(), type_name, qos }
+}

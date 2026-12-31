@@ -8,8 +8,8 @@ blood build bros_cli.main -o .blood/bros
 ```
 
 ```sh
-.blood/bros topic echo /chatter std_msgs/msg/String --once
-.blood/bros topic echo /odom nav_msgs/msg/Odometry --once --field pose.pose.position.x
+.blood/bros topic echo /chatter --once
+.blood/bros topic echo /odom --once --field pose.pose.position.x
 .blood/bros topic echo /cmd_vel geometry_msgs/msg/TwistStamped --once --field twist.angular.z
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --no-arr --peer-slot 1
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --field 'ranges.[0]' --peer-slot 1
@@ -19,13 +19,25 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
-Both commands require a fully qualified topic name and accept
+Both commands accept
 `std_msgs/msg/String`, `geometry_msgs/msg/Twist`, and
 `geometry_msgs/msg/TwistStamped`. `echo` also accepts
 `nav_msgs/msg/Odometry`, `sensor_msgs/msg/LaserScan`,
-`rosgraph_msgs/msg/Clock`, and `sensor_msgs/msg/JointState`. `pub` also accepts
-the [standard scalar messages](#publish-standard-scalar-messages).
-Both commands use volatile, best-effort KeepLast QoS with depth 5 by default:
+`rosgraph_msgs/msg/Clock`, `sensor_msgs/msg/JointState`, and the
+[standard scalar messages](#publish-standard-scalar-messages). `pub` also
+accepts these scalars and requires a
+fully qualified topic name and an explicit type. `echo` can infer any of its
+supported types from the configured peer. With the type omitted, `echo`
+also accepts relative names and allows two seconds for discovery. It exits 1
+if no type is discovered, the type is unsupported, or endpoints advertise
+multiple types. Pass an explicit type with a fully qualified name to skip type
+discovery or select a type on an ambiguous topic.
+
+By default, `pub` and explicit-type `echo` use volatile, best-effort
+KeepLast QoS with depth 5. Inferred-type `echo` requests reliable delivery
+and transient-local durability only when all discovered publishers offer
+the respective policy. Passing any QoS flag selects the same defaults and
+overrides as explicit-type `echo`:
 
 - `--qos-reliability reliable|best_effort`
 - `--qos-durability volatile|transient_local`
@@ -58,7 +70,7 @@ sequence such as `ranges` or `intensities` (printed in full as `array('f', [...]
 For JointState, select `header.stamp.sec`, `header.stamp.nanosec`,
 `header.frame_id`, or an element of `name`, `position`, `velocity`, or `effort`
 using zero-based `.[index]` syntax. An out-of-range index exits 1. Echo exits 1
-after 10 seconds without a sample.
+after 10 seconds without a sample, including any time spent discovering the type.
 
 Full JointState output quotes joint names.
 
@@ -474,9 +486,9 @@ docker run --rm --network none \
     /burger --multi-peer & sim=$!
     /drive --simulate & drive=$!
     /bros node list --peer-slot 1 --local-slot 2 --spin-time 2
-    /bros topic echo /odom nav_msgs/msg/Odometry --once \
+    /bros topic echo /odom --once \
       --local-slot 2 --peer-slot 1
-    /bros topic echo /odom nav_msgs/msg/Odometry --once \
+    /bros topic echo /odom --once \
       --field pose.pose.position.x --local-slot 2 --peer-slot 1
     wait "$drive"
     wait "$sim"
@@ -871,13 +883,13 @@ Stock ROS publisher → `bros topic echo`, inside the first container:
 timeout 15s ros2 topic pub /chatter std_msgs/msg/String '{data: from ROS}' \
   --rate 10 --qos-reliability best_effort >/dev/null &
 peer=$!
-/bros topic echo /chatter std_msgs/msg/String --once
+/bros topic echo /chatter --once
 kill "$peer" 2>/dev/null || true
 ```
 
 Expect `data: "from ROS"` followed by `---`.
 
-The explicit `std_msgs/msg/` scalar echo types are `Bool`, `Byte`, `Char`,
+The `std_msgs/msg/` scalar echo types are `Bool`, `Byte`, `Char`,
 `Empty`, `Float32`, `Float64`, `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`,
 `UInt16`, `UInt32`, and `UInt64`. They print a `data:` mapping by default
 or just the value with `--field data`. `Empty` prints `{}` and has no
@@ -899,15 +911,16 @@ Expect `0.10000000149011612` followed by `---`, the stored 32-bit float
 value displayed at 64-bit precision.
 
 Invalid scalar field paths report the first failing component and exit 1.
-`bros` checks the path before subscribing; stock echo waits for a sample to
-resolve a nonempty path. In the same `--network none` container, compare:
+`bros` checks the path before subscribing, after type discovery if the type
+was omitted. Stock echo waits for a sample to resolve a nonempty path.
+In the same `--network none` container, compare:
 
 ```sh
 timeout 15s ros2 topic pub /reading std_msgs/msg/Float32 '{data: 0.1}' \
   --rate 10 --qos-reliability best_effort >/dev/null &
 peer=$!
 ros2 topic echo /reading std_msgs/msg/Float32 --once --no-daemon --timeout 10 --field other
-/bros topic echo /reading std_msgs/msg/Float32 --once --field other
+/bros topic echo /reading --once --field other
 kill "$peer" 2>/dev/null || true
 
 timeout 15s ros2 topic pub /signal std_msgs/msg/Empty '{}' \

@@ -392,7 +392,8 @@ The `topic echo` and `topic pub` commands support `std_msgs/msg/String`,
 See the [isolated stock ROS example](cli/README.md#publish-twist-messages)
 for publishing Twist messages.
 With a best-effort publisher in participant slot 0, run
-`.blood/bros topic echo /chatter std_msgs/msg/String --once`. The command
+`.blood/bros topic echo /chatter --once`. Echo discovers the type from its
+configured DDS peer when the type is omitted. The command
 uses `ROS_DOMAIN_ID` and waits up to ten seconds. Both topic commands accept
 explicit reliability, durability, history depth and participant slots for
 exchanges with stock ROS or another Blood peer.
