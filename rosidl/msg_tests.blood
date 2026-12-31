@@ -146,9 +146,24 @@ test "scalar defaults reject out-of-range values and unsupported field defaults"
     assert_invalid_field("uint16 data 1 extra", 1, "invalid integer literal")
     assert_invalid_field("bool data 2", 1, "bool field default")
     assert_invalid_field("float32 data 3.5e38", 1, "finite decimal float32")
-    for field in ["wstring data text", "Child data 0", "Child[] data []", "wstring[] data []"] {
+    for field in ["Child data 0", "Child[] data []"] {
         assert_invalid_field(field, 1, "field defaults and extra tokens are unsupported")
     }
+}
+
+test "wstring defaults distinguish UTF-16 code units from sequence element counts" {
+    let message = parse_message("test_msgs", "Probe",
+        "wstring<=2 label '🙂'\nwstring<=1[<=2] words ['é', '中']\nwstring[] empty []")?
+    let generated = generate_message(message)?
+    assert generated.contains("writer.write_bounded_wstring(message.label, 2)?")
+    assert generated.contains("pub label: str = \"🙂\",")
+    assert generated.contains("pub words: std.Vec<str> = [\"é\", \"中\"],")
+    assert generated.contains("pub empty: std.Vec<str> = [],")
+    assert_invalid_field("wstring<=1 data '🙂'", 1, "UTF-16 code unit bound")
+    assert_invalid_field("wstring<=2[1] data ['é🙂']", 1, "UTF-16 code unit bound")
+    assert_invalid_field("wstring<=2[<=1] data ['🙂', '']", 1, "at most 1 elements")
+    assert_invalid_field("wstring data a\0b", 1, "string default contains NUL")
+    assert_invalid_field("wstring LABEL='abc'", 1, "integer constants do not support ROS type 'wstring'")
 }
 
 test "string collection defaults separate UTF-8 byte bounds from element counts" {
@@ -287,8 +302,8 @@ test "invalid and unsupported message declarations report their source line and 
     assert_invalid_field("float64[<=4294967296] data", 1, "bounded sequence maximum")
     for bound in ["", "0", "-1", "+1", "4294967296", "1x"] {
         assert_invalid_field("string<=$bound data", 1, "bounded string maximum")
+        assert_invalid_field("wstring<=$bound data", 1, "bounded wstring maximum")
     }
-    assert_invalid_field("wstring<=5 data", 1, "bounded wide strings")
     assert_invalid_field("uint8[0] data", 1, "fixed array length")
     assert_invalid_field("uint8[4294967296] data", 1, "fixed array length")
     assert_invalid_field("uint8[999999999999999999999] data", 1, "fixed array length")
@@ -365,8 +380,6 @@ test "bounded strings retain separate element and container limits in generated 
 }
 
 test "typed ROS generation rejects field types without a CDR implementation" {
-    let wide = parse_message("test_msgs", "Probe", "wstring label")?
-    assert (try generate_message(wide)) is .Err(GenerateError.UnsupportedField { field: "label", detail: "wstring CDR encoding is unsupported" })
     let nested = parse_message("test_msgs", "Probe", "geometry_msgs/Vector3[2] axes")?
     assert (try generate_message(nested)) is .Err(GenerateError.UnsupportedField { field: "axes", detail: "fixed arrays of nested messages are unsupported" })
 }

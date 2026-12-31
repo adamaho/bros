@@ -21,6 +21,7 @@ pub struct MessageName {
 pub enum ElementType {
     Primitive { kind: Primitive },
     BoundedString { maximum: u32 },
+    BoundedWString { maximum: u32 },
     Nested { name: MessageName },
 }
 
@@ -93,11 +94,11 @@ pub fn Message.field_default(message: Message, field_name: str) -> Option<Scalar
 }
 
 /// Parse a single ROS 2 `.msg` body. Syntax errors carry a 1-based source line.
-/// Supports primitives, `string<=N`, nested `Type` or `package/Type`, fixed arrays,
+/// Supports primitives, `string<=N`, `wstring<=N`, nested `Type` or `package/Type`, fixed arrays,
 /// bounded and unbounded sequences, integer constants, and scalar bool, integer,
-/// finite decimal float, and narrow string defaults. Arrays and sequences
-/// support bool, integer, finite decimal float, and narrow string defaults. Other defaults
-/// and constants, wide string bounds, and IDL are unsupported.
+/// finite decimal float, and string defaults. Arrays and sequences support the
+/// same defaults. Bounds on string defaults count UTF-8 bytes for `string` and
+/// UTF-16 code units for `wstring`. Other defaults and constants, and IDL are unsupported.
 /// Nested names are resolved to package/name pairs; their definitions are
 /// supplied separately by the caller.
 pub fn parse_message(package_name: str, message_name: str, source: str) -> Message
@@ -150,6 +151,11 @@ priv fn parse_message_body(package_name: str, message_name: str, source: str,
             constants.push(move constant)
         } else {
             let field = parse_field(name, kind, type_text, move declaration_name, line_number)?
+            // The Lyrical IDL parser treats the inner bound of sequence<wstring<N>>
+            // as an outer bound too. Match both its generated codecs and RIHS01.
+            if field.cardinality is .Sequence && field.element is .BoundedWString { maximum } {
+                field.cardinality = .BoundedSequence { maximum }
+            }
             if !suffix.is_empty() {
                 let value = parse_field_default(field, type_text, suffix, line_number)?
                 if default_mode is .Keep {
@@ -222,7 +228,8 @@ priv fn parse_element(owner: MessageName, owner_kind: InterfaceKind, text: str, 
         return .BoundedString { maximum }
     }
     if text.starts_with("wstring<=") {
-        fail .InvalidField { line: line, detail: "bounded wide strings are unsupported" }
+        let maximum = parse_positive_bound(text[9..], "bounded wstring maximum", line)?
+        return .BoundedWString { maximum }
     }
     let slash = text.find("/") ?? text.len()
     let package_name = if slash == text.len() { owner.package_name.clone() } else { text[0..slash].clone() }

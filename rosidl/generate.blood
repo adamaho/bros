@@ -56,7 +56,8 @@ priv fn generate_struct_body(message: Message, namespace_name: str) -> str fails
 /// Emit a struct, cursor codecs, and `bros.Message` for a parsed ROS message.
 /// Generated codecs use little-endian CDR1. Nested types must be present with
 /// cursor codecs; the bundled `std_msgs/msg/String` is also supported.
-/// Wide strings and fixed arrays of nested messages are unsupported.
+/// Wide strings use the ROS Fast RTPS CDR1 encoding, with bounds in UTF-16
+/// code units. Fixed arrays of nested messages are unsupported.
 /// The same 64 KiB aggregate inline array cap as `generate_struct` applies.
 pub fn generate_message(message: Message) -> str fails { GenerateError } {
     let source = generate_struct(message)?
@@ -118,9 +119,6 @@ priv fn append_cursor_codecs(mut source: str, message: Message, namespace_name: 
     }
     for index in 0..fields.len() {
         let field = fields[index]
-        if field.element is .Primitive { kind: .WString } {
-            fail .UnsupportedField { field: field.name.clone(), detail: "wstring CDR encoding is unsupported" }
-        }
         let member = blood_identifier(field.name)
         let value = "message.$member"
         let local = "value_$index"
@@ -150,7 +148,7 @@ priv fn append_cursor_codecs(mut source: str, message: Message, namespace_name: 
             },
             .Array { length } => {
                 let zero = match field.element {
-                    .BoundedString { .. } | .Primitive { kind: .String } => "\"\"",
+                    .BoundedString { .. } | .BoundedWString { .. } | .Primitive { kind: .String | .WString } => "\"\"",
                     .Primitive { kind: .Bool } => "false",
                     .Primitive { kind: .Float32 | .Float64 } => "0.0",
                     .Primitive { .. } => "0",
@@ -159,7 +157,7 @@ priv fn append_cursor_codecs(mut source: str, message: Message, namespace_name: 
                 }
                 writes.push("    for item in $value {\n        ${write_element(field.element, element, "item")}\n    }\n")
                 reads.push("    let $local: [$element; $length] = [")
-                if field.element is .BoundedString { .. } | .Primitive { kind: .String } {
+                if element == "str" {
                     // Blood's array repeat syntax requires Copy elements.
                     reads.push("\n")
                     for _ in 0..length {
@@ -194,6 +192,7 @@ priv fn validate_inline_arrays(fields: [Field]) fails { GenerateError } {
             let item_bytes = match field.element {
                 .Primitive { kind } => inline_primitive_size(kind),
                 .BoundedString { .. } => inline_primitive_size(.String),
+                .BoundedWString { .. } => inline_primitive_size(.WString),
                 .Nested { .. } => continue,
             }
             let bytes = length.to_u64() * item_bytes
@@ -221,8 +220,10 @@ priv fn inline_primitive_size(kind: Primitive) -> u64 {
 priv fn write_element(element: ElementType, element_type: str, value: str) -> str {
     match element {
         .Primitive { kind: .String } => "writer.write_string($value)?",
+        .Primitive { kind: .WString } => "writer.write_wstring($value)?",
         .Primitive { .. } => "writer.write_$element_type($value)",
         .BoundedString { maximum } => "writer.write_bounded_string($value, $maximum)?",
+        .BoundedWString { maximum } => "writer.write_bounded_wstring($value, $maximum)?",
         .Nested { name } if is_std_string(name) => "writer.write_string($value.data)?",
         .Nested { .. } => "bros.rosidl.write_nested_cdr($value, mut writer, $element_type.write_cdr)?",
     }
@@ -231,8 +232,10 @@ priv fn write_element(element: ElementType, element_type: str, value: str) -> st
 priv fn read_element(element: ElementType, element_type: str) -> str {
     match element {
         .Primitive { kind: .String } => "reader.read_string()?",
+        .Primitive { kind: .WString } => "reader.read_wstring()?",
         .Primitive { .. } => "reader.read_$element_type()?",
         .BoundedString { maximum } => "reader.read_bounded_string($maximum)?",
+        .BoundedWString { maximum } => "reader.read_bounded_wstring($maximum)?",
         .Nested { name } if is_std_string(name) => "bros.std_msgs.msg.String { data: reader.read_string()? }",
         .Nested { .. } => "$element_type.read_cdr(mut reader)?",
     }
@@ -245,7 +248,7 @@ priv fn is_std_string(name: MessageName) -> bool {
 priv fn blood_element(message: Message, field: Field, namespace_name: str) -> str {
     match field.element {
         .Primitive { kind } => blood_primitive(kind),
-        .BoundedString { .. } => "str",
+        .BoundedString { .. } | .BoundedWString { .. } => "str",
         .Nested { name } if message.action_payload_field is .Some(payload) && payload == field.name =>
             "${action_namespace(name.package_name)}.${name.name}",
         .Nested { name } if message.kind is .ServiceEvent && (field.name == "request" || field.name == "response") =>
