@@ -1,0 +1,127 @@
+namespace bros.sensor_msgs.msg
+
+priv fn sequence_header() -> bros.std_msgs.msg.Header {
+    bros.std_msgs.msg.Header {
+        stamp: bros.builtin_interfaces.msg.Time { sec: -2, nanosec: 27 },
+        frame_id: "m",
+    }
+}
+
+test "Joy and JoyFeedbackArray preserve signed buttons and aligned feedback elements" {
+    let joy = Joy { header: sequence_header(), axes: [-0.5, 1.0], buttons: [-1, 7] }
+    let decoded: Joy = bros.Message.decode(joy.encode()?)?
+    assert decoded.header.stamp.sec == -2 && decoded.header.frame_id == "m"
+    assert decoded.axes[..] == [-0.5, 1.0] && decoded.buttons[..] == [-1, 7]
+
+    let feedback = JoyFeedbackArray { array: [
+        JoyFeedback { type: JoyFeedback.TYPE_RUMBLE, id: 4, intensity: 0.5 },
+        JoyFeedback { type: JoyFeedback.TYPE_BUZZER, id: 7, intensity: 0.25 },
+    ] }
+    // Stock Lyrical `ros2 topic echo --raw`.
+    let wire = b"\0\x01\0\0\x02\0\0\0\x01\x04\0\0\0\0\0\x3f\x02\x07\0\0\0\0\x80\x3e"
+    assert feedback.encode()?.view_of() == wire
+    let decoded: JoyFeedbackArray = bros.Message.decode(wire)?
+    assert decoded.array.len() == 2 && decoded.array[0].type == 1
+    assert decoded.array[1].id == 7 && decoded.array[1].intensity == 0.25
+    let single: JoyFeedback = bros.Message.decode(feedback.array[0].encode()?)?
+    assert single.id == 4 && single.intensity == 0.5
+    let truncated: Result<JoyFeedbackArray, std.Malformed> = try bros.Message.decode(wire[..wire.len() - 1])
+    assert truncated.is_err()
+}
+
+test "MultiEchoLaserScan preserves ragged echoes and rejects forged outer and inner counts" {
+    let sample = MultiEchoLaserScan {
+        header: sequence_header(), angle_min: -0.5, angle_max: 0.5, angle_increment: 0.5,
+        time_increment: 0.125, scan_time: 0.25, range_min: 0.25, range_max: 12.0,
+        ranges: [LaserEcho { echoes: [1.25, 2.5] }, LaserEcho { echoes: [] }],
+        intensities: [LaserEcho { echoes: [8.5] }, LaserEcho { echoes: [3.0, 4.0] }],
+    }
+    let wire = sample.encode()?
+    let decoded: MultiEchoLaserScan = bros.Message.decode(wire)?
+    assert decoded.scan_time == 0.25 && decoded.range_max == 12.0
+    assert decoded.ranges.len() == 2 && decoded.ranges[0].echoes[..] == [1.25, 2.5]
+    assert decoded.ranges[1].echoes.is_empty()
+    assert decoded.intensities[0].echoes[..] == [8.5]
+    assert decoded.intensities[1].echoes[..] == [3.0, 4.0]
+    for length in 0..wire.len() {
+        let truncated: Result<MultiEchoLaserScan, std.Malformed> = try bros.Message.decode(wire[..length])
+        assert truncated.is_err()
+    }
+    let count_ends: [u64; 2] = [51, 55]
+    for index in count_ends {
+        let forged = wire.clone()
+        forged[index] = 0xff
+        let result: Result<MultiEchoLaserScan, std.Malformed> = try bros.Message.decode(forged)
+        assert result.is_err()
+    }
+}
+
+test "MultiDOFJointState aligns each geometry sequence from the enclosing CDR cursor" {
+    let linear = bros.geometry_msgs.msg.Vector3 { x: 1.0, y: -2.0, z: 3.0 }
+    let angular = bros.geometry_msgs.msg.Vector3 { x: 4.0, y: 5.0, z: -6.0 }
+    let sample = MultiDOFJointState {
+        header: sequence_header(), joint_names: ["hinge"],
+        transforms: [bros.geometry_msgs.msg.Transform {
+            translation: linear, rotation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        }],
+        twist: [bros.geometry_msgs.msg.Twist { linear, angular }],
+        wrench: [bros.geometry_msgs.msg.Wrench { force: angular, torque: linear }],
+    }
+    let wire = sample.encode()?
+    assert wire.len() == 212
+    assert wire[36..52] == b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\xf0\x3f"
+    assert wire[100..116] == wire[36..52]
+    let decoded: MultiDOFJointState = bros.Message.decode(wire)?
+    assert decoded.joint_names[..] == ["hinge"]
+    assert decoded.transforms[0].translation.y == -2.0 && decoded.transforms[0].rotation.w == 1.0
+    assert decoded.twist[0].angular.z == -6.0
+    assert decoded.wrench[0].force.x == 4.0 && decoded.wrench[0].torque.z == 3.0
+    wire[39] = 0xff
+    let forged: Result<MultiDOFJointState, std.Malformed> = try bros.Message.decode(wire)
+    assert forged.is_err()
+}
+
+test "PointCloud preserves Point32 coordinates and independently named channels" {
+    let sample = PointCloud {
+        header: sequence_header(), points: [
+            bros.geometry_msgs.msg.Point32 { x: 1.0, y: -2.0, z: 0.5 },
+            bros.geometry_msgs.msg.Point32 { x: 3.0, y: 4.0, z: 5.0 },
+        ], channels: [
+            ChannelFloat32 { name: "i", values: [0.25, 0.5] },
+            ChannelFloat32 { name: "range", values: [2.5, 6.0] },
+        ],
+    }
+    let wire = sample.encode()?
+    let decoded: PointCloud = bros.Message.decode(wire)?
+    assert decoded.points.len() == 2 && decoded.points[0].y == -2.0 && decoded.points[1].z == 5.0
+    assert decoded.channels[0].name == "i" && decoded.channels[0].values[..] == [0.25, 0.5]
+    assert decoded.channels[1].name == "range" && decoded.channels[1].values[..] == [2.5, 6.0]
+    let truncated: Result<PointCloud, std.Malformed> = try bros.Message.decode(wire[..wire.len() - 1])
+    assert truncated.is_err()
+}
+
+test "CompressedImage copies opaque bytes and TimeReference keeps both time values" {
+    let image = CompressedImage { header: sequence_header(), format: "jpeg", data: [0xff, 0, 0x80] }
+    // Stock Lyrical leaves the final DATA alignment byte unmarked.
+    let stock = b"\0\x01\0\0\xfe\xff\xff\xff\x1b\0\0\0\x02\0\0\0m\0\0\0\x05\0\0\0jpeg\0\0\0\0\x03\0\0\0\xff\0\x80\0"
+    assert image.encode()?.view_of() == stock[..39]
+    let truncated: Result<CompressedImage, std.Malformed> = try bros.Message.decode(stock[..38])
+    assert truncated.is_err()
+    let decoded: CompressedImage = bros.Message.decode(stock)?
+    assert decoded.header.frame_id == "m" && decoded.format == "jpeg"
+    assert decoded.data[..] == [0xff, 0, 0x80]
+    let wire = stock.to_vec()
+    wire[39] = 1
+    let invalid_padding: Result<CompressedImage, std.Malformed> = try bros.Message.decode(wire)
+    assert invalid_padding.is_err()
+    wire[35] = 0xff
+    let forged: Result<CompressedImage, std.Malformed> = try bros.Message.decode(wire)
+    assert forged.is_err()
+
+    let reference = TimeReference {
+        header: sequence_header(), time_ref: bros.builtin_interfaces.msg.Time { sec: 41, nanosec: 19 }, source: "gps",
+    }
+    let decoded: TimeReference = bros.Message.decode(reference.encode()?)?
+    assert decoded.header.stamp.sec == -2 && decoded.header.stamp.nanosec == 27
+    assert decoded.time_ref.sec == 41 && decoded.time_ref.nanosec == 19 && decoded.source == "gps"
+}

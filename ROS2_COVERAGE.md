@@ -20,6 +20,17 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   sensor types. Of the 14 [standard scalar bindings](std_msgs/scalar_tests.blood),
   `Bool`, `Empty`, `Float32`, `Int16`, `Int64` and `UInt64` were exercised
   in both directions. All 14 discovery hashes matched the installed JSON.
+- **Local behavior:** Blood has CDR1 bindings and discovery hashes for all 27
+  `sensor_msgs` messages installed in the Lyrical image, plus request and
+  response bindings and discovery metadata for `SetCameraInfo`. Tests cover
+  [nested sequences](sensor_msgs/sequences_tests.blood) and
+  [camera calibration requests and responses](sensor_msgs/set_camera_info_tests.blood).
+- **Stock wire:** All 27 message hashes and the `SetCameraInfo` service
+  metadata matched the installed Lyrical JSON. Blood and stock Fast DDS
+  exchanged `CompressedImage` and `MultiEchoLaserScan` in both directions
+  on Docker `--network none` loopback. A stock `SetCameraInfo` client sent a
+  calibration to Blood, received its response, and reported the advertised
+  service hash.
 - **Local behavior:** The [occupancy mapper](mapping/README.md) takes a scan
   and a supplied sensor pose. [Tests](mapping/occupancy_tests.blood) check
   the room walls, the demo obstacle, unknown cells behind it, and hits on
