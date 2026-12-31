@@ -691,9 +691,11 @@ directory under an existing parent. The recorder writes `recording_0.mcap`
 and `metadata.yaml` there. Stock ROS accepts the directory; Blood's bag
 reader takes the `.mcap` file. `-s mcap` / `--storage mcap` is optional.
 
-The recorder streams CDR directly to disk (`--max-cache-size 0`, the only
-supported cache setting). It writes uncompressed MCAP without chunks or
-indexes and allows at most 1 MiB per delivered sample and 64 MiB per file.
+The recorder has no separate message cache (`--max-cache-size 0`, the only
+supported cache setting). The MCAP writer buffers up to 2 MiB of uncompressed
+message records per chunk and writes message and chunk indexes for playback
+in receive timestamp order. Limits are 1 MiB per delivered sample and 64 MiB
+per file, including indexes.
 An I/O or size-limit failure exits nonzero and attempts to remove the
 incomplete output. MCAP log times are Unix nanoseconds when the recorder
 takes each sample; publish times use the DDS source timestamp when available
