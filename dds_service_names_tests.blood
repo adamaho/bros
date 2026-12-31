@@ -1,0 +1,111 @@
+namespace bros.dds
+
+test "Lyrical AddTwoInts DDS service endpoints round trip" {
+    let names = service_to_dds("/add_two_ints", "example_interfaces/srv/AddTwoInts")?
+    assert names.request.topic_name == "rq/add_two_intsRequest"
+    assert names.request.type_name == "example_interfaces::srv::dds_::AddTwoInts_Request_"
+    assert names.response.topic_name == "rr/add_two_intsReply"
+    assert names.response.type_name == "example_interfaces::srv::dds_::AddTwoInts_Response_"
+
+    let request = service_from_dds(names.request.topic_name, names.request.type_name)?
+    assert request.service_name == "/add_two_ints"
+    assert request.service_type == "example_interfaces/srv/AddTwoInts"
+    assert request.direction == .Request
+    let response = service_from_dds(names.response.topic_name, names.response.type_name)?
+    assert response.service_name == "/add_two_ints"
+    assert response.service_type == "example_interfaces/srv/AddTwoInts"
+    assert response.direction == .Response
+}
+
+// Lyrical demo_nodes_cpp's talker exposes rclcpp's standard parameter services.
+test "Lyrical talker parameter service uses the fully qualified path" {
+    let names = service_to_dds("/talker/get_parameters", "rcl_interfaces/srv/GetParameters")?
+    assert names.request.topic_name == "rq/talker/get_parametersRequest"
+    assert names.request.type_name == "rcl_interfaces::srv::dds_::GetParameters_Request_"
+    assert names.response.topic_name == "rr/talker/get_parametersReply"
+    assert names.response.type_name == "rcl_interfaces::srv::dds_::GetParameters_Response_"
+    let response = service_from_dds(names.response.topic_name, names.response.type_name)?
+    assert response.service_name == "/talker/get_parameters"
+    assert response.service_type == "rcl_interfaces/srv/GetParameters"
+}
+
+test "DDS service names require absolute ROS paths and canonical service types" {
+    for name in ["", "ping", "/", "//ping", "/robot//ping", "/ping/", "/robot/2ping",
+        "/{node}", "/~ping", "/café", "/ping\0more"] {
+        let converted: Option<ServiceNames> = try service_to_dds(name, "std_srvs/srv/Trigger")
+        assert converted.is_none()
+    }
+    for name in ["", "std_srvs/Trigger", "std_srvs/msg/Trigger", "std_srvs/action/Trigger",
+        "/srv/Trigger", "std_srvs/srv/", "std_srvs/srv/trigger", "std_srvs/srv/Trigger_Request",
+        "std_srvs/srv/Trígger", "std_srvs/srv/Trigger\0", "std_srvs/srv/Trigger/Nested",
+        "Std_srvs/srv/Trigger", "a__b/srv/Trigger", "pkg_/srv/Trigger"] {
+        let converted: Option<ServiceNames> = try service_to_dds("/ping", name)
+        assert converted.is_none()
+    }
+}
+
+test "DDS service parsing rejects wrong directions and malformed wire names" {
+    for topic in ["", "rt/pingRequest", "rqpingRequest", "rq/ping", "rq/pingReply",
+        "rr/pingRequest", "rr/pingReply", "rq/Request", "rq//pingRequest", "rq/ping/Request",
+        "rq/2pingRequest", "rq/caféRequest", "rq/ping\0Request"] {
+        let converted: Option<ParsedServiceEndpoint> = try service_from_dds(topic, "std_srvs::srv::dds_::Trigger_Request_")
+        assert converted.is_none()
+    }
+    for name in ["", "_Request_", "std_srvs::srv::Trigger_Request_", "std_srvs::srv::dds_::_Request_",
+        "std_srvs::srv::dds_::Trigger_Request", "std_srvs::srv::dds_::Trigger_Request__",
+        "std_srvs::srv::dds_::Trigger_Response_", "std_srvs::srv::dds_::Trigger_Event_",
+        "std_srvs::msg::dds_::Trigger_Request_", "std_srvs::srv::dds_::trigger_Request_",
+        "::std_srvs::srv::dds_::Trigger_Request_", "std_srvs::srv::dds_::Nested::Trigger_Request_",
+        "std_srvs::srv::dds_::Trígger_Request_", "std_srvs::srv::dds_::Trigger\0_Request_"] {
+        let converted: Option<ParsedServiceEndpoint> = try service_from_dds("rq/pingRequest", name)
+        assert converted.is_none()
+    }
+    let malformed = try {
+        service_from_dds("rq/robot/2pingRequest", "std_srvs::srv::dds_::Trigger_Request_")?
+        false
+    } catch {
+        std.Malformed { at } => at == 9,
+        std.Overflow { .. } => false,
+    }
+    assert malformed
+    let valid = service_from_dds("rq/pingRequestRequest", "std_srvs::srv::dds_::Trigger_Request_")?
+    assert valid.service_name == "/pingRequest"
+}
+
+test "DDS service limits include the request topic and response type decoration" {
+    let service_name = "/"
+    for _ in 0..245 { service_name.push("a") }
+    let service_type = "p/srv/T"
+    for _ in 0..230 { service_type.push("a") }
+    let names = service_to_dds(service_name, service_type)?
+    assert names.request.topic_name.len() == 255
+    assert names.response.type_name.len() == 255
+    let request = service_from_dds(names.request.topic_name, names.request.type_name)?
+    let response = service_from_dds(names.response.topic_name, names.response.type_name)?
+    assert request.service_name == service_name
+    assert response.service_type == service_type
+
+    for (name, type_name) in [("${service_name}a", service_type.clone()), (service_name, "${service_type}a")] {
+        let overflows = try {
+            service_to_dds(name, type_name)?
+            false
+        } catch {
+            std.Malformed { .. } => false,
+            std.Overflow { .. } => true,
+        }
+        assert overflows
+    }
+    for (topic, type_name) in [
+        ("${names.request.topic_name}a", names.request.type_name),
+        (names.response.topic_name, "${names.response.type_name}a"),
+    ] {
+        let overflows = try {
+            service_from_dds(topic, type_name)?
+            false
+        } catch {
+            std.Malformed { .. } => false,
+            std.Overflow { .. } => true,
+        }
+        assert overflows
+    }
+}

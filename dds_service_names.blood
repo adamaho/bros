@@ -1,0 +1,110 @@
+namespace bros.dds
+
+// Lyrical rmw_fastrtps_cpp creates separate service topics with these
+// prefixes and suffixes. The type suffixes come from rosidl_adapter.
+priv const REQUEST_PREFIX: str = "rq"
+priv const RESPONSE_PREFIX: str = "rr"
+priv const REQUEST_TOPIC_SUFFIX: str = "Request"
+priv const RESPONSE_TOPIC_SUFFIX: str = "Reply"
+priv const REQUEST_TYPE_SUFFIX: str = "_Request_"
+priv const RESPONSE_TYPE_SUFFIX: str = "_Response_"
+priv const ROS_SERVICE_SCOPE: str = "/srv/"
+priv const DDS_SERVICE_SCOPE: str = "::srv::dds_::"
+
+@derive(Copy, Eq)
+pub enum ServiceDirection {
+    Request,
+    Response,
+}
+
+pub struct ServiceEndpointNames {
+    pub topic_name: str,
+    pub type_name: str,
+}
+
+pub struct ServiceNames {
+    pub request: ServiceEndpointNames,
+    pub response: ServiceEndpointNames,
+}
+
+pub struct ParsedServiceEndpoint {
+    pub service_name: str,
+    pub service_type: str,
+    pub direction: ServiceDirection,
+}
+
+priv fn validate_service_name(name: str, offset: u64) fails { std.Malformed } {
+    bros.validate_full_topic_name(name) catch {
+        bros.NameError.InvalidTopicName { at } => fail std.Malformed { at: offset + at },
+        _ => fail std.Malformed { at: offset },
+    }
+}
+
+/// Map a fully qualified ROS service name and canonical `package/srv/Type`
+/// to both DDS topic/type pairs. Names exceeding the DDS discovery limit
+/// after adding the wire prefixes and suffixes fail with `std.Overflow`.
+pub fn service_to_dds(service_name: str, service_type: str) -> ServiceNames
+    fails { std.Malformed, std.Overflow } {
+    let topic_overhead = REQUEST_PREFIX.len() + REQUEST_TOPIC_SUFFIX.len()
+    let type_overhead = DDS_SERVICE_SCOPE.len() + RESPONSE_TYPE_SUFFIX.len() - ROS_SERVICE_SCOPE.len()
+    if service_name.len() > DDS_NAME_MAX - topic_overhead || service_type.len() > DDS_NAME_MAX - type_overhead {
+        fail std.Overflow {}
+    }
+    validate_service_name(service_name, 0)?
+    let scope = service_type.find(ROS_SERVICE_SCOPE) catch {
+        std.NotFound { .. } => fail std.Malformed { at: 0 }
+    }
+    let name_offset = scope + ROS_SERVICE_SCOPE.len()
+    let package_name = service_type[0..scope]
+    let resource = service_type[name_offset..service_type.len()]
+    validate_message_parts(package_name, resource, name_offset)?
+    ServiceNames {
+        request: ServiceEndpointNames {
+            topic_name: "$REQUEST_PREFIX$service_name$REQUEST_TOPIC_SUFFIX",
+            type_name: "$package_name$DDS_SERVICE_SCOPE$resource$REQUEST_TYPE_SUFFIX",
+        },
+        response: ServiceEndpointNames {
+            topic_name: "$RESPONSE_PREFIX$service_name$RESPONSE_TOPIC_SUFFIX",
+            type_name: "$package_name$DDS_SERVICE_SCOPE$resource$RESPONSE_TYPE_SUFFIX",
+        },
+    }
+}
+
+/// Recover the ROS identity and direction of a DDS service endpoint.
+/// The topic and type must agree on direction. Wire names exceeding the
+/// DDS discovery limit fail with `std.Overflow`.
+pub fn service_from_dds(topic_name: str, type_name: str) -> ParsedServiceEndpoint
+    fails { std.Malformed, std.Overflow } {
+    if topic_name.len() > DDS_NAME_MAX || type_name.len() > DDS_NAME_MAX { fail std.Overflow {} }
+
+    let direction: ServiceDirection = if topic_name.starts_with("$REQUEST_PREFIX/") {
+        .Request
+    } else if topic_name.starts_with("$RESPONSE_PREFIX/") {
+        .Response
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+    let (prefix, topic_suffix, type_suffix) = match direction {
+        .Request => (REQUEST_PREFIX, REQUEST_TOPIC_SUFFIX, REQUEST_TYPE_SUFFIX),
+        .Response => (RESPONSE_PREFIX, RESPONSE_TOPIC_SUFFIX, RESPONSE_TYPE_SUFFIX),
+    }
+    if !topic_name.ends_with(topic_suffix) { fail std.Malformed { at: topic_name.len() } }
+    let service_name = topic_name[prefix.len()..(topic_name.len() - topic_suffix.len())]
+    validate_service_name(service_name, prefix.len())?
+
+    if !type_name.ends_with(type_suffix) { fail std.Malformed { at: type_name.len() } }
+    let scope = type_name.find(DDS_SERVICE_SCOPE) catch {
+        std.NotFound { .. } => fail std.Malformed { at: 0 }
+    }
+    let name_offset = scope + DDS_SERVICE_SCOPE.len()
+    let name_end = type_name.len() - type_suffix.len()
+    if name_end < name_offset { fail std.Malformed { at: name_end } }
+    let package_name = type_name[0..scope]
+    let resource = type_name[name_offset..name_end]
+    validate_message_parts(package_name, resource, name_offset)?
+    ParsedServiceEndpoint {
+        service_name: service_name.clone(),
+        service_type: "$package_name$ROS_SERVICE_SCOPE$resource",
+        direction,
+    }
+}
