@@ -5,9 +5,13 @@ priv const RUN_MS: u64 = 10_000
 priv const SEND_MS: u64 = 50
 priv const POLL_MS: u64 = 10
 priv const REPAIR_MS: u64 = 500
+priv const IMAGE_WIDTH: u32 = 400
+priv const IMAGE_HEIGHT: u32 = 250
+priv const IMAGE_BYTES: u64 = (IMAGE_WIDTH * IMAGE_HEIGHT).to_u64()
+priv const IMAGE_FRAME: str = "typed_loopback"
 
 @derive(Copy)
-priv enum Mode { Send, Receive, SendTwist, ReceiveTwist }
+priv enum Mode { Send, Receive, SendTwist, ReceiveTwist, SendImage, ReceiveImage }
 
 priv fn send<M: bros.Message>(topic: str, qos: bros.QoS, sample: (u64) -> M)
     needs { bros.Transport, std.sys.Clock }
@@ -29,7 +33,7 @@ priv fn send<M: bros.Message>(topic: str, qos: bros.QoS, sample: (u64) -> M)
             std.sys.Clock.sleep(std.time.millis((next - now).to_i64()))
         }
     }
-    // Keep the endpoint alive for HEARTBEAT and repair after the last DATA.
+    // Keep the endpoint alive for HEARTBEAT and repair after the last publish.
     if qos.reliability is .Reliable {
         let drain = std.time.Timer.start()
         while drain.elapsed_ms() < REPAIR_MS {
@@ -39,9 +43,9 @@ priv fn send<M: bros.Message>(topic: str, qos: bros.QoS, sample: (u64) -> M)
     }
 }
 
-priv fn receive<M: bros.Message>(topic: str, qos: bros.QoS, format: (M) -> str)
+priv fn receive<M: bros.Message>(topic: str, qos: bros.QoS, format: (M) -> str fails E)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
-    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, E } {
     let node = bros.Node.new("typed_listener", "/")?
     let subscription = node.create_subscription<M>(topic, qos)?
     defer subscription.destroy()?
@@ -52,7 +56,8 @@ priv fn receive<M: bros.Message>(topic: str, qos: bros.QoS, format: (M) -> str)
         let elapsed = timer.elapsed_ms()
         if elapsed >= RUN_MS { break }
         if subscription.take()? is .Some(message) {
-            std.sys.Stdio.write_out("$topic: ${format(message)}\n")?
+            let text = format(message)?
+            std.sys.Stdio.write_out("$topic: $text\n")?
             received = true
         }
         std.sys.Clock.sleep(std.time.millis(std.num.min(POLL_MS, RUN_MS - elapsed).to_i64()))
@@ -75,6 +80,43 @@ priv fn format_twist(message: bros.geometry_msgs.msg.Twist) -> str {
     "linear=(${linear.x}, ${linear.y}, ${linear.z}) angular=(${angular.x}, ${angular.y}, ${angular.z})"
 }
 
+// Vary the pattern per sample so a fragment from another frame fails validation.
+priv fn image_pixel(offset: u64, sequence: u64) -> u8 {
+    ((offset + sequence) % 251).to_u8()
+}
+
+priv fn image_sample(sequence: u64) -> bros.sensor_msgs.msg.Image {
+    let data = Vec.with_capacity<u8>(IMAGE_BYTES)
+    for offset in 0..IMAGE_BYTES {
+        data.push(image_pixel(offset, sequence))
+    }
+    bros.sensor_msgs.msg.Image {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: sequence.to_u32() },
+            frame_id: IMAGE_FRAME,
+        },
+        height: IMAGE_HEIGHT, width: IMAGE_WIDTH, encoding: "mono8",
+        is_bigendian: 0, step: IMAGE_WIDTH, data: move data,
+    }
+}
+
+priv fn format_image(message: bros.sensor_msgs.msg.Image) -> str fails { bros.TransportError } {
+    let sequence = message.header.stamp.nanosec.to_u64()
+    if message.header.frame_id != IMAGE_FRAME || message.header.stamp.sec != 0 ||
+        sequence == 0 || sequence >= 1_000_000_000 ||
+        message.height != IMAGE_HEIGHT || message.width != IMAGE_WIDTH ||
+        message.step != IMAGE_WIDTH || message.encoding != "mono8" ||
+        message.is_bigendian != 0 || message.data.len() != IMAGE_BYTES {
+        fail bros.TransportError.Backend { message: "unexpected Image metadata or data length" }
+    }
+    for offset in 0..IMAGE_BYTES {
+        if message.data[offset] != image_pixel(offset, sequence) {
+            fail bros.TransportError.Backend { message: "unexpected Image byte at offset $offset (sample $sequence)" }
+        }
+    }
+    "verified ${IMAGE_WIDTH}x${IMAGE_HEIGHT} mono8 Image ($IMAGE_BYTES bytes, sample $sequence)"
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
@@ -90,8 +132,10 @@ pub fn main() -> u8 {
             "--receive" => Mode.Receive,
             "--send-twist" => Mode.SendTwist,
             "--receive-twist" => Mode.ReceiveTwist,
+            "--send-image" => Mode.SendImage,
+            "--receive-image" => Mode.ReceiveImage,
             _ => {
-                std.sys.Stdio.eprintln("Usage: typed-loopback [--reliable] (--send|--receive|--send-twist|--receive-twist)")
+                std.sys.Stdio.eprintln("Usage: typed-loopback [--reliable] (--send|--receive|--send-twist|--receive-twist|--send-image|--receive-image)")
                 return 2
             },
         }
@@ -107,6 +151,8 @@ pub fn main() -> u8 {
                     )?,
                     .SendTwist => send<bros.geometry_msgs.msg.Twist>("/cmd_vel", qos, twist_sample)?,
                     .ReceiveTwist => receive<bros.geometry_msgs.msg.Twist>("/cmd_vel", qos, format_twist)?,
+                    .SendImage => send<bros.sensor_msgs.msg.Image>("/image", qos, image_sample)?,
+                    .ReceiveImage => receive<bros.sensor_msgs.msg.Image>("/image", qos, format_image)?,
                 }
             }
             0
