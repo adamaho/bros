@@ -74,6 +74,7 @@ Expect `/burger`.
 ```sh
 .blood/bros param get /robot/state_publisher use_sim_time
 .blood/bros param list /robot/state_publisher
+.blood/bros param describe /robot/state_publisher use_sim_time
 .blood/bros param set /robot/state_publisher use_sim_time true
 ```
 
@@ -82,6 +83,7 @@ namespace (for example, `robot/state_publisher`). `get` reads one
 parameter and prints its type and value, for example
 `Boolean value is: False`. `list` recursively lists the node's
 parameters in alphabetical order, one indented name per line.
+`describe` shows the declared type, read-only flag and available constraints.
 
 `set` updates one parameter and prints `Set parameter successful` when the
 node accepts it. Pass `VALUE` as one argument in the same single-line YAML
