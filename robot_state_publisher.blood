@@ -1,5 +1,7 @@
 namespace bros.robot_state_publisher
 
+priv const NANOS_PER_SECOND: u32 = 1_000_000_000
+
 pub struct Options {
     pub publish_frequency: f64 = 20.0,
     pub frame_prefix: str = "",
@@ -9,6 +11,7 @@ pub struct Options {
 @derive(Copy)
 pub enum Error {
     InvalidPublishFrequency,
+    InvalidNanosec,
 }
 
 /// A caller-driven publisher for one URDF tree on an injected ROS transport.
@@ -18,7 +21,8 @@ pub linear struct RobotStatePublisher {
     priv ignore_timestamp: bool,
     priv publish_interval_ns: Option<i64>,
     priv last_callback_ns: Option<i64>,
-    priv last_publish_ns: Map<str, i64>,
+    priv joint_indices: Map<str, u64>,
+    priv last_publish_ns: Vec<i64>,
     priv joint_states: bros.Subscription<bros.sensor_msgs.msg.JointState>,
     priv dynamic_tf: bros.tf.TransformBroadcaster,
     priv static_tf: bros.tf.StaticTransformBroadcaster,
@@ -34,6 +38,7 @@ pub fn RobotStatePublisher.new(
         std.Overflow, std.Malformed } {
     let frequency = options.publish_frequency
     if !(frequency > 0.0 && frequency <= 1000.0) { fail .InvalidPublishFrequency }
+    if static_stamp.nanosec >= NANOS_PER_SECOND { fail .InvalidNanosec }
     // Stock robot_state_publisher truncates the interval to whole milliseconds.
     let interval_ms = 1000.0 / frequency
     let max_interval_ms = std.i64.MAX / 1_000_000
@@ -52,13 +57,20 @@ pub fn RobotStatePublisher.new(
     let joint_states = node.create_subscription<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.sensor_data())?
     errdefer { let _ = try joint_states.destroy() }
     static_tf.send_transforms(fixed)?
+
+    let joint_indices = Map.with_capacity<str, u64>(tree.joints.len())
+    for index in 0..tree.joints.len() {
+        joint_indices.insert(tree.joints[index].name.clone(), index)
+    }
+    let last_publish_ns: Vec<i64> = if options.ignore_timestamp { [] } else { Vec.filled(tree.joints.len(), 0) }
     RobotStatePublisher {
         tree: move tree,
         frame_prefix: move options.frame_prefix,
         ignore_timestamp: options.ignore_timestamp,
         publish_interval_ns,
         last_callback_ns: .None,
-        last_publish_ns: Map.new(),
+        joint_indices,
+        last_publish_ns: move last_publish_ns,
         joint_states,
         dynamic_tf,
         static_tf: move static_tf,
@@ -66,36 +78,49 @@ pub fn RobotStatePublisher.new(
 }
 
 /// Consume at most one sample, returning whether a `/tf` message was sent.
-/// `now_ns` is the caller's current ROS time, used for rate limiting and
-/// detecting backward jumps; outgoing transforms keep the sample stamp.
+/// Use `now_ns` to track clock jumps even on idle polls. Drop samples with
+/// invalid stamps, mismatched arrays, or no joints in the URDF tree.
 pub fn RobotStatePublisher.poll(mut publisher: RobotStatePublisher, now_ns: i64) -> bool
     needs { bros.Transport }
     fails { bros.TransportError, bros.urdf.KinematicsError, bros.tf.TransformError, std.Overflow, std.Malformed } {
-    let .Some(state) = publisher.joint_states.take()? else { return false }
-    if state.name.len() != state.position.len() { return false }
-
-    if publisher.last_callback_ns is .Some(previous) && now_ns < previous {
-        publisher.last_publish_ns.clear()
+    if !publisher.ignore_timestamp {
+        if publisher.last_callback_ns is .Some(previous) && now_ns < previous {
+            for index in 0..publisher.last_publish_ns.len() {
+                publisher.last_publish_ns[index] = 0
+            }
+        }
+        publisher.last_callback_ns = .Some(now_ns)
     }
-    publisher.last_callback_ns = .Some(now_ns)
 
+    let .Some(state) = publisher.joint_states.take()? else { return false }
     let stamp = state.header.stamp
-    let stamp_ns = stamp.sec.to_i64() * 1_000_000_000 + stamp.nanosec.to_i64()
+    if stamp.nanosec >= NANOS_PER_SECOND || state.name.len() != state.position.len() { return false }
+
+    let stamp_ns = stamp.sec.to_i64() * NANOS_PER_SECOND.to_i64() + stamp.nanosec.to_i64()
+    let has_known_joint = false
+    let oldest_ns = now_ns
+    for name in state.name {
+        let .Some(index) = publisher.joint_indices.lookup(name) else { continue }
+        has_known_joint = true
+        if !publisher.ignore_timestamp {
+            oldest_ns = std.num.min(oldest_ns, publisher.last_publish_ns[index])
+        }
+    }
+    if !has_known_joint { return false }
     if !publisher.ignore_timestamp {
         let .Some(interval_ns) = publisher.publish_interval_ns else { return false }
-        let oldest_ns = now_ns
-        for name in state.name {
-            let last_ns = publisher.last_publish_ns.lookup(name) ?? 0
-            oldest_ns = std.num.min(oldest_ns, last_ns)
-        }
         if stamp_ns.saturating_sub(oldest_ns) < interval_ns { return false }
     }
 
     let moving = publisher.tree.moving_transforms(state)?
     prefix_frames(mut moving, publisher.frame_prefix)
     publisher.dynamic_tf.send_transforms(moving)?
-    for name in state.name {
-        publisher.last_publish_ns.insert(name.clone(), stamp_ns)
+    if !publisher.ignore_timestamp {
+        for name in state.name {
+            if publisher.joint_indices.lookup(name) is .Some(index) {
+                publisher.last_publish_ns[index] = stamp_ns
+            }
+        }
     }
     true
 }

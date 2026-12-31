@@ -103,6 +103,16 @@ test "robot state publisher ignore_timestamp bypasses gating without rewriting t
         let tree = bros.urdf.parse(bros.sim.robot_description().data)?
         let node = bros.Node.new("robot_state_publisher", "/")?
         let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+        let bad_stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 1_000_000_000 }
+        let rejected = try {
+            let invalid = RobotStatePublisher.new(node, tree.clone(), Options {}, bad_stamp)?
+            invalid.destroy()?
+            false
+        } catch {
+            Error.InvalidNanosec => true,
+            _ => ?,
+        }
+        assert rejected
         let rsp = RobotStatePublisher.new(node, move tree, Options { ignore_timestamp: true }, zero)?
         defer rsp.destroy()?
         let joints = node.create_publisher<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.default())?
@@ -113,17 +123,84 @@ test "robot state publisher ignore_timestamp bypasses gating without rewriting t
         let valid = drive.joint_state(zero)
         joints.publish(bros.sensor_msgs.msg.JointState { position: [], ..valid.clone() })?
         assert !rsp.poll(1_000_000_000)?
+        joints.publish(drive.joint_state(bad_stamp))?
+        assert !rsp.poll(1_000_000_000)?
         assert moving.take()?.is_none()
-        let secs: [i32; 3] = [1, 0, 0]
-        for sec in secs {
-            let stamp = bros.builtin_interfaces.msg.Time { sec, nanosec: 0 }
+        let stamps: [(i32, u32); 3] = [(1, 999_999_999), (0, 0), (0, 0)]
+        for (sec, nanosec) in stamps {
+            let stamp = bros.builtin_interfaces.msg.Time { sec, nanosec }
             joints.publish(drive.joint_state(stamp))?
             assert rsp.poll(1_000_000_000)?
             let .Some(update) = moving.take()? else { assert false; return }
             assert update.transforms.len() == 2
             for edge in update.transforms {
-                assert edge.header.stamp.sec == sec && edge.header.stamp.nanosec == 0
+                assert edge.header.stamp.sec == sec && edge.header.stamp.nanosec == nanosec
             }
         }
+        assert rsp.last_publish_ns.is_empty() && rsp.last_callback_ns.is_none()
+    }
+}
+
+test "robot state publisher ignores changing unknown names and observes jumps on idle and invalid polls" {
+    provide { bros.Transport.Memory } {
+        let tree = bros.urdf.parse(bros.sim.robot_description().data)?
+        let joint_count = tree.joints.len()
+        let node = bros.Node.new("robot_state_publisher", "/")?
+        let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+        let rsp = RobotStatePublisher.new(node, move tree, Options {}, zero)?
+        defer rsp.destroy()?
+        let joints = node.create_publisher<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.default())?
+        defer joints.destroy()?
+        let moving = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", bros.QoS.keep_last(10))?
+        defer moving.destroy()?
+        let wheel = bros.sensor_msgs.msg.JointState {
+            header: bros.std_msgs.msg.Header {
+                stamp: bros.builtin_interfaces.msg.Time { sec: 10, nanosec: 0 },
+                frame_id: "",
+            },
+            name: ["wheel_left_joint"],
+            position: [0.5],
+            velocity: [],
+            effort: [],
+        }
+        joints.publish(wheel)?
+        assert rsp.poll(10_000_000_000)?
+        assert moving.take()?.is_some()
+
+        wheel.header.stamp.nanosec = 10_000_000
+        for index in 0..16 {
+            let unknown = "unknown_$index"
+            joints.publish(bros.sensor_msgs.msg.JointState { name: [unknown.clone()], ..wheel.clone() })?
+            assert !rsp.poll(10_010_000_000)?
+            joints.publish(bros.sensor_msgs.msg.JointState {
+                name: ["wheel_left_joint", unknown],
+                position: [0.5, 0.0],
+                ..wheel.clone()
+            })?
+            assert !rsp.poll(10_010_000_000)?
+        }
+        assert moving.take()?.is_none()
+
+        assert !rsp.poll(1_000_000_000)?
+        joints.publish(wheel)?
+        assert rsp.poll(10_010_000_000)?
+        let .Some(update) = moving.take()? else { assert false; return }
+        assert update.transforms.len() == 1
+        assert update.transforms[0].header.stamp.nanosec == 10_000_000
+
+        wheel.header.stamp.nanosec = 1_000_000_000
+        joints.publish(wheel)?
+        assert !rsp.poll(1_000_000_000)?
+        assert moving.take()?.is_none()
+        wheel.header.stamp.nanosec = 20_000_000
+        joints.publish(bros.sensor_msgs.msg.JointState {
+            name: ["wheel_left_joint", "unknown_at_publish"],
+            position: [0.5, 0.0],
+            ..wheel.clone()
+        })?
+        assert rsp.poll(10_020_000_000)?
+        let .Some(update) = moving.take()? else { assert false; return }
+        assert update.transforms.len() == 1
+        assert rsp.last_publish_ns.len() == joint_count
     }
 }
