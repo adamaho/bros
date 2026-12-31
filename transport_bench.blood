@@ -1,0 +1,70 @@
+namespace bros
+
+priv fn memory_publish_drain(mut b: std.perf.Bencher, subscribers: u64, payload_size: u64) -> u64 {
+    // CDR little-endian std_msgs/msg/String, including encapsulation and NUL.
+    let payload = std.bytes.Bytes.with_capacity(payload_size)
+    payload.push_u32_be(0x00010000)
+    payload.push_u32_le((payload_size - 8).to_u32())
+    for _ in 0..(payload_size - 9) {
+        payload.push_byte(65)
+    }
+    payload.push_byte(0)
+
+    provide { Transport.Memory } {
+        try {
+            let config = EndpointConfig {
+                topic: "/bench/fanout",
+                type_name: "std_msgs/msg/String",
+                qos: QoS.keep_last(2),
+            }
+            let publisher = Transport.advertise(config)?
+            let readers: Vec<SubscriptionId> = Vec.with_capacity(subscribers)
+            for _ in 0..subscribers {
+                readers.push(Transport.subscribe(config)?)
+            }
+
+            // Prime the queues and verify full payloads before measurement.
+            Transport.publish(publisher, payload)?
+            for reader in readers {
+                let message = Transport.take(reader)?.get()?
+                assert std.bytes.cmp(message, payload) == .Equal
+                assert Transport.take(reader)?.is_none()
+            }
+
+            let checksum: u64 = 0
+            while b.step() {
+                Transport.publish(publisher, payload)?
+                for reader in readers {
+                    let message = Transport.take(reader)?.get()?
+                    assert message.len() == payload_size
+                    checksum = checksum.wrapping_add(message[payload_size - 2].to_u64())
+                }
+            }
+            for reader in readers {
+                assert Transport.take(reader)?.is_none()
+            }
+            checksum
+        } catch {
+            _ => {
+                assert false
+                0
+            }
+        }
+    }
+}
+
+pub fn bench_memory_publish_drain_1_subscriber_16_bytes(mut b: std.perf.Bencher) -> u64 {
+    memory_publish_drain(mut b, 1, 16)
+}
+
+pub fn bench_memory_publish_drain_1_subscriber_4096_bytes(mut b: std.perf.Bencher) -> u64 {
+    memory_publish_drain(mut b, 1, 4096)
+}
+
+pub fn bench_memory_publish_drain_8_subscribers_16_bytes(mut b: std.perf.Bencher) -> u64 {
+    memory_publish_drain(mut b, 8, 16)
+}
+
+pub fn bench_memory_publish_drain_8_subscribers_4096_bytes(mut b: std.perf.Bencher) -> u64 {
+    memory_publish_drain(mut b, 8, 4096)
+}
