@@ -1330,6 +1330,10 @@ announcement a slot becomes reusable. A fresh Fast DDS 3.6 participant
 disposal from the admitted peer's multicast source port also releases the
 slot immediately and retires that prefix. See the
 [stock departure capture](tools/participant_message_capture/README.md#graceful-participant-departure).
+After a successful multicast announcement, dynamic `MultiLoopback` also
+sends one best-effort participant disposal on shutdown. See the
+[stock daemon observations](tools/participant_message_capture/README.md#blood-publisher-departure-observed-by-stock-ros).
+
 Pending endpoint removals are retained for a returning participant until
 replacement. New endpoints require room
 in a 32-entry window counting endpoints and removals owed to active peers.

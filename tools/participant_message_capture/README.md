@@ -126,3 +126,50 @@ retained map (`info.width: 82`) on the reused slot. The explicit reliable
 and transient-local map QoS requests replay of the startup sample.
 In a separate run, killing the scan reader with `SIGKILL` produced no
 disposal and the subsequent three-second map echo returned no sample.
+
+### Blood publisher departure observed by stock ROS
+
+At `8d6fb06`, a persistent Lyrical daemon listed a dynamic Blood publisher
+while it ran. The first `ros2 topic list` after normal exit no longer showed
+the topic. After `SIGKILL`, the first query still showed it. Each topic had
+one publisher and no subscribers. These observations concern discovery,
+not delivery of the String sample.
+
+Normal exit also unregisters the publisher. To isolate participant disposal,
+an experimental CLI build omitted `defer publisher.destroy()?` in
+`publish_samples` in `cli/main.blood`. This left the writer registered until
+`MultiLoopback` closed. All three topics disappeared by the first query
+after exit. Those queries finished 351–494 ms after `wait` returned, including
+CLI startup. The [simulated socket test](../../dds/multi_spdp_tests.blood)
+separately checks the disposal packet's source, GUID and sequence.
+
+For a negative control, a second experimental build also skipped the
+`send_session_packet` call in `close_multi_participant` in
+`dds/multi_transport.blood`. Each topic was still listed on the first
+query after exit (309–362 ms after `wait` returned). This control used a
+fresh container and daemon per topic. Neither build is shipped. The
+timings bound when the graph was queried, not the daemon's processing time.
+
+Run the following with the CLI under test mounted at `/bros` inside the
+isolated Lyrical container above (`--network none`). Use a persistent daemon
+so the second query reads the same graph. Check that the topic appeared
+before interpreting its absence.
+
+```sh
+set -e
+ros2 daemon start
+for topic in alpha beta gamma; do
+  /bros topic pub "/$topic" std_msgs/msg/String '{data: sample}' \
+    --discover-peers --once -w 0 --keep-alive 5 &
+  publisher=$!
+  for i in {1..8}; do
+    ros2 topic list >/tmp/before
+    grep -qx "/$topic" /tmp/before && break
+  done
+  grep -x "/$topic" /tmp/before
+  wait "$publisher"
+  ros2 topic list >/tmp/after
+  if grep -qx "/$topic" /tmp/after; then exit 1; fi
+done
+ros2 daemon stop
+```
