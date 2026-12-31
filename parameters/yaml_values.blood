@@ -44,7 +44,16 @@ priv fn decode_quoted(text: str, line: u64) -> str fails { Error } {
     value
 }
 
-priv fn read_scalar(text: str, line: u64) -> bros.parameters.Value fails { Error } {
+/// Parse the single-line YAML value of a ROS `--param` argument. Supports
+/// plain and quoted scalars and homogeneous flow arrays, without YAML tags,
+/// anchors, or mappings. An empty array has no inferred parameter type.
+pub fn parse_argument_value(text: str) -> bros.parameters.Value fails { Error } {
+    let value = without_comment(text, 1, true)?
+    if value.starts_with("[") { return read_flow_array(value, 1, true)? }
+    read_scalar(value, 1, true)?
+}
+
+priv fn read_scalar(text: str, line: u64, plain: bool = false) -> bros.parameters.Value fails { Error } {
     if text.is_empty() { fail .InvalidFile { line, reason: "expected a parameter value" } }
     if text.starts_with("'") || text.starts_with("\"") {
         return .String(decode_quoted(text, line)?)
@@ -57,6 +66,7 @@ priv fn read_scalar(text: str, line: u64) -> bros.parameters.Value fails { Error
             return .Bool(false),
         _ => {},
     }
+    if plain { return read_argument_scalar(text, line)? }
     let start: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
     let end = std.text.skip_bytes(text, start, std.text.is_ascii_digit)
     if end == text.len() && end > start {
@@ -78,12 +88,45 @@ priv fn read_scalar(text: str, line: u64) -> bros.parameters.Value fails { Error
     fail .InvalidFile { line, reason: "unsupported scalar; expected a boolean, decimal number, or quoted string" }
 }
 
-priv fn read_flow_array(text: str, line: u64) -> bros.parameters.Value fails { Error } {
+priv fn read_argument_scalar(text: str, line: u64) -> bros.parameters.Value fails { Error } {
+    if text.starts_with("{") || text.starts_with("[") || text.starts_with("]") ||
+        text.starts_with("}") || text.starts_with("&") || text.starts_with("*") ||
+        text.starts_with("!") || text.starts_with("|") || text.starts_with(">") ||
+        text.starts_with("- ") || text.starts_with("? ") || text.starts_with(": ") ||
+        text.ends_with(":") || text.contains(": ") || text.contains(":\t") {
+        fail .InvalidFile { line, reason: "expected a scalar parameter value" }
+    }
+    let negative = text.starts_with("-")
+    let start: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let magnitude = text[start..text.len()]
+    let hex = magnitude.starts_with("0x") || magnitude.starts_with("0X")
+    let radix: u8 = if hex { 16 } else if magnitude.starts_with("0") { 8 } else { 10 }
+    let digits = if hex { magnitude[2..magnitude.len()].clone() } else { magnitude.clone() }
+    let signed = if negative { "-$digits" } else { move digits }
+    let integer: Option<i64> = try std.num.parse_i64_radix(signed, radix)
+    if integer is .Some(value) {
+        return .Integer(value)
+    }
+    let double_text = match text {
+        ".nan" | ".NaN" | ".NAN" => "nan",
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" => "inf",
+        "-.inf" | "-.Inf" | "-.INF" => "-inf",
+        _ => text.clone(),
+    }
+    if (try std.num.parse_f64(double_text)) is .Ok(value) {
+        let special = double_text != text || (start < text.len() && std.text.is_ascii_alpha(text.byte(start)))
+        if value.is_finite() || special { return .Double(value) }
+    }
+    .String(text.clone())
+}
+
+priv fn read_flow_array(text: str, line: u64, plain: bool = false)
+    -> bros.parameters.Value fails { Error } {
     let result = bros.parameters.Value.NotSet
     let cursor = std.text.skip_bytes(text, 1, is_separation)
     while cursor < text.len() {
         if text.byte(cursor) == ']' {
-            if result is .NotSet { fail .InvalidFile { line, reason: "empty array has no element type" } }
+            if !plain && result is .NotSet { fail .InvalidFile { line, reason: "empty array has no element type" } }
             if cursor + 1 != text.len() {
                 fail .InvalidFile { line, reason: "unexpected text after array" }
             }
@@ -98,7 +141,11 @@ priv fn read_flow_array(text: str, line: u64) -> bros.parameters.Value fails { E
             }
         }
         let token = std.text.trim_bytes(text[cursor..end], is_separation)
-        let item = read_scalar(token, line)?
+        if plain && !(token.starts_with("'") || token.starts_with("\"")) &&
+            (token.contains("[") || token.contains("{") || token.contains("}")) {
+            fail .InvalidFile { line, reason: "expected a scalar array element" }
+        }
+        let item = read_scalar(token, line, plain)?
         result = append_array(move result, move item, line)?
         cursor = std.text.skip_bytes(text, end, is_separation)
         if cursor == text.len() { break }

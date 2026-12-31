@@ -55,12 +55,12 @@ test "ROS CLI namespace remaps can select root and first eligible unscoped rules
 }
 
 test "ROS CLI reports unsupported options and malformed remaps at their argv positions" {
-    for option in ["-p", "--param", "--params-file", "--log-level", "--disable-rosout-logs", "-e",
-        "--enclave", "--remap=input:=output", "unmarked"] {
+    for option in ["--params-file", "--log-level", "--disable-rosout-logs", "-e",
+        "--enclave", "--remap=input:=output", "--param=rate:=10", "unmarked"] {
         let result = try parse_ros_arguments(["app", "--ros-args", option.clone()])
         assert result.err() is .Some(.UnsupportedArgument { index: 2 })
     }
-    for next in ["--", "--ros-args", "--remap"] {
+    for next in ["--", "--ros-args", "--remap", "-p"] {
         let result = try parse_ros_arguments(["--ros-args", "-r", next.clone()])
         assert result.err() is .Some(.MissingRemapRule { index: 1 })
     }
@@ -76,6 +76,101 @@ test "ROS CLI reports unsupported options and malformed remaps at their argv pos
         "**:=/out", "in:=/\\1", "in:={node}"] {
         let result = try parse_ros_arguments(["--ros-args", "-r", rule.clone()])
         assert result.err() is .Some(.UnsupportedRemapRule { index: 2 })
+    }
+}
+
+test "ROS CLI uses Lyrical scalar inference for numeric and boolean-looking values" {
+    let node = Node.with_ros_arguments("node", "/", parse_ros_arguments([
+        "--ros-args", "-p", "hex:=-0x10", "-p", "octal:=+011", "-p", "string:='on'",
+        "-p", "address:=127.0.0.1", "-p", "overflow:=1e999",
+    ])?)?
+    let descriptor = parameters.Descriptor {}
+    assert node.declare_parameter("hex", .Integer(0), descriptor)? is .Integer(-16)
+    assert node.declare_parameter("octal", .Integer(0), descriptor)? is .Integer(9)
+    let .String(boolean_word) = node.declare_parameter("string", .String(""), descriptor)?
+        else { assert false; return }
+    assert boolean_word == "on"
+    let .String(address) = node.declare_parameter("address", .String(""), descriptor)?
+        else { assert false; return }
+    assert address == "127.0.0.1"
+    let .String(overflow) = node.declare_parameter("overflow", .String(""), descriptor)?
+        else { assert false; return }
+    assert overflow == "1e999"
+}
+
+// Stock Lyrical resolves the bare node selector against the full post-remap name.
+test "ROS CLI parameter selectors use the remapped root node name" {
+    let parsed = parse_ros_arguments([
+        "app", "-p", "rate:=1", "--ros-args",
+        "--param", "rate:=2", "-p", "sensor:rate:=3",
+        "-r", "sensor:__node:=camera", "-r", "camera:__ns:=/",
+        "-p", "camera:rate:=4", "--", "-p", "rate:=5",
+    ])?
+    assert parsed.non_ros == ["app", "-p", "rate:=1", "-p", "rate:=5"]
+    let camera = Node.with_ros_arguments("sensor", "/original", parsed)?
+    assert camera.declare_parameter("rate", .Integer(0), parameters.Descriptor {})? is .Integer(4)
+    let namespaced = Node.with_ros_arguments("sensor", "/robot", parse_ros_arguments([
+        "--ros-args", "-r", "__node:=camera", "-p", "rate:=2", "-p", "camera:rate:=4",
+    ])?)?
+    assert namespaced.declare_parameter("rate", .Integer(0), parameters.Descriptor {})? is .Integer(2)
+}
+
+test "ROS CLI parameter overrides are declaration defaults in argv order" {
+    let parsed = parse_ros_arguments([
+        "--ros-args", "-p", "camera.rate:=old", "--param", "node:camera.rate:=9",
+        "--", "--ros-args", "-p", "camera.rate:=10", "-p", "labels:=[red, 'on', \"a:=b\"]",
+        "-p", "title:=it's a camera # comment", "-p", "active:=yes", "-p", "scale:=-2.5e1",
+    ])?
+    let node = Node.with_ros_arguments("node", "/", parsed)?
+    let undeclared = try node.get_parameter("camera.rate")
+    assert undeclared.err() is .Some(.NotDeclared { .. })
+    let descriptor = parameters.Descriptor { read_only: true }
+    assert node.declare_parameter("camera.rate", .Integer(1), descriptor)? is .Integer(10)
+    assert node.get_parameter("camera.rate")? is .Integer(10)
+    let write = try node.set_parameters_atomically([parameters.Parameter { name: "camera.rate", value: .Integer(8) }])
+    assert write.err() is .Some(.ReadOnly { .. })
+    let labels = node.declare_parameter("labels", .StringArray([]), parameters.Descriptor {})?
+    let .StringArray(labels) = labels else { assert false; return }
+    assert labels == ["red", "on", "a:=b"]
+    let title = node.declare_parameter("title", .String(""), parameters.Descriptor {})?
+    let .String(title) = title else { assert false; return }
+    assert title == "it's a camera"
+    assert node.declare_parameter("active", .Bool(false), parameters.Descriptor {})? is .Bool(true)
+    let scale = node.declare_parameter("scale", .Double(0.0), parameters.Descriptor {})?
+    let .Double(scale) = scale else { assert false; return }
+    assert scale == -25.0
+    assert node.declare_parameter("absent", .Integer(6), parameters.Descriptor {})? is .Integer(6)
+}
+
+// A typed declaration rejects mismatched YAML types before adding the parameter.
+test "ROS CLI parameter overrides preserve declared types" {
+    let node = Node.with_ros_arguments("node", "/", parse_ros_arguments([
+        "--ros-args", "-p", "rate:=10", "-p", "rate:=10.0", "-p", "labels:=[]",
+    ])?)?
+    let descriptor = parameters.Descriptor {}
+    let wrong_type = try node.declare_parameter("rate", .Integer(1), descriptor)
+    assert wrong_type.err() is .Some(.WrongType { .. })
+    let uninitialized = try node.get_parameter("rate")
+    assert uninitialized.err() is .Some(.NotDeclared { .. })
+    let rate = node.declare_parameter("rate", .Double(1.0), descriptor)?
+    let .Double(rate) = rate else { assert false; return }
+    assert rate == 10.0
+    let empty = try node.declare_parameter("labels", .StringArray([]), descriptor)
+    assert empty.err() is .Some(.WrongType { .. })
+}
+
+test "ROS CLI reports malformed parameter rules at their argv positions" {
+    let missing = try parse_ros_arguments(["--ros-args", "--param"])
+    assert missing.err() is .Some(.MissingParameterRule { index: 1 })
+    for next in ["--", "--ros-args", "-r", "-p"] {
+        let result = try parse_ros_arguments(["--ros-args", "--param", next.clone()])
+        assert result.err() is .Some(.MissingParameterRule { index: 1 })
+    }
+    for rule in ["plain", "rate:=", ":=1", ":rate:=1", "node::rate:=1", "rate..hz:=1", "rate.:=1",
+        "rate.2hz:=1", "**:rate:=1", "/robot/node:rate:=1", "rate:=[1, 2.0]", "rate:={a: 1}",
+        "rate:=[1, [2]]", "rate:='unfinished"] {
+        let result = try parse_ros_arguments(["app", "--ros-args", "-p", rule.clone()])
+        assert result.err() is .Some(.InvalidParameterRule { index: 3 })
     }
 }
 
