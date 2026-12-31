@@ -70,3 +70,33 @@ for target in laser_geometry/project_laser_bench_tests.blood \
 done
 )
 ```
+
+## Single-pass reservation experiment
+
+The candidate reserves `min(beam_count, 2048) * point_step` bytes on the
+first usable hit. An empty result still requires no payload allocation.
+The field reservation and packed layouts are the same as at `baf5362`.
+
+The up-front reservation depends on the scan length once any hit survives.
+For scans of at least 2,048 beams, one surviving hit requests 24 KiB for XYZ
+or 80 KiB with all channels, even though the payload is only 12 or 40 bytes.
+The returned buffer retains that capacity. At `baf5362`, one hit in the
+counted prefix requests just one point's worth of capacity before allocator
+rounding. A hit outside the prefix grows the buffer normally on append.
+
+The same CPU pinning, toolchain, fixtures, alternating pair order and
+sampling settings were used against a separate `baf5362` checkout. Both
+implementations used two allocations per projection in every measured case.
+Times are medians of four run medians, with their ranges in parentheses.
+
+| Projection | Beams | `baf5362` time (µs) | Single-pass time (µs) | `baf5362` heap bytes | Single-pass heap bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| XYZ | 360 | 5.00 (4.97–5.03) | 4.94 (4.93–5.68) | 4,240 | 4,464 |
+| XYZ | 1,080 | 14.81 (14.78–15.78) | 14.63 (14.49–16.08) | 10,944 | 13,104 |
+| All channels | 360 | 6.81 (6.74–8.22) | 6.49 (6.43–10.39) | 11,328 | 14,928 |
+| All channels | 1,080 | 19.84 (19.74–19.87) | 19.26 (19.02–19.82) | 32,928 | 43,728 |
+
+The single-pass median was 1.1–4.6% lower, with three of four pairs faster
+in each case. Cumulative heap bytes rose 5–33% on these fixtures. The
+bounded prefix count stays in place: the measured time savings do not
+justify reserving up to 80 KiB for one hit in a sparse scan.
