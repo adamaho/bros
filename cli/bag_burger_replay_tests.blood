@@ -1,0 +1,79 @@
+namespace bros_cli
+
+// BROS_BURGER_MCAP is the original recording. BROS_BURGER_RERECORDED_MCAP
+// is the stock rosbag2 recording of its replay. Either path may be a bag directory.
+test "Burger MCAP replay preserves each topic's ordered payloads" {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(replay_path) = std.sys.Env.var("BROS_BURGER_RERECORDED_MCAP") else {
+            std.r#test.skip("set BROS_BURGER_MCAP and BROS_BURGER_RERECORDED_MCAP to compare Burger bags")
+            return
+        }
+        let .Some(original_path) = std.sys.Env.var("BROS_BURGER_MCAP") else {
+            fail BagError { message: "set BROS_BURGER_MCAP to the original Burger bag" }
+        }
+        let original = read_bag(original_path)?
+        let replay = read_bag(replay_path)?
+        assert original.header.profile == "ros2" && replay.header.profile == "ros2"
+        let topics = [
+            ("/clock", "rosgraph_msgs/msg/Clock"),
+            ("/odom", "nav_msgs/msg/Odometry"),
+            ("/scan", "sensor_msgs/msg/LaserScan"),
+            ("/imu", "sensor_msgs/msg/Imu"),
+            ("/joint_states", "sensor_msgs/msg/JointState"),
+            ("/tf", "tf2_msgs/msg/TFMessage"),
+            ("/points", "sensor_msgs/msg/PointCloud2"),
+            ("/map", "nav_msgs/msg/OccupancyGrid"),
+            ("/tf_static", "tf2_msgs/msg/TFMessage"),
+            ("/robot_description", "std_msgs/msg/String"),
+        ]
+        assert original.channels.len() == topics.len()
+        assert replay.channels.len() == topics.len()
+        for (topic, type_name) in topics {
+            let before = burger_samples(original, topic, type_name)?
+            let after = burger_samples(replay, topic, type_name)?
+            if before.is_empty() {
+                fail BagError { message: "$topic: original bag has no messages" }
+            }
+            if before.len() != after.len() {
+                fail BagError {
+                    message: "$topic: message counts differ (${before.len()} original, ${after.len()} replay)",
+                }
+            }
+            for index in 0..before.len() {
+                let expected = original.messages[before[index]].data
+                let actual = replay.messages[after[index]].data
+                if !std.bytes.eq(expected, actual) {
+                    let shared_length = std.num.min(expected.len(), actual.len())
+                    let offset: u64 = 0
+                    while offset < shared_length && expected[offset] == actual[offset] {
+                        offset += 1
+                    }
+                    let sizes = "${expected.len()} bytes original, ${actual.len()} bytes replay"
+                    fail BagError { message: "$topic message ${index + 1} differs at byte $offset ($sizes)" }
+                }
+            }
+        }
+    }
+}
+
+// MCAP IDs, sequence numbers, timestamps and inter-topic interleaving can change
+// on re-recording. Within each topic retain the file order and all payload bytes.
+priv fn burger_samples(bag: bros.bag.mcap.Bag, topic: str, type_name: str) -> Vec<u64> fails { BagError } {
+    let channels = bag.channels.values_view()
+    let ids = bag.channels.keys_view()
+    for index in 0..channels.len() {
+        let channel = channels[index]
+        if channel.topic != topic { continue }
+        let id = ids[index]
+        let schema = bag.schemas.get(channel.schema_id) ?? fail BagError { message: "$topic: missing schema" }
+        if channel.message_encoding != "cdr" || schema.name != type_name {
+            fail BagError { message: "$topic: expected CDR $type_name, got ${channel.message_encoding} ${schema.name}" }
+        }
+        let samples: Vec<u64> = []
+        for sample_index in 0..bag.messages.len() {
+            if bag.messages[sample_index].channel_id == id { samples.push(sample_index) }
+        }
+        return samples
+    }
+    fail BagError { message: "missing topic $topic" }
+}
