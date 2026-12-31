@@ -1,0 +1,139 @@
+namespace bros.parameters.yaml
+
+priv fn is_separation(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn quoted_end(text: str, start: u64, line: u64) -> u64 fails { Error } {
+    let quote = text.byte(start)
+    let end = start + 1
+    while end < text.len() {
+        let b = text.byte(end)
+        if (b < 32 && b != '\t') || b == 127 {
+            fail .InvalidFile { line, reason: "invalid control character in quoted string" }
+        }
+        if quote == '"' && b == '\\' {
+            if end + 1 == text.len() { break }
+            end += 2
+        } else if b == quote {
+            if quote != '\'' || end + 1 == text.len() || text.byte(end + 1) != '\'' {
+                return end + 1
+            }
+            end += 2
+        } else {
+            end += 1
+        }
+    }
+    fail .InvalidFile { line, reason: "unterminated or multiline quoted string" }
+}
+
+priv fn decode_quoted(text: str, line: u64) -> str fails { Error } {
+    if quoted_end(text, 0, line)? != text.len() {
+        fail .InvalidFile { line, reason: "unexpected text after quoted string" }
+    }
+    if text.byte(0) == '\'' {
+        let body = text[1..(text.len() - 1)].clone()
+        return body.replace("''", "'")
+    }
+    let value = std.json.decode<str>(text) catch {
+        _ => fail .InvalidFile { line, reason: "unsupported or invalid double-quoted string" }
+    }
+    if value.contains("\0") {
+        fail .InvalidFile { line, reason: "NUL is not supported in ROS strings" }
+    }
+    value
+}
+
+priv fn read_scalar(text: str, line: u64) -> bros.parameters.Value fails { Error } {
+    if text.is_empty() { fail .InvalidFile { line, reason: "expected a parameter value" } }
+    if text.starts_with("'") || text.starts_with("\"") {
+        return .String(decode_quoted(text, line)?)
+    }
+    // Match Lyrical's accepted plain booleans, including the YAML 1.1 spellings.
+    match text {
+        "true" | "True" | "TRUE" | "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" =>
+            return .Bool(true),
+        "false" | "False" | "FALSE" | "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" =>
+            return .Bool(false),
+        _ => {},
+    }
+    let start: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    let end = std.text.skip_bytes(text, start, std.text.is_ascii_digit)
+    if end == text.len() && end > start {
+        if end - start > 1 && text.byte(start) == '0' {
+            fail .InvalidFile { line, reason: "leading-zero integers are unsupported" }
+        }
+        let value = std.num.parse_i64(text) catch {
+            _ => fail .InvalidFile { line, reason: "integer is outside the signed 64-bit range" }
+        }
+        return .Integer(value)
+    }
+    if end < text.len() && (text.byte(end) == '.' || text.byte(end) == 'e' || text.byte(end) == 'E') {
+        let value = std.num.parse_f64(text) catch {
+            _ => fail .InvalidFile { line, reason: "expected a finite decimal double" }
+        }
+        if !value.is_finite() { fail .InvalidFile { line, reason: "expected a finite decimal double" } }
+        return .Double(value)
+    }
+    fail .InvalidFile { line, reason: "unsupported scalar; expected a boolean, decimal number, or quoted string" }
+}
+
+priv fn read_flow_array(text: str, line: u64) -> bros.parameters.Value fails { Error } {
+    let result = bros.parameters.Value.NotSet
+    let cursor = std.text.skip_bytes(text, 1, is_separation)
+    while cursor < text.len() {
+        if text.byte(cursor) == ']' {
+            if result is .NotSet { fail .InvalidFile { line, reason: "empty array has no element type" } }
+            if cursor + 1 != text.len() {
+                fail .InvalidFile { line, reason: "unexpected text after array" }
+            }
+            return result
+        }
+        let end = cursor
+        if text.byte(cursor) == '\'' || text.byte(cursor) == '"' {
+            end = quoted_end(text, cursor, line)?
+        } else {
+            while end < text.len() && text.byte(end) != ',' && text.byte(end) != ']' {
+                end += 1
+            }
+        }
+        let token = std.text.trim_bytes(text[cursor..end], is_separation)
+        let item = read_scalar(token, line)?
+        result = append_array(move result, move item, line)?
+        cursor = std.text.skip_bytes(text, end, is_separation)
+        if cursor == text.len() { break }
+        if text.byte(cursor) == ',' {
+            cursor = std.text.skip_bytes(text, cursor + 1, is_separation)
+        } else if text.byte(cursor) != ']' {
+            fail .InvalidFile { line, reason: "expected a comma or closing bracket" }
+        }
+    }
+    fail .InvalidFile { line, reason: "expected a closing bracket on the same line" }
+}
+
+priv fn append_array(move array: bros.parameters.Value, move item: bros.parameters.Value, line: u64)
+    -> bros.parameters.Value fails { Error } {
+    match move (move array, move item) {
+        (.NotSet, .Bool(value)) => .BoolArray([value]),
+        (.NotSet, .Integer(value)) => .IntegerArray([value]),
+        (.NotSet, .Double(value)) => .DoubleArray([value]),
+        (.NotSet, .String(value)) => .StringArray([move value]),
+        (.BoolArray(values), .Bool(value)) => {
+            values.push(value)
+            .BoolArray(move values)
+        },
+        (.IntegerArray(values), .Integer(value)) => {
+            values.push(value)
+            .IntegerArray(move values)
+        },
+        (.DoubleArray(values), .Double(value)) => {
+            values.push(value)
+            .DoubleArray(move values)
+        },
+        (.StringArray(values), .String(value)) => {
+            values.push(move value)
+            .StringArray(move values)
+        },
+        _ => fail .InvalidFile { line, reason: "array elements must have the same scalar type" },
+    }
+}

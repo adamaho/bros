@@ -1,0 +1,240 @@
+namespace bros.parameters.yaml
+
+/// Line numbers refer to the file and start at one.
+pub enum Error {
+    InvalidSelector,
+    InvalidFile { line: u64, reason: str },
+}
+
+priv struct Line {
+    number: u64
+    indent: u64
+    text: str
+}
+
+priv struct Entry {
+    key: str
+    value: str
+}
+
+priv struct Document {
+    lines: Vec<Line>
+    cursor: u64 = 0
+}
+
+/// Read one ROS 2 parameter document. Match the exact node path (with or
+/// without a leading slash), and return its parameters in file order.
+/// Nested node mappings join with `/`; nested parameter mappings join with `.`.
+/// Missing selectors return an empty list. All node sections are validated.
+///
+/// Supports block mappings, finite decimal numbers, ROS booleans, single-line
+/// quoted strings, and nonempty homogeneous block or single-line flow arrays.
+/// Double quotes support JSON escapes; single quotes support doubled quotes.
+/// Wildcards, tags, anchors, aliases, and other general YAML constructs are
+/// outside this subset.
+pub fn parse(text: str, selector: str) -> Vec<bros.parameters.Parameter> fails { Error } {
+    let full_selector = if selector.starts_with("/") { selector.clone() } else { "/$selector" }
+    if !is_node_path(full_selector) { fail .InvalidSelector }
+    let doc = Document { lines: read_lines(text)? }
+    let result: Vec<bros.parameters.Parameter> = []
+    if doc.lines.is_empty() { return result }
+    if doc.lines[0].indent != 0 {
+        fail .InvalidFile { line: doc.lines[0].number, reason: "expected a top-level node mapping" }
+    }
+    let nodes = Set.new<str>()
+    read_nodes(mut doc, "", full_selector, mut nodes, mut result, 0)?
+    result
+}
+
+priv fn read_lines(text: str) -> Vec<Line> fails { Error } {
+    let lines: Vec<Line> = []
+    let started = false
+    let ended = false
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let indent = std.text.skip_bytes(raw, 0, |b| b == ' ')
+        if indent < raw.len() && raw.byte(indent) == '\t' {
+            fail .InvalidFile { line: number, reason: "tab in indentation" }
+        }
+        let body = without_comment(raw[indent..raw.len()], number)?
+        if body.is_empty() { continue }
+        if ended {
+            fail .InvalidFile { line: number, reason: "expected a single YAML document" }
+        }
+        if indent == 0 && body == "---" && !started {
+            started = true
+            continue
+        }
+        if indent == 0 && body == "..." {
+            ended = true
+            continue
+        }
+        started = true
+        lines.push(Line { number, indent, text: move body })
+    }
+    lines
+}
+
+priv fn without_comment(text: str, line: u64) -> str fails { Error } {
+    let end: u64 = 0
+    while end < text.len() {
+        let b = text.byte(end)
+        if b == '#' && (end == 0 || is_separation(text.byte(end - 1))) { break }
+        if b == '"' || b == '\'' {
+            end = quoted_end(text, end, line)?
+        } else {
+            if (b < 32 && b != '\t') || b == 127 {
+                fail .InvalidFile { line, reason: "invalid control character" }
+            }
+            end += 1
+        }
+    }
+    std.text.trim_bytes(text[..end], is_separation)
+}
+
+priv fn is_node_path(path: str) -> bool {
+    if !path.starts_with("/") || path.len() == 1 { return false }
+    let tokens = path.split("/")
+    for index in 1..tokens.len() {
+        let token = tokens[index]
+        if (try bros.validate_node_name(token)).is_err() { return false }
+    }
+    true
+}
+
+priv fn read_entry(row: Line) -> Entry fails { Error } {
+    let text = row.text
+    let quoted = text.starts_with("'") || text.starts_with("\"")
+    let key_end = if quoted {
+        quoted_end(text, 0, row.number)?
+    } else {
+        text.find(":") catch {
+            _ => fail .InvalidFile { line: row.number, reason: "expected a mapping entry" }
+        }
+    }
+    let colon = std.text.skip_bytes(text, key_end, is_separation)
+    if colon == text.len() || text.byte(colon) != ':' ||
+        (colon + 1 < text.len() && !is_separation(text.byte(colon + 1))) {
+        fail .InvalidFile { line: row.number, reason: "expected a colon followed by whitespace or end of line" }
+    }
+    let raw_key = std.text.trim_bytes(text[..key_end], is_separation)
+    let key = if quoted { decode_quoted(raw_key, row.number)? } else { raw_key.clone() }
+    if key.is_empty() {
+        fail .InvalidFile { line: row.number, reason: "empty mapping key" }
+    }
+    if !quoted {
+        for at in 0..key.len() {
+            let b = key.byte(at)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' && b != '/' {
+                fail .InvalidFile { line: row.number, reason: "unsupported unquoted mapping key" }
+            }
+        }
+    }
+    let start = std.text.skip_bytes(text, colon + 1, is_separation)
+    Entry { key: move key, value: text[start..text.len()].clone() }
+}
+
+priv fn has_child(doc: Document, row: Line) -> bool {
+    doc.cursor < doc.lines.len() && doc.lines[doc.cursor].indent > row.indent
+}
+
+priv fn read_nodes(mut doc: Document, prefix: str, selector: str, mut nodes: Set<str>,
+    mut result: Vec<bros.parameters.Parameter>, depth: u64) fails { Error } {
+    let indent = doc.lines[doc.cursor].indent
+    let keys = Set.new<str>()
+    while doc.cursor < doc.lines.len() && doc.lines[doc.cursor].indent >= indent {
+        let row = doc.lines[doc.cursor]
+        check_mapping_row(row, indent, depth)?
+        let entry = read_entry(row)?
+        doc.cursor += 1
+        if !keys.insert(entry.key.clone()) {
+            fail .InvalidFile { line: row.number, reason: "duplicate mapping key" }
+        }
+        if entry.key == "ros__parameters" {
+            if prefix.is_empty() || !nodes.insert(prefix.clone()) {
+                fail .InvalidFile { line: row.number, reason: "expected a unique node path before ros__parameters" }
+            }
+            if entry.value == "{}" { continue }
+            if !entry.value.is_empty() || !has_child(doc, row) {
+                fail .InvalidFile { line: row.number, reason: "expected a ros__parameters mapping" }
+            }
+            let names = Set.new<str>()
+            read_parameters(mut doc, "", prefix == selector, mut names, mut result, depth + 1)?
+        } else {
+            let path = if depth == 0 && entry.key.starts_with("/") {
+                entry.key.clone()
+            } else {
+                "$prefix/${entry.key}"
+            }
+            if !(depth == 0 && path == "/") && !is_node_path(path) {
+                fail .InvalidFile { line: row.number, reason: "expected an exact ROS node or namespace path" }
+            }
+            if !entry.value.is_empty() || !has_child(doc, row) {
+                fail .InvalidFile { line: row.number, reason: "expected a nested node or ros__parameters mapping" }
+            }
+            let next_prefix = if path == "/" { "" } else { path.clone() }
+            read_nodes(mut doc, next_prefix, selector, mut nodes, mut result, depth + 1)?
+        }
+    }
+}
+
+priv fn check_mapping_row(row: Line, indent: u64, depth: u64) fails { Error } {
+    if row.indent != indent {
+        fail .InvalidFile { line: row.number, reason: "inconsistent mapping indentation" }
+    }
+    if depth >= 64 {
+        fail .InvalidFile { line: row.number, reason: "mapping nesting exceeds 64 levels" }
+    }
+}
+
+priv fn read_parameters(mut doc: Document, prefix: str, selected: bool, mut names: Set<str>,
+    mut result: Vec<bros.parameters.Parameter>, depth: u64) fails { Error } {
+    let indent = doc.lines[doc.cursor].indent
+    let keys = Set.new<str>()
+    while doc.cursor < doc.lines.len() && doc.lines[doc.cursor].indent >= indent {
+        let row = doc.lines[doc.cursor]
+        check_mapping_row(row, indent, depth)?
+        let entry = read_entry(row)?
+        doc.cursor += 1
+        if !keys.insert(entry.key.clone()) {
+            fail .InvalidFile { line: row.number, reason: "duplicate mapping key" }
+        }
+        let name = if prefix.is_empty() { entry.key.clone() } else { "$prefix.${entry.key}" }
+        let block_array = entry.value.is_empty() && doc.cursor < doc.lines.len() &&
+            doc.lines[doc.cursor].indent >= indent && is_array_item(doc.lines[doc.cursor].text)
+        if entry.value.is_empty() && !block_array && has_child(doc, row) {
+            read_parameters(mut doc, name, selected, mut names, mut result, depth + 1)?
+            continue
+        }
+        let value = if block_array {
+            read_block_array(mut doc)?
+        } else if entry.value.starts_with("[") {
+            read_flow_array(entry.value, row.number)?
+        } else {
+            read_scalar(entry.value, row.number)?
+        }
+        if !names.insert(name.clone()) {
+            fail .InvalidFile { line: row.number, reason: "duplicate flattened parameter name" }
+        }
+        if selected { result.push(bros.parameters.Parameter { name: move name, value: move value }) }
+    }
+}
+
+priv fn is_array_item(text: str) -> bool {
+    text == "-" || (text.starts_with("-") && is_separation(text.byte(1)))
+}
+
+priv fn read_block_array(mut doc: Document) -> bros.parameters.Value fails { Error } {
+    let indent = doc.lines[doc.cursor].indent
+    let result = bros.parameters.Value.NotSet
+    while doc.cursor < doc.lines.len() {
+        let item = doc.lines[doc.cursor]
+        if item.indent != indent || !is_array_item(item.text) { break }
+        let token = std.text.trim_bytes(item.text[1..item.text.len()], is_separation)
+        let value = read_scalar(token, item.number)?
+        result = append_array(move result, move value, item.number)?
+        doc.cursor += 1
+    }
+    result
+}

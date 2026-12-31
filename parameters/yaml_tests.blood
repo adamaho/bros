@@ -1,0 +1,105 @@
+namespace bros.parameters.yaml
+
+test "Lyrical node namespaces and nested parameter mappings select exactly" {
+    // Scoped forms from Lyrical rcl_yaml_param_parser's correct_config and root_ns fixtures.
+    let text = """
+        # Example ROS parameter file
+        ---
+        lidar_ns:
+          lidar_1:
+            ros__parameters:
+              id: 10
+              ports: [2438, 2439, 2440]
+              driver1:
+                bk_sensor_specs: [12.1, -2.3, 5.2, 9.0]
+              is_front: true
+          lidar_2:
+            ros__parameters:
+              id: 992147483647
+              is_back: false
+        /:
+          my_node:
+            ros__parameters:
+              param_name: 'value'
+        ...
+        """
+    let lidar = parse(text, "/lidar_ns/lidar_1")?
+    assert lidar.len() == 4
+    assert lidar[0].name == "id"
+    assert lidar[0].value is .Integer(10)
+    assert lidar[1].name == "ports"
+    let .IntegerArray(ports) = lidar[1].value else { assert false; return }
+    assert ports == [2438, 2439, 2440]
+    assert lidar[2].name == "driver1.bk_sensor_specs"
+    let .DoubleArray(specs) = lidar[2].value else { assert false; return }
+    assert specs == [12.1, -2.3, 5.2, 9.0]
+    assert lidar[3].name == "is_front"
+    assert lidar[3].value is .Bool(true)
+
+    let back = parse(text, "lidar_ns/lidar_2")?
+    assert back.len() == 2
+    assert back[0].value is .Integer(992147483647)
+    assert back[1].value is .Bool(false)
+    assert parse(text, "lidar_1")?.is_empty()
+    assert parse(text, "/lidar_ns")?.is_empty()
+    let root = parse(text, "/my_node")?
+    assert root.len() == 1
+    assert root[0].name == "param_name"
+    assert root[0].value is .String("value")
+}
+
+test "quoted values and homogeneous arrays preserve ROS types" {
+    // The quoted numeric string is also exercised by Lyrical's string_array_with_quoted_number fixture.
+    let text = r#"/robot/initial_params_node:
+  ros__parameters:
+    sa2: ["and", "7"]
+    label: 'it''s café #1: [ok]' # comment
+    flags:
+    - on
+    - FALSE
+    strings:
+      - "a, b] # c"
+      - "line\n\"quoted\""
+      - ""
+    angle: -.25e1
+    maximum: +9223372036854775807
+    minimum: -9223372036854775808
+"#
+    let params = parse(text, "/robot/initial_params_node")?
+    assert params.len() == 7
+    let .StringArray(sa2) = params[0].value else { assert false; return }
+    assert sa2 == ["and", "7"]
+    assert params[1].value is .String("it's café #1: [ok]")
+    let .BoolArray(flags) = params[2].value else { assert false; return }
+    assert flags == [true, false]
+    let .StringArray(strings) = params[3].value else { assert false; return }
+    assert strings == ["a, b] # c", "line\n\"quoted\"", ""]
+    let .Double(angle) = params[4].value else { assert false; return }
+    assert angle == -2.5
+    assert params[5].value is .Integer(std.i64.MAX)
+    assert params[6].value is .Integer(std.i64.MIN)
+    assert parse(text, "/initial_params_node")?.is_empty()
+}
+
+test "invalid or unsupported parameter YAML reports the file line" {
+    for value in ["[]", "[true, 1]", "[1, 2.0]", "[1,,2]", "[[1]]", "[1", "null",
+        "plain", "!tag 1", "&anchor 1", "*alias", "|", "{a: 1}", "012", "1e", "1e999",
+        "9223372036854775808", "", "'missing", "'ok'junk"] {
+        let text = "# comment\nnode:\n  ros__parameters:\n    value: $value\n"
+        assert (try parse(text, "/other")) is .Err(.InvalidFile { line: 4, .. })
+    }
+    assert (try parse("node:\n  ros__parameters:\n    a:\n      - 1\n      - true", "node"))
+        is .Err(.InvalidFile { line: 5, .. })
+    assert (try parse("node:\n  ros__parameters:\n    a: true\n   b: 3", "node"))
+        is .Err(.InvalidFile { line: 4, .. })
+    assert (try parse("node:\n  ros__parameters:\n\tvalue: 1", "node"))
+        is .Err(.InvalidFile { line: 3, .. })
+    assert (try parse("node:\n  ros__parameters:\n    a.b: 1\n    a:\n      b: 2", "node"))
+        is .Err(.InvalidFile { line: 5, .. })
+    assert (try parse("node:\n  ros__parameters: {}\n---\nnode:\n  ros__parameters: {}", "node"))
+        is .Err(.InvalidFile { line: 3, .. })
+    assert (try parse("/**:\n  ros__parameters:\n    a: 1", "node"))
+        is .Err(.InvalidFile { line: 1, .. })
+    assert (try parse("node:\n  ros__parameters: {}", "/**")) is .Err(.InvalidSelector)
+    assert parse("node:\n  ros__parameters: {}", "node")?.is_empty()
+}
