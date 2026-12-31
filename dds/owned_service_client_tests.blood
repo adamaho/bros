@@ -1,0 +1,75 @@
+namespace bros.dds
+
+test "discovered service matches the same participant and never dispatches to a second reader" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let owner = bros.EndpointOwner { name: "service_test", node_namespace: "/" }
+        let name = "/matching_service"
+        let type_name = "std_srvs/srv/Empty"
+        let domain: u32 = 7
+        let slot: u64 = 9
+        let client = OwnedServiceClient.new_discovered(domain, slot, name, type_name, owner)?
+        let sockets = bind_multi_sockets(client.state.slots)?
+        defer close_loopback_sockets(move sockets)
+        let unrelated = OwnedService.open(domain, 20, slot, slot, name, "std_srvs/srv/Trigger", 1, owner)?
+        defer unrelated.close()
+        admit_test_service(mut client, sockets, unrelated)?
+        for _ in 0..4 {
+            let _ = unrelated.poll()?
+            poll_multi_participant(mut client.state, sockets)?
+        }
+        assert unique_service_server(client.state)?.is_none()
+
+        let first = OwnedService.open(domain, 21, slot, slot, name, type_name, 1, owner)?
+        defer first.close()
+        admit_test_service(mut client, sockets, first)?
+        for _ in 0..8 {
+            let _ = first.poll()?
+            poll_multi_participant(mut client.state, sockets)?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let .Some(route) = unique_service_server(client.state)? else { assert false; return }
+        assert route.request_reader == first.state.endpoints[0].session.endpoint_guid()
+        assert route.reply_writer == first.state.endpoints[1].session.endpoint_guid()
+        assert !update_service_candidate(mut client, std.sys.Clock.now())?
+        std.sys.Clock.sleep(std.time.nanos(ANNOUNCE_NS))
+        assert update_service_candidate(mut client, std.sys.Clock.now())?
+        let related = bros.services.request_related_identity(client.response_reader_guid())
+        let payload = bros.std_srvs.srv.EmptyRequest {}.encode()
+        let .Some(request) = client.send_discovered_request(sockets.user, payload, related, .None)? else { assert false; return }
+        assert client.expect_reply(request)
+        let _ = first.poll()?
+        let .Some(received) = first.take_request() else { assert false; return }
+        assert received.identity.writer_guid == request.writer_guid
+        assert received.identity.sequence_number == request.sequence_number
+        assert first.take_request().is_none()
+        assert unrelated.take_request().is_none()
+
+        let second = OwnedService.open(domain, 22, slot, slot, name, type_name, 1, owner)?
+        defer second.close()
+        admit_test_service(mut client, sockets, second)?
+        for _ in 0..8 {
+            let _ = first.poll()?
+            let _ = second.poll()?
+            poll_multi_participant(mut client.state, sockets)?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let ambiguous = try {
+            let _ = client.send_discovered_request(sockets.user, payload, related, .None)?
+            false
+        } catch {
+            AmbiguousServiceServer {} => true,
+            _ => ?,
+        }
+        assert ambiguous
+        assert (try unique_service_server(client.state)).is_err()
+        assert first.take_request().is_none()
+        assert second.take_request().is_none()
+    }
+}
+
+priv fn admit_test_service(mut client: OwnedServiceClient, sockets: LoopbackSockets, server: OwnedService)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let state = server.state
+    let packet = state.sedp.participant_packet(state.domain, state.slot, 1)?
+    observe_discovered_peer(mut client.state, sockets.meta, state.slot, state.local, packet, std.sys.Clock.now())?
+}

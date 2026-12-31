@@ -7,6 +7,7 @@ pub linear struct SerializedClient {
     priv calls: ClientCorrelation
     priv writer: ServiceSockets
     priv reader: Option<ServiceSockets>
+    priv listener: Option<bros.rtps.LoopbackSpdpListener> = .None
     priv last_request_sequence: i64
 }
 
@@ -42,19 +43,40 @@ pub fn SerializedClient.open_owned(domain: u32, slot: u64, peer_request_slot: u6
 ) -> SerializedClient from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
     let wire = bros.dds.OwnedServiceClient.new(domain, slot, peer_request_slot, peer_reply_slot, name, type_name, max_pending, owner)?
     let writer = bind_service_sockets(wire.local_ports())?
+    owned_serialized_client(move wire, move writer, max_pending, .None)
+}
+
+/// Discover a single server participant over loopback multicast and its
+/// matching DDS service endpoints. Allow one request in flight.
+pub fn SerializedClient.open_discovered(domain: u32, slot: u64, name: str, type_name: str, owner: bros.EndpointOwner)
+    -> SerializedClient from {}
+    needs { std.sys.Net, std.sys.Random, std.os.Libc, bros.rtps.SpdpSocket }
+    fails { bros.TransportError, std.sys.IoError, std.Overflow } {
+    let wire = bros.dds.OwnedServiceClient.new_discovered(domain, slot, name, type_name, owner)?
+    let writer = bind_service_sockets(wire.local_ports())?
+    errdefer close_service_sockets(move writer)
+    wire.enable_discovery(writer.meta)?
+    let listener = bros.rtps.LoopbackSpdpListener.open(domain, slot)?
+    owned_serialized_client(move wire, move writer, 1, .Some(move listener))
+}
+
+priv fn owned_serialized_client(move wire: bros.dds.OwnedServiceClient, move writer: ServiceSockets, max_pending: u64,
+    move listener: Option<bros.rtps.LoopbackSpdpListener>)
+    -> SerializedClient from {} {
     SerializedClient {
         client: Client { id: std.sync.next_unique_id() },
         transport: .Some(.Owned(move wire)),
         calls: ClientCorrelation.new(max_pending),
         writer: move writer,
-        reader: .None,
+        reader: .None, listener: move listener,
         last_request_sequence: 0,
     }
 }
 
 /// Release the socket pairs and discard all outstanding calls.
 pub fn SerializedClient.close(move client: SerializedClient) needs { std.sys.Net } {
-    let SerializedClient { writer, reader, .. } = move client
+    let SerializedClient { writer, reader, listener, .. } = move client
+    if move listener is .Some(spdp) { spdp.close() }
     if move reader is .Some(split_reader) { close_service_sockets(move split_reader) }
     close_service_sockets(move writer)
 }
@@ -72,6 +94,16 @@ pub fn SerializedClient.poll(mut client: SerializedClient) -> bool needs { std.s
         },
         .Owned(wire) => {
             defer { client.transport = .Some(.Owned(move wire)) }
+            if move std.mem.take(mut client.listener) is .Some(listener) {
+                defer {
+                    let previous = std.mem.replace(mut client.listener, .Some(move listener))
+                    if move previous is .Some(stale) { stale.close() }
+                }
+                return wire.poll_discovered(client.writer.meta, client.writer.user, mut listener) catch {
+                    bros.dds.AmbiguousServiceServer {} => fail .AmbiguousServer,
+                    _ => fail .Unavailable,
+                }
+            }
             wire.poll(client.writer.meta, client.writer.user) catch { _ => fail .Unavailable }
         },
     }
@@ -117,7 +149,14 @@ priv fn send_serialized_request(mut client: SerializedClient, payload: [u8],
         .Owned(wire) => {
             defer { client.transport = .Some(.Owned(move wire)) }
             let related = request_related_identity(wire.response_reader_guid())
-            let published = wire.send_request(client.writer.meta, client.writer.user, payload, related, deadline) catch { _ => fail .Unavailable }
+            let published = if client.listener.is_some() {
+                wire.send_discovered_request(client.writer.user, payload, related, deadline) catch {
+                    bros.dds.AmbiguousServiceServer {} => fail .AmbiguousServer,
+                    _ => fail .Unavailable,
+                }
+            } else {
+                wire.send_request(client.writer.meta, client.writer.user, payload, related, deadline) catch { _ => fail .Unavailable }
+            }
             let .Some(identity) = published else { return .None }
             client.last_request_sequence = identity.sequence_number
             let id = track_serialized_request(mut client.calls, client.client, identity, related.writer_guid)?

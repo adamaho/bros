@@ -4,7 +4,18 @@ namespace bros.dds
 /// that share a participant and a socket pair.
 pub struct OwnedServiceClient {
     priv state: MultiParticipant
+    priv candidate: Option<(ServiceServerRoute, u64)> = .None
+    priv reply_writer: Option<[u8; 16]> = .None
 }
+
+@derive(Copy, Eq)
+priv struct ServiceServerRoute {
+    request_reader: [u8; 16]
+    reply_writer: [u8; 16]
+}
+
+@derive(Copy)
+pub struct AmbiguousServiceServer {}
 
 pub fn OwnedServiceClient.new(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
     name: str, type_name: str, depth: u64, owner: bros.EndpointOwner,
@@ -12,6 +23,25 @@ pub fn OwnedServiceClient.new(domain: u32, slot: u64, peer_request_slot: u64, pe
     OwnedServiceClient {
         state: new_fixed_owned_service_participant(domain, slot, peer_request_slot, peer_reply_slot, name, type_name, depth, owner, true)?,
     }
+}
+
+/// Create a service client with no configured peer slots. Pump its multicast
+/// listener with `poll_discovered` before dispatching a request.
+pub fn OwnedServiceClient.new_discovered(domain: u32, slot: u64, name: str, type_name: str, owner: bros.EndpointOwner)
+    -> OwnedServiceClient needs { std.sys.Random } fails { bros.TransportError } {
+    OwnedServiceClient {
+        state: new_owned_service_participant(domain, slot, [], name, type_name, 1, owner, true, false)?,
+    }
+}
+
+pub fn OwnedServiceClient.enable_discovery(mut client: OwnedServiceClient, meta: std.os.Fd)
+    needs { std.sys.Net, std.os.Libc } fails { bros.TransportError } {
+    if !client.state.dynamic ||
+        (bros.addressing.discovery_unicast_slot(client.state.domain.to_u64(), client.state.slots.local.discovery) ?? .None)
+            != .Some(client.state.slot) {
+        fail .Backend { message: "service discovery requires an unconfigured participant with a discoverable local slot" }
+    }
+    client.state.spdp_multicast = .Some(configure_loopback_spdp(meta, client.state.domain)?.destination)
 }
 
 pub fn OwnedServiceClient.local_ports(client: OwnedServiceClient) -> bros.addressing.UnicastPorts {
@@ -24,6 +54,59 @@ pub fn OwnedServiceClient.poll(mut client: OwnedServiceClient, meta: std.os.Fd, 
     owned_service_matched(client.state)
 }
 
+pub fn OwnedServiceClient.poll_discovered(mut client: OwnedServiceClient, meta: std.os.Fd, user: std.os.Fd,
+    mut listener: bros.rtps.LoopbackSpdpListener) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError, AmbiguousServiceServer } {
+    if !client.state.dynamic || !listener.matches(client.state.domain, client.state.slot) {
+        fail .Backend { message: "service discovery requires a listener for the same domain and local slot" }
+    }
+    poll_multi_discovery_fds(mut client.state, meta, user, mut listener, true)?
+    update_service_candidate(mut client, std.sys.Clock.now())?
+}
+
+priv fn update_service_candidate(mut client: OwnedServiceClient, now: u64) -> bool fails { AmbiguousServiceServer } {
+    let route = unique_service_server(client.state)?
+    let .Some(candidate) = route else {
+        client.candidate = .None
+        return false
+    }
+    if client.candidate is .Some((previous, since)) && candidate == previous {
+        // Allow a discovery cycle for concurrent participants to announce
+        // their endpoints before committing to the only match seen so far.
+        return now.saturating_sub(since) >= ANNOUNCE_NS
+    }
+    client.candidate = .Some((candidate, now))
+    false
+}
+
+priv fn unique_service_server(state: MultiParticipant) -> Option<ServiceServerRoute> fails { AmbiguousServiceServer } {
+    let reply = state.endpoints[0]
+    let request = state.endpoints[1]
+    let request_match: Option<(u64, [u8; 16])> = .None
+    let reply_match: Option<(u64, [u8; 16])> = .None
+    for index in 0..state.peers.len() {
+        for endpoint in request.matches[index].endpoints() {
+            if request_match.is_some() { fail AmbiguousServiceServer {} }
+            request_match = .Some((index, endpoint.endpoint_guid))
+        }
+        for endpoint in reply.matches[index].endpoints() {
+            if reply_match.is_some() { fail AmbiguousServiceServer {} }
+            reply_match = .Some((index, endpoint.endpoint_guid))
+        }
+    }
+    let .Some((request_peer, request_reader)) = request_match else { return .None }
+    let .Some((reply_peer, reply_writer)) = reply_match else { return .None }
+    if request_peer != reply_peer { return .None }
+    if (state.peers.any { peer => !peer.remote.publications.reader.caught_up() || !peer.remote.subscriptions.reader.caught_up() }) {
+        return .None
+    }
+    let .Some(writer) = request.session.writer else { return .None }
+    if !reply.matches[reply_peer].acked() || !(writer.readers.any { reader => reader.guid == request_reader }) {
+        return .None
+    }
+    .Some(ServiceServerRoute { request_reader, reply_writer })
+}
+
 pub fn OwnedServiceClient.response_reader_guid(client: OwnedServiceClient) -> [u8; 16] {
     client.state.endpoints[0].session.endpoint_guid()
 }
@@ -32,17 +115,46 @@ pub fn OwnedServiceClient.send_request(mut client: OwnedServiceClient, meta: std
     payload: [u8], related: bros.rtps.SampleIdentity,
     deadline: Option<(std.time.Timer, u64)>) -> Option<bros.rtps.SampleIdentity>
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    if client.state.dynamic {
+        fail .Backend { message: "dynamic DDS service calls require a discovered server route" }
+    }
     validate_session_sample(client.state.endpoints[1].session, payload.len(), true)?
     poll_multi_participant_fds(mut client.state, meta, user)?
+    publish_owned_request(mut client, user, payload, related, deadline, .None)?
+}
+
+/// Dispatch to the unique discovered reader. The destination is retained in
+/// reliable history so a late joiner cannot receive the request during repair.
+pub fn OwnedServiceClient.send_discovered_request(mut client: OwnedServiceClient, user: std.os.Fd,
+    payload: [u8], related: bros.rtps.SampleIdentity, deadline: Option<(std.time.Timer, u64)>)
+    -> Option<bros.rtps.SampleIdentity> needs { std.sys.Net, std.sys.Clock }
+    fails { bros.TransportError, AmbiguousServiceServer } {
+    validate_session_sample(client.state.endpoints[1].session, payload.len(), true)?
+    let .Some(route) = unique_service_server(client.state)? else {
+        fail bros.TransportError.Backend { message: "DDS service server is no longer matched" }
+    }
+    if !(client.candidate is .Some((candidate, since)) && candidate == route
+        && std.sys.Clock.now().saturating_sub(since) >= ANNOUNCE_NS) {
+        fail bros.TransportError.Backend { message: "DDS service discovery has not settled" }
+    }
+    let sent = publish_owned_request(mut client, user, payload, related, deadline, .Some(route.request_reader))?
+    if sent.is_some() { client.reply_writer = .Some(route.reply_writer) }
+    sent
+}
+
+priv fn publish_owned_request(mut client: OwnedServiceClient, user: std.os.Fd, payload: [u8],
+    related: bros.rtps.SampleIdentity, deadline: Option<(std.time.Timer, u64)>, reader: Option<[u8; 16]>)
+    -> Option<bros.rtps.SampleIdentity> needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     let .Some(sequence_number) = send_session_sample(mut client.state.endpoints[1].session,
-        user, payload, .Some(related), .None, deadline)? else { return .None }
+        user, payload, .Some(related), .None, deadline, false, reader)? else { return .None }
     .Some(bros.rtps.SampleIdentity {
         writer_guid: client.state.endpoints[1].session.endpoint_guid(), sequence_number,
     })
 }
 
 pub fn OwnedServiceClient.expect_reply(mut client: OwnedServiceClient, identity: bros.rtps.SampleIdentity) -> bool {
-    client.state.endpoints[0].session.expect_reply(identity)
+    let writer = client.reply_writer
+    client.state.endpoints[0].session.expect_reply(identity, writer)
 }
 
 pub fn OwnedServiceClient.take_reply(mut client: OwnedServiceClient, meta: std.os.Fd, user: std.os.Fd, sequence: i64)

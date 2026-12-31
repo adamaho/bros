@@ -24,6 +24,7 @@ priv struct ServiceTarget {
     type_name: str,
     peer_request_slot: u64,
     response_timeout_ns: Option<u64> = .None,
+    discover_peers: bool = false,
 }
 
 priv struct ServiceCommand {
@@ -32,9 +33,10 @@ priv struct ServiceCommand {
 }
 
 priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
-    let usage = UsageError { message: "expected service call NAME TYPE [REQUEST | --stdin] [--timeout SECONDS] [--blood-peer]" }
+    let usage = UsageError { message: "expected service call NAME TYPE [REQUEST | --stdin] [--timeout SECONDS] [--discover-peers | --blood-peer]" }
     if args.len() < 4 || args[1] != "call" { fail usage }
     let blood_peer = false
+    let discover_peers = false
     let stdin = false
     let response_timeout_ns: Option<u64> = .None
     let operands: Vec<str> = []
@@ -50,6 +52,7 @@ priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
         }
         match arg {
             "--blood-peer" if !blood_peer => blood_peer = true,
+            "--discover-peers" if !discover_peers => discover_peers = true,
             "--stdin" if !stdin => stdin = true,
             _ => {
                 if (arg.starts_with("--") && !arg.starts_with("---")) || operands.len() == 3 { fail usage }
@@ -59,6 +62,9 @@ priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
         at += 1
     }
     if operands.len() < 2 || (stdin && operands.len() == 3) { fail usage }
+    if blood_peer && discover_peers {
+        fail UsageError { message: "--discover-peers and --blood-peer cannot be used together" }
+    }
 
     let operand = operands[0]
     let name = if operand.starts_with("/") { operand.clone() } else { "/$operand" }
@@ -76,7 +82,7 @@ priv fn parse_service_command(args: [str]) -> Command fails { UsageError } {
         name,
         type_name: type_name.clone(),
         peer_request_slot: if blood_peer { peer_slot } else { 0 },
-        response_timeout_ns,
+        response_timeout_ns, discover_peers,
     }
     if stdin { return .ServiceStdin(move target) }
     let input = if operands.len() == 3 { operands[2] } else { "{}" }
@@ -232,10 +238,26 @@ priv fn format_service_time(stamp: bros.builtin_interfaces.msg.Time) -> str {
 }
 
 priv fn call_service(command: ServiceCommand)
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
-    fails { UsageError, bros.TransportError, ServiceCallError, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { UsageError, bros.TransportError, ServiceCallError, std.sys.IoError, std.Overflow } {
     let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
+    if command.target.discover_peers {
+        let output = provide { bros.rtps.SpdpSocket.Live } { query_discovered_service(domain, command)? }
+        std.sys.Stdio.write_out(output)?
+        return
+    }
     std.sys.Stdio.write_out(query_service(domain, command)?)?
+}
+
+priv fn query_discovered_service(domain: u32, command: ServiceCommand) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc, bros.rtps.SpdpSocket }
+    fails { bros.TransportError, ServiceCallError, std.sys.IoError, std.Overflow } {
+    let timer = std.time.Timer.start()
+    let target = command.target
+    let owner = bros.EndpointOwner { name: "bros_service_call", node_namespace: "/" }
+    let client = bros.services.SerializedClient.open_discovered(domain, 9, target.name, target.type_name, owner)?
+    defer client.close()
+    request_service(mut client, timer, command)?
 }
 
 priv fn query_service(domain: u32, command: ServiceCommand) -> str
@@ -255,11 +277,18 @@ priv fn request_service(mut client: bros.services.SerializedClient, timer: std.t
     let call_error = ServiceCallError { message: "service call failed (${target.name})" }
     let timeout = ServiceCallError { message: "timed out waiting for service (${target.name})" }
     let invalid = ServiceCallError { message: "invalid service request (${target.name})" }
-    let ready = wait_service_discovery(timer, SERVICE_TIMEOUT_NS) { client.poll()? } catch { _ => fail call_error }
+    let ambiguous = ServiceCallError { message: "multiple matching service endpoints (${target.name})" }
+    let ready = wait_service_discovery(timer, SERVICE_TIMEOUT_NS) { client.poll()? } catch {
+        bros.services.Error.AmbiguousServer => fail ambiguous,
+        _ => fail call_error,
+    }
     if !ready { fail timeout }
     let request = prepare_service_request(command.request) catch { _ => fail invalid }
     let bytes = service_request_payload(request) catch { _ => fail invalid }
-    let pending = client.send_request_before(bytes, timer, SERVICE_TIMEOUT_NS) catch { _ => fail call_error }
+    let pending = client.send_request_before(bytes, timer, SERVICE_TIMEOUT_NS) catch {
+        bros.services.Error.AmbiguousServer => fail ambiguous,
+        _ => fail call_error,
+    }
     let .Some(id) = pending else { fail timeout }
     let (reply_timer, reply_budget_ns) = if target.response_timeout_ns is .Some(budget_ns) {
         (std.time.Timer.start(), budget_ns)

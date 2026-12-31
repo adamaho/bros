@@ -3,19 +3,36 @@ namespace bros.dds
 priv fn poll_multi_discovery(mut state: MultiParticipant, sockets: LoopbackSockets,
     mut listener: bros.rtps.LoopbackSpdpListener)
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    poll_multi_discovery_fds(mut state, sockets.meta, sockets.user, mut listener, false)?
+}
+
+priv fn poll_multi_discovery_fds(mut state: MultiParticipant, meta: std.os.Fd, user: std.os.Fd,
+    mut listener: bros.rtps.LoopbackSpdpListener, require_all_peers: bool)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     let now = std.sys.Clock.now()
     expire_multi_peers(mut state, now)
     let _ = listener.poll(SESSION_POLL_BUDGET) { slot, prefix, raw =>
-        observe_discovered_peer(mut state, sockets.meta, slot, prefix, raw, now) catch {
+        if require_all_peers {
+            if (state.slots.peers.find_index { peer => peer.slot == slot }) is .Some(index) {
+                let peer = state.peers[index]
+                if peer.last_spdp.is_some() && peer.last_peer_prefix != .Some(prefix) {
+                    fail bros.TransportError.Backend { message: "conflicting service peer announcements for loopback slot $slot" }
+                }
+            } else if state.peers.len() == MULTI_PEER_LIMIT && (state.peers.all { peer => peer.last_spdp.is_some() }) {
+                fail bros.TransportError.Backend { message: "service peer discovery capacity exhausted" }
+            }
+        }
+        observe_discovered_peer(mut state, meta, slot, prefix, raw, now) catch {
             std.Malformed { .. } => return,
             _ => ?,
         }
     } catch {
         std.sys.IoError { kind, path } => fail .Backend { message: "SPDP discovery: ${kind.message()} ($path)" },
         std.Overflow { .. } => fail .Backend { message: "SPDP discovery: port or sequence out of range" },
+        _ => ?,
     }
     // Refresh unicast routing after admission so new peers can progress immediately.
-    poll_multi_participant(mut state, sockets)?
+    poll_multi_participant_fds(mut state, meta, user)?
 }
 
 priv fn observe_discovered_peer(mut state: MultiParticipant, meta: std.os.Fd, slot: u64,

@@ -55,6 +55,33 @@ test "service call rejects invalid and duplicate timeouts as usage errors" {
     assert (try parse_command(["service", "call", "/reset", service, "--wait-for-service-timeout=1"])).is_err()
 }
 
+test "service call discovery is opt-in and preserves request prevalidation" {
+    let service = "std_srvs/srv/SetBool"
+    let direct = test_service_command(["service", "call", "/enabled", service.clone()])?
+    assert !direct.target.discover_peers
+    let discovered = test_service_command(["service", "call", "--discover-peers", "/enabled",
+        service.clone(), "{data: true}", "--timeout=0.1"])?
+    assert discovered.target.discover_peers
+    assert discovered.target.response_timeout_ns == .Some(100_000_000)
+    assert discovered.request is .SetBool(true)
+    for args in [
+        ["service", "call", "/enabled", service.clone(), "--discover-peers", "--blood-peer"],
+        ["service", "call", "/enabled", service.clone(), "--discover-peers", "--discover-peers"],
+        ["service", "call", "/enabled", service.clone(), "--discover-peers", "{data: unknown}"],
+        ["service", "call", "/enabled", "unknown/srv/Type", "--discover-peers", "--stdin"],
+    ] {
+        assert (try parse_command(args)).is_err()
+    }
+    let .ServiceStdin(target) = parse_command(["service", "call", "/enabled", service, "--discover-peers", "--stdin"])?
+        else { assert false; return }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("data: true")
+        let piped = read_service_stdin(move target)?
+        assert piped.target.discover_peers
+        assert piped.request is .SetBool(true)
+    }
+}
+
 test "service call accepts flow and block boolean mappings and rejects invalid invocations" {
     let set = "std_srvs/srv/SetBool"
     for input in ["{data: true}", "{\"data\": True}", "---\ndata: YES # enable\n"] {
