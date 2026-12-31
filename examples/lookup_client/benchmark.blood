@@ -100,7 +100,7 @@ priv fn check_benchmark_child(label: str, mut child: std.sys.IoChild)
     }
 }
 
-priv fn run_benchmark(blood_peer: bool) -> bool
+priv fn run_benchmark(blood_peer: bool, fast_client: bool, fast_server: bool) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process }
     fails { ExampleError, bros.NameError, bros.TransportError, bros.services.Error, std.sys.IoError } {
     let command = if blood_peer {
@@ -108,7 +108,10 @@ priv fn run_benchmark(blood_peer: bool) -> bool
     } else {
         std.sys.command("$STOCK_TF2/buffer_server")
     }
-    if blood_peer { command.args = ["--blood-peer", "--benchmark"] }
+    if blood_peer {
+        command.args = ["--blood-peer", "--benchmark"]
+        if fast_server { command.args.push("--server-poll-1ms") }
+    }
     let options = std.sys.SpawnOptions {
         stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
     }
@@ -117,8 +120,12 @@ priv fn run_benchmark(blood_peer: bool) -> bool
 
     let peer = if blood_peer { "Blood" } else { "stock Lyrical C++" }
     std.sys.Stdio.write_out("LookupTransform $peer: one client, one goal at a time, domain 0\n")?
+    let client_poll_ms = if fast_client { "1" } else { "10" }
+    let server_poll_ms = if !blood_peer { "stock" } else if fast_server { "1" } else { "10" }
+    std.sys.Stdio.write_out("requested poll sleep (ms): client=$client_poll_ms server=$server_poll_ms\n")?
     let client = open_client(blood_peer, 9)?
     defer client.close()
+    if fast_client { client.use_fast_benchmark_poll() }
     let timer = std.time.Timer.start()
     while !client.poll()? {
         check_benchmark_child("buffer_server", mut server)?
@@ -145,10 +152,22 @@ priv fn run_benchmark(blood_peer: bool) -> bool
     passed
 }
 
-priv fn benchmark_main(blood_peer: bool) -> u8
+priv fn benchmark_main(blood_peer: bool, args: [str]) -> u8
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    let fast_client = false
+    let fast_server = false
+    for arg in args {
+        match arg {
+            "--client-poll-1ms" if !fast_client => { fast_client = true },
+            "--server-poll-1ms" if blood_peer && !fast_server => { fast_server = true },
+            _ => {
+                std.sys.Stdio.eprintln("Usage: lookup-client --benchmark-stock|--benchmark-blood [--client-poll-1ms] [--server-poll-1ms (Blood only)]")
+                return 2
+            },
+        }
+    }
     try {
-        if run_benchmark(blood_peer)? { 0 } else { 1 }
+        if run_benchmark(blood_peer, fast_client, fast_server)? { 0 } else { 1 }
     } catch {
         ExampleError.Failed { message } | bros.TransportError.Backend { message } => {
             std.sys.Stdio.eprintln("LookupTransform benchmark: $message")

@@ -7,6 +7,7 @@ pub linear struct LookupTransformClient {
     priv goal: bros.services.SerializedClient
     priv result: bros.services.SerializedClient
     priv cancel: bros.services.SerializedClient
+    priv poll_ns: u64
 }
 
 @derive(Copy)
@@ -63,11 +64,11 @@ priv fn open_lookup_client(action_name: str, domain: u32, first_slot: u64, peers
     let (cancel_request, cancel_reply) = peers[2]
     let cancel = bros.services.SerializedClient.open(domain, first_slot + 4, cancel_request, cancel_reply,
         "$prefix/cancel_goal", "action_msgs/srv/CancelGoal", 1)?
-    LookupTransformClient { goal: move goal, result: move result, cancel: move cancel }
+    LookupTransformClient { goal: move goal, result: move result, cancel: move cancel, poll_ns: LOOKUP_CLIENT_POLL_NS }
 }
 
 pub fn LookupTransformClient.close(move client: LookupTransformClient) needs { std.sys.Net } {
-    let LookupTransformClient { goal, result, cancel } = move client
+    let LookupTransformClient { goal, result, cancel, poll_ns: _ } = move client
     cancel.close()
     result.close()
     goal.close()
@@ -85,12 +86,17 @@ pub fn LookupTransformClient.poll(mut client: LookupTransformClient) -> bool
 
 priv const LOOKUP_CLIENT_POLL_NS: u64 = 10_000_000
 
+/// Opt in to 1 ms service polling for the LookupTransform benchmark.
+pub fn LookupTransformClient.use_fast_benchmark_poll(mut client: LookupTransformClient) {
+    client.poll_ns = 1_000_000
+}
+
 priv fn call_lookup_service(mut client: bros.services.SerializedClient, payload: [u8],
-    timer: std.time.Timer, timeout_ns: u64,
+    timer: std.time.Timer, timeout_ns: u64, poll_ns: u64,
 ) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, LookupTransformClientError } {
     while timer.elapsed_ns() < timeout_ns {
         if client.poll()? { break }
-        sleep_lookup_client(timer, timeout_ns)
+        sleep_lookup_client(timer, timeout_ns, poll_ns)
     }
     if timer.elapsed_ns() >= timeout_ns { fail .Timeout }
     let .Some(id) = client.send_request_before(payload, timer, timeout_ns)? else { fail .Timeout }
@@ -100,15 +106,15 @@ priv fn call_lookup_service(mut client: bros.services.SerializedClient, payload:
             if timer.elapsed_ns() >= timeout_ns { fail .Timeout }
             return move reply
         }
-        sleep_lookup_client(timer, timeout_ns)
+        sleep_lookup_client(timer, timeout_ns, poll_ns)
     }
     fail .Timeout
 }
 
-priv fn sleep_lookup_client(timer: std.time.Timer, timeout_ns: u64) needs { std.sys.Clock } {
+priv fn sleep_lookup_client(timer: std.time.Timer, timeout_ns: u64, poll_ns: u64) needs { std.sys.Clock } {
     let remaining = timeout_ns.saturating_sub(timer.elapsed_ns())
     if remaining > 0 {
-        std.sys.Clock.sleep(std.time.nanos(std.num.min(LOOKUP_CLIENT_POLL_NS, remaining)))
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(poll_ns, remaining)))
     }
 }
 
@@ -120,7 +126,7 @@ pub fn LookupTransformClient.send_goal(mut client: LookupTransformClient,
 ) -> bros.builtin_interfaces.msg.Time needs { std.sys.Net, std.sys.Clock }
     fails { bros.services.Error, LookupTransformClientError, std.Malformed, std.Overflow } {
     if request.goal_id.uuid == [0; 16] { fail .ZeroGoalId }
-    let bytes = call_lookup_service(mut client.goal, request.encode()?, timer, timeout_ns)?
+    let bytes = call_lookup_service(mut client.goal, request.encode()?, timer, timeout_ns, client.poll_ns)?
     let reader = bros.cdr.Reader.new(bytes)?
     let response = bros.tf2_msgs.action.LookupTransform_SendGoal_Response.read_cdr(mut reader)?
     finish_lookup_service_cdr(reader, bytes)?
@@ -136,7 +142,7 @@ pub fn LookupTransformClient.get_result(mut client: LookupTransformClient,
     fails { bros.services.Error, LookupTransformClientError, std.Malformed, std.Overflow } {
     if goal_id.uuid == [0; 16] { fail .ZeroGoalId }
     let request = bros.tf2_msgs.action.LookupTransform_GetResult_Request { goal_id }
-    let bytes = call_lookup_service(mut client.result, request.encode()?, timer, timeout_ns)?
+    let bytes = call_lookup_service(mut client.result, request.encode()?, timer, timeout_ns, client.poll_ns)?
     decode_lookup_client_result(bytes)?
 }
 
@@ -167,7 +173,7 @@ pub fn LookupTransformClient.cancel_goal(mut client: LookupTransformClient,
             goal_id, stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
         },
     }
-    let bytes = call_lookup_service(mut client.cancel, request.encode(), timer, timeout_ns)?
+    let bytes = call_lookup_service(mut client.cancel, request.encode(), timer, timeout_ns, client.poll_ns)?
     decode_lookup_client_cancel(bytes, goal_id)?
 }
 
