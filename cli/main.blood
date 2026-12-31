@@ -29,16 +29,17 @@ priv fn quoted_yaml_string(data: str) -> str {
     out
 }
 
-priv fn echo(node: bros.Node, topic: str, qos: bros.QoS)
+priv fn echo<M: bros.Message>(topic: str, qos: bros.QoS, format: (M) -> str fails E)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
-    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError } {
-    let subscription = node.create_subscription<bros.std_msgs.msg.String>(topic, qos)?
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, E } {
+    let node = bros.Node.new("bros_topic_echo", "/")?
+    let subscription = node.create_subscription<M>(topic, qos)?
     defer subscription.destroy()?
 
     let timer = std.time.Timer.start()
     while timer.elapsed_ms() < ECHO_TIMEOUT_MS {
         if subscription.take()? is .Some(message) {
-            std.sys.Stdio.write_out("data: ${quoted_yaml_string(message.data)}\n---\n")?
+            std.sys.Stdio.write_out(format(message)?)?
             return
         }
         let remaining = ECHO_TIMEOUT_MS.saturating_sub(timer.elapsed_ms())
@@ -134,7 +135,12 @@ pub fn main() -> u8 {
                     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
                         provide { bros.dds.Loopback(domain, topic_command.local_slot, topic_command.peer_slot) } {
                             match topic_command.action {
-                                .Echo => echo(bros.Node.new("bros_topic_echo", "/")?, topic_command.topic, topic_command.qos)?,
+                                .Echo => echo<bros.std_msgs.msg.String>(topic_command.topic, topic_command.qos) { message =>
+                                    "data: ${quoted_yaml_string(message.data)}\n---\n"
+                                }?,
+                                .EchoOdometry(field) => echo<bros.nav_msgs.msg.Odometry>(topic_command.topic, topic_command.qos) { message =>
+                                    if field is .Some(path) { odometry_field_yaml(message, path)? } else { odometry_yaml(message) }
+                                }?,
                                 .Publish(publication) => publish(bros.Node.new("bros_topic_pub", "/")?, topic_command.topic, publication, topic_command.qos)?,
                             }
                         }

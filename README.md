@@ -249,6 +249,8 @@ Use `bros pkg list` to see installed packages and `bros run` to start
 an installed executable. For example, `bros pkg prefix --share std_msgs`
 locates the shared files for `std_msgs`.
 The `topic echo` and `topic pub` commands support `std_msgs/msg/String`.
+`topic echo` also supports `nav_msgs/msg/Odometry`, with optional `--field`
+selection for individual pose or twist values.
 With a best-effort publisher in participant slot 0, run
 `.blood/bros topic echo /chatter std_msgs/msg/String --once`. The command
 uses `ROS_DOMAIN_ID` and waits up to ten seconds. Both topic commands accept

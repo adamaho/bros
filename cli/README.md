@@ -9,11 +9,13 @@ blood build bros_cli.main -o .blood/bros
 
 ```sh
 .blood/bros topic echo /chatter std_msgs/msg/String --once
+.blood/bros topic echo /odom nav_msgs/msg/Odometry --once --field pose.pose.position.x
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
-Both commands support `std_msgs/msg/String` and fully qualified topic names.
-They use volatile, best-effort KeepLast QoS with depth 5 by default:
+Both commands accept fully qualified topic names and `std_msgs/msg/String`.
+`echo` also accepts `nav_msgs/msg/Odometry`. Both commands use volatile,
+best-effort KeepLast QoS with depth 5 by default:
 
 - `--qos-reliability reliable|best_effort`
 - `--qos-durability volatile|transient_local`
@@ -26,9 +28,14 @@ defaults to `0`; `--local-slot` defaults to `1` unless the peer slot is `1`,
 in which case it defaults to `0`. Both slots must be distinct nonnegative
 decimal integers whose DDS ports fit the domain. Choose an unused local slot.
 
-`echo --once` prints one YAML document (`data:` with a double-quoted
-string, followed by `---`) and exits. It exits 1 after 10 seconds without
-a sample. `pub` requires a positive `--times` and accepts an integer
+`echo --once` prints one sample followed by `---` and exits. String
+output is a `data:` mapping with a double-quoted string. Odometry output
+includes the full message and both covariance arrays. To print just one
+Odometry value, supply one `--field PATH`: `pose.pose.position.x`,
+`pose.pose.position.y`, `pose.pose.position.z`, `twist.twist.linear.x`,
+or `twist.twist.angular.z`. Echo exits 1 after 10 seconds without a sample.
+
+`pub` requires a positive `--times` and accepts an integer
 `--rate` from 1 to 1000 Hz (default 1). The publication schedule may span
 at most 60 seconds. Best-effort publication starts immediately. Reliable
 publication polls for discovery for two seconds before the first write and
@@ -98,9 +105,9 @@ wait "$sim"
 
 Expect `/burger`.
 
-To list `/burger` while the Blood driver is using slot `0`, run the
-simulator in `--multi-peer` mode (slot `1`) and use slot `2` for `bros`.
-In a fresh Docker container with loopback only:
+To list `/burger` and sample its `/odom` while the Blood driver is using
+slot `0`, run the simulator in `--multi-peer` mode (slot `1`) and use
+slot `2` for `bros`. In a fresh Docker container with loopback only:
 
 ```sh
 blood build burger_drive.main -o .blood/burger_drive
@@ -112,6 +119,10 @@ docker run --rm --network none \
     /burger --multi-peer & sim=$!
     /drive --simulate & drive=$!
     /bros node list --peer-slot 1 --local-slot 2 --spin-time 2
+    /bros topic echo /odom nav_msgs/msg/Odometry --once \
+      --local-slot 2 --peer-slot 1
+    /bros topic echo /odom nav_msgs/msg/Odometry --once \
+      --field pose.pose.position.x --local-slot 2 --peer-slot 1
     wait "$drive"
     wait "$sim"
   '
