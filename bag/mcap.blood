@@ -1,0 +1,209 @@
+namespace bros.bag.mcap
+
+priv const MAGIC: [u8; 8] = b"\x89MCAP0\r\n"
+
+pub struct Header {
+    pub profile: str,
+    pub library: str,
+}
+
+@derive(Eq)
+pub struct Schema {
+    pub name: str,
+    pub encoding: str,
+}
+
+@derive(Eq)
+pub struct Channel {
+    /// Zero means no schema is associated with this channel.
+    pub schema_id: u16,
+    pub topic: str,
+    pub message_encoding: str,
+}
+
+pub struct Message {
+    pub channel_id: u16,
+    pub sequence: u32,
+    pub log_time_ns: u64,
+    pub publish_time_ns: u64,
+    /// Serialized bytes, including the encapsulation for CDR channels.
+    pub data: Vec<u8>,
+}
+
+pub struct Bag {
+    pub header: Header,
+    pub schemas: Map<u16, Schema>,
+    pub channels: Map<u16, Channel>,
+    /// Messages in file order, including messages inside chunks.
+    pub messages: Vec<Message>,
+}
+
+pub enum Error {
+    Malformed { at: u64 },
+    UnsupportedCompression { compression: str },
+}
+
+/// Read a complete MCAP file with no chunk compression. The bag owns its
+/// message bytes. Schema definitions, metadata, summary contents and CRCs
+/// are skipped. Malformed offsets are relative to the start of the file.
+pub fn read(bytes: [u8]) -> Bag fails { Error } {
+    if bytes.len() < 16 || bytes[..8] != MAGIC {
+        fail .Malformed { at: 0 }
+    }
+    let end = bytes.len() - 8
+    if bytes[end..] != MAGIC { fail .Malformed { at: end } }
+    let cursor = Cursor.new(bytes[8..end], 8)
+    let header = cursor.record()?
+    if header.opcode != 0x01 { fail .Malformed { at: 8 } }
+    let body = header.body
+    let bag = Bag {
+        header: Header { profile: body.string()?, library: body.string()? },
+        schemas: Map.new(),
+        channels: Map.new(),
+        messages: [],
+    }
+    loop {
+        let record = cursor.record()?
+        if record.opcode == 0x0f {
+            if record.body.bytes.remaining() != 4 { fail .Malformed { at: record.body.offset } }
+            break
+        }
+        if record.opcode == 0x06 {
+            read_chunk(mut bag, record.body)?
+        } else {
+            read_data_record(mut bag, record)?
+        }
+    }
+    loop {
+        let record = cursor.record()?
+        match record.opcode {
+            0x02 => {
+                if record.body.bytes.remaining() != 20 || !cursor.bytes.is_empty() {
+                    fail .Malformed { at: record.body.offset }
+                }
+                return bag
+            },
+            0x01 | 0x05 | 0x06 | 0x0f => fail .Malformed { at: record.body.offset - 9 },
+            _ => (),
+        }
+    }
+}
+
+priv fn read_chunk(mut bag: Bag, body: Cursor) fails { Error } {
+    let cursor = body
+    let _times = cursor.take(16)?
+    let uncompressed_size = cursor.u64_le()?
+    let _crc = cursor.take(4)?
+    let compression = cursor.string()?
+    if !compression.is_empty() { fail .UnsupportedCompression { compression } }
+    let size = cursor.u64_le()?
+    let offset = cursor.pos()
+    if size != uncompressed_size { fail .Malformed { at: offset - 8 } }
+    let chunk = Cursor.new(cursor.take(size)?, offset)
+    while !chunk.bytes.is_empty() {
+        read_data_record(mut bag, chunk.record()?)?
+    }
+}
+
+priv fn read_data_record(mut bag: Bag, record: Record) fails { Error } {
+    let body = record.body
+    match record.opcode {
+        0x03 => {
+            let id = body.u16_le()?
+            let schema = Schema { name: body.string()?, encoding: body.string()? }
+            body.skip_field()?
+            if id == 0 { return }
+            if bag.schemas.get_view(id) is .Some(previous) {
+                if previous != schema { fail .Malformed { at: body.offset } }
+            } else {
+                bag.schemas.insert(id, move schema)
+            }
+        },
+        0x04 => {
+            let id = body.u16_le()?
+            let schema_id = body.u16_le()?
+            if schema_id != 0 && !bag.schemas.contains(schema_id) {
+                fail .Malformed { at: body.offset + 2 }
+            }
+            let channel = Channel { schema_id, topic: body.string()?, message_encoding: body.string()? }
+            body.skip_field()?
+            if bag.channels.get_view(id) is .Some(previous) {
+                if previous != channel { fail .Malformed { at: body.offset } }
+            } else {
+                bag.channels.insert(id, move channel)
+            }
+        },
+        0x05 => {
+            let channel_id = body.u16_le()?
+            if !bag.channels.contains(channel_id) { fail .Malformed { at: body.offset } }
+            bag.messages.push(Message {
+                channel_id,
+                sequence: body.u32_le()?,
+                log_time_ns: body.u64_le()?,
+                publish_time_ns: body.u64_le()?,
+                data: body.take(body.bytes.remaining())?.to_vec(),
+            })
+        },
+        0x01 | 0x02 | 0x06 | 0x0f => fail .Malformed { at: body.offset - 9 },
+        _ => (),
+    }
+}
+
+@derive(Copy)
+priv struct Cursor {
+    bytes: std.bytes.Reader,
+    offset: u64,
+}
+
+@derive(Copy)
+priv struct Record {
+    opcode: u8,
+    body: Cursor,
+}
+
+priv fn Cursor.new(bytes: [u8], offset: u64) -> Cursor {
+    Cursor { bytes: std.bytes.Reader.new(bytes), offset }
+}
+
+priv fn Cursor.pos(cursor: Cursor) -> u64 { cursor.offset + cursor.bytes.pos() }
+
+priv fn Cursor.take(mut cursor: Cursor, size: u64) -> [u8] fails { Error } {
+    let at = cursor.pos()
+    let .Some(bytes) = cursor.bytes.take(size) else { fail .Malformed { at } }
+    bytes
+}
+
+priv fn Cursor.u16_le(mut cursor: Cursor) -> u16 fails { Error } {
+    std.bytes.load_u16_le(cursor.take(2)?, 0)
+}
+
+priv fn Cursor.u32_le(mut cursor: Cursor) -> u32 fails { Error } {
+    std.bytes.load_u32_le(cursor.take(4)?, 0)
+}
+
+priv fn Cursor.u64_le(mut cursor: Cursor) -> u64 fails { Error } {
+    std.bytes.load_u64_le(cursor.take(8)?, 0)
+}
+
+priv fn Cursor.string(mut cursor: Cursor) -> str fails { Error } {
+    let size = cursor.u32_le()?.to_u64()
+    let start = cursor.pos()
+    let bytes = cursor.take(size)?
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { at } => fail .Malformed { at: start + at },
+    }
+}
+
+priv fn Cursor.skip_field(mut cursor: Cursor) fails { Error } {
+    let size = cursor.u32_le()?.to_u64()
+    let _bytes = cursor.take(size)?
+}
+
+priv fn Cursor.record(mut cursor: Cursor) -> Record fails { Error } {
+    let at = cursor.pos()
+    let opcode = cursor.take(1)?[0]
+    if opcode == 0 { fail .Malformed { at } }
+    let size = cursor.u64_le()?
+    let offset = cursor.pos()
+    Record { opcode, body: Cursor.new(cursor.take(size)?, offset) }
+}

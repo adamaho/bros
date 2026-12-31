@@ -1,0 +1,176 @@
+namespace bros.bag.mcap
+
+priv fn append_record(mut bytes: std.bytes.Bytes, opcode: u8, body: [u8]) {
+    bytes.push_byte(opcode)
+    bytes.push_u64_le(body.len())
+    bytes.push_bytes(body)
+}
+
+priv fn append_string(mut bytes: std.bytes.Bytes, value: str) {
+    bytes.push_u32_le(value.len().to_u32())
+    bytes.push_str(value)
+}
+
+priv fn file_header() -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(b"\x89MCAP0\r\n")
+    let header = std.bytes.Bytes.new()
+    append_string(mut header, "ros2")
+    append_string(mut header, "bros test")
+    append_record(mut bytes, 0x01, header)
+    bytes
+}
+
+priv fn finish_file(mut bytes: std.bytes.Bytes) {
+    append_record(mut bytes, 0x0f, [0; 4])
+    append_record(mut bytes, 0x02, [0; 20])
+    bytes.push_bytes(b"\x89MCAP0\r\n")
+}
+
+priv fn append_channel(mut bytes: std.bytes.Bytes, schema_id: u16) {
+    let channel = std.bytes.Bytes.new()
+    channel.push_u16_le(7)
+    channel.push_u16_le(schema_id)
+    append_string(mut channel, "/example")
+    append_string(mut channel, "cdr")
+    channel.push_u32_le(0)
+    append_record(mut bytes, 0x04, channel)
+}
+
+priv fn append_message(mut bytes: std.bytes.Bytes, log_time: u64, payload: [u8]) {
+    let message = std.bytes.Bytes.new()
+    message.push_u16_le(7)
+    message.push_u32_le(3)
+    message.push_u64_le(log_time)
+    message.push_u64_le(log_time - 1)
+    message.push_bytes(payload)
+    append_record(mut bytes, 0x05, message)
+}
+
+priv fn append_chunk(mut bytes: std.bytes.Bytes, compression: str, uncompressed_size: u64, records: [u8]) {
+    let chunk = std.bytes.Bytes.new()
+    chunk.push_u64_le(0)
+    chunk.push_u64_le(0)
+    chunk.push_u64_le(uncompressed_size)
+    chunk.push_u32_le(0)
+    append_string(mut chunk, compression)
+    chunk.push_u64_le(records.len())
+    chunk.push_bytes(records)
+    append_record(mut bytes, 0x06, chunk)
+}
+
+test "MCAP reads direct and uncompressed chunk messages in file order" {
+    let bytes = file_header()
+    let schema = std.bytes.Bytes.new()
+    schema.push_u16_le(2)
+    append_string(mut schema, "std_msgs/msg/String")
+    append_string(mut schema, "ros2msg")
+    append_string(mut schema, "string data\n")
+    append_record(mut bytes, 0x03, schema)
+    append_channel(mut bytes, 2)
+
+    let first = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "direct" })?
+    let second = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "chunk" })?
+    append_message(mut bytes, 500, first)
+    let chunk = std.bytes.Bytes.new()
+    append_channel(mut chunk, 2)
+    append_message(mut chunk, 100, second)
+    append_chunk(mut bytes, "", chunk.len(), chunk)
+    finish_file(mut bytes)
+
+    let bag = read(bytes)?
+    assert bag.header.profile == "ros2"
+    assert bag.header.library == "bros test"
+    assert bag.channels.len() == 1
+    let channel = bag.channels.get(7)?
+    assert channel.topic == "/example"
+    assert channel.message_encoding == "cdr"
+    assert bag.schemas.get(channel.schema_id)?.name == "std_msgs/msg/String"
+    assert bag.messages.len() == 2
+    assert bag.messages[0].sequence == 3
+    assert bag.messages[0].log_time_ns == 500
+    assert bag.messages[0].data == first
+    assert bag.messages[1].channel_id == 7
+    assert bag.messages[1].log_time_ns == 100
+    assert bag.messages[1].publish_time_ns == 99
+    let decoded = bros.std_msgs.msg.String.decode(bag.messages[1].data)?
+    assert decoded.data == "chunk"
+}
+
+test "MCAP bounds framing and field lengths against their containing record" {
+    let bytes = file_header()
+    finish_file(mut bytes)
+    for size in 0..bytes.len() {
+        assert (try read(bytes.view_of()[..size])).is_err()
+    }
+    let missing_footer = file_header()
+    append_record(mut missing_footer, 0x0f, [0; 4])
+    missing_footer.push_bytes(b"\x89MCAP0\r\n")
+    assert (try read(missing_footer)).is_err()
+
+    let oversized = file_header()
+    oversized.push_byte(0x80)
+    oversized.push_u64_le(std.u64.MAX)
+    finish_file(mut oversized)
+    assert (try read(oversized)).is_err()
+
+    let bad_topic = file_header()
+    append_record(mut bad_topic, 0x04, [1, 0, 0, 0, 255, 255, 255, 255])
+    finish_file(mut bad_topic)
+    assert (try read(bad_topic)).is_err()
+
+    let bad_utf8 = file_header()
+    append_record(mut bad_utf8, 0x04, [1, 0, 0, 0, 1, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+    finish_file(mut bad_utf8)
+    assert (try read(bad_utf8)).is_err()
+
+    let short_message = file_header()
+    append_channel(mut short_message, 0)
+    append_record(mut short_message, 0x05, [7, 0, 0, 0, 0, 0])
+    finish_file(mut short_message)
+    assert (try read(short_message)).is_err()
+}
+
+test "MCAP rejects unknown channel and schema references" {
+    let missing_channel = file_header()
+    append_message(mut missing_channel, 100, [])
+    append_channel(mut missing_channel, 0)
+    finish_file(mut missing_channel)
+    assert (try read(missing_channel)).is_err()
+
+    let missing_schema = file_header()
+    append_channel(mut missing_schema, 2)
+    finish_file(mut missing_schema)
+    assert (try read(missing_schema)).is_err()
+}
+
+test "MCAP rejects compressed, nested, and malformed chunks" {
+    let compressed = file_header()
+    append_chunk(mut compressed, "zstd", 0, [])
+    finish_file(mut compressed)
+    let rejected = try {
+        let _bag = read(compressed)?
+        false
+    } catch {
+        Error.UnsupportedCompression { compression } => compression == "zstd",
+        Error.Malformed { .. } => false,
+    }
+    assert rejected
+
+    let nested = file_header()
+    let inner = std.bytes.Bytes.new()
+    append_chunk(mut inner, "", 0, [])
+    append_chunk(mut nested, "", inner.len(), inner)
+    finish_file(mut nested)
+    assert (try read(nested)).is_err()
+
+    let mismatch = file_header()
+    append_chunk(mut mismatch, "", 1, [])
+    finish_file(mut mismatch)
+    assert (try read(mismatch)).is_err()
+
+    let truncated = file_header()
+    append_chunk(mut truncated, "", 9, [0x80, 1, 0, 0, 0, 0, 0, 0, 0])
+    finish_file(mut truncated)
+    assert (try read(truncated)).is_err()
+}
