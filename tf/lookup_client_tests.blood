@@ -87,6 +87,18 @@ priv fn assert_lookup_goal_times_out(mut client: LookupTransformClient,
     assert timer.elapsed_ns() == budget
 }
 
+priv layer CheckLookupSleep(start: u64, budget: u64, interval: u64): std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        let elapsed = std.sys.Clock.Test.reading() - start
+        assert elapsed < budget
+        assert duration.ns == std.num.min(interval, budget - elapsed).to_i64()
+        std.sys.Clock.Test.advance(duration)
+    }
+}
+
 test "LookupTransform client bounds discovery and replies and releases timed-out requests" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
         let domain: u32 = 191
@@ -120,8 +132,11 @@ test "LookupTransform client bounds discovery and replies and releases timed-out
                 client.use_fast_benchmark_poll()
                 assert client.poll_ns == 1_000_000
             }
-            let timer = std.time.Timer.start()
-            assert_lookup_goal_times_out(mut client, goal, timer, budget)?
+            let interval: u64 = if sequence == 1 { 10_000_000 } else { 1_000_000 }
+            provide { CheckLookupSleep(std.sys.Clock.Test.reading(), budget, interval) } {
+                let timer = std.time.Timer.start()
+                assert_lookup_goal_times_out(mut client, goal, timer, budget)?
+            }
             let .Some(request) = server.take_request()? else { fail std.NotFound {} }
             assert request.id.sequence == sequence
             let decoded = decode_lookup_goal(request.payload)?

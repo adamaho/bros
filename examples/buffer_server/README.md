@@ -242,8 +242,10 @@ skipped. RTTs below are in milliseconds; each p99 column is one block.
 With Blood, speeding either side alone cut p99 by about 9–10 ms, but
 p50 stayed near 20 ms. Speeding both brought Blood's p99 to 3.518–3.995 ms.
 With the same 1 ms client, stock's p99 was 2.393–5.163 ms: the ranges
-overlap and stock was faster in four of the six blocks. At the default
-10 ms client setting, Blood's p99 was higher than stock in every block.
+overlap and stock was faster in four of the six blocks. With both Blood
+intervals at their 10 ms defaults, Blood's p99 exceeded stock's in every
+block (C vs A). Keeping the 10 ms client and changing only the Blood server
+to 1 ms yielded a lower p99 than stock in five of six blocks (E vs A).
 
 | Cell | Whole-trial wall (s) | Whole-trial CPU (ms) | Average share of one logical CPU |
 | --- | ---: | ---: | ---: |
