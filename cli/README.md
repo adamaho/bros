@@ -710,6 +710,8 @@ unset values and `!!binary` elements in byte arrays. YAML quoting and byte
 layout can differ from stock `ros2 param dump`. An empty array carries no
 element type in YAML; empty arrays, nulls, non-finite doubles, and binary
 elements are outside the `bros` parameter override input subset.
+The file reader also requires quoted strings. A plain string such as
+`camera` may need quoting before loading a dump as an override file.
 
 `dump` uses one recursive list request, then one bulk get request within the
 same eight-second deadline. It does not take an atomic snapshot or batch large
