@@ -24,9 +24,11 @@ realigns after a gap in joint stamps, since the published twist describes
 a single tick. This mode requires verified motion and a verified stopped
 sample at least 200 ms into the zero-twist interval.
 
-Pass `--verify-detour` with `burger_udp --multi-peer --obstacle` and a
-detour follower. This includes the wheel checks. The first `/odom` pose
-must be within 0.015 m of the origin. During the run, consecutive 20 ms
+Start `burger_observer --verify-detour` before motion. Run the simulator
+with `burger_udp --multi-peer --map --obstacle` and the controller with
+`burger_follow --simulate`. This includes the wheel checks. The first
+`/odom` sample must be stationary within 0.015 m of the origin facing +X.
+During the run, consecutive 20 ms
 odometry samples must show the Burger footprint clearing obstacle cell
 (45, 41); a missing sample after motion begins fails verification.
 After motion, zero twist is accepted only within 0.015 m of (0.50, 0)
@@ -41,6 +43,18 @@ blood build burger_observer.main -o .blood/observer/burger_observer
 blood build burger_launch.main -o .blood/observer/burger_launch
 blood build burger_udp.main -o .blood/observer/burger_udp
 blood build burger_drive.main -o .blood/observer/burger_drive
+blood build burger_follow.main -o .blood/observer/burger_follow
+
+docker run --init --rm --network none \
+  -v "$PWD/.blood/observer:/demo:ro" ubuntu:26.04 sh -ec '
+    cd /demo
+    ./burger_observer --verify-detour & observer=$!
+    ./burger_udp --multi-peer --map --obstacle & sim=$!
+    sleep 0.5
+    ./burger_follow --simulate
+    wait "$observer"
+    wait "$sim"
+  '
 
 run_observer() {
     docker run --rm --network none \
