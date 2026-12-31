@@ -77,7 +77,113 @@ done
 )
 ```
 
-## Blood and stock C++ GetParameters servers
+## Single-service Blood GetParameters servers and stock C++
+
+The same `parameter_loopback` executable serves one `GetParameters` service
+in two modes: `SerializedServer.open` (split request and reply participants)
+and `SerializedServer.open_owned` (one participant with both endpoints and a
+ROS graph writer). Both modes use DDS history depth 10 and the same request
+decoder, `Node.handle_get_parameters` lookup, response encoder, correlated
+send, and requested 100 µs sleep after each server poll. Both answer
+`/blood_parameters/get_parameters` with `use_sim_time=true`. The stock C++
+baseline is the same stock node and executor as in the paired measurements
+below; only its `GetParameters` service is exercised.
+
+The client and timing window are unchanged from the paired measurements:
+discovery, 10 warmup calls, 1,000 measured calls one at a time from request
+encoding through correlated reply decoding and boolean type validation.
+The client requests a 100 µs sleep after an empty reply poll and validates
+that the value is `true` outside the timing window. Only the DDS slots
+vary. The Blood client uses local slots 13/14 for split and owned servers;
+it targets server slots 1/2 for split and slot 1 for both legs for owned.
+For the stock server it uses local slots 1/2 and targets slot 0.
+
+All nine trials completed 10 warmup calls and 1,000 measured calls.
+Rows show per-trial nearest-rank percentiles in execution order.
+
+| Round | Server | Completed | p50 (µs) | p95 (µs) | p99 (µs) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Split | 1,000 | 172.182 | 309.965 | 319.424 |
+| 1 | Owned | 1,000 | 189.945 | 312.171 | 319.563 |
+| 1 | Stock C++ | 1,000 | 175.713 | 433.321 | 511.252 |
+| 2 | Owned | 1,000 | 215.538 | 227.753 | 323.458 |
+| 2 | Stock C++ | 1,000 | 175.347 | 207.708 | 258.561 |
+| 2 | Split | 1,000 | 172.470 | 306.952 | 312.910 |
+| 3 | Stock C++ | 1,000 | 175.642 | 297.726 | 506.280 |
+| 3 | Split | 1,000 | 172.778 | 308.804 | 313.156 |
+| 3 | Owned | 1,000 | 180.877 | 313.883 | 318.070 |
+
+Split had the lowest p50 in every round. The median of the three trial
+p50s was 172.470 µs for split, 189.945 µs for owned, and 175.642 µs for
+stock C++. Owned p95 was lower than split in round 2 and higher in rounds
+1 and 3. Stock p99 varied from 258.561 to 511.252 µs.
+
+The runs took place on 2026-12-31 on a shared Intel Core i7-7700K running
+Linux 7.0.0-48-generic (x86-64). Each trial used a fresh `--network none`
+container on logical CPU 3, pinned but not reserved; CPU 7 shares its
+physical core. Host one-minute load at trial starts ranged from 2.09 to
+2.28. The trial batch held the shared native-build lock; no Blood or
+Clang process appeared in the trial-start snapshots. Other host activity
+could still compete for CPU time. Blood 0.0.28 (`de7e0ab5`, store
+`b6a0044a`) built the release executable with `BLOOD_JOBS=1`.
+Its SHA-256 was `989b1dd8f76646d6df3487f58b7e7c97116350197702e29928849472fe34b2c6`.
+The Lyrical image contains tf2_ros 0.45.12, rclcpp 32.0.7,
+rmw_fastrtps_cpp 9.4.12, Fast DDS 3.6.3, and Fast CDR 2.3.8.
+
+These are end-to-end loopback latencies. The requested sleeps can mask
+differences shorter than a polling interval, and the stock executor wakes
+differently. The runs do not isolate the cost of using one participant or
+publishing graph information, and they do not measure concurrent clients
+or a physical network.
+
+### Reproduce the single-service comparison
+
+From the workspace root, build `parameter_loopback.main` with Blood 0.0.28:
+
+```sh
+export BLOOD_JOBS=1
+mkdir -p .blood
+blood build parameter_loopback.main -o .blood/parameters
+```
+
+Use fresh containers for each run. Each server configuration runs once
+in each trial position across the three rounds.
+
+```sh
+(
+set -e
+image=ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5
+for server in split owned stock owned stock split stock split owned; do
+  docker run --init --rm --pull=never --network none --cpuset-cpus=3 \
+    -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+    -v "$PWD/.blood/parameters:/parameters:ro" \
+    "$image" bash -ec '
+      client_args=(--client blood_parameters --benchmark)
+      case $1 in
+        split)
+          /parameters --server blood_parameters --benchmark --split &
+          client_args+=(--blood-peer)
+          ;;
+        owned)
+          /parameters --server blood_parameters --benchmark --owned &
+          client_args+=(--owned-peer)
+          ;;
+        stock)
+          /opt/ros/lyrical/lib/tf2_ros/static_transform_publisher \
+            --frame-id map --child-frame-id odom --ros-args \
+            -r __node:=blood_parameters -p use_sim_time:=true &
+          ;;
+      esac
+      pid=$!
+      trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+      /parameters "${client_args[@]}" --expect-true
+      kill -0 "$pid"
+    ' benchmark "$server"
+done
+)
+```
+
+## Six-service Blood and stock C++ GetParameters servers
 
 Both servers answer `/blood_parameters/get_parameters` with `use_sim_time`
 set to `true`. The same Blood client executable sends one request at a time

@@ -8,6 +8,8 @@ priv const POLL_MS: i64 = 10
 priv const BENCHMARK_POLL_NS: u64 = 100_000
 priv const WARMUP_CALLS: u64 = 10
 priv const MEASURED_CALLS: u64 = 1_000
+priv const BENCHMARK_SERVER_MS: u64 = 30_000
+priv const BENCHMARK_DEPTH: u64 = 10
 priv const REPAIR_MS: u64 = 500
 priv const PARAMETER: str = "use_sim_time"
 priv const SERVICE_TYPE: str = "rcl_interfaces/srv/GetParameters"
@@ -18,12 +20,23 @@ priv linear struct Endpoint {
     user: std.os.Fd
 }
 
+@derive(Copy)
+priv enum Peer {
+    Stock
+    Split
+    Owned
+}
+
 priv fn open_endpoint(config: bros.EndpointConfig, publisher: bool, direction: bros.dds.ServiceDirection,
-    blood_peer: bool) -> Endpoint from {}
+    peer: Peer) -> Endpoint from {}
     needs { std.sys.Net, std.sys.Random }
     fails { bros.TransportError, std.sys.IoError, std.Overflow, std.os.Errno } {
     let leg: u64 = if direction is .Request { 0 } else { 1 }
-    let (slot, peer_slot): (u64, u64) = if blood_peer { (13 + leg, 1 + leg) } else { (1 + leg, 0) }
+    let (slot, peer_slot): (u64, u64) = match peer {
+        .Stock => (1 + leg, 0),
+        .Split => (13 + leg, 1 + leg),
+        .Owned => (13 + leg, 1),
+    }
     let random = std.sys.Random.bytes(12)?
     let prefix: [u8; 12] = [0; 12]
     for i in 0..12 { prefix[i] = random[i] }
@@ -163,16 +176,40 @@ priv fn serve_parameter(mut rx: Endpoint, mut tx: Endpoint, node: bros.Node, ser
     fail bros.TransportError.Backend { message: "timed out waiting for a request on $service" }
 }
 
-priv fn run(node_name: str, client: bool, benchmark: bool, blood_peer: bool, expect_true: bool)
+priv fn serve_benchmark(node_name: str, owned: bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.NameError, bros.parameters.Error, bros.TransportError, bros.services.Error, std.Malformed, std.Overflow } {
+    let node = bros.Node.new(node_name, "/")?
+    let _ = node.declare_parameter(PARAMETER, .Bool(true), bros.parameters.Descriptor {})?
+    let service = "/$node_name/get_parameters"
+    let server = if owned {
+        bros.services.SerializedServer.open_owned(DOMAIN, 1, 13, 14, service, SERVICE_TYPE, BENCHMARK_DEPTH,
+            bros.EndpointOwner { name: node_name.clone(), node_namespace: "/" })?
+    } else {
+        bros.services.SerializedServer.open(DOMAIN, 1, 13, 14, service, SERVICE_TYPE, BENCHMARK_DEPTH)?
+    }
+    defer server.close()
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < BENCHMARK_SERVER_MS {
+        if server.take_request()? is .Some(call) {
+            let request = decode_request(call.payload)?
+            let response = node.handle_get_parameters(request).encode()?
+            server.send_response(call.id, response)?
+        }
+        std.sys.Clock.sleep(std.time.nanos(BENCHMARK_POLL_NS))
+    }
+}
+
+priv fn run(node_name: str, client: bool, benchmark: bool, peer: Peer, expect_true: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
     fails { bros.NameError, bros.TransportError, bros.services.Error, bros.parameters.Error,
         std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
     let node = bros.Node.new(node_name, "/")?
     let service = "/$node_name/get_parameters"
     let config = bros.EndpointConfig { topic: service.clone(), type_name: SERVICE_TYPE, qos: bros.QoS.default() }
-    let request = open_endpoint(config, client, .Request, blood_peer)?
+    let request = open_endpoint(config, client, .Request, peer)?
     defer close_endpoint(move request)
-    let response = open_endpoint(config, !client, .Response, blood_peer)?
+    let response = open_endpoint(config, !client, .Response, peer)?
     defer close_endpoint(move response)
 
     if client {
@@ -188,14 +225,22 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let expect_true = args.len() >= 4 && args[args.len() - 1] == "--expect-true"
         let count = if expect_true { args.len() - 1 } else { args.len() }
-        let blood_peer = count == 4 && args[3] == "--blood-peer"
-        let benchmark = (count == 3 || blood_peer) && args[0] == "--client" && args[2] == "--benchmark"
-        if !benchmark && (args.len() != 2 || (args[0] != "--client" && args[0] != "--server")) {
-            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark [--blood-peer] [--expect-true]] | --server NODE")
+        let peer = if count == 4 && args[3] == "--blood-peer" { Peer.Split }
+            else if count == 4 && args[3] == "--owned-peer" { Peer.Owned }
+            else { Peer.Stock }
+        let benchmark = (count == 3 || !(peer is .Stock)) && args[0] == "--client" && args[2] == "--benchmark"
+        let benchmark_server = args.len() == 4 && args[0] == "--server" && args[2] == "--benchmark"
+            && (args[3] == "--split" || args[3] == "--owned")
+        if !benchmark && !benchmark_server && (args.len() != 2 || (args[0] != "--client" && args[0] != "--server")) {
+            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark [--blood-peer | --owned-peer] [--expect-true]] | --server NODE [--benchmark (--split | --owned)]")
             return 2
         }
         try {
-            run(args[1], args[0] == "--client", benchmark, blood_peer, expect_true)?
+            if benchmark_server {
+                serve_benchmark(args[1], args[3] == "--owned")?
+            } else {
+                run(args[1], args[0] == "--client", benchmark, peer, expect_true)?
+            }
             0
         } catch {
             bros.TransportError.Backend { message } => {
