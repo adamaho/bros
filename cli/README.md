@@ -29,7 +29,7 @@ Both commands accept
 [standard scalar messages](#publish-standard-scalar-messages). `pub` also
 accepts these scalars and requires a
 fully qualified topic name and an explicit type. `echo` can infer any of its
-supported types from the configured peer. With the type omitted, `echo`
+supported types from a configured peer or discovered peers. With the type omitted, `echo`
 also accepts relative names and allows two seconds for discovery. It exits 1
 if no type is discovered, the type is unsupported, or endpoints advertise
 multiple types. Pass an explicit type with a fully qualified name to skip type
@@ -112,20 +112,25 @@ for receiving samples. Lyrical starts its timer after type lookup.
 Without `--timeout`, `bros` still requires `--once` and exits 1 if no sample
 arrives within the existing 10-second budget.
 
-On Linux, pass an explicit type and `--discover-peers` to receive from DDS
+On Linux, pass `--discover-peers` to receive from DDS
 publishers that announce on loopback multicast, including publishers that
 start while echo is running. This mode defaults to local slot `9`, accepts
 `--local-slot`, and cannot be combined with `--peer-slot`.
+Without an explicit type, `echo` checks publisher and subscriber types
+during the initial discovery window. Only publishers influence QoS.
+The same participant continues discovering peers while receiving samples
+of the selected type.
 
 ```sh
 .blood/bros topic echo /chatter std_msgs/msg/String --discover-peers --timeout 15
+.blood/bros topic echo /scan --discover-peers --field header.frame_id --once --timeout 5
 ```
 
-`topic pub --discover-peers` and explicit-type `topic echo --discover-peers`
+`topic pub --discover-peers` and `topic echo --discover-peers`
 both announce and listen on Linux loopback multicast. Use different local
 slots for processes on the same host (default 9). Neither needs a peer
 slot. The publisher keeps discovering while waiting and between writes.
-For example, start the echo above, then run:
+For example, start the `/chatter` echo above, then run:
 
 ```sh
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --discover-peers --local-slot 3 --once
