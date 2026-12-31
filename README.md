@@ -222,14 +222,18 @@ Readers may advertise loopback unicast locators in SEDP or inherit them
 from SPDP. Large best-effort samples use RTPS fragmentation. The receiver
 bounds pending reassembly to 32 samples and 16 MiB.
 
-Reliable writers retain up to 100 samples per endpoint and accept serialized
-samples up to 65,447 bytes. The reader requests missing sequence numbers
+Reliable topic writers retain up to 100 samples and 16 MiB of payload per
+endpoint. They accept serialized samples up to 1 MiB, using `DATA_FRAG`
+above 65,447 bytes. The reader requests missing sequence numbers
 and releases repaired messages in order. Once history evicts a requested
 sample, the writer sends a GAP so the reader can continue. Repair requires
 continued polling. Call `bros.Transport.poll()` to advance every endpoint
 when idle. The reliable example polls for another 500 ms after its last
 publish; this gives the reader time to request repairs without guaranteeing
-an acknowledgment. Reliable fragmentation remains unsupported.
+an acknowledgment. A missing fragment triggers a request for the whole
+sample. The [UDP repair test](dds/reliable_image_tests.blood) drops one
+fragment and checks ordered delivery after retransmission. Selective
+fragment repair and fragmented service requests or replies remain unsupported.
 
 For late subscribers, configure both endpoints with reliable,
 transient-local QoS. The writer can replay the samples still in its
@@ -267,6 +271,12 @@ timeout 13s ros2 topic echo /cmd_vel geometry_msgs/msg/Twist \
 Expect repeated `/chatter: hello from ROS` lines in the first run. In the
 second, linear x increases by 0.01 per publish and angular z stays at −0.5.
 Use `--send` for String publication and `--receive-twist` for Twist reception.
+
+`--send-image` and `--receive-image` exercise fragmentation on `/image`
+with a 400 × 250 `mono8` Image. Add `--reliable` for reliable delivery.
+The receiver expects the example's exact pattern: frame `typed_loopback`,
+zero stamp seconds, a positive sample number in stamp nanoseconds, and
+byte `(offset + sample_number) % 251` at each zero-based offset.
 To repeat either direction with reliable QoS, change the stock CLI option
 to `--qos-reliability reliable` and append `--reliable` to the `/typed`
 command. A best-effort publisher cannot satisfy a reliable subscription.
