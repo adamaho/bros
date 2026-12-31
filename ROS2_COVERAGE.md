@@ -124,10 +124,12 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   Each reader observed an assertion without data, expiry, and recovery
   on the original match. The writer reported one loss in each run.
 - **Configured loopback:** The [automatic reader probe](examples/liveliness_loopback/README.md#automatic-reader-with-stock-fast-dds)
-  uses a reliable `Loopback` subscription and a stock Lyrical Fast DDS 3.6.3
-  publisher with a one-second automatic lease. It checks discovery, lease
-  renewals with no user samples, and expiry on the original match after
-  abrupt publisher loss.
+  exercised reliable `Loopback`, `SharedLoopback`, and `MultiLoopback`
+  subscriptions against a stock Lyrical Fast DDS 3.6.3 publisher with a
+  one-second automatic lease. Each reader received one sample, stayed alive
+  through three silent leases, and reported expiry on the original match
+  after abrupt publisher loss. The second configured `MultiLoopback` peer
+  slot was idle.
 - **Wire fixture:** The [participant-message capture](tools/participant_message_capture/README.md)
   records automatic and manual-by-participant writer-liveliness DATA from
   unmodified Lyrical Fast DDS peers. Blood decodes both kinds and produces
@@ -141,6 +143,10 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   subscriber measured 5.000 Hz from `burger_udp`. In isolated Ubuntu runs
   replaying `/clock` and `/scan` at `--rate 0.5`, the final 15 intervals
   averaged 5.000 Hz using `/clock` and 2.500 Hz with `--wall-time`.
+  With `--discover-peers --announce`, a simulated-time monitor measured
+  5.000 Hz while a second Blood process recorded 155 clock samples, 15 scans,
+  and one retained map. A separate `topic delay /scan -s` run using the same
+  discovery flags reported zero delay across 24 measurements.
 - **Local behavior:** In [offline exploration](examples/burger_explore/README.md),
   ideal wheel odometry reached one frontier in 316 motion ticks. Opposing
   1% wheel scale errors prevented completion in both directions. Integrating
@@ -454,6 +460,12 @@ With `--map --points`, stock recorded 2,390 messages in 9,159,900,827 ns.
 Blood matched the duration and all ten counts, and the expanded telemetry
 test decoded all ten topics. That run used the single-peer configuration,
 so each observer ran in its own `--network none` test.
+
+Stock Lyrical recorded all 2,390 messages again during Blood playback.
+The [replay test](cli/bag_burger_replay_tests.blood) matched ROS types and
+every serialized payload in order within each of the ten topics. It ignores
+inter-topic ordering and receipt times. The second recording spanned
+9,159,828,276 ns.
 
 In the reverse direction, `bros bag play` replayed the in-memory simulation's
 MCAP with `--topics /clock /odom /scan`. Stock Lyrical recorded 200 clock,
