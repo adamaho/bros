@@ -21,8 +21,10 @@ typed messages including `std_msgs/msg/String` and `geometry_msgs/msg/Twist`
 offline using `Transport.Memory`. Nodes support exact topic remapping and
 local parameter declarations, reads and atomic updates. `--ros-args -p`
 and `--param` can override declaration defaults for the remapped node.
-The memory
-transport supports volatile queues, transient-local KeepLast replay and
+Use `Context.init_with_files` with an injected `std.sys.Fs` to load
+`--params-file` at initialization. The YAML reader supports exact node
+selectors and requires quotes around string values.
+The memory transport supports volatile queues, transient-local KeepLast replay and
 reliability matching.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
 on the transport that created them. `bros.dds.Loopback` connects the same
@@ -186,6 +188,23 @@ docker run --rm --network none \
   ros:lyrical-ros-base bash -c \
   'ros2 bag info /burger.mcap && ros2 bag play /burger.mcap --disable-keyboard-controls'
 ```
+
+### Run the simulator through the ament index
+
+Use a local prefix to try `bros run` without a ROS installation. From the
+workspace root, install the headless executable and its package marker:
+
+```sh
+prefix="$PWD/.blood/sim-prefix"
+mkdir -p "$prefix/share/ament_index/resource_index/packages" "$prefix/lib/bros_sim"
+touch "$prefix/share/ament_index/resource_index/packages/bros_sim"
+blood build burger_sim.main -o "$prefix/lib/bros_sim/burger_sim"
+blood build bros_cli.main -o .blood/bros
+AMENT_PREFIX_PATH="$prefix" .blood/bros run bros_sim burger_sim
+```
+
+The child prints the same 200-step smoke report as a direct run.
+Appending `--mcap` sends the binary recording to stdout instead.
 
 ### Typed nodes over UDP loopback
 
