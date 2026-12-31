@@ -1,0 +1,49 @@
+namespace bros_cli
+
+priv struct ServiceQuery {
+    operand: str,
+    by_type: bool,
+    options: GraphListOptions,
+}
+
+priv fn parse_service_query(args: [str]) -> ServiceQuery fails { UsageError } {
+    let by_type = args[1] == "find"
+    if args.len() < 3 || args[2].starts_with("-") {
+        let required = if by_type { "find requires TYPE" } else { "type requires NAME" }
+        fail UsageError { message: "service $required" }
+    }
+    let kind = if by_type { GraphListKind.ServiceFind } else { GraphListKind.ServiceType }
+    // Lyrical compares operands literally, so malformed names and types are misses.
+    ServiceQuery { operand: args[2].clone(), by_type, options: parse_graph_list(args[3..args.len()], kind)? }
+}
+
+priv fn format_service_query(endpoints: [bros.rtps.SedpEndpoint], query: ServiceQuery) -> Option<str> {
+    let matches: Vec<str> = []
+    for service in sorted_services(endpoints, query.options.include_hidden) {
+        let value = if query.by_type {
+            if service.service_type != query.operand { continue }
+            service.service_name
+        } else {
+            if service.service_name != query.operand { continue }
+            service.service_type
+        }
+        if matches.is_empty() || matches[matches.len() - 1] != value {
+            matches.push(value.clone())
+        }
+    }
+    if query.options.count_services { return .Some("${matches.len()}\n") }
+    if matches.is_empty() {
+        return if query.by_type { .Some("") } else { .None }
+    }
+    .Some("${std.text.join(matches, "\n")}\n")
+}
+
+priv fn service_query(query: ServiceQuery) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { UsageError, bros.TransportError, std.sys.IoError } {
+    let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), query.options)?
+    let endpoints = discover_graph_endpoints(domain, query.options, true)?
+    let .Some(output) = format_service_query(endpoints, query) else { return 1 }
+    if !output.is_empty() { std.sys.Stdio.write_out(output)? }
+    0
+}

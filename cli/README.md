@@ -139,24 +139,34 @@ $ /bros topic type /cmd_vel --peer-slot 1 --spin-time 2
 geometry_msgs/msg/TwistStamped
 ```
 
-## List services
+## Discover services
 
 ```sh
 .blood/bros service list
 .blood/bros service list -t --include-hidden-services --peer-slot 1 --peer-slot 2
+.blood/bros service type /map
+.blood/bros service find nav_msgs/srv/GetMap
+.blood/bros service find nav_msgs/srv/GetMap --count-services
 ```
 
-`service list` prints discovered service names in lexical order. It includes
-request and reply endpoints from both clients and servers, so a client can
-make a service visible before a server is available. `-t` (`--show-types`)
-appends the sorted distinct ROS types, for example `/map [nav_msgs/srv/GetMap]`.
-Use `--include-hidden-services` to include names with a component starting
-with `_`.
+`service list` prints discovered service names in lexical order. `-t`
+(`--show-types`) appends the sorted distinct ROS types, for example
+`/map [nav_msgs/srv/GetMap]`.
 
-The command uses the same `ROS_DOMAIN_ID`, `--spin-time`, `--peer-slot`, and
-`--local-slot` settings as [node list](#list-nodes). Start the peers first.
-An empty result prints nothing and exits 0. Invalid arguments exit 2;
-transport and output errors exit 1.
+`service type NAME` matches a fully qualified service name and prints its
+distinct types in lexical order, one per line. It exits silently with status 1
+if the name does not match a discovered service.
+
+`service find TYPE` matches the exact ROS type (for example
+`nav_msgs/srv/GetMap`) and prints each matching name once in lexical order.
+`-c` (`--count-services`) prints the number of matching names instead.
+An empty `list` or `find` result exits 0; `find -c` prints `0` in that case.
+
+All three commands include client-only services and accept
+`--include-hidden-services` to include names with a component starting with `_`.
+They use the same `ROS_DOMAIN_ID`, `--spin-time`, `--peer-slot`, and `--local-slot`
+settings as [node list](#list-nodes). Start the peers first.
+Missing operands and invalid options exit 2; transport and output errors exit 1.
 
 ## List nodes
 
