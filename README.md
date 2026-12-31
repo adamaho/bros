@@ -708,14 +708,13 @@ Taking a status checks elapsed time without reading sockets. A subscription
 with a finite lease tracks each matched `.ManualByTopic` writer from its
 first accepted sample or liveliness HEARTBEAT.
 
-A configured `dds.Loopback` subscription with a finite `.Automatic` or
+A configured `dds.Loopback` or `dds.SharedLoopback` subscription with a finite `.Automatic` or
 `.ManualByParticipant` lease also tracks compatible finite writers through
 fresh assertions from the peer's advertised built-in participant-message
 writer. An `.Automatic` subscription accepts both automatic and manual
 participant assertions; a `.ManualByParticipant` subscription requires a
 manual participant assertion. Neither kind renews a `.ManualByTopic` writer.
-Built-in HEARTBEAT and GAP control messages do not renew leases. This receive
-support is specific to configured `Loopback` subscriptions. The receive path
+Built-in HEARTBEAT and GAP control messages do not renew leases. The receive path
 accepts loopback datagrams from ephemeral UDP source ports and checks the RTPS
 prefix against the discovered participant.
 That prefix check does not authenticate the sender.
