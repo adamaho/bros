@@ -114,6 +114,23 @@ pub fn Writer.write_bounded_string(mut writer: Writer, value: str, maximum: u32)
     writer.write_string(value)?
 }
 
+/// Write a ROS Fast RTPS wstring: a u32 count followed by widened UTF-16 units,
+/// with no terminator.
+pub fn Writer.write_wstring(mut writer: Writer, value: str) fails { std.Overflow } {
+    writer.write_bounded_wstring(value, std.u32.MAX)?
+}
+
+/// Write a ROS wstring with at most `maximum` UTF-16 code units.
+pub fn Writer.write_bounded_wstring(mut writer: Writer, value: str, maximum: u32)
+    fails { std.Overflow } {
+    let units = std.utf16.utf8_to_utf16(value)
+    if units.len() > maximum.to_u64() { fail std.Overflow {} }
+    writer.write_u32(units.len().to_u32())
+    for unit in units {
+        writer.bytes.push_u32_le(unit.to_u32())
+    }
+}
+
 /// A borrowed CDR1 cursor. Primitive alignment is relative to the body after
 /// the encapsulation; errors report offsets from the start of the message.
 @derive(Copy)
@@ -277,5 +294,28 @@ pub fn Reader.read_bounded_string(mut reader: Reader, maximum: u32) -> str fails
     if nul != end { fail std.Malformed { at: start + nul } }
     std.text.from_utf8_slice(bytes[..end]) catch {
         std.Malformed { at } => fail std.Malformed { at: start + at }
+    }
+}
+
+/// Read a ROS Fast RTPS wstring into a UTF-8 string.
+pub fn Reader.read_wstring(mut reader: Reader) -> str fails { std.Malformed } {
+    reader.read_bounded_wstring(std.u32.MAX)?
+}
+
+/// Enforce the UTF-16 code-unit bound before reading or allocating the string.
+pub fn Reader.read_bounded_wstring(mut reader: Reader, maximum: u32) -> str fails { std.Malformed } {
+    let count = reader.read_bounded_count(maximum)?.to_u64()
+    let start = reader.body.pos() + 4
+    let big_endian = reader.big_endian
+    // The u32 count already aligns the units. Check the entire span before allocating.
+    let bytes = reader.read_bytes(count * 4)?
+    let units = Vec.with_capacity<u16>(count)
+    for i in 0..count {
+        let unit = load_u32(bytes, i * 4, big_endian)
+        if unit > std.u16.MAX.to_u32() { fail std.Malformed { at: start + i * 4 } }
+        units.push(unit.to_u16())
+    }
+    std.utf16.utf16_to_utf8_strict(units) catch {
+        std.Malformed { at } => fail std.Malformed { at: start + at * 4 }
     }
 }

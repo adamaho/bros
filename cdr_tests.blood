@@ -167,6 +167,67 @@ test "CDR1 bounded strings count UTF-8 bytes without the terminator" {
     reader.finish()?
 }
 
+test "ROS CDR1 wstrings contain widened UTF-16 units and no terminator" {
+    // U+00E9, U+1F642 (D83D DE42), then a literal NUL code unit.
+    let value = std.text.from_utf8_slice([0xc3, 0xa9, 0xf0, 0x9f, 0x99, 0x82, 0])?
+    let writer = Writer.new()
+    writer.write_u8(42)
+    assert (try writer.write_bounded_wstring(value, 3)) is .Err(std.Overflow {})
+    writer.write_bounded_wstring(value, 4)?
+    writer.write_wstring("")?
+    writer.write_u8(43)
+    let payload = writer.finish()
+    assert payload.view_of() == [
+        0, 1, 0, 0,
+        42, 0, 0, 0,
+        4, 0, 0, 0,
+        0xe9, 0, 0, 0,
+        0x3d, 0xd8, 0, 0,
+        0x42, 0xde, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+        43,
+    ]
+    let reader = Reader.new(payload)?
+    assert reader.read_u8()? == 42
+    let rejected = reader
+    assert (try rejected.read_bounded_wstring(3)) is .Err(std.Malformed { at: 8 })
+    assert reader.read_bounded_wstring(4)? == value
+    assert reader.read_bounded_wstring(0)? == ""
+    assert reader.read_u8()? == 43
+    reader.finish()?
+}
+
+test "ROS CDR1 wstrings honor big-endian counts and units" {
+    let reader = Reader.new_any_endian([
+        0, 0, 0, 0,
+        0, 0, 0, 3,
+        0, 0, 0, 0xe9,
+        0, 0, 0xd8, 0x3d,
+        0, 0, 0xde, 0x42,
+        0x12, 0x34,
+    ])?
+    assert reader.read_wstring()? == "é🙂"
+    assert reader.read_u16()? == 0x1234
+    reader.finish()?
+}
+
+test "ROS CDR1 wstrings reject malformed lengths and UTF-16 with message offsets" {
+    let short_count = Reader.new([0, 1, 0, 0, 1, 0, 0])?
+    assert (try short_count.read_wstring()) is .Err(std.Malformed { at: 4 })
+    let huge_count = Reader.new([0, 1, 0, 0, 0xff, 0xff, 0xff, 0xff])?
+    assert (try huge_count.read_wstring()) is .Err(std.Malformed { at: 8 })
+    let short_unit = Reader.new([0, 1, 0, 0, 1, 0, 0, 0, 0x41, 0, 0])?
+    assert (try short_unit.read_wstring()) is .Err(std.Malformed { at: 8 })
+    let scalar = Reader.new([0, 1, 0, 0, 1, 0, 0, 0, 0x42, 0xf6, 1, 0])?
+    assert (try scalar.read_wstring()) is .Err(std.Malformed { at: 8 })
+    let surrogate_high_bytes: [u8; 2] = [0xd8, 0xdc]
+    for high_byte in surrogate_high_bytes {
+        let surrogate = Reader.new([0, 1, 0, 0, 2, 0, 0, 0, 0x41, 0, 0, 0, 0, high_byte, 0, 0])?
+        assert (try surrogate.read_wstring()) is .Err(std.Malformed { at: 12 })
+    }
+}
+
 test "opt-in CDR1 reader decodes big-endian primitives and preserves IEEE bits" {
     let payload: Vec<u8> = [
         0, 0, 0, 0,

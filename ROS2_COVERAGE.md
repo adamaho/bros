@@ -150,6 +150,45 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
   flags and reader reliability; the capture also checks the corresponding SEDP
   liveliness policies.
 
+### Fast RTPS CDR1 wide strings
+
+The pinned Lyrical image (`sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5`,
+linux/amd64) ships `ros-lyrical-rosidl-typesupport-fastrtps-c`
+`3.9.8-1resolute.20261211.040530`, the C++ package
+`3.9.8-1resolute.20261211.040252`, and `ros-lyrical-fastcdr`
+`2.3.8-1resolute.20261210.181654`. Inspection in Docker `--network none` found
+that the installed `share/rosidl_typesupport_fastrtps_c/resource/msg__type_support_c.cpp.em`
+and `share/rosidl_typesupport_fastrtps_cpp/resource/msg__type_support.cpp.em`
+route `AbstractWString` through their respective `cdr_serialize` and
+`cdr_deserialize` helpers. Both templates match the pinned source, and the
+installed helper headers match the pinned
+[C header](https://github.com/ros2/rosidl_typesupport_fastrtps/blob/a1fc104e4169949d064f7be6d402cf8fe72d59d2/rosidl_typesupport_fastrtps_c/include/rosidl_typesupport_fastrtps_c/serialization_helpers.hpp#L33-L77)
+and [C++ header](https://github.com/ros2/rosidl_typesupport_fastrtps/blob/a1fc104e4169949d064f7be6d402cf8fe72d59d2/rosidl_typesupport_fastrtps_cpp/include/rosidl_typesupport_fastrtps_cpp/serialization_helpers.hpp#L30-L75)
+byte for byte.
+
+The helpers write an aligned `u32` count followed by one `u32` per UTF-16
+code unit, in message byte order. The count excludes any terminator; empty
+strings are just a zero count, and literal zero units are preserved. A
+non-BMP scalar uses two units (one surrogate pair). Pinned Fast CDR
+[`Cdr.cpp`](https://github.com/eProsima/Fast-CDR/blob/cbf279d32303353c001267ca19b50a52aedf59a2/src/cpp/Cdr.cpp)
+confirms 4-byte alignment and byte swapping for the integer overloads
+(`serialize`/`deserialize`, lines 614–651 and 1429–1460). Its generic
+`wchar_t*` serializer instead writes 16-bit units (lines 653–656, 929–960
+and 1091–1104). The ROS helper does not use that overload. The ROS templates'
+serialized-size estimates include a `+1`; the actual helper writes govern
+the field layout.
+
+The [Blood codec](cdr.blood) writes little-endian and reads either byte order
+through `Reader.new_any_endian`. Its explicit bound is measured in UTF-16
+units, consistent with the stock fixed-width sizing and `u16string` storage.
+Blood validates the bound and available bytes before allocating on read,
+rejects values above `0xffff` as stock does, and also rejects unpaired
+surrogates because the decoded value is a Blood `str`. The
+[Blood tests](cdr_tests.blood) use source-derived byte fixtures. The base image
+does not include `test_msgs`; no live stock `wstring` exchange or other RMW
+was tested. This is evidence for the pinned Fast RTPS plain CDR1 field, with
+ROSIDL generation still pending.
+
 ### Sensor data, mapping and recording
 
 - **Simulated time:** A configured Blood `topic hz /scan --use-sim-time`
