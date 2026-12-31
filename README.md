@@ -29,7 +29,8 @@ on the transport that created them. `bros.dds.Loopback` connects the same
 typed `Node` API to a single local RTPS peer over UDP.
 
 `spin_once_with_timer` dispatches a single subscription or timer. Local
-`AddTwoInts` clients and servers use an injected memory layer. TF lookups
+`AddTwoInts` clients and servers can use an injected memory layer or
+[reliable UDP](services/loopback.blood). TF lookups
 compose static and timestamped edges at a common time. `bros.rosidl` can
 generate Blood structs and CDR1 codecs for a subset of `.msg` definitions,
 `.srv` requests and responses, and `.action` goal, result and feedback payloads.
@@ -128,6 +129,14 @@ robot stops moving 500 ms after the last valid command arrives. Commands
 above 0.22 m/s or 2.84 rad/s in magnitude are ignored. This run uses
 wall time for pacing and command expiry. Use the in-memory example above
 for exact trajectory checks.
+
+For a ground-truth map and projected lidar points, run `/burger --map
+--points` inside the same isolated setup. `/map` is a reliable,
+transient-local `nav_msgs/msg/OccupancyGrid` in `odom`. It represents the
+known room geometry at 5 cm resolution with one occupied border cell
+outside each wall. `/points` is a best-effort `sensor_msgs/msg/PointCloud2`
+in the scanner frame, with packed XYZ coordinates for valid beams.
+The two flags work independently. The default run omits both topics.
 
 ### Updating a custom transport
 
@@ -242,6 +251,20 @@ Use `--send` for String publication and `--receive-twist` for Twist reception.
 To repeat either direction with reliable QoS, change the stock CLI option
 to `--qos-reliability reliable` and append `--reliable` to the `/typed`
 command. A best-effort publisher cannot satisfy a reliable subscription.
+
+### AddTwoInts over UDP
+
+`bros.services.AddTwoIntsTransport.Loopback` provides one client or
+server per layer. The local request slot is followed by the reply slot.
+For example, a client using `(0, 1, 3, 4, .Client, 2)` sends requests
+from slot 1 and receives replies at slot 2. Pair it with a server using
+`(0, 3, 1, 2, .Server, 2)`. The last argument limits pending calls to two.
+Both sides require `std.sys.Net`, `std.sys.Clock` and `std.sys.Random`.
+
+The [UDP tests](services/loopback_tests.blood) exercise out-of-order
+responses and cancellation. Cancelling a pending call discards its reply
+locally; the server may still process the request. Keep polling both sides
+to advance discovery and repairs.
 
 ### Exchange a parameter service request
 
