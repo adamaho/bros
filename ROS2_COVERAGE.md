@@ -30,6 +30,13 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   requires an explicit topic list and a finite window. It can drop data when
   a subscription queue fills. Its startup timeout and staggered first samples
   have [separate local tests](cli/bag_record_tests.blood).
+- **Indexed replay at `a95602b`:** Blood and `ros2 bag info` both counted
+  154 clock ticks, 154 odometry messages and 15 scans in 3.062211210 seconds.
+  The three-second recording window began when all three topics had delivered
+  a sample. Stock `ros2 bag play --message-order received` replayed the file
+  without a missing-index warning. A subscriber on a separate DDS domain
+  decoded the scan ranges. The counts describe the file, not delivery to
+  every subscriber.
 
 ### Early headless and loopback milestones
 
