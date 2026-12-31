@@ -11,10 +11,13 @@ test "dynamic multicast rejects slots outside the domain block before socket con
     }
 }
 
-priv layer CaptureMultiSpdp(group: std.sys.SocketAddr, capture: std.sys.SocketAddr):
+priv layer CaptureMultiSpdp(group: std.sys.SocketAddr, capture: std.sys.SocketAddr, deny_disposal: bool):
     std.sys.Net needs { std.sys.Net } {
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         assert addr == group
+        if deny_disposal && bytes[21] == 0x03 {
+            fail std.sys.IoError { kind: .Denied, path: "injected SPDP disposal failure" }
+        }
         std.sys.Net.send_to(fd, capture, bytes)?
     }
     ..
@@ -31,7 +34,13 @@ test "dynamic MultiLoopback opts into periodic SPDP before any peers are admitte
         defer std.sys.Net.close_quiet(move capture)
         let bytes = std.bytes.Bytes.new()
 
-        provide { CaptureMultiSpdp(group, capture_addr), MultiLoopback(domain, slot, []) } {
+        provide { CaptureMultiSpdp(group, capture_addr, false), MultiLoopback(domain, slot, []) } {
+            SharedSpdp.configure { _, _ => .Ok(SharedSpdpMulticast { destination: group }) }?
+        }
+        assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+        let announced: Option<[u8; 12]> = .None
+        provide { CaptureMultiSpdp(group, capture_addr, false), MultiLoopback(domain, slot, []) } {
             bros.Transport.poll()?
             assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
 
@@ -58,6 +67,7 @@ test "dynamic MultiLoopback opts into periodic SPDP before any peers are admitte
             }
             assert first.addr == std.sys.SocketAddr.localhost(ports.discovery)
             let prefix = bros.rtps.parse_message(bytes)?.header.guid_prefix
+            announced = .Some(prefix)
             let sedp = SharedSedp.new(prefix, ports.user)?
             assert std.bytes.eq(bytes, shared_sedp_participant_packet(sedp, domain, slot, 1,
                 bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?)
@@ -75,6 +85,35 @@ test "dynamic MultiLoopback opts into periodic SPDP before any peers are admitte
             assert std.bytes.eq(bytes, shared_sedp_participant_packet(sedp, domain, slot, 2,
                 bros.rtps.PARTICIPANT_MESSAGE_READER_BIT)?)
         }
+        bytes.clear()
+        let .Some(disposal) = bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)? else {
+            fail std.Malformed { at: 0 }
+        }
+        assert disposal.addr == std.sys.SocketAddr.localhost(ports.discovery)
+        let .Some(prefix) = announced else { fail std.Malformed { at: 8 } }
+        assert bros.rtps.fast_dds_spdp_disposal(bytes)? == .Some((prefix, 3))
+        assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+    }
+}
+
+test "dynamic MultiLoopback preserves the scope error when SPDP disposal fails" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let group = bros.addressing.multicast_destinations(7)?.discovery
+        let capture_addr = std.sys.SocketAddr.localhost(9001)
+        let capture = bros.udp.bind(capture_addr)?
+        defer std.sys.Net.close_quiet(move capture)
+        let result: Result<(), bros.TransportError> = try {
+            provide { CaptureMultiSpdp(group, capture_addr, true), MultiLoopback(7, 31, []) } {
+                SharedSpdp.configure { _, _ => .Ok(SharedSpdpMulticast { destination: group }) }?
+                bros.Transport.poll()?
+                fail bros.TransportError.Backend { message: "scope failure" }
+            }
+        }
+        assert result is .Err(.Backend { message: "scope failure" })
+        let bytes = std.bytes.Bytes.new()
+        assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_some()
+        assert bros.rtps.decode_spdp_packet(bytes)?.len() == 1
+        assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
     }
 }
 
@@ -107,6 +146,7 @@ test "dynamic multi SPDP bounds multicast failures independently of unicast" {
         provide { FailSpdpSend(group, .WouldBlock, false) } {
             poll_multi_sockets(mut state, sockets)?
             assert state.spdp_sn == 1
+            assert !state.spdp_multicast_announced
             poll_multi_sockets(mut state, sockets)?
             assert state.spdp_sn == 1
         }

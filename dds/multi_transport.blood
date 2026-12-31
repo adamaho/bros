@@ -55,7 +55,16 @@ priv fn poll_multi_participant_fds(mut state: MultiParticipant, meta: std.os.Fd,
     }
 }
 
-priv fn close_multi_participant(move state: std.sync.Shared<std.sync.Mutex<MultiParticipant>>) {
+priv fn close_multi_participant(move state: std.sync.Shared<std.sync.Mutex<MultiParticipant>>, sockets: LoopbackSockets)
+    needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+        if !active.spdp_multicast_announced || active.spdp_sn == std.i64.MAX { return }
+        let .Some(group) = active.spdp_multicast else { return }
+        let sn = active.spdp_sn + 1
+        let packet = bros.rtps.encode_spdp_disposal(active.local, sn) catch { std.Malformed { .. } => return }
+        active.spdp_sn = sn
+        let _ = send_session_packet(sockets.meta, group, packet) ?? false
+    })
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -114,7 +123,7 @@ priv fn multi_topic_endpoints(state: MultiParticipant, now: u64, include_subscri
 /// Direct UDPv4 loopback with one local participant and up to sixteen topic
 /// endpoints. Supply one to eight fixed slots, or [] with MultiDiscovery.poll_peers.
 /// With [], use enable_shared_spdp_multicast to announce this participant even
-/// before any peers have been discovered.
+/// before any peers have been discovered and send a best-effort disposal on exit.
 pub layer MultiLoopback(domain: u32, slot: u64, peer_slots: [u64]):
     bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
     bros.LivelinessEvents, bros.PublicationMatches, bros.SubscriptionMatches, MultiDiscovery, SharedSpdp, TopicOffers, TopicEndpoints
@@ -123,7 +132,7 @@ pub layer MultiLoopback(domain: u32, slot: u64, peer_slots: [u64]):
     let sockets: LoopbackSockets = bind_multi_sockets(slots)?
     defer close_loopback_sockets(move sockets)
     let state: std.sync.Shared<std.sync.Mutex<MultiParticipant>> = open_multi_participant(domain, slot, slots)?
-    defer close_multi_participant(move state)
+    defer close_multi_participant(move state, sockets)
 
     fn configure(configure_socket: |std.os.Fd, u32| -> Result<SharedSpdpMulticast, bros.TransportError>)
         fails { bros.TransportError } {
