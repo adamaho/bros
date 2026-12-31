@@ -82,7 +82,10 @@ layout still causes duplicate `/burger` entries.
 Stock Lyrical `ros2 topic info --verbose` reported the expected RIHS01
 identifiers for the typed String publisher and subscriber and the eleven
 Burger topics (ten outputs and `/cmd_vel`). The [SEDP writer](endpoint_writer.blood)
-looks up [twelve pinned Lyrical definitions](type_hash.blood) by DDS name.
+looks up [sixteen pinned Lyrical definitions](type_hash.blood) by DDS name.
+[SEDP tests](endpoint_writer_tests.blood) cover the stock `Log`, `ParameterEvent`,
+`GoalStatusArray` and `LookupTransform_FeedbackMessage` hashes. The `ParameterEvent`
+entry provides discovery metadata only.
 It cannot detect a custom schema reusing one of those names. Unknown
 types and service endpoints omit this metadata.
 
