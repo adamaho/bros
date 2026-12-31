@@ -1087,7 +1087,10 @@ The listener looks up the latest transform by default. Use `-t TIME` for a
 fixed lookup at a positive timestamp in seconds; zero and negative values use
 the latest transform. Without `--once`, it echoes at 1 Hz by default; use
 `-r RATE` to set the rate in Hz (for example, `-r 2.5`). `--once` waits up to
-five seconds for one result regardless of the rate.
+five seconds for one result regardless of the rate. `-p PRECISION` sets the
+number of decimal places for translation, quaternion, Euler angles and the
+4×4 matrix. Blood accepts 0–18 places and defaults to 3. The timestamp
+always uses the ROS seconds and nanoseconds fields.
 
 To test action requests, start a fresh container with the same mounts and run:
 

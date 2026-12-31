@@ -1,6 +1,6 @@
 namespace tf2_echo
 
-priv const USAGE: str = "Usage: tf2_echo SOURCE TARGET [-t TIME] [-r RATE] [--once]\nPrint the pose of TARGET in SOURCE.\n  -t TIME  Fixed lookup time in seconds; nonpositive values use the latest transform.\n  -r RATE  Echo rate in Hz (default: 1).\n  --once   Print one transform and exit; time out after 5 seconds.\n"
+priv const USAGE: str = "Usage: tf2_echo SOURCE TARGET [-t TIME] [-r RATE] [-p PRECISION] [--once]\nPrint the pose of TARGET in SOURCE.\n  -t TIME  Fixed lookup time in seconds; nonpositive values use the latest transform.\n  -r RATE  Echo rate in Hz (default: 1).\n  -p PRECISION  Decimal places from 0 to 18 (default: 3).\n  --once   Print one transform and exit; time out after 5 seconds.\n"
 priv const ONCE_TIMEOUT_MS: u64 = 5_000
 priv const NS_PER_SECOND: u64 = 1_000_000_000
 priv const POLL_NS: u64 = 10_000_000
@@ -11,6 +11,7 @@ priv struct Options {
     once: bool,
     time_ns: Option<i64>,
     period_ns: u64,
+    precision: u64,
 }
 
 @derive(Copy)
@@ -24,11 +25,17 @@ priv fn parse_options(args: [str]) -> Options fails { EchoError } {
     let once = false
     let time_ns: Option<i64> = .None
     let period_ns = NS_PER_SECOND
+    let precision: u64 = 3
     let index: u64 = 0
     while index < args.len() {
         let arg = args[index]
         if arg == "--once" && !once {
             once = true
+        } else if arg == "-p" {
+            index += 1
+            if index == args.len() { fail .Usage }
+            precision = std.num.parse_u64(args[index]) catch { _ => fail .Usage }
+            if precision > 18 { fail .Usage }
         } else if arg == "-t" || arg == "-r" {
             index += 1
             if index == args.len() { fail .Usage }
@@ -54,7 +61,7 @@ priv fn parse_options(args: [str]) -> Options fails { EchoError } {
         index += 1
     }
     if frames.len() != 2 { fail .Usage }
-    Options { source: frames[0].clone(), target: frames[1].clone(), once, time_ns, period_ns }
+    Options { source: frames[0].clone(), target: frames[1].clone(), once, time_ns, period_ns, precision }
 }
 
 priv fn lookup(buffer: bros.tf.Buffer, options: Options) -> bros.tf.TimedTransform
@@ -93,13 +100,13 @@ priv fn roll_pitch_yaw(matrix: [f64; 9]) -> [f64; 3] {
     [roll, -std.f64.asin(matrix_zx), std.f64.atan2(matrix[3], matrix[0])]
 }
 
-priv fn append_matrix(mut out: str, matrix: [f64; 9], translation: [f64; 3]) {
+priv fn append_matrix(mut out: str, matrix: [f64; 9], translation: [f64; 3], precision: u64) {
     out.push("- Matrix:\n")
-    for row in 0..3 {
+    for row in 0..4 {
         for column in 0..4 {
-            let value = if column == 3 { translation[row] } else { matrix[row * 3 + column] }
-            let text = ""
-            text.push_f64_ties_even(value, 3)
+            let value: f64 = if row == 3 { if column == 3 { 1.0 } else { 0.0 } }
+                else if column == 3 { translation[row] } else { matrix[row * 3 + column] }
+            let text = std.text.fmt_f64_fixed_ties_even(value, precision)
             out.push(" ")
             if text.len() < 6 {
                 for _ in text.len()..6 { out.push(" ") }
@@ -108,20 +115,19 @@ priv fn append_matrix(mut out: str, matrix: [f64; 9], translation: [f64; 3]) {
         }
         out.push("\n")
     }
-    out.push("  0.000  0.000  0.000  1.000\n")
 }
 
-priv fn append_values(mut out: str, label: str, values: [f64]) {
+priv fn append_values(mut out: str, label: str, values: [f64], precision: u64) {
     out.push(label)
     out.push("[")
     for index in 0..values.len() {
         if index > 0 { out.push(", ") }
-        out.push_f64_ties_even(values[index], 3)
+        out.push(std.text.fmt_f64_fixed_ties_even(values[index], precision))
     }
     out.push("]\n")
 }
 
-priv fn format_transform(timed: bros.tf.TimedTransform) -> str {
+priv fn format_transform(timed: bros.tf.TimedTransform, precision: u64 = 3) -> str {
     let stamp = timed.stamp_ns ?? 0
     let seconds = stamp / 1_000_000_000
     let nanoseconds = stamp % 1_000_000_000
@@ -136,11 +142,11 @@ priv fn format_transform(timed: bros.tf.TimedTransform) -> str {
     let radians = roll_pitch_yaw(matrix)
     let to_degrees = 180.0 / std.f64.PI
     let degrees: [f64; 3] = [radians[0] * to_degrees, radians[1] * to_degrees, radians[2] * to_degrees]
-    append_values(mut out, "- Translation: ", translation)
-    append_values(mut out, "- Rotation: in Quaternion (xyzw) ", rotation)
-    append_values(mut out, "- Rotation: in RPY (radian) ", radians)
-    append_values(mut out, "- Rotation: in RPY (degree) ", degrees)
-    append_matrix(mut out, matrix, translation)
+    append_values(mut out, "- Translation: ", translation, precision)
+    append_values(mut out, "- Rotation: in Quaternion (xyzw) ", rotation, precision)
+    append_values(mut out, "- Rotation: in RPY (radian) ", radians, precision)
+    append_values(mut out, "- Rotation: in RPY (degree) ", degrees, precision)
+    append_matrix(mut out, matrix, translation, precision)
     out
 }
 
@@ -171,7 +177,7 @@ priv fn echo(options: Options) needs { bros.Transport, std.sys.Clock, std.sys.St
         if elapsed >= next_echo_ns {
             let sample = try lookup(buffer, options)
             if sample is .Ok(timed) {
-                std.sys.Stdio.write_out(format_transform(timed))?
+                std.sys.Stdio.write_out(format_transform(timed, options.precision))?
                 if options.once { return }
             } else if !options.once {
                 std.sys.Stdio.eprintln("Waiting for transform ${options.source} -> ${options.target}")
