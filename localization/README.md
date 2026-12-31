@@ -20,8 +20,12 @@ cell reached through observed free space. Leaving the map, reaching unobserved
 space first, or disagreeing by more than the residual cap incurs the full
 penalty. This makes it harder for a few good matches or an unobserved area
 to look like a good pose. Acceptance requires at least two thirds of the
-sampled ranges to match within `max(0.07 m, 1.5 cells)`. A separated fit with
-a similar score is rejected, as is a winning fit on the search boundary.
+sampled ranges to match within `max(0.07 m, 1.5 cells)`. The ambiguity
+check compares fits separated from the winner by at least 0.10 m on either
+grid axis or 0.12 rad in yaw (less a `1e-9` floating-point allowance in each
+unit). It rejects if the alternative's clipped range RMSE is no more than
+`max(0.01 m, 0.25 cells)` above the winner's. A winning fit on the search
+boundary is also rejected.
 
 ## Work limits and limitations
 
@@ -34,10 +38,10 @@ a similar score is rejected, as is a winning fit on the search boundary.
   There are at most 912 candidate evaluations, each walking at most
   `width + height` cells per sampled ray. Large advertised ranges cannot
   extend traversal beyond the map.
-- This is local refinement. It does not recover a lost pose or detect
-  alternative alignments outside the window. The ambiguity check is also
-  sampled: a repeated or weakly constrained scene can still produce a
-  misleading match. No covariance is estimated.
+- This is local refinement. If the true pose is outside the window, an
+  incorrect interior minimum can still pass. The ambiguity check is sampled
+  and can miss alternatives between samples, below the separation thresholds,
+  or outside the window. No covariance is estimated.
 - The 2D scan is treated as instantaneous at the first-ray stamp. Motion
   during the sweep, tilt, a stale prior, dynamic obstacles, and map
   discretization can degrade or invalidate the fit.
@@ -58,7 +62,8 @@ the pose used to generate the scan.
 | Burger room with obstacle, start 3 | 292.1 → 9.0 mm | 153.2 → 4.3 mrad |
 | Rotated and translated notched room, clockwise scan | 283.2 → 4.6 mm | 145.0 → 2.5 mrad |
 
-Rejection tests cover a single visible wall, sparse or narrowly concentrated
-returns, unknown map evidence, a fit clipped by the search window, and
-malformed or oversized inputs. Run `blood test localization/refine_tests.blood --show-output`
-to reproduce the measurements.
+Rejection tests cover a single visible wall, identical chambers 10 cm apart,
+sparse or narrowly concentrated returns, unknown map evidence, a fit clipped
+by the search window, and malformed or oversized inputs. Run
+`blood test localization/refine_tests.blood --show-output` to reproduce the
+measurements.
