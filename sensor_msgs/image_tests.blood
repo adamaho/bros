@@ -1,0 +1,98 @@
+namespace bros.sensor_msgs.msg
+
+priv fn sample_image() -> Image {
+    Image {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: -123, nanosec: 987654321 },
+            frame_id: "camera_測",
+        },
+        height: 2,
+        width: 2,
+        encoding: "16UC1",
+        is_bigendian: 1,
+        step: 5,
+        data: [0x00, 0xff, 0x80, 0x01, 0xa5, 0xfe, 0x00, 0x7f, 0x12, 0x5a],
+    }
+}
+
+// Stock ros:lyrical-ros-base, rmw_fastrtps_cpp via rclpy.serialization.
+// Each row has four pixel bytes and one distinct padding byte.
+priv fn lyrical_image() -> [u8; 66] {
+    [
+        0, 1, 0, 0,
+        0x85, 0xff, 0xff, 0xff, 0xb1, 0x68, 0xde, 0x3a,
+        11, 0, 0, 0, 0x63, 0x61, 0x6d, 0x65, 0x72, 0x61, 0x5f, 0xe6, 0xb8, 0xac, 0, 0,
+        2, 0, 0, 0, 2, 0, 0, 0,
+        6, 0, 0, 0, 0x31, 0x36, 0x55, 0x43, 0x31, 0, 1, 0,
+        5, 0, 0, 0, 10, 0, 0, 0,
+        0x00, 0xff, 0x80, 0x01, 0xa5, 0xfe, 0x00, 0x7f, 0x12, 0x5a,
+    ]
+}
+
+test "Image matches stock ROS Lyrical CDR1 with big-endian pixels and row padding" {
+    let sample = sample_image()
+    let fixture = lyrical_image()
+    assert sample.encode()?.view_of() == fixture[..]
+
+    let image: Image = bros.Message.decode(fixture)?
+    assert image.header.stamp.sec == -123 && image.header.stamp.nanosec == 987654321
+    assert image.header.frame_id == "camera_測"
+    assert image.height == 2 && image.width == 2 && image.step == 5
+    assert image.encoding == "16UC1" && image.is_bigendian == 1
+    assert image.data.view_of() == sample.data.view_of()
+    assert image.encode()?.view_of() == fixture[..]
+}
+
+test "Image accepts an empty pixel sequence and a custom encoding" {
+    let sample = sample_image()
+    sample.height = 0
+    sample.width = 0
+    sample.step = 0
+    sample.encoding = "custom"
+    sample.is_bigendian = 0
+    sample.data.clear()
+    let payload = sample.encode()?
+    let image: Image = bros.Message.decode(payload)?
+    assert image.height == 0 && image.width == 0 && image.step == 0
+    assert image.encoding == "custom" && image.is_bigendian == 0
+    assert image.data.is_empty()
+}
+
+test "Image rejects truncation, trailing bytes and a sequence larger than the body" {
+    let fixture = lyrical_image()
+    for length in 0..fixture.len() {
+        let result: Result<Image, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert result.is_err()
+    }
+
+    let invalid = std.bytes.Bytes.new()
+    invalid.push_bytes(fixture)
+    invalid.push_byte(0)
+    let trailing: Result<Image, std.Malformed> = try bros.Message.decode(invalid)
+    assert trailing is .Err(std.Malformed { at: 66 })
+
+    invalid.clear()
+    invalid.push_bytes(fixture[..52])
+    invalid.push_u32_le(std.u32.MAX)
+    invalid.push_bytes(fixture[56..])
+    let oversized: Result<Image, std.Malformed> = try bros.Message.decode(invalid)
+    assert oversized is .Err(std.Malformed { at: 56 })
+}
+
+test "typed Image subscription consumes the stock ROS CDR1 fixture" {
+    provide { bros.Transport.Memory } {
+        let node = bros.Node.new("camera_listener", "/")?
+        let qos = bros.QoS.sensor_data()
+        let images = node.create_subscription<Image>("/image", qos)?
+        defer images.destroy()?
+        let source = bros.Transport.advertise(bros.EndpointConfig {
+            topic: "/image", type_name: "sensor_msgs/msg/Image", qos,
+        })?
+        defer bros.Transport.unadvertise(source)?
+
+        let fixture = lyrical_image()
+        bros.Transport.publish(source, fixture)?
+        assert images.take()? is .Some(image) && image.encode()?.view_of() == fixture[..]
+        assert images.take()?.is_none()
+    }
+}
