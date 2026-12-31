@@ -1,0 +1,202 @@
+namespace burger_square
+
+priv const STEP_NS: u64 = 20_000_000
+priv const STEP_SECONDS: f64 = STEP_NS.to_f64() / 1_000_000_000.0
+priv const MAX_STEPS: u64 = 1000
+priv const MAX_LINEAR: f64 = 0.22
+priv const MAX_ANGULAR: f64 = 2.84
+priv const SIDE: f64 = 0.5
+priv const TOLERANCE: f64 = 1e-8
+priv const BASE_FRAME: str = "base_footprint"
+priv const CORNERS: [(f64, f64); 4] = [(SIDE, 0.0), (SIDE, SIDE), (0.0, SIDE), (0.0, 0.0)]
+
+@derive(Copy)
+priv enum StopReason { Complete, MissingFeedback, StepLimit }
+
+priv enum SquareError {
+    Unexpected { subject: str, step: u64 },
+}
+
+@derive(Copy)
+priv struct Run {
+    stopped: StopReason,
+    phases: u64,
+    stop_step: u64,
+    x: f64,
+    y: f64,
+    yaw: f64,
+}
+
+priv fn verify(ok: bool, subject: str, step: u64) fails { SquareError } {
+    if !ok { fail .Unexpected { subject: subject.clone(), step } }
+}
+
+priv fn angle_error(target: f64, actual: f64) -> f64 {
+    let (sin, cos) = std.f64.sin_cos(target - actual)
+    std.f64.atan2(sin, cos)
+}
+
+// Alternate a straight leg and an in-place left turn. Each phase ends only
+// when the received pose reaches its target; trim the last command to one tick.
+priv fn next_velocity(mut phase: u64, x: f64, y: f64, yaw: f64, step: u64)
+    -> (f64, f64) fails { SquareError } {
+    while phase < 8 {
+        let leg = phase / 2
+        let (goal_x, goal_y) = CORNERS[leg]
+        let heading = leg.to_f64() * std.f64.HALF_PI
+        let turning = phase % 2 != 0
+        let expected_heading = if turning { heading + std.f64.HALF_PI } else { heading }
+        if turning {
+            let remaining = angle_error(expected_heading, yaw)
+            if remaining.abs() > TOLERANCE {
+                return (0.0, std.f64.clamp(remaining / STEP_SECONDS, -MAX_ANGULAR, MAX_ANGULAR))
+            }
+        } else {
+            let (sin, cos) = std.f64.sin_cos(heading)
+            let remaining = (goal_x - x) * cos + (goal_y - y) * sin
+            if remaining > TOLERANCE {
+                return (std.f64.min(MAX_LINEAR, remaining / STEP_SECONDS), 0.0)
+            }
+        }
+        verify((x - goal_x).abs() <= TOLERANCE && (y - goal_y).abs() <= TOLERANCE &&
+            angle_error(expected_heading, yaw).abs() <= TOLERANCE, "corner pose", step)?
+        phase += 1
+    }
+    (0.0, 0.0)
+}
+
+priv fn simulate(drop_feedback_at: Option<u64>) -> Run needs { bros.Transport, std.sys.Clock } fails {
+    SquareError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow,
+    bros.sim.DriveError, bros.time.ClockError, bros.rosgraph_msgs.msg.TimestampError,
+} {
+    let robot = bros.Node.new("burger", "/")?
+    let controller = bros.Node.new("burger_square", "/")?
+    let qos = bros.QoS.keep_last(1)
+    let cmd_pub = controller.create_publisher<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", qos)?
+    defer cmd_pub.destroy()?
+    let cmd_sub = robot.create_subscription<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", qos)?
+    defer cmd_sub.destroy()?
+    let odom_pub = robot.create_publisher<bros.nav_msgs.msg.Odometry>("/odom", qos)?
+    defer odom_pub.destroy()?
+    let odom_sub = controller.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", qos)?
+    defer odom_sub.destroy()?
+    let sim = move bros.sim.SimulationClock.new(robot)?
+    defer bros.sim.SimulationClock.destroy(move sim)?
+    let source = bros.time.TimeSource.new(controller)?
+    defer source.destroy()?
+    let clock = bros.time.Clock.new(.Ros)
+    clock.enable_ros_time_override(true)?
+    let timers: Vec<bros.time.Timer> = []
+
+    let drive = bros.sim.Drive.new()
+    let phase: u64 = 0
+    let stop: Option<StopReason> = .None
+    let stop_pose: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    loop (step: u64 = 0) {
+        let stamp = sim.step(if step == 0 { 0 } else { STEP_NS })?
+        if drop_feedback_at != .Some(step) {
+            odom_pub.publish(drive.odometry(stamp))?
+        }
+        let expected_ns = (step * STEP_NS).to_i64()
+        let tick = source.poll(mut clock, mut timers)?
+        let controller_ns = clock.now_ns()?
+        verify(tick == .Some(expected_ns) && controller_ns == expected_ns, "/clock", step)?
+        let feedback = odom_sub.take()?
+        let velocity: (f64, f64) = (0.0, 0.0)
+        if feedback is .Some(odom) {
+            let odom_ns = bros.rosgraph_msgs.msg.Clock { clock: odom.header.stamp }.to_ns()?
+            verify(odom_ns == expected_ns && odom.header.frame_id == "odom" &&
+                odom.child_frame_id == BASE_FRAME, "/odom stamp and frames", step)?
+            let pose = odom.pose.pose
+            let x = pose.position.x
+            let y = pose.position.y
+            let yaw = 2.0 * std.f64.atan2(pose.orientation.z, pose.orientation.w)
+            if stop is .Some(reason) {
+                // Wait for the robot's next sample to confirm the stop took effect.
+                let (stop_x, stop_y, stop_yaw) = stop_pose
+                verify(x == stop_x && y == stop_y &&
+                    angle_error(stop_yaw, yaw).abs() <= TOLERANCE &&
+                    odom.twist.twist.linear.x == 0.0 && odom.twist.twist.angular.z == 0.0,
+                    "stationary odometry after zero command", step)?
+                return Run { stopped: reason, phases: phase, stop_step: step - 1, x, y, yaw }
+            }
+            if step == MAX_STEPS {
+                stop = .Some(.StepLimit)
+            } else {
+                velocity = next_velocity(mut phase, x, y, yaw, step)?
+                if phase == 8 { stop = .Some(.Complete) }
+            }
+        } else {
+            verify(stop.is_none(), "missing stop confirmation", step)?
+            stop = .Some(.MissingFeedback)
+        }
+
+        let (linear, angular) = velocity
+        cmd_pub.publish(bros.geometry_msgs.msg.TwistStamped {
+            header: bros.std_msgs.msg.Header {
+                stamp: bros.builtin_interfaces.msg.Time.from_ns(controller_ns)?, frame_id: BASE_FRAME,
+            },
+            twist: bros.geometry_msgs.msg.Twist {
+                linear: bros.geometry_msgs.msg.Vector3 { x: linear, y: 0.0, z: 0.0 },
+                angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: angular },
+            },
+        })?
+        let .Some(cmd) = cmd_sub.take()? else { fail .Unexpected { subject: "missing /cmd_vel", step } }
+        let cmd_ns = bros.rosgraph_msgs.msg.Clock { clock: cmd.header.stamp }.to_ns()?
+        verify(cmd_ns == expected_ns && cmd.header.frame_id == BASE_FRAME &&
+            cmd.twist.linear.x == linear && cmd.twist.angular.z == angular &&
+            linear.abs() <= MAX_LINEAR && angular.abs() <= MAX_ANGULAR, "/cmd_vel", step)?
+        if stop.is_some() { stop_pose = (drive.x, drive.y, drive.yaw) }
+        drive.step(cmd.twist.linear.x, cmd.twist.angular.z, STEP_NS)?
+        continue(step + 1)
+    }
+}
+
+priv fn run_square(drop_feedback_at: Option<u64>) -> Run fails {
+    SquareError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow,
+    bros.sim.DriveError, bros.time.ClockError, bros.rosgraph_msgs.msg.TimestampError,
+} {
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        simulate(drop_feedback_at)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        try {
+            let run = run_square(.None)?
+            if !(run.stopped is .Complete) {
+                std.sys.Stdio.eprintln("Burger square stopped before completion at tick ${run.stop_step}")
+                return 1
+            }
+            std.sys.Stdio.write_out("Burger square: four 0.5 m sides and four 90-degree turns; stopped at tick ${run.stop_step}\n")?
+            std.sys.Stdio.write_out("/odom: x=${run.x} m, y=${run.y} m, heading error=${angle_error(0.0, run.yaw)} rad\n")?
+            0
+        } catch {
+            SquareError.Unexpected { subject, step } => {
+                std.sys.Stdio.eprintln("Burger square: $subject mismatch at tick $step")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Burger square: simulation or message error")
+                1
+            },
+        }
+    }
+}
+
+test "Burger square completes all four legs and turns, then stops over Memory" {
+    let run = run_square(.None)?
+    assert run.stopped is .Complete
+    assert run.phases == 8
+    assert run.x.abs() <= TOLERANCE && run.y.abs() <= TOLERANCE
+    assert angle_error(0.0, run.yaw).abs() <= TOLERANCE
+}
+
+test "Burger square stops on the first tick with missed odometry feedback" {
+    let run = run_square(.Some(5))?
+    assert run.stopped is .MissingFeedback
+    assert run.stop_step == 5 && run.phases == 0
+    assert (run.x - 5.0 * MAX_LINEAR * STEP_SECONDS).abs() <= TOLERANCE
+    assert run.y == 0.0 && run.yaw == 0.0
+}
