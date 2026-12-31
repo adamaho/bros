@@ -1,0 +1,67 @@
+namespace burger_mapper
+
+test "Burger mapper reconstructs the demo obstacle and its shadow from an exact-stamp pair" {
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(200_000_000)?
+    let next = bros.builtin_interfaces.msg.Time.from_ns(220_000_000)?
+    let truth = bros.sim.room_map(stamp)
+    let obstacle = bros.sim.add_demo_obstacle(mut truth)?
+    let scan = bros.sim.room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, [obstacle])?
+    let drive = bros.sim.Drive.new()
+    let state = new_mapping_node()?
+    assert !receive_scan(mut state, scan.clone())?
+    assert !receive_odom(mut state, drive.odometry(next))?
+    assert state.mapper.snapshot().data[41 * 83 + 45] == -1
+
+    let odom = drive.odometry(stamp)
+    odom.child_frame_id = "base_link"
+    assert !receive_odom(mut state, odom)?
+    odom.child_frame_id = "base_footprint"
+    odom.header.frame_id = "map"
+    assert !receive_odom(mut state, odom)?
+    odom.header.frame_id = "odom"
+    assert receive_odom(mut state, odom)?
+    let grid = state.mapper.snapshot()
+    assert grid.header.frame_id == "odom" && grid.header.stamp.to_ns()? == 200_000_000
+    assert grid.info.width == 83 && grid.info.height == 83 && grid.has_consistent_dimensions()
+    assert grid.data[41 * 83 + 45] == 100
+    assert grid.data[42 * 83 + 51] == -1
+    assert grid.data[37 * 83 + 51] == 0
+    assert !receive_scan(mut state, move scan)?
+}
+
+test "Burger mapper uses the centered sensor pose, with odometry arriving first" {
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(400_000_000)?
+    let drive = bros.sim.Drive.new()
+    drive.x = 0.10
+    drive.y = -0.10
+    drive.yaw = std.f64.HALF_PI
+    let state = new_mapping_node()?
+    assert !receive_odom(mut state, drive.odometry(stamp))?
+    let scan = bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp)
+    scan.header.frame_id = "base_footprint"
+    assert !receive_scan(mut state, scan.clone())?
+    scan.header.frame_id = "base_scan"
+    // A forward return exactly 0.25 m from this translated, rotated pose.
+    scan.ranges = Vec.filled(360, std.f32.NAN)
+    scan.ranges[0] = 0.25
+    assert receive_scan(mut state, move scan)?
+    let grid = state.mapper.snapshot()
+    assert grid.data[44 * 83 + 43] == 100
+    assert grid.data[39 * 83 + 48] == -1
+}
+
+test "Burger mapper evicts the oldest unmatched input from each bounded queue" {
+    let state = new_mapping_node()?
+    let drive = bros.sim.Drive.new()
+    for i in 0..=ODOM_DEPTH {
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(i.to_i64())?
+        assert !receive_odom(mut state, drive.odometry(stamp))?
+    }
+    for i in 0..=SCAN_DEPTH {
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns((ODOM_DEPTH + i + 1).to_i64())?
+        assert !receive_scan(mut state, bros.sim.room_scan(0.0, 0.0, 0.0, stamp))?
+    }
+    assert state.poses.len() == ODOM_DEPTH && state.scans.len() == SCAN_DEPTH
+    assert !state.poses.contains(0) && state.poses.contains(1)
+    assert !state.scans.contains(ODOM_DEPTH.to_i64() + 1) && state.scans.contains(ODOM_DEPTH.to_i64() + 2)
+}

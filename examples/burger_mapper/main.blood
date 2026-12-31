@@ -1,0 +1,70 @@
+namespace burger_mapper
+
+priv const FIRST_MAP_TIMEOUT_NS: u64 = 5_000_000_000
+priv const RUN_NS: u64 = 20_000_000_000
+priv const POLL_NS: u64 = 2_000_000
+
+priv fn run() -> bool needs { bros.Transport, std.sys.Clock, std.sys.Stdio } fails {
+    bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError, bros.mapping.MappingError,
+} {
+    let node = bros.Node.new("burger_mapper", "/")?
+    let odom = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", bros.QoS.keep_last(ODOM_DEPTH))?
+    defer odom.destroy()?
+    let scan = node.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", bros.QoS.sensor_data())?
+    defer scan.destroy()?
+    let retained = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let map = node.create_publisher<bros.nav_msgs.msg.OccupancyGrid>("/map", retained)?
+    defer map.destroy()?
+
+    let state = new_mapping_node()?
+    let timer = std.time.Timer.start()
+    let published: u64 = 0
+    while timer.elapsed_ns() < RUN_NS {
+        if published == 0 && timer.elapsed_ns() >= FIRST_MAP_TIMEOUT_NS { break }
+        if odom.take()? is .Some(message) && receive_odom(mut state, message)? {
+            map.publish(state.mapper.snapshot())?
+            published += 1
+        }
+        if move scan.take()? is .Some(message) && receive_scan(mut state, move message)? {
+            map.publish(state.mapper.snapshot())?
+            published += 1
+        }
+        // Taking samples also drives discovery and repair for late /map readers,
+        // even after the simulator has stopped sending inputs.
+        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+    }
+    if published == 0 {
+        std.sys.Stdio.eprintln("burger_mapper: timed out waiting for an exact-stamp /scan and /odom pair")
+        return false
+    }
+    std.sys.Stdio.write_out("burger_mapper: published $published maps; last scan stamp ${state.last_stamp} ns\n")?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        if !std.os.args().is_empty() {
+            std.sys.Stdio.eprintln("Usage: burger_mapper (isolated DDS domain 0; simulator slot 1, mapper slot 2, observer slot 0)")
+            return 2
+        }
+        try {
+            provide { bros.dds.MultiLoopback(0, 2, [1, 0]) } {
+                if run()? { 0 } else { 1 }
+            }
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("burger_mapper: $message")
+                1
+            },
+            bros.mapping.MappingError.InvalidGrid | bros.mapping.MappingError.InvalidPose |
+            bros.mapping.MappingError.InvalidScan | bros.mapping.MappingError.Limit => {
+                std.sys.Stdio.eprintln("burger_mapper: grid, scan or pose rejected by occupancy mapper")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("burger_mapper: endpoint, message or output error")
+                1
+            },
+        }
+    }
+}

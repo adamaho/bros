@@ -1,0 +1,75 @@
+namespace burger_mapper
+
+priv const SCAN_DEPTH: u64 = 5
+priv const ODOM_DEPTH: u64 = 32
+priv const FIXED_FRAME: str = "odom"
+priv const BASE_FRAME: str = "base_footprint"
+priv const SENSOR_FRAME: str = "base_scan"
+
+priv struct MappingNode {
+    mapper: bros.mapping.Mapper
+    scans: Map<i64, bros.sensor_msgs.msg.LaserScan>
+    poses: Map<i64, bros.mapping.SensorPose>
+    last_stamp: i64
+}
+
+priv fn new_mapping_node() -> MappingNode fails { bros.mapping.MappingError } {
+    let mapper = bros.mapping.Mapper.new(bros.mapping.GridConfig {
+        frame_id: FIXED_FRAME, resolution: 0.05, width: 83, height: 83,
+        origin_x: -2.075, origin_y: -2.075,
+    }, bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })?
+    MappingNode { mapper: move mapper, scans: Map.new(), poses: Map.new(), last_stamp: std.i64.MIN }
+}
+
+priv fn remember<T>(mut queue: Map<i64, T>, stamp: i64, move sample: T, depth: u64) {
+    if queue.len() == depth && !queue.contains(stamp) {
+        let oldest = queue.keys_view()[0]
+        let _ = queue.shift_remove(oldest)
+    }
+    queue.insert(stamp, move sample)
+}
+
+priv fn sensor_pose(odom: bros.nav_msgs.msg.Odometry) -> Option<bros.mapping.SensorPose> {
+    if odom.header.frame_id != FIXED_FRAME || odom.child_frame_id != BASE_FRAME { return .None }
+    let pose = odom.pose.pose
+    let q = pose.orientation
+    let norm = q.z * q.z + q.w * q.w
+    if !pose.position.x.is_finite() || !pose.position.y.is_finite() ||
+        !(q.x.abs() <= 1e-6 && q.y.abs() <= 1e-6 && (norm - 1.0).abs() <= 1e-6) {
+        return .None
+    }
+    // The Burger URDF's two fixed joints from base_footprint to base_scan
+    // translate only along Z and have no rotation.
+    .Some(bros.mapping.SensorPose {
+        x: pose.position.x, y: pose.position.y, yaw: 2.0 * std.f64.atan2(q.z, q.w),
+    })
+}
+
+priv fn MappingNode.integrate(mut state: MappingNode, scan: bros.sensor_msgs.msg.LaserScan,
+    pose: bros.mapping.SensorPose, stamp: i64) -> bool fails { bros.mapping.MappingError } {
+    state.mapper.integrate(scan, pose)?
+    state.last_stamp = stamp
+    true
+}
+
+priv fn receive_scan(mut state: MappingNode, move scan: bros.sensor_msgs.msg.LaserScan)
+    -> bool fails { bros.mapping.MappingError } {
+    let stamp = scan.header.stamp.to_ns() ?? std.i64.MIN
+    if stamp <= state.last_stamp || scan.header.frame_id != SENSOR_FRAME || scan.ranges.len() != 360 {
+        return false
+    }
+    if state.poses.shift_remove(stamp) is .Some(pose) { return state.integrate(scan, pose, stamp)? }
+    scan.intensities = []
+    remember(mut state.scans, stamp, move scan, SCAN_DEPTH)
+    false
+}
+
+priv fn receive_odom(mut state: MappingNode, odom: bros.nav_msgs.msg.Odometry)
+    -> bool fails { bros.mapping.MappingError } {
+    let stamp = odom.header.stamp.to_ns() ?? std.i64.MIN
+    if stamp <= state.last_stamp { return false }
+    let .Some(pose) = sensor_pose(odom) else { return false }
+    if move state.scans.shift_remove(stamp) is .Some(scan) { return state.integrate(scan, pose, stamp)? }
+    remember(mut state.poses, stamp, pose, ODOM_DEPTH)
+    false
+}
