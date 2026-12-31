@@ -50,11 +50,11 @@ packages, all 46 service bindings and the `tf2_msgs/action/LookupTransform` bind
 `.action` file. It builds them together in a temporary Blood package with the
 production `bros.Message` trait and CDR runtime, then checks each generated
 message type name. The executable decodes and re-encodes one canonical
-little-endian CDR1 sample byte for byte per message, per service request
-and response, per action payload (goal,
+little-endian CDR1 sample byte for byte per message, per service request,
+response and introspection event, per action payload (goal,
 result and empty feedback), and per generated action envelope (feedback message
 and both SendGoal and GetResult requests and responses). An independent Blood
-test helper builds the samples from stock JSON type descriptions.
+test helper builds all 318 samples from stock JSON type descriptions.
 
 This verifies generated codec round trips and nested dependencies. Samples
 are schema-derived, not captures from a live peer. The action check does not

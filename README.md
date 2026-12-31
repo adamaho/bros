@@ -496,6 +496,13 @@ To generate bindings, pass a package name and the interface files. For
 example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes
 Blood source to stdout and reports input errors on stderr.
 
+Use `.blood/rosidl_gen --service-events my_interfaces Sample.srv` to also
+generate `Sample_Event` for service introspection. Its `request` and
+`response` sequences hold at most one element each. Include bindings for
+`service_msgs/msg/ServiceEventInfo` and `builtin_interfaces/msg/Time` in
+the consuming package. This option generates codecs only; it does not
+enable event publication.
+
 To compute a REP-2011 type hash, supply the root `.msg`, `.srv`, or `.action` followed by
 one package/file pair for each transitive dependency. For example, with
 the Lyrical definitions installed:
