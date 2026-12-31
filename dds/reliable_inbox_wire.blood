@@ -1,0 +1,37 @@
+namespace bros.rtps
+
+/// Parses unfragmented user DATA and marks disposal/unregister status. A
+/// serialized key or inline QoS alone resolves a sequence only with that status.
+pub fn parse_reliable_user_data(sub: Submessage) -> Option<(Data, bool)> fails { std.Malformed } {
+    if sub.id != DATA || (sub.flags & 0x0e) == 0 { return .None }
+    let has_data = (sub.flags & 4) != 0
+    let has_key = (sub.flags & 8) != 0
+    if (sub.flags & 16) != 0 || (has_data && has_key) { fail std.Malformed { at: 0 } }
+    let data = parse_data_fields(sub, has_data || has_key)?
+    let retired = reliable_user_data_retired(sub, data)?
+    if !has_data && !retired { return .None }
+    .Some((data, retired))
+}
+
+priv fn reliable_user_data_retired(sub: Submessage, data: Data) -> bool fails { std.Malformed } {
+    let .Some(qos) = data.inline_qos else { return false }
+    let start = sub.body.len() - data.payload.len() - qos.len()
+    let little = (sub.flags & 1) != 0
+    let at: u64 = 0
+    let retired = false
+    // parse_data_fields checked all parameter bounds, alignment, and the sentinel.
+    while at < qos.len() {
+        let pid = read_u16(qos, at, little)
+        if pid == 1 { break }
+        let size = read_u16(qos, at + 2, little).to_u64()
+        let value = at + 4
+        if pid == 0x0071 { // PID_STATUS_INFO: four octets independent of endianness.
+            if size != 4 { fail std.Malformed { at: start + at + 2 } }
+            retired = retired || (qos[value + 3] & 3) != 0
+        } else if (pid & 0x4000) != 0 {
+            fail std.Malformed { at: start + at }
+        }
+        at = value + size
+    }
+    retired
+}
