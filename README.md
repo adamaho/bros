@@ -201,6 +201,14 @@ After the simulator exited, a stock Lyrical subscriber received the final
 83 × 83 grid at 10 seconds, with the obstacle marked occupied and a cell
 behind it still unknown.
 
+The [localization observer](examples/burger_localize/README.md) uses the
+simulator's retained map and one live scan to refine a supplied pose.
+It checks the result against odometry at the same timestamp. In a stationary
+run with `--prior 0.26 -0.17 0.16`, position error fell from 310.6 mm to
+5.6 mm and absolute yaw error from 160 to 2.5 mrad. The observer publishes
+no commands. With the map omitted it timed out despite receiving scans and
+odometry.
+
 ### Drive the simulator over DDS without ROS
 
 For a live detour, the [route follower](examples/burger_follow/README.md)
