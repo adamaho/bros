@@ -1,0 +1,114 @@
+namespace bros.dds
+
+priv fn session_config() -> bros.EndpointConfig {
+    bros.EndpointConfig { topic: "/samples", type_name: "std_msgs/msg/UInt8", qos: bros.QoS.sensor_data() }
+}
+
+test "DDS session rejects unsupported configuration" {
+    let config = session_config()
+    let local: [u8; 12] = [1; 12]
+    config.qos.durability = .TransientLocal
+    assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.UnsupportedDurability)
+    config.qos = bros.QoS.default()
+    assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.Backend { .. })
+    config.qos = bros.QoS.sensor_data()
+    assert (try Session.new(local, 100, 0, 0, config, true)) is .Err(bros.TransportError.Backend { .. })
+    assert (try Session.new(local, 100, 0, std.u64.MAX, config, true)) is .Err(bros.TransportError.Backend { .. })
+    assert (try Session.new([0; 12], 100, 0, 1, config, true)) is .Err(bros.TransportError.Backend { .. })
+    config.topic = "relative"
+    assert (try Session.new(local, 100, 0, 1, config, true)) is .Err(bros.TransportError.Backend { .. })
+}
+
+test "DDS session polls both sockets within a fixed budget when unmatched" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let sender = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sender)
+        let meta_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(meta)?)
+        let user_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(user)?)
+        let session = Session.new([1; 12], 100, 0, 1, session_config(), true)?
+
+        for _ in 0..SESSION_POLL_BUDGET + 1 {
+            bros.udp.send(sender, meta_addr, [1])?
+            bros.udp.send(sender, user_addr, [2])?
+        }
+        session.publish(meta, user, [0])?
+        assert session.user_sn == 1
+        assert session.spdp_sn == 1
+        assert session.peer.remote().is_none()
+        assert std.sys.Clock.Test.reading() == 0
+        let remainder = std.bytes.Bytes.new()
+        assert bros.udp.receive(meta, mut remainder, 1)?.is_some()
+        assert bros.udp.receive(meta, mut remainder, 1)?.is_none()
+        remainder.clear()
+        assert bros.udp.receive(user, mut remainder, 1)?.is_some()
+        assert bros.udp.receive(user, mut remainder, 1)?.is_none()
+
+        session.publish(meta, user, [0])?
+        assert session.user_sn == 2
+        assert session.spdp_sn == 1
+        assert (try session.take(meta, user)) is .Err(bros.TransportError.UnknownSubscription)
+        std.sys.Clock.Test.advance(std.time.millis(250))
+        session.publish(meta, user, [0])?
+        assert session.user_sn == 3
+        assert session.spdp_sn == 2
+
+        let sub = Session.new([2; 12], 100, 0, 1, session_config(), false)?
+        assert (try sub.publish(meta, user, [0])) is .Err(bros.TransportError.UnknownPublisher)
+        assert sub.take(meta, user)?.is_none()
+    }
+}
+
+test "DDS sessions exchange repeated samples and rematch a recreated peer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let domain: u32 = 43
+        let pub_ports = bros.addressing.unicast_ports(domain.to_u64(), 20)?
+        let sub_ports = bros.addressing.unicast_ports(domain.to_u64(), 21)?
+        let pub_meta = bros.udp.bind(std.sys.SocketAddr.localhost(pub_ports.discovery))?
+        defer std.sys.Net.close_quiet(move pub_meta)
+        let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(pub_ports.user))?
+        defer std.sys.Net.close_quiet(move pub_user)
+        let sub_meta = bros.udp.bind(std.sys.SocketAddr.localhost(sub_ports.discovery))?
+        defer std.sys.Net.close_quiet(move sub_meta)
+        let sub_user = bros.udp.bind(std.sys.SocketAddr.localhost(sub_ports.user))?
+        defer std.sys.Net.close_quiet(move sub_user)
+        let config = session_config()
+        let writer = Session.new([10; 12], domain, 20, 21, config, true)?
+        let reader = Session.new([20; 12], domain, 21, 20, config, false)?
+        for _ in 0..6 {
+            let _ = reader.take(sub_meta, sub_user)?
+            if reader.peer.acked() && writer.peer.acked() { break }
+            writer.publish(pub_meta, pub_user, [0, 1, 0, 0, 0])?
+        }
+        assert writer.peer.acked() && reader.peer.acked()
+        assert reader.take(sub_meta, sub_user)?.is_none()
+
+        let discovery_sn = writer.spdp_sn
+        let discovery_count = writer.sedp_count
+        let first: Vec<u8> = [0, 1, 0, 0, 1]
+        let second: Vec<u8> = [0, 1, 0, 0, 2]
+        writer.publish(pub_meta, pub_user, first)?
+        writer.publish(pub_meta, pub_user, second)?
+        assert reader.take(sub_meta, sub_user)? == .Some(first)
+        assert reader.take(sub_meta, sub_user)? == .Some(second)
+        assert reader.take(sub_meta, sub_user)?.is_none()
+        assert writer.spdp_sn == discovery_sn
+        assert writer.sedp_count == discovery_count
+
+        let recreated = Session.new([30; 12], domain, 21, 20, config, false)?
+        for _ in 0..6 {
+            let _ = recreated.take(sub_meta, sub_user)?
+            if recreated.peer.acked() && writer.peer.acked() { break }
+            writer.publish(pub_meta, pub_user, [0, 1, 0, 0, 0])?
+        }
+        assert writer.peer.remote() == .Some([30; 12])
+        assert writer.peer.acked() && recreated.peer.acked()
+        let third: Vec<u8> = [0, 1, 0, 0, 3]
+        writer.publish(pub_meta, pub_user, third)?
+        assert recreated.take(sub_meta, sub_user)? == .Some(third)
+        assert recreated.take(sub_meta, sub_user)?.is_none()
+    }
+}

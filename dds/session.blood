@@ -1,0 +1,195 @@
+namespace bros.dds
+
+priv const SESSION_LOOPBACK: [u8; 4] = [127, 0, 0, 1]
+priv const SESSION_MAX_DATAGRAM: u64 = 65_507
+priv const SESSION_POLL_BUDGET: u64 = 8
+priv const ANNOUNCE_NS: u64 = 250_000_000
+priv const MATCHED_ANNOUNCE_NS: u64 = 1_000_000_000
+// The SPDP decoder exposes the participant and locators, but not its lease.
+priv const PEER_IDLE_NS: u64 = 5_000_000_000
+
+/// One local endpoint. The caller owns both sockets and must bind them to
+/// IPv4 loopback in nonblocking mode before polling the session.
+pub struct Session {
+    priv local: [u8; 12]
+    priv domain: u32
+    priv slot: u64
+    priv user_port: u16
+    priv peer_meta: std.sys.SocketAddr
+    priv config: bros.EndpointConfig
+    priv publisher: bool
+    priv peer: Peer
+    priv inbox: Inbox
+    priv last_peer_spdp: Option<u64>
+    priv next_spdp: u64
+    priv next_sedp: u64
+    priv spdp_sn: i64
+    priv sedp_count: u32
+    priv user_sn: i64
+    priv bytes: std.bytes.Bytes
+}
+
+pub fn Session.new(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, config: bros.EndpointConfig, publisher: bool)
+    -> Session fails { bros.TransportError } {
+    if config.qos.durability is .TransientLocal { fail .UnsupportedDurability }
+    if config.qos.reliability is .Reliable { fail .Backend { message: "DDS loopback supports best effort only" } }
+    if local == [0; 12] { fail .Backend { message: "DDS loopback requires a nonzero GUID prefix" } }
+    if slot == peer_slot { fail .Backend { message: "DDS loopback requires distinct local and peer slots" } }
+    let ports = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback local slot is out of range for the domain" },
+    }
+    let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback peer slot is out of range for the domain" },
+    }
+    let peer = Peer.new(local, peer_ports.discovery, config, publisher) catch {
+        std.Malformed { at } => fail .Backend { message: "DDS loopback endpoint name is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback endpoint name is too long" },
+    }
+    let depth = if config.qos.depth == 0 { bros.QoS.default().depth } else { config.qos.depth }
+    Session {
+        local, domain, slot, user_port: ports.user, peer_meta: std.sys.SocketAddr.localhost(peer_ports.discovery),
+        config: config.clone(), publisher, peer, inbox: Inbox.new(depth, config.type_name),
+        last_peer_spdp: .None, next_spdp: 0, next_sedp: 0, spdp_sn: 0, sedp_count: 0, user_sn: 0,
+        bytes: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Session.publish(mut session: Session, meta: std.os.Fd, user: std.os.Fd, payload: [u8])
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    if !session.publisher { fail .UnknownPublisher }
+    if session.user_sn == std.i64.MAX { fail .Backend { message: "DDS loopback user sequence exhausted" } }
+    session.user_sn += 1
+    try {
+        pump(mut session, meta, user)?
+        if !session.peer.acked() { return }
+        for reader in session.peer.endpoints() {
+            for locator in reader.unicast {
+                if locator.address != SESSION_LOOPBACK || locator.port == 0 { continue }
+                let packet = data_packet(session.local, reader.endpoint_guid, session.user_sn, payload)?
+                let _ = send_session_packet(user, std.sys.SocketAddr.localhost(locator.port), packet)?
+                break
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback publish: ${kind.message()} ($path)" },
+        std.Malformed { at } => fail .Backend { message: "DDS loopback publish: invalid packet at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback publish: packet or sequence out of range" },
+    }
+}
+
+pub fn Session.take(mut session: Session, meta: std.os.Fd, user: std.os.Fd) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    if session.publisher { fail .UnknownSubscription }
+    pump(mut session, meta, user) catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback take: ${kind.message()} ($path)" },
+        std.Malformed { at } => fail .Backend { message: "DDS loopback take: invalid packet at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "DDS loopback take: packet or sequence out of range" },
+    }
+    session.inbox.take()
+}
+
+priv fn send_session_packet(fd: std.os.Fd, addr: std.sys.SocketAddr, packet: [u8]) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError, std.Overflow } {
+    if packet.len() > SESSION_MAX_DATAGRAM { fail std.Overflow {} }
+    try {
+        bros.udp.send(fd, addr, packet)?
+        true
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => false,
+        err => fail err,
+    }
+}
+
+priv fn peer_spdp(raw: [u8], remote: [u8; 12], port: u16) -> bool fails { std.Malformed } {
+    for participant in bros.rtps.decode_spdp_packet(raw)? {
+        if !std.bytes.eq(participant.participant_guid[..12], remote) { continue }
+        for locator in participant.metatraffic_unicast {
+            if locator.address == SESSION_LOOPBACK && locator.port == port { return true }
+        }
+    }
+    false
+}
+
+priv fn observe_meta(mut session: Session, now: u64) -> Option<bros.rtps.AckNack>
+    fails { std.Malformed, std.Overflow } {
+    let message = bros.rtps.parse_message(session.bytes)?
+    let source = message.header.guid_prefix
+    let previous = session.peer.remote()
+    if previous.is_some() && previous != .Some(source) {
+        // Only a valid SPDP announcement for the configured slot can replace
+        // the peer. Probe it before discarding the existing match.
+        if source == session.local || !peer_spdp(session.bytes, source, session.peer_meta.port())? { return .None }
+        let candidate = Peer.new(session.local, session.peer_meta.port(), session.config, session.publisher)?
+        let reply = candidate.observe(session.bytes)?
+        if candidate.remote().is_none() { return .None }
+        session.peer = move candidate
+        session.last_peer_spdp = .Some(now)
+        session.next_spdp = 0
+        session.next_sedp = 0
+        return reply
+    }
+
+    let reply = session.peer.observe(session.bytes)?
+    if previous.is_none() && session.peer.remote().is_some() {
+        session.last_peer_spdp = .Some(now)
+        session.next_spdp = 0
+    } else if previous.is_some() && peer_spdp(session.bytes, source, session.peer_meta.port())? {
+        session.last_peer_spdp = .Some(now)
+    }
+    reply
+}
+
+priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let now = std.sys.Clock.now()
+    if session.last_peer_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
+        session.peer = Peer.new(session.local, session.peer_meta.port(), session.config, session.publisher)?
+        session.last_peer_spdp = .None
+        session.next_sedp = 0
+    }
+    // Budget the sockets independently so a discovery flood can't starve data.
+    for _ in 0..SESSION_POLL_BUDGET {
+        session.bytes.clear()
+        let .Some(datagram) = bros.udp.receive(meta, mut session.bytes, SESSION_MAX_DATAGRAM)? else { break }
+        // Direct peers may send from an ephemeral port.
+        if datagram.addr.ip() != session.peer_meta.ip() { continue }
+        let reply = observe_meta(mut session, now) catch {
+            std.Malformed { .. } => continue,
+            err => fail err,
+        }
+        if reply is .Some(ack) && session.peer.remote() is .Some(remote) {
+            let _ = send_session_packet(meta, session.peer_meta, ack_packet(session.local, remote, ack))?
+        }
+    }
+
+    if now >= session.next_spdp {
+        if session.spdp_sn == std.i64.MAX { fail std.Overflow {} }
+        let next_sn = session.spdp_sn + 1
+        let packet = participant_packet(session.local, session.domain, session.slot, session.publisher, next_sn)?
+        if send_session_packet(meta, session.peer_meta, packet)? {
+            session.spdp_sn = next_sn
+            session.next_spdp = now.saturating_add(ANNOUNCE_NS)
+        }
+    }
+
+    if session.peer.remote() is .Some(remote) && now >= session.next_sedp {
+        let count = if session.sedp_count == std.u32.MAX { 0 } else { session.sedp_count + 1 }
+        let packet = endpoint_packet(session.local, remote, session.user_port, session.config, session.publisher, count.to_i32())?
+        if send_session_packet(meta, session.peer_meta, packet)? {
+            session.peer.announced()
+            session.sedp_count = count
+            let interval = if session.peer.acked() { MATCHED_ANNOUNCE_NS } else { ANNOUNCE_NS }
+            session.next_sedp = now.saturating_add(interval)
+        }
+    }
+
+    for _ in 0..SESSION_POLL_BUDGET {
+        session.bytes.clear()
+        let .Some(datagram) = bros.udp.receive(user, mut session.bytes, SESSION_MAX_DATAGRAM)? else { break }
+        if session.publisher || datagram.addr.ip() != session.peer_meta.ip() { continue }
+        let .Some(remote) = session.peer.remote() else { continue }
+        session.inbox.receive(session.bytes, session.local, remote, session.peer.endpoints()) catch {
+            std.Malformed { .. } => continue,
+        }
+    }
+}
