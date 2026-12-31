@@ -153,6 +153,22 @@ and talks to a stock ROS peer on slot 0. With `--blood-peer`, `bros`
 uses slots 13 and 14 and talks to the Blood peer on slots 1 and 2 for
 `get`, 3 and 4 for `set`, 7 and 8 for `list`, or 9 and 10 for `list --all`.
 
+## List and locate installed packages
+
+```sh
+.blood/bros pkg list
+.blood/bros pkg prefix std_msgs
+.blood/bros pkg prefix --share std_msgs
+```
+
+These offline commands read package markers from `AMENT_PREFIX_PATH`, typically
+set by sourcing the ROS installation or overlay. `pkg list` prints each package
+name once in alphabetical order, one per line. `pkg prefix` prints the first
+matching prefix in search-path order, so an overlay before its underlay wins.
+`--share` prints `PREFIX/share/PACKAGE` even if that directory is absent.
+A missing package or an unset or empty `AMENT_PREFIX_PATH` exits 1.
+Invalid command arguments exit 2.
+
 ## Run an installed executable
 
 ```sh
