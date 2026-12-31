@@ -79,10 +79,72 @@ priv fn Buffer.lookup_goal_leg(buffer: Buffer, target: str, source: str, stamp_n
         }
         return TimedTransform { stamp_ns: .Some(stamp), transform: lookup_goal_identity() }
     }
-    if stamp_ns == 0 {
-        return buffer.lookup_transform_latest(target, source)?
+    let path = resolve_transform_path(buffer, target, source) catch {
+        BufferError.Disconnected { target_frame, source_frame } => {
+            if stamp_ns != 0 {
+                buffer.check_disconnected_goal_time(target, source, stamp_ns)?
+            }
+            fail .Disconnected { target_frame: target_frame.clone(), source_frame: source_frame.clone() }
+        },
+        _ => ?,
     }
-    TimedTransform { stamp_ns: .Some(stamp_ns), transform: buffer.lookup_transform_at(target, source, stamp_ns)? }
+    let lookup_ns = if stamp_ns == 0 {
+        let source_latest = buffer.lookup_goal_latest_stamp(path.source, .None)?
+        buffer.lookup_goal_latest_stamp(path.target, source_latest)? ?? 0
+    } else {
+        stamp_ns
+    }
+    TimedTransform { stamp_ns: .Some(lookup_ns), transform: compose_transform_path(buffer, path, lookup_ns)? }
+}
+
+priv fn Buffer.lookup_goal_latest_stamp(buffer: Buffer, edges: [Edge], latest: Option<i64>)
+    -> Option<i64> fails { BufferError } {
+    let common = latest
+    for edge in edges {
+        if edge is .Dynamic(index) {
+            let sample = match (try buffer.caches[index].latest()) {
+                .Ok(value) => value,
+                .Err(cause) => fail .CacheError { cause: cause },
+            }
+            // Lyrical skips zero when choosing the common time, then queries
+            // every cache at the selected time, including caches ending at zero.
+            if sample.stamp_ns != 0 {
+                common = .Some(std.num.min(sample.stamp_ns, common ?? sample.stamp_ns))
+            }
+        }
+    }
+    common
+}
+
+priv fn Buffer.check_disconnected_goal_time(buffer: Buffer, target: str, source: str, stamp_ns: i64)
+    fails { BufferError } {
+    // For exact times, Lyrical can encounter extrapolation before reaching the
+    // disconnected roots. If both walks fail, it favors the newer cache.
+    let source_failure = buffer.goal_branch_failure(source, stamp_ns)
+    let target_failure = buffer.goal_branch_failure(target, stamp_ns)
+    if source_failure is .Some((cause, latest_ns)) {
+        if target_failure is .Some((target_cause, target_latest_ns)) && target_latest_ns > latest_ns {
+            fail .CacheError { cause: target_cause }
+        }
+        fail .CacheError { cause: cause }
+    }
+    if target_failure is .Some((cause, _)) {
+        fail .CacheError { cause: cause }
+    }
+}
+
+priv fn Buffer.goal_branch_failure(buffer: Buffer, frame: str, stamp_ns: i64) -> Option<(TimeCacheError, i64)> {
+    let current = frame.clone()
+    while buffer.frames.get_view(current) is .Some(.Child { parent, edge }) {
+        if edge is .Dynamic(index) {
+            if (try buffer.caches[index].lookup(stamp_ns)) is .Err(cause) {
+                let latest_ns = if (try buffer.caches[index].latest()) is .Ok(sample) { sample.stamp_ns } else { 0 }
+                return .Some((cause, latest_ns))
+            }
+        }
+        current = parent.clone()
+    }
+    .None
 }
 
 priv fn lookup_goal_identity() -> Transform {

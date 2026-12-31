@@ -121,3 +121,43 @@ test "TF lookup goal returns immediate ROS errors while timeout is pending" {
     goal.fixed_frame = "map"
     assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.NO_ERROR
 }
+
+test "TF latest lookup goal skips zero cache heads when choosing the common time" {
+    let buffer = Buffer.new()
+    let pose = Transform.new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_dynamic("map", "base", 0, pose)?
+    buffer.set_transform_dynamic("map", "base", 10, pose)?
+    buffer.set_transform_dynamic("base", "camera", 0, pose)?
+
+    let goal = tf_lookup_goal("map", "camera")
+    let result = buffer.try_lookup_goal(goal)
+    assert result.error.error == bros.tf2_msgs.msg.EXTRAPOLATION_ERROR
+    assert result.error.error_string.contains("10 ns")
+    assert buffer.lookup_transform_latest("map", "camera")?.stamp_ns == .Some(0)
+
+    let zero_only = buffer.try_lookup_goal(tf_lookup_goal("base", "camera"))
+    assert zero_only.error.error == bros.tf2_msgs.msg.NO_ERROR
+    assert zero_only.transform.header.stamp.to_ns()? == 0
+}
+
+test "TF exact lookup goal reports extrapolation before disconnected roots" {
+    let buffer = Buffer.new()
+    let pose = Transform.new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_dynamic("map", "source", 10, pose)?
+    buffer.set_transform_dynamic("map", "source", 20, pose)?
+    buffer.set_transform_dynamic("other", "target", 25, pose)?
+    buffer.set_transform_dynamic("other", "target", 30, pose)?
+
+    let goal = tf_lookup_goal("other", "source")
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.CONNECTIVITY_ERROR
+    goal.source_time = bros.builtin_interfaces.msg.Time.from_ns(25)?
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.EXTRAPOLATION_ERROR
+    assert (try buffer.lookup_transform_at("other", "source", 25)) is .Err(.Disconnected { .. })
+    goal.source_time = bros.builtin_interfaces.msg.Time.from_ns(15)?
+    assert buffer.try_lookup_goal(goal).error.error == bros.tf2_msgs.msg.CONNECTIVITY_ERROR
+
+    goal.target_frame = "target"
+    let target_unavailable = buffer.try_lookup_goal(goal)
+    assert target_unavailable.error.error == bros.tf2_msgs.msg.EXTRAPOLATION_ERROR
+    assert target_unavailable.error.error_string.contains("25 ns")
+}
