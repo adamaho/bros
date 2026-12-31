@@ -530,8 +530,8 @@ the policy to get its Lyrical RMW value.
 
 The [incompatible QoS probe](examples/typed_loopback/incompatible_qos_probe.blood)
 checks the event count and policy for one Fast DDS peer on slot 0.
-Build it with `blood build typed_loopback.incompatible_qos_probe -o .blood/qos-probe`.
-Run `--requested` alongside a best-effort String publisher, or `--offered`
+Build it with `blood build typed_loopback.main -o .blood/typed-loopback`.
+Run `--incompatible-requested` alongside a best-effort String publisher, or `--incompatible-offered`
 alongside a reliable String subscription. Both use `/incompatible_qos_probe`
 on domain 0. Use a fresh network-isolated container for each direction.
 
