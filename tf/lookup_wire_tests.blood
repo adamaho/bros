@@ -1,8 +1,8 @@
 namespace bros.tf
 
-test "LookupTransform send-goal wire accepts explicit and implicit Fast DDS tail padding" {
+priv fn lookup_wire_test_goal() -> bros.tf2_msgs.action.LookupTransform_SendGoal_Request {
     let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
-    let goal = bros.tf2_msgs.action.LookupTransform_SendGoal_Request {
+    bros.tf2_msgs.action.LookupTransform_SendGoal_Request {
         goal_id: bros.unique_identifier_msgs.msg.UUID { uuid: [7; 16] },
         goal: bros.tf2_msgs.action.LookupTransformGoal {
             target_frame: "map",
@@ -14,7 +14,10 @@ test "LookupTransform send-goal wire accepts explicit and implicit Fast DDS tail
             advanced: true,
         },
     }
-    let payload = goal.encode()?
+}
+
+test "LookupTransform send-goal wire accepts explicit and implicit Fast DDS tail padding" {
+    let payload = lookup_wire_test_goal().encode()?
     let length = payload.len()
     assert decode_lookup_goal(payload)?.goal.advanced
     assert length % 4 == 2
@@ -30,6 +33,51 @@ test "LookupTransform send-goal wire accepts explicit and implicit Fast DDS tail
     payload[length] = 1
     assert (try decode_lookup_goal(payload)).is_err()
     assert (try decode_lookup_goal(payload[..(length - 1)])).is_err()
+}
+
+test "LookupTransform wire releases its only pending goal slot after a malformed request" {
+    provide { bros.Transport.Memory, std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 191
+        let slot: u64 = 20
+        let peer = slot + 6
+        let node = bros.Node.new("lookup_wire", "/")?
+        let wire = LookupTransformWire.open(node, "/lookup", domain, slot, peer, peer + 1, 1)?
+        defer wire.close()?
+        let client = bros.services.SerializedClient.open(domain, peer, slot, slot + 1,
+            "/lookup/_action/send_goal", "tf2_msgs/action/LookupTransform_SendGoal", 1)?
+        defer client.close()
+        for _ in 0..8 {
+            let _ = wire.poll()?
+            if client.poll()? { break }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+
+        let payload = lookup_wire_test_goal().encode()?
+        let malformed = client.send_request(payload[..(payload.len() - 1)])?
+        let rejected = try {
+            let _ = wire.take_goal_request()?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+            _ => ?,
+        }
+        assert rejected
+        assert client.take_response(malformed)?.is_none()
+        assert client.remove_pending_request(malformed)
+
+        let valid = client.send_request(payload)?
+        let .Some(request) = wire.take_goal_request()? else { fail std.NotFound {} }
+        assert request.id.sequence == valid.sequence
+        assert request.message.goal_id.uuid == [7; 16]
+        assert request.message.goal.target_frame == "map"
+        let stamp = bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 3 }
+        wire.send_goal_response(request.id, bros.tf2_msgs.action.LookupTransform_SendGoal_Response {
+            accepted: true, stamp,
+        })?
+        let .Some(reply) = client.take_response(valid)? else { fail std.NotFound {} }
+        let response = bros.tf2_msgs.action.LookupTransform_SendGoal_Response.decode(reply)?
+        assert response.accepted && response.stamp.sec == 2 && response.stamp.nanosec == 3
+    }
 }
 
 test "LookupTransform topics deliver typed feedback and replay only the last status" {
