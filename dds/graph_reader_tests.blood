@@ -100,3 +100,70 @@ test "DDS graph reader acknowledges matched data and expires the source-checked 
         assert cache.nodes().is_empty() && reader.peer.remote().is_none()
     }
 }
+
+test "DDS graph reader clears only the supplying writer's snapshot on SEDP retirement" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 203
+        let remote = GRAPH_TEST_LOCAL
+        let first_id = GRAPH_WRITER_ID
+        let second_id: [u8; 4] = [0, 0, 3, 3]
+        let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), 2)?
+        let fd = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.discovery))?
+        defer std.sys.Net.close_quiet(move fd)
+        let cache = bros.graph.Cache.new()
+        let reader = GraphReader.open(domain, 3, 2)?
+        defer reader.close(mut cache)
+        let local = reader.peer.local
+        let meta = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(domain.to_u64(), 3)?.discovery)
+        let user = std.sys.SocketAddr.localhost(reader.user_port)
+        let first = loopback_sedp_endpoint_with_id(remote, first_id, peer_ports.discovery, GRAPH_QOS,
+            GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())
+        let second = loopback_sedp_endpoint_with_id(remote, second_id, peer_ports.discovery, GRAPH_QOS,
+            GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())
+        bros.udp.send(fd, meta, participant_packet(remote, domain, 2, true, 1)?)?
+        let discovery = directed_discovery_packet(remote, local)
+        append_sedp_data(mut discovery, first, true, 1, GRAPH_QOS.depth)?
+        append_sedp_data(mut discovery, second, true, 2, GRAPH_QOS.depth)?
+        bros.udp.send(fd, meta, discovery)?
+
+        let initial = graph_test_snapshot("first").encode()?
+        let latest = graph_test_snapshot("second").encode()?
+        bros.udp.send(fd, user, graph_reader_test_data(remote, local, first_id, 1, initial)?)?
+        reader.poll(mut cache)?
+        assert cache.nodes().len() == 1 && cache.nodes()[0].name == "first"
+        bros.udp.send(fd, user, graph_reader_test_data(remote, local, second_id, 1, latest)?)?
+        reader.poll(mut cache)?
+        assert cache.nodes().len() == 1 && cache.nodes()[0].name == "second"
+
+        let retirement = directed_discovery_packet(remote, local)
+        retirement.push_bytes(match_retirement(3, 3, .Some(first.endpoint_guid), []))
+        bros.udp.send(fd, meta, retirement)?
+        reader.poll(mut cache)?
+        assert cache.nodes().len() == 1 && cache.nodes()[0].name == "second"
+
+        std.sys.Clock.Test.advance(std.time.millis(4_000))
+        bros.udp.send(fd, meta, participant_packet(remote, domain, 2, true, 2)?)?
+        let incompatible = second.clone()
+        incompatible.durability = .Volatile
+        let replacement = directed_discovery_packet(remote, local)
+        append_sedp_data(mut replacement, incompatible, true, 4, GRAPH_QOS.depth)?
+        bros.udp.send(fd, meta, replacement)?
+        reader.poll(mut cache)?
+        assert cache.nodes().is_empty()
+        std.sys.Clock.Test.advance(std.time.millis(4_000))
+        reader.poll(mut cache)?
+        assert reader.peer.remote() == .Some(remote)
+
+        let rematch = directed_discovery_packet(remote, local)
+        append_sedp_data(mut rematch, second, true, 5, GRAPH_QOS.depth)?
+        bros.udp.send(fd, meta, rematch)?
+        bros.udp.send(fd, user, graph_reader_test_data(remote, local, second_id, 1, latest)?)?
+        reader.poll(mut cache)?
+        assert cache.nodes().len() == 1
+        let disposal = directed_discovery_packet(remote, local)
+        disposal.push_bytes(match_retirement(3, 6, .Some(second.endpoint_guid), []))
+        bros.udp.send(fd, meta, disposal)?
+        reader.poll(mut cache)?
+        assert cache.nodes().is_empty() && reader.peer.remote() == .Some(remote)
+    }
+}
