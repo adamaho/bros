@@ -209,7 +209,17 @@ test "Loopback failed manual assertions neither renew the lease nor allocate rep
     }
 }
 
-test "Loopback drops a pending write assertion at lease expiry and uses the newest write time" {
+priv layer AdvanceOnDiscovery(port: u16): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo
+        fails { std.sys.IoError } {
+        let datagram = std.sys.Net.recv_from(fd, mut into, max)?
+        if std.sys.Net.local_port(fd)? == port { std.sim.ClockCtrl.advance(1) }
+        datagram
+    }
+    ..
+}
+
+test "Loopback checks pending write expiry after discovery and uses the newest write time" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let sockets = bind_loopback_primary(loopback_ports(0, 0, 1)?)?
         defer close_loopback_sockets(move sockets)
@@ -231,8 +241,10 @@ test "Loopback drops a pending write assertion at lease expiry and uses the newe
             std.sim.ClockCtrl.advance(50)
             writer.poll(sockets.meta, sockets.user)?
         }
-        std.sim.ClockCtrl.advance(50)
-        writer.poll(sockets.meta, sockets.user)?
+        std.sim.ClockCtrl.advance(49)
+        bros.udp.send(peer, std.sys.SocketAddr.localhost(7410), spdp)?
+        // The lease reaches its exact expiry during the discovery receive.
+        provide { AdvanceOnDiscovery(7410) } { writer.poll(sockets.meta, sockets.user)? }
         let bytes = std.bytes.Bytes.new()
         assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
         assert take_session_liveliness_lost(mut writer)? == .Some(bros.LivelinessLostStatus {
