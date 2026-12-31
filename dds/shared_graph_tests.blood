@@ -1,0 +1,66 @@
+namespace bros.graph
+
+priv fn await_shared_graph(mut reader: bros.dds.GraphReader, mut cache: Cache, writers: u64, readers: u64)
+    needs { bros.Transport, std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 3_000 {
+        bros.Transport.poll()?
+        reader.poll(mut cache)?
+        if writers == 0 && readers == 0 {
+            if cache.nodes().is_empty() { return }
+        } else if cache.participants.len() == 1 && cache.participants[0].node_entities_info_seq.len() == 1 {
+            let node = cache.participants[0].node_entities_info_seq[0]
+            if node.writer_gid_seq.len() == writers && node.reader_gid_seq.len() == readers { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail bros.TransportError.Backend { message: "UDP graph did not reach $writers writers and $readers readers" }
+}
+
+test "shared loopback graph reader observes endpoint removal and recreation over UDP" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let domain: u32 = 181
+        let cache = Cache.new()
+        let reader = bros.dds.GraphReader.open(domain, 1, 0)?
+        defer reader.close(mut cache)
+        provide { bros.dds.SharedLoopback(domain, 0, 1) } {
+            let owner = bros.EndpointOwner { name: "camera", node_namespace: "/robot/front" }
+            let config = bros.EndpointConfig {
+                topic: "/robot/front/image", type_name: "std_msgs/msg/String", qos: bros.QoS.default(),
+            }
+            let publisher = bros.Transport.advertise(config, .Some(owner.clone()))?
+            let subscription = bros.Transport.subscribe(config, .Some(owner.clone()))?
+            await_shared_graph(mut reader, mut cache, 1, 1)?
+
+            let participant_gid = cache.participants[0].gid.data
+            let initial = cache.participants[0].node_entities_info_seq[0]
+            assert initial.node_name == owner.name && initial.node_namespace == owner.node_namespace
+            let writer_gid = initial.writer_gid_seq[0].data
+            let reader_gid = initial.reader_gid_seq[0].data
+            assert writer_gid != reader_gid
+            assert writer_gid[..12] == participant_gid[..12] && reader_gid[..12] == participant_gid[..12]
+            assert writer_gid[15] == 0x03 && reader_gid[15] == 0x04
+
+            bros.Transport.unadvertise(publisher)?
+            await_shared_graph(mut reader, mut cache, 0, 1)?
+            assert cache.participants[0].gid.data == participant_gid
+            assert cache.participants[0].node_entities_info_seq[0].reader_gid_seq[0].data == reader_gid
+
+            let replacement = bros.Transport.advertise(config, .Some(owner.clone()))?
+            await_shared_graph(mut reader, mut cache, 1, 1)?
+            assert cache.participants[0].gid.data == participant_gid
+            let recreated = cache.participants[0].node_entities_info_seq[0]
+            assert recreated.node_name == owner.name && recreated.node_namespace == owner.node_namespace
+            assert recreated.reader_gid_seq[0].data == reader_gid
+            let replacement_gid = recreated.writer_gid_seq[0].data
+            assert replacement_gid != writer_gid && replacement_gid != reader_gid
+            assert replacement_gid[..12] == participant_gid[..12] && replacement_gid[15] == 0x03
+
+            bros.Transport.unsubscribe(subscription)?
+            await_shared_graph(mut reader, mut cache, 1, 0)?
+            assert cache.participants[0].node_entities_info_seq[0].writer_gid_seq[0].data == replacement_gid
+            bros.Transport.unadvertise(replacement)?
+            await_shared_graph(mut reader, mut cache, 0, 0)?
+        }
+    }
+}
