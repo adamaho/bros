@@ -168,6 +168,42 @@ They use the same `ROS_DOMAIN_ID`, `--spin-time`, `--peer-slot`, and `--local-sl
 settings as [node list](#list-nodes). Start the peers first.
 Missing operands and invalid options exit 2; transport and output errors exit 1.
 
+## List actions
+
+```sh
+.blood/bros action list
+.blood/bros action list -t --include-hidden-actions
+```
+
+`action list` prints fully qualified action names in lexical order. It
+discovers action feedback publishers and subscribers, so an action client
+can appear without a server. `-t` (`--show-types`) appends sorted distinct
+action types. Use `--include-hidden-actions` to include action names with
+a component starting with `_`. Stock Lyrical's `ros2 action list` includes
+hidden actions by default.
+
+The command uses the same loopback discovery and settings as
+[node list](#list-nodes). An empty result prints nothing and exits 0.
+Invalid arguments exit 2; transport and output errors exit 1.
+
+To check discovery against stock ROS 2 Lyrical in an isolated container:
+
+```sh
+docker run --init --rm -it --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/bros:/bros:ro" ros:lyrical-ros-base bash
+```
+
+Inside the container:
+
+```sh
+ros2 run tf2_ros buffer_server &
+/bros action list -t
+ros2 action list -t
+```
+
+Both list `/tf2_buffer_server [tf2_msgs/action/LookupTransform]`.
+
 ## List nodes
 
 ```sh
