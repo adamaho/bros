@@ -29,12 +29,35 @@ pub struct ActionTypeHashes {
     pub feedback_message: str,
 }
 
-priv struct IndividualDescription {
-    json: std.bytes.Bytes,
-    references: Vec<str>,
-}
-
 priv const SERVICE_EVENT_INFO: str = "service_msgs/msg/ServiceEventInfo"
+
+/// Describe a `.msg` schema and its reachable dependencies in ROS type-name order.
+/// Supply all transitive `.msg` dependencies with unique names. A reachable schema
+/// with defaults omitted by `parse_message_for_type_hash` returns `UnsupportedType`.
+pub fn message_type_description(message: Message, dependencies: [Message])
+    -> bros.type_description_interfaces.msg.TypeDescription fails { TypeDescriptionError } {
+    let root_name = description_type_name(message.name)
+    let indices = message_description_indices(message, root_name, dependencies)?
+    if message.omitted_defaults {
+        fail .UnsupportedType { type_name: move root_name }
+    }
+    let local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription> = Map.new()
+    let root = individual_description(message, root_name, "")
+    local.insert(root_name.clone(), root.clone())
+    let references = description_references(root_name, dependencies, indices, local)?
+    let referenced_type_descriptions: Vec<bros.type_description_interfaces.msg.IndividualTypeDescription> = []
+    for type_name in references {
+        let dependency = description_dependency(type_name, dependencies, indices)?
+        if dependency.omitted_defaults {
+            fail .UnsupportedType { type_name: type_name.clone() }
+        }
+        referenced_type_descriptions.push(individual_description(dependency, type_name, ""))
+    }
+    bros.type_description_interfaces.msg.TypeDescription {
+        type_description: move root,
+        referenced_type_descriptions: move referenced_type_descriptions,
+    }
+}
 
 /// Compute the REP-2011 RIHS01 identifier for a `parse_message` schema.
 /// Supply all transitive `.msg` dependencies with unique names. Only reachable
@@ -43,11 +66,8 @@ priv const SERVICE_EVENT_INFO: str = "service_msgs/msg/ServiceEventInfo"
 pub fn message_type_hash(message: Message, dependencies: [Message]) -> str
     fails { TypeDescriptionError } {
     let root_name = description_type_name(message.name)
-    let indices = description_indices(root_name, dependencies)?
-    if message.kind is .Payload {
-        fail .UnsupportedType { type_name: move root_name }
-    }
-    let local: Map<str, IndividualDescription> = Map.new()
+    let indices = message_description_indices(message, root_name, dependencies)?
+    let local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription> = Map.new()
     local.insert(root_name.clone(), individual_description(message, root_name, ""))
     hash_description(root_name, dependencies, indices, local)?
 }
@@ -60,7 +80,7 @@ pub fn service_type_hashes(service: Service, dependencies: [Message]) -> Service
     fails { TypeDescriptionError } {
     let service_name = "${service.name.package_name}/srv/${service.name.name}"
     let indices = description_indices(service_name, dependencies)?
-    let local: Map<str, IndividualDescription> = Map.new()
+    let local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription> = Map.new()
     insert_service_descriptions(mut local, service_name, service.request, "", service.response, "")
     hash_service(service_name, dependencies, indices, local)?
 }
@@ -82,7 +102,7 @@ pub fn action_type_hashes(action: Action, dependencies: [Message]) -> ActionType
     let feedback_message = "${action_name}_FeedbackMessage"
     let envelopes = action_envelopes(action)
 
-    let local: Map<str, IndividualDescription> = Map.new()
+    let local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription> = Map.new()
     local.insert(goal.clone(), individual_description(action.goal, goal, ""))
     local.insert(result.clone(), individual_description(action.result, result, ""))
     local.insert(feedback.clone(), individual_description(action.feedback, feedback, ""))
@@ -109,7 +129,7 @@ pub fn action_type_hashes(action: Action, dependencies: [Message]) -> ActionType
     }
 }
 
-priv fn insert_service_descriptions(mut local: Map<str, IndividualDescription>, service_name: str,
+priv fn insert_service_descriptions(mut local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription>, service_name: str,
     request: Message, request_payload: str, response: Message, response_payload: str) {
     let request_name = "${service_name}_Request"
     let response_name = "${service_name}_Response"
@@ -131,13 +151,22 @@ priv fn insert_service_descriptions(mut local: Map<str, IndividualDescription>, 
 }
 
 priv fn hash_service(service_name: str, dependencies: [Message], indices: Map<str, u64>,
-    local: Map<str, IndividualDescription>) -> ServiceTypeHashes fails { TypeDescriptionError } {
+     local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription>) -> ServiceTypeHashes fails { TypeDescriptionError } {
     ServiceTypeHashes {
         request: hash_description("${service_name}_Request", dependencies, indices, local)?,
         response: hash_description("${service_name}_Response", dependencies, indices, local)?,
         event: hash_description("${service_name}_Event", dependencies, indices, local)?,
         service: hash_description(service_name, dependencies, indices, local)?,
     }
+}
+
+priv fn message_description_indices(message: Message, root_name: str, dependencies: [Message])
+    -> Map<str, u64> fails { TypeDescriptionError } {
+    let indices = description_indices(root_name, dependencies)?
+    if message.kind is .Payload {
+        fail .UnsupportedType { type_name: root_name.clone() }
+    }
+    indices
 }
 
 priv fn description_indices(root_name: str, dependencies: [Message]) -> Map<str, u64>
@@ -154,26 +183,24 @@ priv fn description_indices(root_name: str, dependencies: [Message]) -> Map<str,
 }
 
 priv fn hash_description(root_name: str, dependencies: [Message], indices: Map<str, u64>,
-    local: Map<str, IndividualDescription>) -> str fails { TypeDescriptionError } {
+     local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription>) -> str fails { TypeDescriptionError } {
     let references = description_references(root_name, dependencies, indices, local)?
-    references.sort()
 
     let root = local.get_view(root_name) ?? fail .MissingDependency { type_name: root_name.clone() }
     // Match rosidl_generator_type_description's JSON key order and separators.
     // RIHS01 omits default_value from every field before hashing.
     let json = std.bytes.Bytes.new()
     json.push_str("{\"type_description\": ")
-    json.push_bytes(root.json.view_of())
+    append_description(mut json, root)
     json.push_str(", \"referenced_type_descriptions\": [")
     for index in 0..references.len() {
         if index != 0 { json.push_str(", ") }
         let type_name = references[index]
         if local.get_view(type_name) is .Some(description) {
-            json.push_bytes(description.json.view_of())
+            append_description(mut json, description)
         } else {
             let dependency = description_dependency(type_name, dependencies, indices)?
-            let description = individual_description(dependency, type_name, "")
-            json.push_bytes(description.json.view_of())
+            append_description(mut json, individual_description(dependency, type_name, ""))
         }
     }
     json.push_str("]}")
@@ -197,7 +224,7 @@ priv fn description_dependency(type_name: str, dependencies: [Message], indices:
 }
 
 priv fn description_references(root_name: str, dependencies: [Message], indices: Map<str, u64>,
-    local: Map<str, IndividualDescription>) -> Vec<str> fails { TypeDescriptionError } {
+     local: Map<str, bros.type_description_interfaces.msg.IndividualTypeDescription>) -> Vec<str> fails { TypeDescriptionError } {
     let pending: Vec<DescriptionVisit> = [.Enter { type_name: root_name.clone() }]
     // A visited entry is false while on the DFS path and true once complete.
     let visited: Map<str, bool> = Map.new()
@@ -215,9 +242,12 @@ priv fn description_references(root_name: str, dependencies: [Message], indices:
                     }
                     pending.push(.Exit { type_name: type_name.clone() })
                     if local.get_view(type_name) is .Some(description) {
-                        let references = description.references
-                        for offset in 0..references.len() {
-                            pending.push(.Enter { type_name: references[references.len() - 1 - offset].clone() })
+                        let fields = description.fields
+                        for offset in 0..fields.len() {
+                            let nested = fields[fields.len() - 1 - offset].r#type.nested_type_name
+                            if !nested.is_empty() {
+                                pending.push(.Enter { type_name: nested.clone() })
+                            }
                         }
                     } else {
                         let dependency = description_dependency(type_name, dependencies, indices)?
@@ -230,7 +260,9 @@ priv fn description_references(root_name: str, dependencies: [Message], indices:
         }
     }
     let _ = visited.remove(root_name)
-    visited.keys_view().to_vec()
+    let references = visited.keys_view().to_vec()
+    references.sort()
+    references
 }
 
 priv fn queue_message_dependencies(message: Message, mut pending: Vec<DescriptionVisit>) {
@@ -243,38 +275,27 @@ priv fn queue_message_dependencies(message: Message, mut pending: Vec<Descriptio
     }
 }
 
-priv fn begin_description(type_name: str) -> std.bytes.Bytes {
-    let json = std.bytes.Bytes.new()
-    json.push_str("{\"type_name\": ")
-    std.json.push_str(mut json, type_name)
-    json.push_str(", \"fields\": [")
-    json
-}
-
-priv fn nested_description(type_name: str, fields: [(str, u64, u64, str)]) -> IndividualDescription {
-    let json = begin_description(type_name)
-    let references: Vec<str> = []
-    for index in 0..fields.len() {
-        if index != 0 { json.push_str(", ") }
-        let (name, type_id, capacity, nested) = fields[index]
-        append_description_field(mut json, name, type_id, capacity, nested)
-        references.push(nested.clone())
+priv fn nested_description(type_name: str, fields: [(str, u64, u64, str)])
+    -> bros.type_description_interfaces.msg.IndividualTypeDescription {
+    let described_fields: Vec<bros.type_description_interfaces.msg.Field> = []
+    for (name, type_id, capacity, nested) in fields {
+        described_fields.push(described_field(name, type_id, capacity, nested))
     }
-    json.push_str("]}")
-    IndividualDescription { json: move json, references: move references }
+    bros.type_description_interfaces.msg.IndividualTypeDescription {
+        type_name: type_name.clone(), fields: move described_fields,
+    }
 }
 
-priv fn individual_description(message: Message, type_name: str, action_payload: str) -> IndividualDescription {
-    let json = begin_description(type_name)
-    let references: Vec<str> = []
+// RIHS01 ignores defaults. The public typed API separately rejects schemas with omitted defaults.
+priv fn individual_description(message: Message, type_name: str, action_payload: str)
+    -> bros.type_description_interfaces.msg.IndividualTypeDescription {
+    let described_fields: Vec<bros.type_description_interfaces.msg.Field> = []
     let fields = message.fields()
     if fields.len() == 0 {
         // The .msg adapter inserts this uint8 into empty IDL structs.
-        append_description_field(mut json, "structure_needs_at_least_one_member", 3, 0, "")
+        described_fields.push(described_field("structure_needs_at_least_one_member", 3, 0, ""))
     }
-    for index in 0..fields.len() {
-        if index != 0 { json.push_str(", ") }
-        let field = fields[index]
+    for field in fields {
         let (base_id, nested) = match field.element {
             .Primitive { kind } => (description_primitive_id(kind), ""),
             .Nested { name } => {
@@ -283,7 +304,6 @@ priv fn individual_description(message: Message, type_name: str, action_payload:
                 } else {
                     description_type_name(name)
                 }
-                references.push(nested.clone())
                 (1u64, move nested)
             },
         }
@@ -293,23 +313,45 @@ priv fn individual_description(message: Message, type_name: str, action_payload:
             .BoundedSequence { maximum } => (96u64, maximum.to_u64()),
             .Sequence => (144u64, 0u64),
         }
-        append_description_field(mut json, field.name, base_id + offset, capacity, nested)
+        described_fields.push(described_field(field.name, base_id + offset, capacity, nested))
     }
-    json.push_str("]}")
-    IndividualDescription { json: move json, references: move references }
+    bros.type_description_interfaces.msg.IndividualTypeDescription {
+        type_name: type_name.clone(), fields: move described_fields,
+    }
 }
 
-priv fn append_description_field(mut json: std.bytes.Bytes, name: str, type_id: u64,
-    capacity: u64, nested: str) {
-    json.push_str("{\"name\": ")
-    std.json.push_str(mut json, name)
-    json.push_str(", \"type\": {\"type_id\": ")
-    json.push_u64(type_id)
-    json.push_str(", \"capacity\": ")
-    json.push_u64(capacity)
-    json.push_str(", \"string_capacity\": 0, \"nested_type_name\": ")
-    std.json.push_str(mut json, nested)
-    json.push_str("}}")
+priv fn described_field(name: str, type_id: u64, capacity: u64, nested: str)
+    -> bros.type_description_interfaces.msg.Field {
+    bros.type_description_interfaces.msg.Field {
+        name: name.clone(),
+        r#type: bros.type_description_interfaces.msg.FieldType {
+            type_id: type_id.to_u8(), capacity, nested_type_name: nested.clone(),
+        },
+    }
+}
+
+priv fn append_description(mut json: std.bytes.Bytes, description: bros.type_description_interfaces.msg.IndividualTypeDescription) {
+    json.push_str("{\"type_name\": ")
+    std.json.push_str(mut json, description.type_name)
+    json.push_str(", \"fields\": [")
+    let fields = description.fields
+    for index in 0..fields.len() {
+        if index != 0 { json.push_str(", ") }
+        let field = fields[index]
+        let field_type = field.r#type
+        json.push_str("{\"name\": ")
+        std.json.push_str(mut json, field.name)
+        json.push_str(", \"type\": {\"type_id\": ")
+        json.push_u64(field_type.type_id.to_u64())
+        json.push_str(", \"capacity\": ")
+        json.push_u64(field_type.capacity)
+        json.push_str(", \"string_capacity\": ")
+        json.push_u64(field_type.string_capacity)
+        json.push_str(", \"nested_type_name\": ")
+        std.json.push_str(mut json, field_type.nested_type_name)
+        json.push_str("}}")
+    }
+    json.push_str("]}")
 }
 
 // type_description_interfaces/msg/FieldType IDs after .msg-to-IDL adaptation.

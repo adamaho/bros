@@ -1,0 +1,94 @@
+namespace bros.rosidl
+
+// Fixtures are the unmodified share/<package>/msg/*.json files installed by
+// ros:lyrical-ros-base. Compare every field, including defaults, in wire order.
+test "typed .msg descriptions match stock Lyrical std, geometry and sensor JSON" {
+    let empty = parse_message("std_msgs", "Empty", "")?
+    let covariance = parse_message("geometry_msgs", "TwistWithCovariance", "Twist twist\nfloat64[36] covariance")?
+    let twist = parse_message("geometry_msgs", "Twist", "Vector3 linear\nVector3 angular")?
+    let vector = parse_message("geometry_msgs", "Vector3", "float64 x\nfloat64 y\nfloat64 z")?
+    let cloud = parse_message("sensor_msgs", "PointCloud2",
+        "std_msgs/Header header\nuint32 height\nuint32 width\nPointField[] fields\nbool is_bigendian\nuint32 point_step\nuint32 row_step\nuint8[] data\nbool is_dense")?
+    let point_field = parse_message("sensor_msgs", "PointField",
+        "uint8 INT8=1\nstring name\nuint32 offset\nuint8 datatype\nuint32 count")?
+    let header = parse_message("std_msgs", "Header", "builtin_interfaces/Time stamp\nstring frame_id")?
+    let time = parse_message("builtin_interfaces", "Time", "int32 sec\nuint32 nanosec")?
+    provide { std.sys.Host } {
+        assert_stock_description(empty, [], "Empty")?
+        assert_stock_description(covariance, [vector, twist], "TwistWithCovariance")?
+        assert_stock_description(cloud, [header, empty, point_field, time], "PointCloud2")?
+    }
+}
+
+priv fn assert_stock_description(message: Message, dependencies: [Message], fixture: str)
+    needs { std.sys.Fs } fails { TypeDescriptionError, std.sys.IoError, std.json.Bad } {
+    let description = message_type_description(message, dependencies)?
+    let json = std.sys.Fs.read("rosidl/fixtures/lyrical/$fixture.json")?
+    let stock_json = std.json.Cursor.new(json)
+    let stock_hash = stock_json.field("type_hashes")?.index(0)?.field("hash_string")?.as_str()?
+    assert message_type_hash(message, dependencies)? == stock_hash
+    let stock = stock_json.field("type_description_msg")?
+    assert_stock_individual(description.type_description, stock.field("type_description")?)?
+    let references = stock.field("referenced_type_descriptions")?
+    let actual = description.referenced_type_descriptions
+    for index in 0..actual.len() {
+        assert_stock_individual(actual[index], references.index(index)?)?
+    }
+    assert (try references.index(actual.len())).is_err()
+}
+
+priv fn assert_stock_individual(actual: bros.type_description_interfaces.msg.IndividualTypeDescription,
+    stock: std.json.Cursor) fails { std.json.Bad } {
+    assert actual.type_name == stock.field("type_name")?.as_str()?
+    let fields = stock.field("fields")?
+    for index in 0..actual.fields.len() {
+        let field = actual.fields[index]
+        let expected = fields.index(index)?
+        assert field.name == expected.field("name")?.as_str()?
+        assert field.default_value == expected.field("default_value")?.as_str()?
+        let expected_type = expected.field("type")?
+        assert field.r#type.type_id.to_u64() == expected_type.field("type_id")?.as_u64()?
+        assert field.r#type.capacity == expected_type.field("capacity")?.as_u64()?
+        assert field.r#type.string_capacity == expected_type.field("string_capacity")?.as_u64()?
+        assert field.r#type.nested_type_name == expected_type.field("nested_type_name")?.as_str()?
+    }
+    assert (try fields.index(actual.fields.len())).is_err()
+}
+
+test "typed .msg descriptions reject discarded defaults only in reachable schemas" {
+    let root = parse_message_for_type_hash("test_msgs", "Root", "Child[<=4] children")?
+    let child = parse_message("test_msgs", "Child", "Leaf leaf")?
+    let leaf = parse_message_for_type_hash("test_msgs", "Leaf", "float64 value 1.0")?
+    let plain_leaf = parse_message("test_msgs", "Leaf", "float64 value")?
+    assert (try message_type_description(leaf, [])) is
+        .Err(TypeDescriptionError.UnsupportedType { type_name: "test_msgs/msg/Leaf" })
+    assert (try message_type_description(root, [child.clone(), leaf.clone()])) is
+        .Err(TypeDescriptionError.UnsupportedType { type_name: "test_msgs/msg/Leaf" })
+    assert message_type_hash(root, [child.clone(), leaf.clone()])? ==
+        message_type_hash(root, [child.clone(), plain_leaf.clone()])?
+
+    let description = message_type_description(root, [plain_leaf, child])?
+    let children = description.type_description.fields[0].r#type
+    assert children.type_id == 97 && children.capacity == 4
+    let unrelated = message_type_description(parse_message("test_msgs", "Unrelated", "float32 value")?, [leaf])?
+    assert unrelated.referenced_type_descriptions.is_empty()
+}
+
+test "typed .msg descriptions reject invalid dependency graphs" {
+    let root = parse_message("test_msgs", "Root", "Child child")?
+    let child = parse_message("test_msgs", "Child", "Root root")?
+    assert (try message_type_description(root, [])) is
+        .Err(TypeDescriptionError.MissingDependency { type_name: "test_msgs/msg/Child" })
+    assert (try message_type_description(root, [root.clone()])) is
+        .Err(TypeDescriptionError.DuplicateType { type_name: "test_msgs/msg/Root" })
+    assert (try message_type_description(root, [child])) is
+        .Err(TypeDescriptionError.CyclicDependency { type_name: "test_msgs/msg/Root" })
+
+    let service = parse_service("test_msgs", "Ping", "---\n")?
+    let payload = service.request().to_owned()
+    let uses_payload = parse_message("test_msgs", "Envelope", "PingRequest request")?
+    assert (try message_type_description(payload, [])) is
+        .Err(TypeDescriptionError.UnsupportedType { type_name: "test_msgs/msg/PingRequest" })
+    assert (try message_type_description(uses_payload, [payload])) is
+        .Err(TypeDescriptionError.UnsupportedType { type_name: "test_msgs/msg/PingRequest" })
+}
