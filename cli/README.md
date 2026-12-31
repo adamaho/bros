@@ -187,11 +187,21 @@ The report shows the average receiving rate in Hz, the minimum, maximum,
 and population standard deviation of inter-arrival times in seconds, and the
 number of intervals measured. `-w` or `--window` sets the maximum number of
 recent intervals to retain (a positive integer, default 10,000). The first
-sample establishes a timestamp. After at least two arrivals, the command
-prints about once a second when there is fresh data, until interrupted.
+sample establishes a timestamp. Like stock Lyrical, the command checks about
+once a second and skips the report if the newest arrival has the same wall
+timestamp as the last report. Equal-timestamp arrivals still count as
+zero-length intervals in the window.
 `--wall-time` uses system wall time rather than `/clock`; this is also the
 default because the CLI does not enable simulated time. The receiving rate
 can differ from the publisher's configured rate.
+
+On a backward wall-clock step, `bros` restarts the window at the current
+arrival and forgets the last reported timestamp. Stock Lyrical restarts after
+a backward step only if it goes before the window's original baseline, so a
+smaller step can produce a negative interval. A zero or negative wall
+timestamp in `bros` clears both the intervals and their baseline; the next
+positive arrival starts a new window. Stock Lyrical clears only the intervals
+at zero and rejects negative clock readings in `rclpy`.
 
 ## Discover services
 
