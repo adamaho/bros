@@ -45,10 +45,17 @@ test "installed Lyrical messages and services preserve fields, defaults, bounds 
                 let short_name = line[4..line.len() - 4].clone()
                 let json = std.sys.Fs.read("$share/$name.json")?
                 let stock = std.json.Cursor.new(json)
-                let references = stock.field("type_description_msg")?.field("referenced_type_descriptions")?
+                let stock_description = stock.field("type_description_msg")?
+                let stock_references = stock_description.field("referenced_type_descriptions")?
+                let references = stock_references
                 let dependencies: Vec<Message> = []
+                let reference_indices: Map<str, u64> = Map.new()
                 while references.next_elem()? is .Some(reference) {
                     let dependency = reference.field("type_name")?.as_str()?
+                    if service {
+                        assert !reference_indices.contains(dependency)
+                        reference_indices.insert(dependency.clone(), reference_indices.len())
+                    }
                     let parts = dependency.split("/")
                     // The service generator creates its own request, response and event.
                     if service && parts.len() == 3 && parts[1] == "srv" { continue }
@@ -59,7 +66,10 @@ test "installed Lyrical messages and services preserve fields, defaults, bounds 
                     let source = std.sys.Fs.read_text("$share/$name.srv")?
                     let schema = parse_service(entry.name, short_name, source)?
                     let descriptions = service_type_descriptions(schema, dependencies)?
-                    assert_stock_type_description(descriptions.service, stock.field("type_description_msg")?)?
+                    assert_stock_type_description(descriptions.service, stock_description)?
+                    assert_installed_service_part(descriptions.request, stock_references, reference_indices, "${name}_Request")?
+                    assert_installed_service_part(descriptions.response, stock_references, reference_indices, "${name}_Response")?
+                    assert_installed_service_part(descriptions.event, stock_references, reference_indices, "${name}_Event")?
                     service_count += 1
                 } else {
                     let source = std.sys.Fs.read_text("$share/$name.msg")?
@@ -68,6 +78,30 @@ test "installed Lyrical messages and services preserve fields, defaults, bounds 
             }
         }
         assert service_count == 46 && names.len() == 172 + 46
+    }
+}
+
+priv fn assert_installed_service_part(actual: bros.type_description_interfaces.msg.TypeDescription,
+    references: std.json.Cursor, indices: Map<str, u64>, name: str) fails { std.json.Bad, std.NotFound } {
+    let root = indices.get(name)?
+    let reachable: Set<u64> = Set.new()
+    visit_stock_dependencies(references, indices, root, mut reachable)?
+    let expected: Vec<u64> = []
+    // Preserve the order of the stock service's reference list.
+    for index in 0..indices.len() {
+        if reachable.contains(index) { expected.push(index) }
+    }
+    assert_stock_service_part(actual, references, root, expected)?
+}
+
+priv fn visit_stock_dependencies(references: std.json.Cursor, indices: Map<str, u64>, root: u64,
+    mut reachable: Set<u64>) fails { std.json.Bad, std.NotFound } {
+    let fields = references.index(root)?.field("fields")?
+    while fields.next_elem()? is .Some(field) {
+        let nested = field.field("type")?.field("nested_type_name")?.as_str()?
+        if nested.is_empty() { continue }
+        let index = indices.get(nested)?
+        if reachable.insert(index) { visit_stock_dependencies(references, indices, index, mut reachable)? }
     }
 }
 
