@@ -93,6 +93,25 @@ decoded five streams: `/clock`, `/odom`, `/map`, `/scan` and `/points`.
 It checked advancing simulated timestamps, occupancy and XYZ projections
 for corresponding scan and cloud timestamps. Counts vary with discovery.
 
+### Shared Burger participant and Blood playback
+
+With `SharedLoopback` in the [UDP simulator](examples/burger_udp/main.blood),
+stock `ros2 node info --no-daemon --spin-time 3 /burger` showed one node,
+eight publishers and the `/cmd_vel` subscription. In a separate isolated
+run, four reliable `TwistStamped` commands at 5 Hz requested 0.2 m/s.
+The simulator stopped after 0.224 m and finished 500 steps at rest.
+The distance depends on command arrival times.
+
+With `--map --points`, stock recorded 2,390 messages in 9,159,900,827 ns.
+Blood matched the duration and all ten counts, and the expanded telemetry
+test decoded all ten topic types. The simulator still targets a single
+remote participant, so each observer ran in its own `--network none` test.
+
+In the reverse direction, `bros bag play` replayed the in-memory simulation's
+MCAP with `--topics /clock /odom /scan`. Stock Lyrical recorded 200 clock,
+200 odometry and 20 scan messages. This checks delivery counts; the recorder
+timestamps reflect arrival at the stock subscriber.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
