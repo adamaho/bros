@@ -51,3 +51,109 @@ test "steady clock readings outside the signed ROS range fail" {
         }
     }
 }
+
+test "ROS timer schedules use Lyrical time credit on both source switches" {
+    provide { SplitClock } {
+        let clock = Clock.new(.Ros)
+        clock.set_ros_time_override(200)?
+        let timers = [Timer.new(96, 10, true)?, Timer.new(97, 12, false)?, Timer.new(90, 10, true)?]
+
+        clock.enable_ros_time_override_with_timers(true, mut timers)?
+        assert clock.now_ns()? == 200
+        // rcl saves 106 - 100 = 6, so the new deadline is 200 - 6 + 10.
+        assert timers[0].next_call_ns() is .Some(204)
+        assert timers[1].is_canceled()
+        assert timers[2].next_call_ns() is .Some(100)
+
+        clock.enable_ros_time_override_with_timers(true, mut timers)?
+        assert timers[0].next_call_ns() is .Some(204)
+        assert !timers[0].ready(clock.now_ns()?)
+
+        clock.set_ros_time_override(202)?
+        for timer in mut timers {
+            timer.on_ros_time_jump(202)?
+        }
+        clock.enable_ros_time_override_with_timers(false, mut timers)?
+        assert clock.now_ns()? == 100
+        assert timers[0].next_call_ns() is .Some(108)
+        let tick = timers[0].call(108)?
+        assert tick.since_last_call_ns == 10
+        assert timers[1].is_canceled()
+        timers[1].reset(100)?
+        let rearmed = timers[1].call(112)?
+        assert rearmed.since_last_call_ns == 13
+        // A late timer has signed credit: 100 - 202 = -102.
+        assert timers[2].next_call_ns() is .Some(212)
+    }
+}
+
+test "switching to paused zero ROS time defers credit until a later source switch" {
+    provide { SplitClock } {
+        let clock = Clock.new(.Ros)
+        let timers = [Timer.new(96, 10, true)?]
+
+        clock.enable_ros_time_override_with_timers(true, mut timers)?
+        assert clock.ros_time_override_enabled()
+        assert clock.now_ns()? == 0
+        assert timers[0].next_call_ns() is .Some(106)
+        assert !timers[0].ready(clock.now_ns()?)
+
+        clock.enable_ros_time_override_with_timers(false, mut timers)?
+        assert clock.now_ns()? == 100
+        assert timers[0].next_call_ns() is .Some(104)
+        let tick = timers[0].call(104)?
+        assert tick.since_last_call_ns == 10
+    }
+}
+
+test "a switch at the timer deadline clears pending credit" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        let clock = Clock.new(.Ros)
+        let timers = [Timer.new(96, 10, true)?]
+        clock.enable_ros_time_override_with_timers(true, mut timers)?
+        clock.set_ros_time_override(106)?
+        timers[0].on_ros_time_jump(106)?
+
+        // The timer is exactly due, so switching back saves zero credit.
+        clock.enable_ros_time_override_with_timers(false, mut timers)?
+        assert timers[0].next_call_ns() is .Some(106)
+        std.sys.Clock.Test.reset()
+        clock.enable_ros_time_override_with_timers(true, mut timers)?
+        assert timers[0].next_call_ns() is .Some(106)
+    }
+}
+
+test "failed source switches leave the clock and every timer intact" {
+    provide { SplitClock } {
+        let system = Clock.new(.System)
+        let clock = Clock.new(.Ros)
+        clock.set_ros_time_override(std.i64.MAX - 5)?
+        let timers = [Timer.new(96, 10, true)?, Timer.new(90, 11, true)?]
+
+        assert try {
+            system.enable_ros_time_override_with_timers(true, mut timers)?
+            false
+        } catch {
+            ClockError.NotRosClock => true
+            _ => ?
+        }
+        assert !system.ros_time_override_enabled()
+        assert timers[0].next_call_ns() is .Some(106)
+        assert timers[1].next_call_ns() is .Some(101)
+
+        assert try {
+            clock.enable_ros_time_override_with_timers(true, mut timers)?
+            false
+        } catch {
+            std.Overflow {} => true
+            _ => ?
+        }
+        assert !clock.ros_time_override_enabled()
+        assert clock.now_ns()? == 100
+        assert timers[0].next_call_ns() is .Some(106)
+        assert timers[1].next_call_ns() is .Some(101)
+        let tick = timers[0].call(106)?
+        assert tick.since_last_call_ns == 10
+    }
+}

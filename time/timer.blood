@@ -16,12 +16,13 @@ pub struct TimerCall {
 
 /// A timer schedule driven by samples from the same clock. The caller owns
 /// dispatch and delivers active ROS time jumps before observing the schedule.
-/// Source switches between system and simulated time are not rebased here.
+/// Use Clock.enable_ros_time_override_with_timers to deliver source switches.
 @derive(Copy)
 pub struct Timer {
     priv period_ns: i64,
     priv last_call_ns: i64,
     priv next_call_ns: i64,
+    priv time_credit_ns: i64,
     priv canceled: bool,
 }
 
@@ -34,6 +35,7 @@ pub fn Timer.new(now_ns: i64, period_ns: i64, autostart: bool) -> Timer
         period_ns: period_ns,
         last_call_ns: now_ns,
         next_call_ns: std.i64.checked_add(now_ns, period_ns)?,
+        time_credit_ns: 0,
         canceled: !autostart,
     }
 }
@@ -72,6 +74,51 @@ pub fn Timer.on_ros_time_jump(mut timer: Timer, now_ns: i64) fails { std.Overflo
         timer.next_call_ns = std.i64.checked_add(now_ns, timer.period_ns)?
         timer.last_call_ns = now_ns
     }
+}
+
+/// Switches the clock and updates the caller's timers using Lyrical rcl's
+/// time-credit rule. Pass the same schedules on each source switch to carry
+/// credit across uninitialized (zero) readings. Repeating the current setting
+/// is a no-op. A failure leaves the clock and every timer unchanged.
+pub fn Clock.enable_ros_time_override_with_timers(mut clock: Clock, enabled: bool, mut timers: [Timer])
+    needs { std.sys.Clock } fails { ClockError, std.Overflow } {
+    let candidate: Clock = clock
+    candidate.enable_ros_time_override(enabled)?
+    if clock.ros_time_override_enabled() == enabled {
+        return
+    }
+
+    let previous_ns = clock.now_ns()?
+    let current_ns = candidate.now_ns()?
+    // Validate every schedule before committing, as with /clock jumps.
+    for timer in timers {
+        let schedule: Timer = timer
+        schedule.on_ros_time_source_switch(previous_ns, current_ns)?
+    }
+    for timer in mut timers {
+        timer.on_ros_time_source_switch(previous_ns, current_ns)?
+    }
+    clock = candidate
+}
+
+priv fn Timer.on_ros_time_source_switch(mut timer: Timer, previous_ns: i64, current_ns: i64)
+    fails { std.Overflow } {
+    // rcl leaves credit pending if the new clock reads zero, and keeps
+    // existing credit if the old clock reads zero.
+    let credit_ns = timer.time_credit_ns
+    if previous_ns != 0 {
+        credit_ns = std.i64.checked_sub(timer.next_call_ns, previous_ns)?
+    }
+    if current_ns == 0 {
+        timer.time_credit_ns = credit_ns
+        return
+    }
+    if credit_ns != 0 {
+        let last_ns = std.i64.checked_sub(current_ns, credit_ns)?
+        timer.next_call_ns = std.i64.checked_add(last_ns, timer.period_ns)?
+        timer.last_call_ns = last_ns
+    }
+    timer.time_credit_ns = 0
 }
 
 /// Records one call and returns its timing for the caller to dispatch. Like
