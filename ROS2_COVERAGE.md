@@ -128,6 +128,14 @@ within the observed zero-twist interval after motion.
 
 ### Shared Burger participant and Blood playback
 
+`bros topic list -t` observed 11 topics from `burger_udp --multi-peer
+--map --points` on slot 1, including the subscription-only `/cmd_vel`.
+With a concurrent stock `ros2 topic list --no-daemon -t` on slot 0,
+the Blood observer on slot 2 needed both `--peer-slot 0 --peer-slot 1`
+to see the same graph. The two listings then matched byte for byte
+(13 lines). The stock CLI participant contributed `/parameter_events`
+and `/rosout`; the Blood observer creates no user endpoints.
+
 With `SharedLoopback` in the [UDP simulator](examples/burger_udp/main.blood),
 stock `ros2 node info --no-daemon --spin-time 3 /burger` showed one node,
 eight publishers and the `/cmd_vel` subscription. In a separate isolated
