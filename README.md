@@ -144,7 +144,7 @@ blood build bros_cli.main -o .blood/bros
 blood build rosidl_gen.main -o .blood/rosidl_gen
 ```
 
-The [topic CLI](cli/README.md) supports `std_msgs/msg/String` on loopback.
+The [CLI](cli/README.md) supports `std_msgs/msg/String` on loopback.
 With a best-effort publisher in participant slot 0, run
 `.blood/bros topic echo /chatter std_msgs/msg/String --once`. The command
 uses `ROS_DOMAIN_ID` and waits up to ten seconds.
@@ -155,7 +155,7 @@ Blood source to stdout and reports input errors on stderr.
 
 ### Burger simulation and MCAP capture
 
-The Burger simulation runs entirely in memory. With no arguments it prints
+The `burger_sim` example runs entirely in memory. With no arguments it prints
 the smoke-test report. `--mcap` runs the same checks and writes a standalone
 MCAP to stdout containing 200 `/clock`, 200 `/odom` and 20 `/scan` samples,
 with simulation timestamps and bundled ROS 2 message definitions.
@@ -164,8 +164,10 @@ The bag has no message index, so stock playback reads in file order.
 ```sh
 mkdir -p .blood
 blood build burger_sim.main -o .blood/burger_sim
+blood build bros_cli.main -o .blood/bros
 .blood/burger_sim
 (set -C; .blood/burger_sim --mcap > .blood/burger.mcap)
+.blood/bros bag info .blood/burger.mcap
 docker run --rm --network none \
   --mount "type=bind,src=$PWD/.blood/burger.mcap,dst=/burger.mcap,readonly" \
   ros:lyrical-ros-base bash -c \
