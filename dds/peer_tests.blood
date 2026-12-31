@@ -326,7 +326,8 @@ test "peer stages SPDP default locators with source and destination validation" 
 
 test "peer refreshes and withdraws inherited routes without new SEDP" {
     let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), true)?
-    peer.observe(match_spdp_defaults(MATCH_REMOTE, 1, [])?)?
+    let events = TopicEvents {}
+    let _ = observe_topic_peer(mut peer, match_spdp_defaults(MATCH_REMOTE, 1, [])?, mut events)?
 
     let implicit = match_endpoint([0, 0, 1, 4])
     let explicit = match_endpoint([0, 0, 2, 4])
@@ -334,44 +335,53 @@ test "peer refreshes and withdraws inherited routes without new SEDP" {
     let packet = match_packet(MATCH_REMOTE)
     packet.push_bytes(match_sedp(implicit, false, [0; 4], 1)?)
     packet.push_bytes(match_sedp(explicit, false, [0; 4], 2)?)
-    peer.observe(packet)?
+    let _ = observe_topic_peer(mut peer, packet, mut events)?
     assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == explicit.endpoint_guid
+    assert events.matched.take() == matched_status(1, 1, 1, 1)
 
     let defaults = [bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7423 }]
     let with_defaults = match_spdp_defaults(MATCH_REMOTE, 2, defaults)?
     let without_defaults = match_spdp_defaults(MATCH_REMOTE, 3, [])?
-    peer.observe(with_defaults)?
+    let _ = observe_topic_peer(mut peer, with_defaults, mut events)?
     assert peer.endpoints().len() == 2 && peer.endpoints()[0].unicast[0].port == 7423
     assert peer.endpoints()[1].unicast[0].port == 7421
+    assert events.matched.take() == matched_status(2, 1, 2, 1)
 
     let broken = std.bytes.Bytes.new()
     broken.push_bytes(without_defaults)
     broken.push_byte(1)
-    assert (try peer.observe(broken)) is .Err(std.Malformed { .. })
+    assert (try observe_topic_peer(mut peer, broken, mut events)) is .Err(std.Malformed { .. })
     assert peer.endpoints().len() == 2 && peer.endpoints()[0].unicast[0].port == 7423
+    assert events.matched.take().is_none()
 
-    peer.observe(without_defaults)?
-    peer.observe(with_defaults)?
-    peer.observe(match_spdp_defaults(MATCH_REMOTE, 3, defaults)?)?
+    let _ = observe_topic_peer(mut peer, without_defaults, mut events)?
+    assert events.matched.take() == matched_status(2, 0, 1, -1)
+    let _ = observe_topic_peer(mut peer, with_defaults, mut events)?
+    let _ = observe_topic_peer(mut peer, match_spdp_defaults(MATCH_REMOTE, 3, defaults)?, mut events)?
     assert peer.endpoints().len() == 1 && peer.endpoints()[0].unicast[0].port == 7421
+    assert events.matched.take().is_none()
     let reordered = std.bytes.Bytes.new()
     reordered.push_bytes(match_spdp_defaults(MATCH_REMOTE, 4, defaults)?)
     reordered.push_bytes(with_defaults[20..])
     reordered.push_bytes(without_defaults[20..])
-    peer.observe(reordered)?
+    let _ = observe_topic_peer(mut peer, reordered, mut events)?
     assert peer.endpoints().len() == 2 && peer.endpoints()[0].unicast[0].port == 7423
     assert peer.endpoints()[1].unicast[0].port == 7421
+    assert events.matched.take() == matched_status(3, 1, 2, 1)
 
-    peer.observe(match_spdp_defaults(MATCH_REMOTE, 5, [])?)?
+    let _ = observe_topic_peer(mut peer, match_spdp_defaults(MATCH_REMOTE, 5, [])?, mut events)?
+    assert events.matched.take() == matched_status(3, 0, 1, -1)
     let retired = match_packet(MATCH_REMOTE)
     retired.push_bytes(match_retirement(4, 3, .Some(implicit.endpoint_guid), []))
-    peer.observe(retired)?
-    peer.observe(match_spdp_defaults(MATCH_REMOTE, 6, defaults)?)?
+    let _ = observe_topic_peer(mut peer, retired, mut events)?
+    let _ = observe_topic_peer(mut peer, match_spdp_defaults(MATCH_REMOTE, 6, defaults)?, mut events)?
     assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == explicit.endpoint_guid
+    assert events.matched.take().is_none()
 }
 
 test "peer best-effort volatile subscriber accepts stronger writer QoS" {
     let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, match_config(), false)?
+    let events = TopicEvents {}
     let packet = match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?
     let reliable = match_endpoint([0, 0, 1, 3])
     reliable.reliability = .Reliable
@@ -379,10 +389,13 @@ test "peer best-effort volatile subscriber accepts stronger writer QoS" {
     let transient = match_endpoint([0, 0, 2, 3])
     transient.durability = .TransientLocal
     packet.push_bytes(match_sedp(transient, true, [0; 4], 2)?)
-    peer.observe(packet)?
+    let _ = observe_topic_peer(mut peer, packet, mut events)?
     assert peer.endpoints().len() == 2
     assert peer.endpoints()[0].reliability is .Reliable && peer.endpoints()[0].unicast.is_empty()
     assert peer.endpoints()[1].durability is .TransientLocal
+    assert events.matched.take() == matched_status(2, 2, 2, 2)
+    let _ = observe_topic_peer(mut peer, match_spdp_defaults(MATCH_REMOTE, 2, [])?, mut events)?
+    assert events.matched.take().is_none()
 }
 
 test "peer matches best-effort and reliable QoS in the offered and requested directions" {
@@ -507,9 +520,11 @@ test "peer reliable subscriber requires a usable explicit or inherited writer ro
     let config = match_config()
     config.qos.reliability = .Reliable
     let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, config, false)?
+    let events = TopicEvents {}
     let unusable = bros.rtps.Udpv4Locator { address: [192, 0, 2, 1], port: 7421 }
     let reachable = bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7423 }
-    peer.observe(match_spdp_defaults(MATCH_REMOTE, 1, [unusable])?)?
+    let initial = match_spdp_defaults(MATCH_REMOTE, 1, [unusable])?
+    let _ = observe_topic_peer(mut peer, initial, mut events)?
 
     let implicit = match_endpoint([0, 0, 1, 3])
     implicit.reliability = .Reliable
@@ -523,19 +538,46 @@ test "peer reliable subscriber requires a usable explicit or inherited writer ro
     packet.push_bytes(match_sedp(implicit, true, [0; 4], 1)?)
     packet.push_bytes(match_sedp(off_loopback, true, [0; 4], 2)?)
     packet.push_bytes(match_sedp(explicit, true, [0; 4], 3)?)
-    peer.observe(packet)?
+    let _ = observe_topic_peer(mut peer, packet, mut events)?
     assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == explicit.endpoint_guid
+    assert events.matched.take() == matched_status(1, 1, 1, 1)
 
-    peer.observe(match_spdp_defaults(MATCH_REMOTE, 2, [
+    let with_defaults = match_spdp_defaults(MATCH_REMOTE, 2, [
         bros.rtps.Udpv4Locator { address: MATCH_LOOPBACK, port: 7425 },
-    ])?)?
+    ])?
+    let _ = observe_topic_peer(mut peer, with_defaults, mut events)?
     assert peer.endpoints().len() == 2
     assert peer.endpoints()[0].endpoint_guid == implicit.endpoint_guid && peer.endpoints()[0].unicast[0].port == 7425
     assert peer.endpoints()[1].endpoint_guid == explicit.endpoint_guid && peer.endpoints()[1].unicast.len() == 1
     assert peer.endpoints()[1].unicast[0].address == MATCH_LOOPBACK && peer.endpoints()[1].unicast[0].port == 7423
+    assert events.matched.take() == matched_status(2, 1, 2, 1)
 
-    peer.observe(match_spdp_defaults(MATCH_REMOTE, 3, [])?)?
+    let without_defaults = match_spdp_defaults(MATCH_REMOTE, 3, [])?
+    let _ = observe_topic_peer(mut peer, without_defaults, mut events)?
     assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == explicit.endpoint_guid
+    assert events.matched.take() == matched_status(2, 0, 1, -1)
+
+    let relocated = implicit.clone()
+    relocated.unicast = [reachable]
+    let route_changes = match_packet(MATCH_REMOTE)
+    route_changes.push_bytes(match_sedp(relocated, true, [0; 4], 4)?)
+    route_changes.push_bytes(match_sedp(implicit, true, [0; 4], 5)?)
+    let _ = observe_topic_peer(mut peer, route_changes, mut events)?
+    assert peer.endpoints().len() == 1 && peer.endpoints()[0].endpoint_guid == explicit.endpoint_guid
+    assert events.matched.take() == matched_status(3, 1, 1, 0)
+
+    let remote = new_shared_remote(MATCH_LOCAL, MATCH_PORT)
+    let _ = observe_shared_remote(mut remote, initial)?
+    let _ = observe_shared_remote(mut remote, packet)?
+    let _ = observe_shared_remote(mut remote, with_defaults)?
+    let _ = observe_shared_remote(mut remote, without_defaults)?
+    let late = Peer.new(MATCH_LOCAL, MATCH_PORT, config, false)?
+    let late_events = TopicEvents {}
+    seed_shared_remote(remote, mut late, mut late_events)?
+    assert late.endpoints().len() == 1 && late.endpoints()[0].endpoint_guid == explicit.endpoint_guid
+    assert late_events.matched.take() == matched_status(1, 1, 1, 1)
+    let _ = observe_topic_peer(mut late, match_spdp_defaults(MATCH_REMOTE, 4, [reachable])?, mut late_events)?
+    assert late_events.matched.take() == matched_status(2, 1, 2, 1)
 }
 
 test "peer ACKs only the sent local SEDP announcement, for either role" {
