@@ -33,7 +33,7 @@ order of first appearance across `--params-file` and `-p`, with the last
 assignment within each group winning. Relative and absolute spellings form
 separate groups. An unscoped `-p` assignment shares the `/**` group.
 The memory transport supports volatile queues, transient-local KeepLast replay and
-reliability matching. Use `bros.Transport.TimedMemory()` with an injected
+reliability, durability and deadline matching. Use `bros.Transport.TimedMemory()` with an injected
 `std.sys.Clock` to expire queued and retained samples by publisher lifespan.
 The clock-free `Memory()` layer ignores lifespan.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
@@ -416,6 +416,23 @@ KeepLast history while it remains active and polling. Volatile and
 best-effort readers receive only live samples. Loopback supports
 best-effort transient-local topics for live delivery; reliable readers
 are incompatible with best-effort writers.
+
+Set `QoS.deadline_ns` on a topic publisher to offer a maximum interval between
+samples, or on a subscription to request one. A finite request matches only
+an offer no longer than the request. The default `.None` is infinite. An infinite
+request accepts any offer; an infinite offer satisfies only an infinite request.
+Memory and DDS apply this rule alongside reliability and durability. DDS
+announces finite deadlines in SEDP and rejects durations whose whole seconds
+exceed the signed 32-bit wire limit. `.Some(0)` is a literal zero interval in
+Blood; stock ROS 2 uses a zero RMW duration to leave the middleware default
+in place. Deadline only affects matching: Blood does not schedule publication,
+expire samples by deadline, or track and report missed deadlines.
+
+Stock ROS 2 Lyrical (Fast DDS 3.6.3, Docker `--network none`) exchanged
+reliable Strings in both directions with equal 500,000,001 ns deadlines and
+with a finite offer and an infinite request. A request one nanosecond shorter
+than the offer and a finite request against an infinite offer both delivered
+zero samples in either direction; stock reported incompatible `DEADLINE`.
 
 In stock ROS 2 Lyrical (Fast DDS 3.6.3, Docker `--network none`), a single
 String published before discovery (`--times 1 -w 0 --keep-alive 40`) was

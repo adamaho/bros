@@ -44,6 +44,7 @@ test "SEDP QoS defaults can be overridden and locators may be absent" {
     assert reader.reliability is .BestEffort
     assert reader.durability is .Volatile
     assert reader.lifespan_ns.is_none()
+    assert reader.deadline_ns.is_none()
     assert reader.unicast.is_empty()
     assert (try decode_sedp(subscription, .Publication)).is_err()
 
@@ -52,6 +53,7 @@ test "SEDP QoS defaults can be overridden and locators may be absent" {
     let writer = decode_sedp(publication, .Publication)?
     assert writer.reliability is .Reliable
     assert writer.durability is .Volatile
+    assert writer.deadline_ns.is_none()
     assert writer.unicast.is_empty()
 
     // A reader advertising ROS's reliable default must override the DDS reader default.
@@ -64,6 +66,32 @@ test "SEDP QoS defaults can be overridden and locators may be absent" {
     best_effort_publication.push_bytes(b"\x1a\x00\x0c\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
     best_effort_publication.push_bytes(b"\x01\x00\x00\x00")
     assert decode_sedp(best_effort_publication, .Publication)?.reliability is .BestEffort
+}
+
+test "SEDP deadline decodes Fast DDS infinity and truncates binary fractions" {
+    let payload = sedp_chatter_fixture(0x03)
+    payload.push_bytes(b"\x23\x00\x08\x00\xff\xff\xff\x7f\xff\xff\xff\xff\x01\x00\x00\x00")
+    assert decode_sedp(payload, .Publication)?.deadline_ns.is_none()
+
+    let payload = sedp_chatter_fixture(0x04)
+    // The fraction is strictly below 1 ns, so Fast DDS decodes it as zero ns.
+    payload.push_bytes(b"\x23\x00\x08\x00\x02\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00")
+    assert decode_sedp(payload, .Subscription)?.deadline_ns == .Some(2_000_000_000)
+}
+
+test "SEDP rejects malformed and duplicate deadline parameters" {
+    let invalid_parameters: Vec<[u8]> = [
+        b"\x23\x00\x04\x00\x01\x00\x00\x00", // Wrong size.
+        b"\x23\x00\x08\x00\xff\xff\xff\xff\x00\x00\x00\x00", // Negative seconds.
+        b"\x23\x00\x08\x00\x01\x00\x00\x00\xff\xff\xff\xff", // Reserved fraction without infinite seconds.
+        b"\x23\x00\x08\x00\xff\xff\xff\x7f\xff\xff\xff\xff\x23\x00\x08\x00\x01\x00\x00\x00\x00\x00\x00\x00",
+    ]
+    for parameters in invalid_parameters {
+        let payload = sedp_chatter_fixture(0x03)
+        payload.push_bytes(parameters)
+        payload.push_bytes(b"\x01\x00\x00\x00")
+        assert (try decode_sedp(payload, .Publication)).is_err()
+    }
 }
 
 test "SEDP decodes the stock infinite lifespan and rounds finite wire fractions" {
