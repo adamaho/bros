@@ -134,9 +134,42 @@ test "reliable writer validates source reader writer and destination and stages 
     assert repair.count == 1 && repair.samples()[0] == 1
 }
 
+test "reliable writer repairs all 100 retained samples and gaps the evicted sample" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 100)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    let requested: [i64; 101] = [0; 101]
+    for i in 0..requested.len() {
+        let payload = WRITER_TEST_SAMPLE
+        payload[4] = (i + 1).to_u8()
+        requested[i] = writer.record(payload)?
+        assert requested[i] == (i + 1).to_i64()
+    }
+
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, requested, 1, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    let samples = repair.samples()
+    assert samples.len() == 100
+    for i in 0..samples.len() {
+        let sn = requested[i + 1]
+        assert samples[i] == sn
+        let .Some(packet) = writer.data(guid, sn)? else { fail std.Malformed { at: 0 } }
+        let data = bros.rtps.parse_data(writer_test_sub(packet, guid)?)?
+        assert data.writer_sn == sn && std.bytes.eq(data.payload, [0, 1, 0, 0, sn.to_u8()])
+    }
+    let .Some(packet) = writer.gap_packet(repair) else { fail std.Malformed { at: 0 } }
+    let gap = bros.rtps.parse_gap(writer_test_sub(packet, guid)?)?
+    let reader = bros.rtps.ReaderState.new()
+    reader.on_gap(gap)
+    assert reader.next_expected() == 2 && writer.data(guid, 1)?.is_none()
+    writer.complete_repair(repair)
+    assert writer.repair(guid)?.is_none()
+}
+
 test "reliable writer bounds depth reader count payload and late-join replay" {
     let zero: Option<Writer> = try Writer.new(WRITER_TEST_LOCAL, 0)
-    let excessive: Option<Writer> = try Writer.new(WRITER_TEST_LOCAL, WRITER_MAX_DEPTH + 1)
+    let excessive: Option<Writer> = try Writer.new(WRITER_TEST_LOCAL, 101)
     assert zero.is_none() && excessive.is_none()
     let writer = Writer.new(WRITER_TEST_LOCAL, 1)?
     let short: Option<i64> = try writer.record([0; 3])
