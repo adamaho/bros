@@ -2,9 +2,9 @@ namespace burger_explore
 
 test "Burger drift scores both asymmetric errors and reports exploration stops" {
     let wheel = run(MAX_TICKS, .Wheels)?
-    let baseline = run(MAX_TICKS, .Benchmark(CALIBRATIONS[0]))?
-    let left_high = run(MAX_TICKS, .Benchmark(CALIBRATIONS[1]))?
-    let right_high = run(MAX_TICKS, .Benchmark(CALIBRATIONS[2]))?
+    let baseline = run(MAX_TICKS, .Benchmark(CALIBRATIONS[0], false))?
+    let left_high = run(MAX_TICKS, .Benchmark(CALIBRATIONS[1], false))?
+    let right_high = run(MAX_TICKS, .Benchmark(CALIBRATIONS[2], false))?
 
     assert baseline.outcome.is_ok()
     assert baseline.ticks == wheel.ticks
@@ -22,18 +22,89 @@ test "Burger drift scores both asymmetric errors and reports exploration stops" 
     assert left_high.ticks == MAX_TICKS
     assert right_high.outcome is .Err(.UnsafeMotion)
     assert right_high.ticks < MAX_TICKS
-    for run in [move left_high, move right_high] {
-        assert run.before.free == baseline.before.free
-        assert run.before.occupied == baseline.before.occupied
-        assert run.scans > 1
-        assert run.stopped.linear.x == 0.0 && run.stopped.angular.z == 0.0
-        let .Some(score) = run.drift else {
+    for (calibration, wheels) in [(CALIBRATIONS[1], move left_high), (CALIBRATIONS[2], move right_high)] {
+        assert wheels.before.free == baseline.before.free
+        assert wheels.before.occupied == baseline.before.occupied
+        assert wheels.scans > 1
+        assert wheels.stopped.linear.x == 0.0 && wheels.stopped.angular.z == 0.0
+        let .Some(score) = wheels.drift else {
             assert false
             return
         }
         assert score.position_error > 1e-3 && score.yaw_error > 1e-2
         assert intersection_over_union(score.free) < 1.0 && intersection_over_union(score.occupied) < 1.0
+
+        let corrected = run(MAX_TICKS, .Benchmark(calibration, true))?
+        assert corrected.before.free == wheels.before.free
+        assert corrected.before.occupied == wheels.before.occupied
+        assert corrected.outcome is .Err(.TickLimit)
+        assert corrected.scans > 1 && corrected.ticks == MAX_TICKS
+        assert corrected.stopped.linear.x == 0.0 && corrected.stopped.angular.z == 0.0
+        let .Some(corrected_score) = corrected.drift else {
+            assert false
+            return
+        }
+        assert corrected_score.position_error < score.position_error
+        assert corrected_score.yaw_error < 1e-9
+        assert intersection_over_union(corrected_score.free) > intersection_over_union(score.free)
+        assert intersection_over_union(corrected_score.occupied) > intersection_over_union(score.occupied)
     }
+}
+
+test "gyro comparison rejects stale, future, missing and nonfinite readings before consuming the wheels" {
+    let drive = bros.sim.Drive.new()
+    let explorer = new_explorer(mut drive, .Benchmark(CALIBRATIONS[0], true))?
+    scan_room(mut explorer, drive, [OBSTACLE])?
+    let before = explorer.odom.header.stamp
+    explorer.ticks += 1
+    let stamp = sim_stamp(explorer, 0)
+    let joints = drive.joint_state(stamp)
+    assert (try update_odometry(mut explorer, joints.clone(), .Some(drive.imu(before)))) is .Err(.UnsynchronizedImu)
+    let future = sim_stamp(explorer, 1)
+    assert (try update_odometry(mut explorer, joints.clone(), .Some(drive.imu(future)))) is .Err(.UnsynchronizedImu)
+    assert (try update_odometry(mut explorer, joints.clone())) is .Err(.UnsynchronizedImu)
+    let imu = drive.imu(stamp)
+    imu.angular_velocity.z = std.f64.NAN
+    assert (try update_odometry(mut explorer, joints.clone(), .Some(imu))) is .Err(.Odometry)
+    assert explorer.odom.header.stamp.nanosec == before.nanosec
+    assert (try scan_room(mut explorer, drive, [OBSTACLE])) is .Err(.UnsynchronizedScan)
+    assert explorer.scans == 1
+    let _ = update_odometry(mut explorer, move joints, .Some(drive.imu(stamp)))?
+    scan_room(mut explorer, drive, [OBSTACLE])?
+    assert explorer.scans == 2
+}
+
+test "gyro comparison follows the rate through disagreement and keeps wheel travel" {
+    let drive = bros.sim.Drive.new()
+    let explorer = new_explorer(mut drive, .Benchmark(CALIBRATIONS[0], true))?
+    let radius = bros.sim.WheelOdometryConfig.burger().wheel_radius
+    explorer.ticks += 1
+    let stamp = sim_stamp(explorer, 0)
+    let joints = drive.joint_state(stamp)
+    // The right wheel alone indicates a positive turn with 2 mm of forward
+    // travel. The gyro says the turn was negative, and orientation is bogus.
+    joints.position[1] = 0.004 / radius
+    let imu = drive.imu(stamp)
+    imu.orientation.z = 1.0
+    imu.orientation.w = 0.0
+    imu.angular_velocity.z = -2.0
+    let twist = update_odometry(mut explorer, move joints, .Some(imu))?
+    let turn = -2.0 * DT
+    assert twist.angular.z == -2.0
+    assert (twist.linear.x * DT - 0.002).abs() < 1e-12
+    assert (heading(explorer.odom.pose.orientation) - turn).abs() < 1e-12
+    let p = explorer.odom.pose.position
+    assert (p.x - 0.002 * turn.sin() / turn).abs() < 1e-12
+    assert (p.y - 0.002 * (1.0 - turn.cos()) / turn).abs() < 1e-12
+
+    explorer.ticks += 1
+    let stamp = sim_stamp(explorer, 0)
+    let joints = drive.joint_state(stamp)
+    joints.position = [0.002 / radius, 0.006 / radius]
+    let _ = update_odometry(mut explorer, move joints, .Some(drive.imu(stamp)))?
+    assert (heading(explorer.odom.pose.orientation) - turn).abs() < 1e-12
+    assert (explorer.odom.pose.position.x - p.x - 0.002 * turn.cos()).abs() < 1e-12
+    assert (explorer.odom.pose.position.y - p.y - 0.002 * turn.sin()).abs() < 1e-12
 }
 
 test "map agreement counts omitted cells and false positives without rewarding joint unknowns" {

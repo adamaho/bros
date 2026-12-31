@@ -67,30 +67,40 @@ priv fn score_drift(estimated: bros.nav_msgs.msg.OccupancyGrid, scans: [Recorded
     }
 }
 
-priv fn drift_benchmark() -> u8 needs { std.sys.Stdio } {
+priv fn drift_benchmark(compare_imu: bool) -> u8 needs { std.sys.Stdio } {
     let passed = true
-    for calibration in CALIBRATIONS {
-        let label = "left ×${calibration.left}, right ×${calibration.right}"
-        let result = try {
-            let report = run(MAX_TICKS, .Benchmark(calibration))?
-            let stopped = report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
-            let completed = report.outcome.is_ok()
-            let outcome = if report.outcome is .Err(error) { "$error" } else { "completed" }
-            std.sys.Stdio.write_out("Burger drift ($label): $outcome; ${report.frontiers_reached} frontiers, ${report.scans} scans, ${report.ticks} motion ticks; zero twist: $stopped\n")?
-            if report.drift is .Some(score) {
-                let free_iou = intersection_over_union(score.free)
-                let occupied_iou = intersection_over_union(score.occupied)
-                std.sys.Stdio.write_out("  Final pose error: ${score.position_error} m, ${score.yaw_error} rad\n")?
-                std.sys.Stdio.write_out("  Map IoU: free $free_iou (${score.free.overlap}/${score.free.union}), occupied $occupied_iou (${score.occupied.overlap}/${score.occupied.union})\n")?
-            }
-            completed && stopped
-        } catch {
-            _ => {
-                std.sys.Stdio.eprintln("Burger drift ($label): setup, stop, scoring, or output error")
-                false
-            },
+    for index in 0..CALIBRATIONS.len() {
+        let calibration = CALIBRATIONS[index]
+        let wheels_passed = report_drift(calibration, false)
+        passed = passed && wheels_passed
+        if compare_imu && index != 0 {
+            let gyro_passed = report_drift(calibration, true)
+            passed = passed && gyro_passed
         }
-        passed = passed && result
     }
     if passed { 0 } else { 1 }
+}
+
+priv fn report_drift(calibration: WheelCalibration, use_gyro: bool) -> bool needs { std.sys.Stdio } {
+    let estimator = if use_gyro { " with IMU yaw rate" } else { "" }
+    let label = "left ×${calibration.left}, right ×${calibration.right}$estimator"
+    try {
+        let report = run(MAX_TICKS, .Benchmark(calibration, use_gyro))?
+        let stopped = report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+        let completed = report.outcome.is_ok()
+        let outcome = if report.outcome is .Err(error) { "$error" } else { "completed" }
+        std.sys.Stdio.write_out("Burger drift ($label): $outcome; ${report.frontiers_reached} frontiers, ${report.scans} scans, ${report.ticks} motion ticks; zero twist: $stopped\n")?
+        if report.drift is .Some(score) {
+            let free_iou = intersection_over_union(score.free)
+            let occupied_iou = intersection_over_union(score.occupied)
+            std.sys.Stdio.write_out("  Final pose error: ${score.position_error} m, ${score.yaw_error} rad\n")?
+            std.sys.Stdio.write_out("  Map IoU: free $free_iou (${score.free.overlap}/${score.free.union}), occupied $occupied_iou (${score.occupied.overlap}/${score.occupied.union})\n")?
+        }
+        completed && stopped
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Burger drift ($label): setup, stop, scoring, or output error")
+            false
+        },
+    }
 }

@@ -28,6 +28,7 @@ priv enum ExploreError {
     Plan(bros.navigation.PlanError)
     Mapping(bros.mapping.MappingError)
     Odometry
+    UnsynchronizedImu
     Scan
     UnsynchronizedScan
     Drive
@@ -43,7 +44,7 @@ priv struct Coverage {
 priv enum PoseSource {
     Truth
     Wheels
-    Benchmark(WheelCalibration)
+    Benchmark(WheelCalibration, bool)
 }
 
 priv struct Explorer {
@@ -129,7 +130,7 @@ priv fn scan_room(mut explorer: Explorer, drive: bros.sim.Drive, obstacles: [bro
         integrate_wheel_scan(mut explorer, scan)?
     }
     explorer.scans += 1
-    if explorer.pose_source is .Benchmark(_) {
+    if explorer.pose_source is .Benchmark(_, _) {
         // Keep the scan and its physical pose for replay after exploration stops.
         let truth = bros.mapping.SensorPose { x: drive.x, y: drive.y, yaw: drive.yaw }
         explorer.recorded_scans.push(RecordedScan { scan: move scan, truth })
@@ -151,18 +152,41 @@ priv fn heading(q: bros.geometry_msgs.msg.Quaternion) -> f64 {
     2.0 * std.f64.atan2(q.z, q.w)
 }
 
-priv fn update_odometry(mut explorer: Explorer, move joints: bros.sensor_msgs.msg.JointState)
+priv fn update_odometry(mut explorer: Explorer, move joints: bros.sensor_msgs.msg.JointState,
+    imu: Option<bros.sensor_msgs.msg.Imu> = .None)
     -> bros.geometry_msgs.msg.Twist fails { ExploreError } {
-    if explorer.pose_source is .Benchmark(calibration) {
+    let use_gyro = false
+    if explorer.pose_source is .Benchmark(calibration, compare_gyro) {
         // Drive.joint_state emits left/right in this order. Scale only the
         // positions consumed by WheelOdometry, leaving the simulator unchanged.
+        if joints.position.len() != 2 { fail .Odometry }
         joints.position[0] *= calibration.left
         joints.position[1] *= calibration.right
+        use_gyro = compare_gyro
     }
-    let sample = explorer.wheels.update(joints) catch { _ => fail .Odometry }
+    let sample = if use_gyro {
+        let .Some(reading) = imu else { fail .UnsynchronizedImu }
+        let stamp = joints.header.stamp
+        let imu_stamp = reading.header.stamp
+        if imu_stamp.sec != stamp.sec || imu_stamp.nanosec != stamp.nanosec { fail .UnsynchronizedImu }
+        explorer.wheels.update_with_gyro(joints, reading.angular_velocity.z) catch { _ => fail .Odometry }
+    } else {
+        explorer.wheels.update(joints) catch { _ => fail .Odometry }
+    }
     let .Some(odom) = move sample else { fail .Odometry }
     explorer.odom = bros.geometry_msgs.msg.PoseStamped { header: odom.header.clone(), pose: odom.pose.pose }
     odom.twist.twist
+}
+
+priv fn sample_odometry(mut explorer: Explorer, drive: bros.sim.Drive)
+    -> bros.geometry_msgs.msg.Twist fails { ExploreError } {
+    let stamp = sim_stamp(explorer, 0)
+    let imu: Option<bros.sensor_msgs.msg.Imu> = if explorer.pose_source is .Benchmark(_, true) {
+        .Some(drive.imu(stamp))
+    } else {
+        .None
+    }
+    update_odometry(mut explorer, drive.joint_state(stamp), imu)?
 }
 
 priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle],
@@ -189,8 +213,7 @@ priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obsta
         if !motion_clear(grid, pose.position, linear * DT) { fail .UnsafeMotion }
         drive.step_with_obstacles(linear, angular, obstacles) catch { _ => fail .Drive }
         explorer.ticks += 1
-        let joints = drive.joint_state(sim_stamp(explorer, 0))
-        let twist = update_odometry(mut explorer, move joints)?
+        let twist = sample_odometry(mut explorer, drive)?
         if linear > 0.0 && twist.linear.x <= 0.0 { fail .CollisionVeto }
     }
 }
@@ -259,8 +282,7 @@ priv fn new_explorer(mut drive: bros.sim.Drive, pose_source: PoseSource) -> Expl
         // The first encoder sample only sets the baseline. A stationary tick
         // yields a stamped estimate before the first scan in wheel mode.
         drive.step(0.0, 0.0, STEP_NS)?
-        let joints = drive.joint_state(sim_stamp(explorer, 0))
-        let _ = update_odometry(mut explorer, move joints)?
+        let _ = sample_odometry(mut explorer, drive)?
     }
     move explorer
 }
@@ -280,7 +302,7 @@ priv fn run(limit: u64, pose_source: PoseSource) -> Run fails {
     drive.step(0.0, 0.0, STEP_NS)?
     let stopped = drive.odometry(sim_stamp(explorer, 1)).twist.twist
     let grid = explorer.mapper.snapshot()
-    let drift: Option<DriftScore> = if pose_source is .Benchmark(_) {
+    let drift: Option<DriftScore> = if pose_source is .Benchmark(_, _) {
         .Some(score_drift(grid, explorer.recorded_scans, explorer.odom.pose, drive)?)
     } else {
         .None
@@ -294,13 +316,16 @@ priv fn run(limit: u64, pose_source: PoseSource) -> Run fails {
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
-        if args.len() == 1 && args[0] == "--drift-benchmark" { return drift_benchmark() }
+        if args.len() == 1 && args[0] == "--drift-benchmark" { return drift_benchmark(false) }
+        if args.len() == 2 && args[0] == "--drift-benchmark" && args[1] == "--compare-imu" {
+            return drift_benchmark(true)
+        }
         let pose_source: PoseSource = if args.is_empty() {
             .Truth
         } else if args.len() == 1 && args[0] == "--wheel-pose" {
             .Wheels
         } else {
-            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark]")
+            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu]]")
             return 1
         }
         try {

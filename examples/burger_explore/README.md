@@ -6,6 +6,7 @@ From the workspace root:
 blood run burger_explore.main
 blood run burger_explore.main -- --wheel-pose
 blood run burger_explore.main -- --drift-benchmark
+blood run burger_explore.main -- --drift-benchmark --compare-imu
 blood test examples/burger_explore
 ```
 
@@ -65,7 +66,7 @@ seed, limits, and safety checks. It scales the simulated encoder positions
 fed to odometry by `(1.00, 1.00)`, `(1.01, 0.99)`, and `(0.99, 1.01)` in
 left/right order. The drive and lidar simulation are unmodified.
 
-After each run stops, the benchmark compares the last wheel pose to the
+After each run stops, the benchmark compares the last estimated pose to the
 simulator pose: Euclidean position error and absolute yaw error wrapped to
 the shortest angle. It also replays that run's exact scans into a fresh
 mapper at the true scan poses. This holds what the lidar saw constant
@@ -87,3 +88,32 @@ next tick. All three cases stopped at zero twist. The benchmark reports
 partial scores for failed exploration and runs the remaining cases; it
 returns nonzero if any case failed or did not finish at zero twist, as in
 the run shown above.
+
+### Optional IMU comparison
+
+Add `--compare-imu` to run each ±1% case again with gyro-corrected odometry,
+listed immediately after its wheel-only counterpart. They use the same
+exploration checks, stop behavior, and scoring. Each estimator drives its own
+trajectory, so the map score uses its own scans replayed at their true poses.
+The wheel-only failures still count toward the command's exit status.
+
+The simulator emits one ideal IMU reading after each 20 ms step. Its Z-axis
+is aligned with the drive's yaw axis, and its angular velocity is the
+constant rate for the just-ended interval, without bias, noise, or latency.
+The gyro reading must have the same timestamp as the wheel reading; a
+missing, mismatched, or nonfinite reading stops the run. From the fixed
+odometry origin, the estimator integrates that rate into heading. It still
+takes the signed forward distance from the mean of the two wheel increments
+and projects it along the arc defined by the gyro turn. Encoder errors can
+therefore still affect translation, including false travel during a turn.
+The estimator uses neither the IMU's orientation or accelerometer nor
+simulator poses or encoder calibration factors to correct the estimate.
+
+| Encoder error (left/right) | IMU comparison outcome | Ticks | Scans | Position error | Yaw error | Free IoU | Occupied IoU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| +1% / −1% | `TickLimit` | 1200 | 10 | 1.56 mm | < 10⁻¹² rad | 1.000 | 1.000 |
+| −1% / +1% | `TickLimit` | 1200 | 10 | 0.00284 mm | < 10⁻¹² rad | 1.000 | 1.000 |
+
+The ideal gyro improved pose and map scores for both encoder biases.
+Neither corrected run completed exploration, and both stopped at zero
+twist.
