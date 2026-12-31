@@ -131,6 +131,57 @@ test "DDS topic and service discovery report capacity before acknowledging an un
     }
 }
 
+test "DDS strict joined topic discovery reserves graph capacity and rejects excess topic endpoints" {
+    let source = GRAPH_TEST_REMOTE
+    let local = GRAPH_TEST_LOCAL
+    let ports = bros.addressing.unicast_ports(205, 0)?
+    for publisher in [true, false] {
+        let peer = graph_reader_cursor(local, ports.discovery, .NodeTopics { reject_excess: true }, !publisher)
+        let kind: u8 = if publisher { 3 } else { 4 }
+        let sedp = SharedSedp.new(source, ports.user)?
+        let _ = observe_peer(mut peer, sedp.participant_packet(205, 0, 1)?)?
+        let samples: Vec<SedpSample> = []
+        for key in 1..=PEER_MAX_TOPIC_ENDPOINTS {
+            let id: [u8; 4] = [1, (key / 256).to_u8(), (key % 256).to_u8(), kind]
+            samples.push(sedp.announce_named(id, GRAPH_QOS, "rt/topic$key", "std_msgs::msg::dds_::String_")?)
+        }
+        for packet in sedp.packets(local, samples, .None, .None, 8192)? {
+            let _ = observe_peer(mut peer, packet)?
+        }
+        let graph_count: u64 = if publisher { 1 } else { 0 }
+        if publisher {
+            let graph = sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
+            for packet in sedp.packets(local, [graph], .None, .None, 8192)? {
+                let _ = observe_peer(mut peer, packet)?
+            }
+            assert peer.endpoints().len() == 1 && peer.endpoints()[0].topic_name == GRAPH_TOPIC
+        }
+        let limit = PEER_MAX_TOPIC_ENDPOINTS + graph_count
+        assert peer.matches.endpoints.len() == limit
+
+        let extra = sedp.announce_named([1, 1, 1, kind], GRAPH_QOS, "rt/extra", "std_msgs::msg::dds_::String_")?
+        let overflow = sedp.packets(local, [extra], .None, .None, 8192)?
+        let next = peer.reader.next_expected()
+        let rejected = try {
+            let _ = observe_peer(mut peer, overflow[0])?
+            false
+        } catch {
+            TopicDiscoveryCapacity { subscriptions } => subscriptions == !publisher,
+            _ => ?,
+        }
+        assert rejected
+        assert peer.reader.next_expected() == next
+        assert peer.matches.endpoints.len() == limit
+
+        let retired = sedp.dispose([1, 0, 1, kind])?
+        let packets = sedp.packets(local, [retired], .None, .None, 8192)?
+        let _ = observe_peer(mut peer, packets[0])?
+        let _ = observe_peer(mut peer, overflow[0])?
+        assert peer.matches.endpoints.len() == limit
+        assert peer.matches.endpoints.any { endpoint => endpoint.topic_name == "rt/extra" }
+    }
+}
+
 test "DDS service discovery excludes unrelated topics and malformed services" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let domain: u32 = 205
