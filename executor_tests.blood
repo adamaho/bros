@@ -431,3 +431,200 @@ test "executor wakes at zero on an advancing clock when the timer deadline is ne
         assert std.sys.Clock.Test.reading() == 250_000
     }
 }
+
+test "combined executor dispatches guard first and alternates the pending samples and timer" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let node = context.create_node("node", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer publisher.destroy()?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 500_000, true)?
+        let order = SpinOrder.new()
+        let poll = std.time.nanos(0)
+
+        publisher.publish(bros.std_msgs.msg.String { data: "first" })?
+        publisher.publish(bros.std_msgs.msg.String { data: "second" })?
+        guard.trigger()?
+        guard.trigger()?
+        std.sys.Clock.Test.advance(std.time.nanos(500_000))
+
+        let failed = try {
+            spin_once_with_guard_and_timer(
+                subscription, guard, mut timer, clock, mut order, poll,
+                { _ => assert false },
+                { =>
+                    assert !guard.reset()
+                    fail GuardCallbackError.Failed
+                },
+                { _ => assert false },
+            )?
+            false
+        } catch {
+            GuardCallbackError.Failed => true,
+            _ => ?,
+        }
+        assert failed
+        assert timer.next_call_ns() is .Some(next) && next == 500_000
+
+        let first = spin_once_with_guard_and_timer(
+            subscription, guard, mut timer, clock, mut order, poll,
+            { message => assert message.data == "first" }, { => assert false }, { _ => assert false },
+        )?
+        assert first is .Dispatched
+        let due = spin_once_with_guard_and_timer(
+            subscription, guard, mut timer, clock, mut order, poll,
+            { _ => assert false }, { => assert false },
+            { call => assert call.expected_call_ns == 500_000 && call.actual_call_ns == 500_000 },
+        )?
+        assert due is .Dispatched
+        assert timer.next_call_ns() is .Some(next) && next == 1_000_000
+        let second = spin_once_with_guard_and_timer(
+            subscription, guard, mut timer, clock, mut order, poll,
+            { message => assert message.data == "second" }, { => assert false }, { _ => assert false },
+        )?
+        assert second is .Dispatched
+        assert subscription.take()?.is_none()
+        assert std.sys.Clock.Test.reading() == 500_000
+    }
+}
+
+test "combined executor polls nonpositive timeouts and dispatches at the deadline" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let node = context.create_node("node", "/")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 1_250_000, true)?
+        let order = SpinOrder.new()
+
+        for poll in [std.time.millis(0), std.time.millis(-1)] {
+            let idle = spin_once_with_guard_and_timer(
+                subscription, guard, mut timer, clock, mut order, poll,
+                { _ => assert false }, { => assert false }, { _ => assert false },
+            )?
+            assert idle is .Idle
+        }
+        assert std.sys.Clock.Test.reading() == 0
+
+        let due = spin_once_with_guard_and_timer(
+            subscription, guard, mut timer, clock, mut order, std.time.nanos(1_250_000),
+            { _ => assert false }, { => assert false },
+            { call => assert call.expected_call_ns == 1_250_000 && call.actual_call_ns == 1_250_000 },
+        )?
+        assert due is .Dispatched
+        let expired = spin_once_with_guard_and_timer(
+            subscription, guard, mut timer, clock, mut order, std.time.nanos(500_000),
+            { _ => assert false }, { => assert false }, { _ => assert false },
+        )?
+        assert expired is .TimedOut
+        assert std.sys.Clock.Test.reading() == 1_750_000
+        assert timer.next_call_ns() is .Some(next) && next == 2_500_000
+    }
+}
+
+test "combined executor observes context cancellation without consuming work" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let node = context.create_node("node", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer publisher.destroy()?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+        let clock = bros.time.Clock.new(.Steady)
+        let timeout = std.time.nanos(500_000)
+        let timer = bros.time.Timer.new(clock.now_ns()?, timeout.ns, true)?
+        let order = SpinOrder.new()
+
+        let cancelled = provide { TriggerGuardOnSleep(guard, context, true) } {
+            spin_once_with_guard_and_timer(
+                subscription, guard, mut timer, clock, mut order, timeout,
+                { _ => assert false }, { => assert false }, { _ => assert false },
+            )?
+        }
+        assert cancelled is .Cancelled
+        assert std.sys.Clock.Test.reading() == 500_000
+
+        publisher.publish(bros.std_msgs.msg.String { data: "queued" })?
+        let pre_cancelled = spin_once_with_guard_and_timer(
+            subscription, guard, mut timer, clock, mut order, timeout,
+            { _ => assert false }, { => assert false }, { _ => assert false },
+        )?
+        assert pre_cancelled is .Cancelled
+        assert subscription.take()? is .Some(message) && message.data == "queued"
+        assert guard.reset()
+        assert timer.next_call_ns() is .Some(next) && next == 500_000
+    }
+}
+
+test "combined executor reports a destroyed subscription without clearing the guard" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let node = context.create_node("node", "/")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        subscription.destroy()?
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 0, true)?
+        let order = SpinOrder.new()
+        guard.trigger()?
+
+        let destroyed = spin_once_with_guard_and_timer(
+            subscription, guard, mut timer, clock, mut order, std.time.millis(10),
+            { _ => assert false }, { => assert false }, { _ => assert false },
+        )?
+        assert destroyed is .Destroyed
+        assert guard.reset()
+        assert timer.next_call_ns() is .Some(next) && next == 0
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+priv layer StaleSubscriptionReadiness: SubscriptionReadiness {
+    fn ready(_id: SubscriptionId) -> bool fails { TransportError } { true }
+}
+
+test "combined executor tolerates subscription readiness that expires before take" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let node = context.create_node("node", "/")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 0, true)?
+        let order = SpinOrder.new()
+
+        provide { StaleSubscriptionReadiness } {
+            let due = spin_once_with_guard_and_timer(
+                subscription, guard, mut timer, clock, mut order, std.time.nanos(0),
+                { _ => assert false }, { => assert false }, { call => assert call.actual_call_ns == 0 },
+            )?
+            assert due is .Dispatched
+
+            timer.cancel()
+            let expired = spin_once_with_guard_and_timer(
+                subscription, guard, mut timer, clock, mut order, std.time.nanos(1_250_000),
+                { _ => assert false }, { => assert false }, { _ => assert false },
+            )?
+            assert expired is .TimedOut
+            assert std.sys.Clock.Test.reading() == 1_250_000
+        }
+    }
+}

@@ -12,7 +12,7 @@ pub enum SpinResult {
 }
 
 /// Keep one order per subscription/timer pair across calls. The subscription
-/// goes first initially; after each dispatch the other source gets first choice.
+/// goes first initially; after either source dispatches the other gets first choice.
 @derive(Copy)
 pub struct SpinOrder {
     priv timer_first: bool,
@@ -148,6 +148,85 @@ pub fn spin_once_with_timer<M: Message>(
             }
         }
         if pause_before_poll(deadline, pause_ns, cancellation) is .Some(result) {
+            return result
+        }
+    }
+}
+
+/// Wait for one typed subscription, one guard, and one timer, then run at most
+/// one callback synchronously. A ready guard goes first because the wait set
+/// consumes its trigger. Only the selected sample or timer call is consumed.
+/// Keep `order` across calls to alternate the subscription and timer when
+/// both are ready. Guard dispatch does not change the order; a guard ready on
+/// every scan can defer the other sources. Use a single consumer per source.
+///
+/// A nonpositive timeout polls without sleeping and returns `Idle` if no work
+/// dispatches. A positive timeout uses the injected monotonic clock and allows
+/// work at the deadline. The guard's context supplies cancellation, which takes
+/// precedence when observed by the wait set before it consumes guard readiness.
+/// Idle sleeps are capped at 1 ms and must advance the monotonic clock. Neither
+/// the timeout nor cancellation interrupts a running callback.
+///
+/// Supply the transport that created the subscription and its readiness
+/// provider. An unknown subscription returns `Destroyed` when polled. Use the
+/// timer's scheduling `clock`, and apply ROS time jumps before spinning.
+/// Canceled timers are ignored. Dispatch consumes work even if its callback fails.
+pub fn spin_once_with_guard_and_timer<M: Message>(
+    subscription: Subscription<M>,
+    guard: GuardCondition,
+    mut timer: bros.time.Timer,
+    clock: bros.time.Clock,
+    mut order: SpinOrder,
+    timeout: std.time.Duration,
+    on_message: (M) -> () fails E,
+    on_guard: () -> () fails E,
+    on_timer: (bros.time.TimerCall) -> () fails E,
+) -> SpinResult needs { Transport, SubscriptionReadiness, std.sys.Clock }
+    fails { TransportError, std.Malformed, WaitSetError, bros.time.TimerError, std.Overflow, E } {
+    let guards = Vec.new_linear<GuardCondition>()
+    guards.push_linear(guard.share())
+    let set = WaitSet { cancellation: guard.cancellation.share(), guards: move guards }
+    defer set.close()
+
+    let deadline = spin_deadline(timeout)
+    loop {
+        let remaining_ns = if deadline is .Some(limit) { limit.saturating_sub(std.sys.Clock.now()) } else { 0u64 }
+        let wait_timeout = std.time.Duration { ns: remaining_ns.to_i64() }
+        let waited = set.wait_with_subscriptions([subscription.wait_id()], [timer], clock, wait_timeout) catch {
+            TransportError.UnknownSubscription => return .Destroyed,
+            _ => ?,
+        }
+        let .Ready(ready) = waited else {
+            if waited is .Cancelled { return .Cancelled }
+            if deadline.is_some() { return .TimedOut }
+            return .Idle
+        }
+        if !ready.guards.is_empty() {
+            on_guard()?
+            return .Dispatched
+        }
+        for timer_turn in [order.timer_first, !order.timer_first] {
+            if timer_turn {
+                if !ready.timers.is_empty() {
+                    let now_ns = clock.now_ns()?
+                    if timer.ready(now_ns) {
+                        let call = timer.call(now_ns)?
+                        order.timer_first = false
+                        on_timer(call)?
+                        return .Dispatched
+                    }
+                }
+            } else if !ready.subscriptions.is_empty() {
+                let result = dispatch_sample(subscription) { message =>
+                    order.timer_first = true
+                    on_message(message)?
+                }?
+                if !(result is .Idle) { return result }
+            }
+        }
+        // A readiness report can be stale by dispatch time.
+        if guard.cancellation.is_cancelled() { return .Cancelled }
+        if pause_before_poll(deadline, SPIN_POLL_NS, guard.cancellation) is .Some(result) {
             return result
         }
     }

@@ -62,9 +62,14 @@ one to eight distinct remote slots. Discovery uses loopback unicast.
 clock and transport. A ready guard takes precedence over a sample. Repeated
 triggers coalesce until dispatch or an explicit `reset`. Shutdown observed
 before a poll returns `Cancelled` and leaves pending work alone. Close each
-owning guard handle, including handles made with `share`. Guard readiness is
-polled on the existing interval of up to 1 ms. There are no RMW wait sets,
-OS wakeups for the executor, or combined subscription/timer/guard spins.
+owning guard handle, including handles made with `share`.
+
+`spin_once_with_guard_and_timer` waits on a typed subscription, guard and timer
+together and dispatches at most one callback. A ready guard goes first; keep
+the same `SpinOrder` across calls to alternate between the subscription and
+timer when both are ready. Undispatched work stays pending. As with the other
+spin calls, a nonpositive timeout polls without sleeping and a positive timeout
+uses the monotonic clock. The executor polls at intervals of up to 1 ms.
 
 For multiple guards and timers, use [`Context.create_wait_set`](wait_set.blood).
 Register each guard once with `add_guard`. Pass the timer slice, clock and
