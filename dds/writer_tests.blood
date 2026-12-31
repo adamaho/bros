@@ -68,6 +68,70 @@ test "reliable writer repairs only requested retained and evicted changes" {
     assert writer.repair(guid)?.is_none()
 }
 
+test "reliable writer preserves related identities across mixed history and repair" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 3)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    let request = bros.rtps.SampleIdentity { writer_guid: guid, sequence_number: bros.rtps.UNKNOWN_SEQUENCE_NUMBER }
+    let reply = bros.rtps.SampleIdentity { writer_guid: [3; 16], sequence_number: 17 }
+    assert writer.record_related([0, 1, 0, 0, 1], request)? == 1
+    assert writer.record(WRITER_TEST_SAMPLE)? == 2
+    assert writer.record_related([0, 1, 0, 0, 3], reply)? == 3
+    let .Some(first) = writer.data(guid, 1)? else { fail std.Malformed { at: 0 } }
+    let .Some(plain) = writer.data(guid, 2)? else { fail std.Malformed { at: 0 } }
+    let .Some(last) = writer.data(guid, 3)? else { fail std.Malformed { at: 0 } }
+    let first_data = bros.rtps.parse_data(writer_test_sub(first, guid)?)?
+    let plain_data = bros.rtps.parse_data(writer_test_sub(plain, guid)?)?
+    let last_data = bros.rtps.parse_data(writer_test_sub(last, guid)?)?
+    let first_related = bros.rtps.parse_related_sample_identity(first_data.inline_qos, true, [0; 2])?
+    let last_related = bros.rtps.parse_related_sample_identity(last_data.inline_qos, true, [0; 2])?
+    assert first_related is .Some(id) && id.writer_guid == request.writer_guid && id.sequence_number == request.sequence_number
+    assert last_related is .Some(id) && id.writer_guid == reply.writer_guid && id.sequence_number == reply.sequence_number
+    assert plain_data.inline_qos.is_none() && std.bytes.eq(plain_data.payload, WRITER_TEST_SAMPLE)
+    assert last_data.writer_sn == 3 && std.bytes.eq(last_data.payload, [0, 1, 0, 0, 3])
+
+    let ack = writer_test_ack(WRITER_TEST_READER, 1, [1, 2, 3], 1, true)?
+    writer.receive(ack_packet(WRITER_TEST_REMOTE, WRITER_TEST_LOCAL, ack))?
+    assert writer.record(WRITER_TEST_SAMPLE)? == 4
+    let .Some(repair) = writer.repair(guid)? else { fail std.Malformed { at: 0 } }
+    let samples = repair.samples()
+    assert samples.len() == 2 && samples[0] == 2 && samples[1] == 3
+    let .Some(gap_packet) = writer.gap_packet(repair) else { fail std.Malformed { at: 0 } }
+    let reader = bros.rtps.ReaderState.new()
+    reader.on_gap(bros.rtps.parse_gap(writer_test_sub(gap_packet, guid)?)?)
+    assert reader.next_expected() == 2 && writer.data(guid, 1)?.is_none()
+    let .Some(retransmit) = writer.data(guid, samples[1])? else { fail std.Malformed { at: 0 } }
+    assert std.bytes.eq(retransmit, last)
+}
+
+test "reliable writer validates related data before evicting retained history" {
+    let writer = Writer.new(WRITER_TEST_LOCAL, 1)?
+    let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)
+    assert writer.match_reader(guid)
+    assert writer.record(WRITER_TEST_SAMPLE)? == 1
+    let related = bros.rtps.SampleIdentity { writer_guid: guid, sequence_number: 7 }
+    let invalid = bros.rtps.SampleIdentity { writer_guid: guid, sequence_number: 0 }
+    let bad_identity = writer.record_related(WRITER_TEST_SAMPLE, invalid) catch {
+        std.Malformed { .. } => 0
+        std.Overflow {} => -1
+    }
+    let short = writer.record_related([0; 3], related) catch {
+        std.Malformed { .. } => 0
+        std.Overflow {} => -1
+    }
+    let limit: u64 = MAX_SAMPLE_BYTES - 32
+    let payload: Vec<u8> = Vec.filled(limit + 1, 0)
+    let oversized = writer.record_related(payload, related) catch {
+        std.Overflow {} => 0
+        std.Malformed { .. } => -1
+    }
+    assert bad_identity == 0 && short == 0 && oversized == 0
+    assert writer.data(guid, 1)?.is_some()
+    assert writer.record_related(payload[..limit], related)? == 2
+    let .Some(packet) = writer.data(guid, 2)? else { fail std.Malformed { at: 0 } }
+    assert packet.len() == WRITER_MAX_DATAGRAM && writer.data(guid, 1)?.is_none()
+}
+
 test "reliable writer isolates reader serials and ignores stale duplicate and ambiguous counts" {
     let writer = Writer.new(WRITER_TEST_LOCAL, 2)?
     let guid = packet_guid(WRITER_TEST_REMOTE, WRITER_TEST_READER)

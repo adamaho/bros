@@ -19,6 +19,11 @@ priv struct WriterReader {
     pending: Option<WriterRequest>
 }
 
+priv struct WriterSample {
+    payload: Vec<u8>
+    related: Option<bros.rtps.SampleIdentity>
+}
+
 /// KeepLast history for one reliable user writer. Discovery owns the match
 /// lifecycle, and the caller owns transport, retransmission scheduling and pacing.
 pub struct Writer {
@@ -27,7 +32,7 @@ pub struct Writer {
     priv last_sn: i64
     priv heartbeat_count: u32
     priv repair_revision: u64
-    priv history: std.VecDeque<Vec<u8>>
+    priv history: std.VecDeque<WriterSample>
     priv readers: [Option<WriterReader>; 32]
 }
 
@@ -91,10 +96,27 @@ pub fn Writer.unmatch_reader(mut writer: Writer, guid: [u8; 16]) {
 /// Record serialized DATA and allocate its sequence number. Reserve i64.MAX
 /// for the cumulative ACK base after the last representable change.
 pub fn Writer.record(mut writer: Writer, payload: [u8]) -> i64 fails { std.Malformed, std.Overflow } {
+    writer_record(mut writer, payload, .None)?
+}
+
+/// Record serialized service DATA with its related sample identity.
+pub fn Writer.record_related(mut writer: Writer, payload: [u8], related: bros.rtps.SampleIdentity)
+    -> i64 fails { std.Malformed, std.Overflow } {
+    writer_record(mut writer, payload, .Some(related))?
+}
+
+priv fn writer_record(mut writer: Writer, payload: [u8], related: Option<bros.rtps.SampleIdentity>)
+    -> i64 fails { std.Malformed, std.Overflow } {
     if payload.len() < 4 { fail std.Malformed { at: payload.len() } }
-    if payload.len() > MAX_SAMPLE_BYTES || writer.last_sn == std.i64.MAX - 1 { fail std.Overflow {} }
+    let max_payload = MAX_SAMPLE_BYTES
+    if related is .Some(identity) {
+        // Match service_data_packet's inline QoS for the directed packet's vendor ID.
+        let qos = bros.rtps.encode_related_sample_identity(identity, true, [0; 2])?
+        max_payload -= qos.len()
+    }
+    if payload.len() > max_payload || writer.last_sn == std.i64.MAX - 1 { fail std.Overflow {} }
     if writer.history.len() == writer.depth { let _ = writer.history.pop_front() }
-    writer.history.push_back(payload.to_vec())
+    writer.history.push_back(WriterSample { payload: payload.to_vec(), related })
     writer.last_sn += 1
     writer.last_sn
 }
@@ -106,8 +128,11 @@ pub fn Writer.data(writer: Writer, guid: [u8; 16], sn: i64) -> Option<Vec<u8>>
     let .Some(reader) = writer.readers[index] else { return .None }
     let first = writer_first_sn(writer, reader)
     if sn < first || sn > writer.last_sn { return .None }
-    let .Some(payload) = writer.history.get((sn - writer_history_first(writer)).to_u64()) else { return .None }
-    .Some(data_packet(writer.local, guid, sn, payload.view_of())?)
+    let .Some(sample) = writer.history.get((sn - writer_history_first(writer)).to_u64()) else { return .None }
+    if sample.related is .Some(related) {
+        return .Some(service_data_packet(writer.local, guid, SAMPLE_WRITER_ID, sn, related, sample.payload.view_of())?)
+    }
+    .Some(data_packet(writer.local, guid, sn, sample.payload.view_of())?)
 }
 
 /// Build a directed HEARTBEAT. The caller decides when to send (including
