@@ -281,6 +281,114 @@ test "MCAP rejects altered uncompressed records with a nonzero chunk CRC" {
     }
 }
 
+priv fn malformed_at(bytes: [u8], offset: u64) -> bool {
+    try {
+        let _bag = read(bytes)?
+        false
+    } catch {
+        Error.Malformed { at } => at == offset,
+        Error.UnsupportedCompression { .. } => false,
+    }
+}
+
+test "MCAP validates data and summary CRCs over their serialized byte ranges" {
+    let bytes = file_header()
+    append_channel(mut bytes, 0)
+    append_message(mut bytes, 100, [42])
+    let payload_offset = bytes.len() - 1
+    let data_crc = std.hash.crc32(bytes)
+    let data_crc_offset = bytes.len() + 9
+    bytes.push_byte(0x0f)
+    bytes.push_u64_le(4)
+    bytes.push_u32_le(data_crc)
+    let summary_start = bytes.len()
+    append_channel(mut bytes, 0)
+    let summary_offsets_start = bytes.len()
+    let summary_offset = std.bytes.Bytes.new()
+    summary_offset.push_byte(0x04)
+    summary_offset.push_u64_le(summary_start)
+    summary_offset.push_u64_le(summary_offsets_start - summary_start)
+    append_record(mut bytes, 0x0e, summary_offset)
+    bytes.push_byte(0x02)
+    bytes.push_u64_le(20)
+    bytes.push_u64_le(summary_start)
+    bytes.push_u64_le(summary_offsets_start)
+    let summary_crc_offset = bytes.len()
+    let summary_crc = std.hash.crc32(bytes.view_of()[summary_start..])
+    bytes.push_u32_le(summary_crc)
+    bytes.push_bytes(b"\x89MCAP0\r\n")
+    assert data_crc != 0 && summary_crc != 0
+    assert read(bytes)?.messages[0].data == [42]
+
+    let altered_data = bytes.view_of().to_vec()
+    altered_data[payload_offset] = 43
+    assert malformed_at(altered_data, data_crc_offset)
+    for i in data_crc_offset..data_crc_offset + 4 {
+        altered_data[i] = 0
+    }
+    assert read(altered_data)?.messages[0].data == [43]
+
+    // Change a skipped Summary Offset field and each offset in the Footer prefix.
+    for offset in [summary_offsets_start + 10, summary_crc_offset - 16, summary_crc_offset - 8] {
+        let altered_summary = bytes.view_of().to_vec()
+        altered_summary[offset] ^= 1
+        assert malformed_at(altered_summary, summary_crc_offset)
+    }
+    let unchecked_summary = bytes.view_of().to_vec()
+    for i in summary_crc_offset..summary_crc_offset + 4 {
+        unchecked_summary[i] = 0
+    }
+    assert read(unchecked_summary)?.messages[0].data == [42]
+
+    // Keep valid trailing magic so the reader reaches the truncated record.
+    for crc_offset in [data_crc_offset, summary_crc_offset] {
+        let truncated = std.bytes.Bytes.new()
+        truncated.push_bytes(bytes.view_of()[..crc_offset + 3])
+        truncated.push_bytes(b"\x89MCAP0\r\n")
+        let body_offset = if crc_offset == data_crc_offset { crc_offset } else { crc_offset - 16 }
+        assert malformed_at(truncated, body_offset)
+    }
+}
+
+test "MCAP validates the Footer prefix when there is no summary" {
+    let bytes = file_header()
+    append_record(mut bytes, 0x0f, [0; 4])
+    let footer_start = bytes.len()
+    bytes.push_byte(0x02)
+    bytes.push_u64_le(20)
+    bytes.push_u64_le(0)
+    bytes.push_u64_le(0)
+    let crc_offset = bytes.len()
+    let crc = std.hash.crc32(bytes.view_of()[footer_start..])
+    bytes.push_u32_le(crc)
+    bytes.push_bytes(b"\x89MCAP0\r\n")
+    assert crc != 0
+    assert read(bytes)?.messages.is_empty()
+
+    let altered = bytes.view_of().to_vec()
+    altered[crc_offset] ^= 1
+    assert malformed_at(altered, crc_offset)
+}
+
+test "MCAP reads nonzero data and summary CRCs written by stock ROS 2" {
+    // Lyrical rosbag2_storage_mcap: enableDataCRC: true, noSummaryCRC: false,
+    // noChunking: true. The recording contains one std_msgs/msg/String.
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("bag/fixtures/section_crc.mcap")?
+        let footer_body = bytes.len() - 28
+        let summary_start = std.bytes.load_u64_le(bytes, footer_body)
+        assert std.bytes.load_u32_le(bytes, summary_start - 4) != 0
+        assert std.bytes.load_u32_le(bytes, footer_body + 16) != 0
+
+        let bag = read(bytes)?
+        assert bag.header.profile == "ros2"
+        assert bag.messages.len() == 1
+        let message = bag.messages[0]
+        assert bag.channels.get(message.channel_id)?.topic == "/section_crc_fixture"
+        assert bros.std_msgs.msg.String.decode(message.data)?.data == "section crc fixture"
+    }
+}
+
 test "MCAP reads checksummed chunks written by stock ROS 2" {
     // Lyrical rosbag2_storage_mcap recorded one std_msgs/msg/String with
     // noChunkCRC: false and forceCompression: true (compression: None or Zstd).

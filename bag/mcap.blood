@@ -48,10 +48,10 @@ pub enum Error {
 /// Read a complete MCAP file with uncompressed, Zstandard, or LZ4 frame chunks.
 /// Decompressed output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
 /// message bytes. Schema definitions and channel metadata are checked while
-/// reading and are not returned. Nonzero chunk CRCs are checked; indexes and
-/// other CRCs are skipped. Malformed offsets are relative to the start of the
-/// file; chunk CRC mismatches point to the CRC field, and errors within
-/// decompressed records point to the start of the compressed payload.
+/// reading and are not returned. Nonzero chunk, data section, and summary CRCs
+/// are checked. Indexes and attachment CRCs are skipped. Malformed offsets are
+/// relative to the start of the file. CRC mismatches point to the CRC field;
+/// errors within decompressed records point to the start of the compressed payload.
 pub fn read(bytes: [u8]) -> Bag fails { Error } {
     read_with_decompression_budget(bytes, MAX_DECOMPRESSED_FILE_BYTES)?
 }
@@ -81,7 +81,13 @@ priv fn read_with_decompression_budget(bytes: [u8], budget: u64) -> Bag fails { 
     loop {
         let record = cursor.record()?
         if record.opcode == 0x0f {
-            if record.body.bytes.remaining() != 4 { fail .Malformed { at: record.body.offset } }
+            let body = record.body
+            if body.bytes.remaining() != 4 { fail .Malformed { at: body.offset } }
+            let crc = body.u32_le()?
+            // The data checksum includes the leading magic and excludes the whole DataEnd record.
+            if crc != 0 && std.hash.crc32(bytes[..body.offset - 9]) != crc {
+                fail .Malformed { at: body.offset }
+            }
             break
         }
         match record.opcode {
@@ -90,13 +96,22 @@ priv fn read_with_decompression_budget(bytes: [u8], budget: u64) -> Bag fails { 
             _ => read_data_record(mut state, record, .Data)?,
         }
     }
+    let summary_start = cursor.pos()
     let in_summary_offsets = false
     loop {
         let record = cursor.record()?
         match record.opcode {
             0x02 => {
-                if record.body.bytes.remaining() != 20 || !cursor.bytes.is_empty() {
-                    fail .Malformed { at: record.body.offset }
+                let body = record.body
+                if body.bytes.remaining() != 20 || !cursor.bytes.is_empty() {
+                    fail .Malformed { at: body.offset }
+                }
+                // Start after DataEnd even if the summary is empty. Include the Footer
+                // opcode, length and both offsets, without trusting those offsets for slicing.
+                let crc_offset = body.offset + 16
+                let crc = std.bytes.load_u32_le(bytes, crc_offset)
+                if crc != 0 && std.hash.crc32(bytes[summary_start..crc_offset]) != crc {
+                    fail .Malformed { at: crc_offset }
                 }
                 return state.bag
             },
