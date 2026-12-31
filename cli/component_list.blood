@@ -119,6 +119,13 @@ priv fn list_components(command: ComponentList) -> u8
     }
     if command.containers_only { return 0 }
 
+    let timer = std.time.Timer.start()
+    let budget = command.timeout_ns
+    let missing_service = "No 'list_nodes' service found when listing components in $container"
+    if budget == 0 {
+        std.sys.Stdio.eprintln(missing_service)
+        return 1
+    }
     let owner = bros.EndpointOwner { name: "bros_component_list", node_namespace: "/" }
     let client = if graph.peer_slots.len() == 1 {
         let peer = graph.peer_slots[0]
@@ -128,18 +135,21 @@ priv fn list_components(command: ComponentList) -> u8
     }
     defer client.close()
     let call_error = ServiceCallError { message: "service call failed ($service)" }
-    // The graph observer and RPC client are separate participants. Give the
-    // RPC client its own bounded discovery window before spending the reply timeout.
-    let ready = wait_service_discovery(std.time.Timer.start(), command.graph.spin_ns) {
+    // The time to match, dispatch, and receive shares one post-graph deadline.
+    let ready = wait_service_discovery(timer, budget) {
         client.poll()?
     } catch { _ => fail call_error.clone() }
     if !ready {
-        std.sys.Stdio.eprintln("No 'list_nodes' service found when listing components in $container")
+        std.sys.Stdio.eprintln(missing_service)
         return 1
     }
     let request = bros.composition_interfaces.srv.ListNodesRequest {}.encode()
-    let id = client.send_request(request) catch { _ => fail call_error.clone() }
-    let reply = wait_service_reply(std.time.Timer.start(), command.timeout_ns) {
+    let pending = client.send_request_before(request, timer, budget) catch { _ => fail call_error.clone() }
+    let .Some(id) = pending else {
+        std.sys.Stdio.eprintln(missing_service)
+        return 1
+    }
+    let reply = wait_service_reply(timer, budget) {
         client.take_response(id)?
     } catch { _ => fail call_error }
     let .Some(payload) = reply else {
