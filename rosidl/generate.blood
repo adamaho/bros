@@ -32,7 +32,7 @@ priv fn generate_struct_body(message: Message) -> str fails { GenerateError } {
             let field_type = match field.cardinality {
                 .Scalar => element.clone(),
                 .Array { length } => "[$element; $length]",
-                .Sequence => "std.Vec<$element>",
+                .Sequence | .BoundedSequence { .. } => "std.Vec<$element>",
             }
             structure.push("    pub $field_name: $field_type,\n")
         }
@@ -116,13 +116,18 @@ priv fn append_cursor_codecs(mut source: str, message: Message, full_type: str) 
                 writes.push("    ${write_element(field.element, element, value)}\n")
                 reads.push("    let $local = ${read_element(field.element, element)}\n")
             },
-            .Sequence => {
+            .Sequence | .BoundedSequence { .. } => {
                 let count = "count_$index"
-                writes.push("    if $value.len() > std.u32.MAX.to_u64() { fail std.Overflow {} }\n")
+                if field.cardinality is .BoundedSequence { maximum } {
+                    writes.push("    if $value.len() > $maximum { fail std.Overflow {} }\n")
+                    reads.push("    let $count = reader.read_bounded_count($maximum)?.to_u64()\n")
+                } else {
+                    writes.push("    if $value.len() > std.u32.MAX.to_u64() { fail std.Overflow {} }\n")
+                    reads.push("    let $count = reader.read_u32()?.to_u64()\n")
+                }
                 writes.push("    writer.write_u32($value.len().to_u32())\n")
                 writes.push("    for item in $value {\n        ${write_element(field.element, element, "item")}\n    }\n")
 
-                reads.push("    let $count = reader.read_u32()?.to_u64()\n")
                 // Each supported sequence element occupies at least one byte.
                 // Check that lower bound without advancing the real cursor.
                 reads.push("    let bounds = reader\n    let _ = bounds.read_bytes($count)?\n")

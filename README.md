@@ -1307,7 +1307,7 @@ Keep those two tests running as each dependency is removed.
 
 | Area | Next proof |
 | --- | --- |
-| Interfaces | Extend generation to IDL, bounded sequences and defaults. Compare nested alignment and type descriptions across the interface inventory. |
+| Interfaces | Extend generation to IDL and defaults. Compare nested alignment and type descriptions across the interface inventory. |
 | Client runtime | Exercise graph changes, cancellation, clock jumps and callback groups with concurrent subscriptions, services and timers. |
 | Distributed APIs | Verify concurrent remote goals, cancellation, result expiry, parameter events and lifecycle transitions with mixed Blood and stock clients and servers. |
 | Native middleware | Verify concurrent remote participants, discovery after restarts, durability and repair with both Fast DDS and Cyclone DDS. Track security separately. |
