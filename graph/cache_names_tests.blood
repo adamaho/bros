@@ -1,0 +1,81 @@
+namespace bros.graph
+
+test "node graph names retain duplicate rows in RMW participant and snapshot order" {
+    let node = bros.Node.new("query", "/local")?
+    let cache = Cache.new()
+    assert node.get_node_names(cache).is_empty()
+    assert node.get_node_names_and_namespaces(cache).is_empty()
+
+    let first = fixture_snapshot(1, [
+        fixture_node("camera", "/robot/front", [], []),
+        fixture_node("camera", "/", [], []),
+        fixture_node("camera", "/robot/front", [], []),
+    ])
+    let second = fixture_snapshot(2, [
+        fixture_node("camera", "/robot/front", [], []),
+        fixture_node("_hidden", "/robot", [], []),
+    ])
+    cache.update_participant(second)?
+    cache.update_participant(first)?
+    assert node.get_node_names_and_namespaces(cache) == [
+        ("camera", "/robot/front"), ("camera", "/"), ("camera", "/robot/front"),
+        ("camera", "/robot/front"), ("_hidden", "/robot"),
+    ]
+    assert node.get_node_names(cache) == [
+        "/robot/front/camera", "/camera", "/robot/front/camera", "/robot/front/camera", "/robot/_hidden",
+    ]
+
+    let replacement = fixture_snapshot(1, [fixture_node("replacement", "/", [], [])])
+    cache.update_participant(replacement)?
+    assert node.get_node_names(cache) == ["/replacement", "/robot/front/camera", "/robot/_hidden"]
+    cache.update_participant(fixture_snapshot(2, []))?
+    assert node.get_node_names(cache) == ["/replacement"]
+    cache.remove_participant(first.gid)
+    assert node.get_node_names(cache).is_empty()
+    assert node.get_node_names_and_namespaces(cache).is_empty()
+}
+
+test "node graph topics include hidden matches without snapshots and exclude service legs" {
+    let node = bros.Node.with_topic_remaps("query", "/local", ["/data:=/other"])?
+    let cache = Cache.new()
+    assert node.get_topic_names_and_types(cache).is_empty()
+
+    let writer = fixture_gid(2, 2, 3)
+    let reader = fixture_gid(1, 2, 4)
+    let other_type = fixture_gid(1, 3, 4)
+    let hidden = fixture_gid(2, 3, 3)
+    let sub_only = fixture_gid(3, 2, 4)
+    let string_type = "std_msgs::msg::dds_::String_"
+    let image_type = "sensor_msgs::msg::dds_::Image_"
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/data", string_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(reader, "rt/data", string_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(other_type, "rt/data", image_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(hidden, "rt/_internal/status", string_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(sub_only, "rt/z", string_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(fixture_gid(1, 6, 3), "rt/custom", "CustomDDS"))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(fixture_gid(1, 6, 4), "rt/data", "CustomDDS"))?
+    let request_type = "example::srv::dds_::Echo_Request_"
+    let reply_type = "example::srv::dds_::Echo_Response_"
+    cache.update_endpoint(.Publication, fixture_endpoint(fixture_gid(1, 4, 3), "rq/echoRequest", request_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(fixture_gid(1, 4, 4), "rq/echoRequest", request_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(fixture_gid(1, 5, 3), "rr/echoReply", reply_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(fixture_gid(1, 5, 4), "rr/echoReply", reply_type))?
+
+    assert node.get_node_names(cache).is_empty()
+    let topics = node.get_topic_names_and_types(cache)
+    assert topics.keys() == ["/_internal/status", "/data", "/z"]
+    assert topics.get("/_internal/status")? == ["std_msgs/msg/String"]
+    assert topics.get("/data")? == ["sensor_msgs/msg/Image", "std_msgs/msg/String"]
+    assert topics.get("/z")? == ["std_msgs/msg/String"]
+
+    cache.remove_endpoint(writer.data)
+    assert node.get_topic_names_and_types(cache).get("/data")? == ["sensor_msgs/msg/Image", "std_msgs/msg/String"]
+    cache.remove_endpoint(reader.data)
+    assert node.get_topic_names_and_types(cache).get("/data")? == ["sensor_msgs/msg/Image"]
+    cache.remove_participant(fixture_gid(2, 1, 0xc1))
+    assert node.get_topic_names_and_types(cache).keys() == ["/data", "/z"]
+    cache.remove_participant(fixture_gid(1, 1, 0xc1))
+    assert node.get_topic_names_and_types(cache).keys() == ["/z"]
+    cache.remove_participant(fixture_gid(3, 1, 0xc1))
+    assert node.get_topic_names_and_types(cache).is_empty()
+}
