@@ -164,6 +164,10 @@ An empty `list` or `find` result exits 0; `find -c` prints `0` in that case.
 
 All three commands include client-only services and accept
 `--include-hidden-services` to include names with a component starting with `_`.
+Use `service --include-hidden-services type NAME` or put the flag after `type`.
+For `list` and `find`, put it after the verb: as in Lyrical, a service-level flag
+alone has no effect on those two commands. Query options can appear before or
+after `NAME` or `TYPE`.
 They use the same `ROS_DOMAIN_ID`, `--spin-time`, `--peer-slot`, and `--local-slot`
 settings as [node list](#list-nodes). Start the peers first.
 Missing operands and invalid options exit 2; transport and output errors exit 1.
