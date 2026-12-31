@@ -90,6 +90,152 @@ test "TimedMemory rejects both liveliness mismatches and delivers from a compati
         assert reader.take_requested_incompatible_qos()?.is_none()
         compatible.publish(bros.std_msgs.msg.String { data: "matched" })?
         assert reader.take()? is .Some(message) && message.data == "matched"
+        assert reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+        })
+    }
+}
+
+test "TimedMemory tracks independent liveliness leases and keeps expired publishers matched" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("liveliness", "/")?
+        let offered = QoS { liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(10), ..QoS.default() }
+        let requested = QoS { liveliness_lease_duration_ns: .Some(15), ..offered }
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("data", requested)?
+        let writer = node.create_publisher<bros.std_msgs.msg.String>("data", offered)?
+        let other = node.create_publisher<bros.std_msgs.msg.String>("data", offered)?
+        let never = node.create_publisher<bros.std_msgs.msg.String>("data", offered)?
+        std.sys.Clock.Test.advance(std.time.nanos(30))
+        assert writer.take_liveliness_lost()?.is_none()
+        assert reader.take_liveliness_changed()?.is_none()
+        assert never.take_liveliness_lost()?.is_none()
+        never.destroy()?
+        assert reader.take_liveliness_changed()?.is_none()
+        assert reader.take_subscription_matched()? is .Some(status) && status.current_count == 2
+        assert writer.take_publication_matched()? is .Some(status) && status.current_count == 1
+
+        writer.assert_liveliness()?
+        assert reader.take()?.is_none()
+        other.publish(bros.std_msgs.msg.String { data: "first write" })?
+        assert reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 2, not_alive_count: 0, alive_count_change: 2, not_alive_count_change: 0,
+        })
+        std.sys.Clock.Test.advance(std.time.nanos(9))
+        assert writer.take_liveliness_lost()?.is_none()
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert writer.take_liveliness_lost()? == .Some(LivelinessLostStatus { total_count: 1, total_count_change: 1 })
+        assert reader.take_liveliness_changed()?.is_none()
+        std.sys.Clock.Test.advance(std.time.nanos(5))
+        Transport.poll()?
+        assert reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 2, alive_count_change: -2, not_alive_count_change: 2,
+        })
+        assert writer.take_liveliness_lost()?.is_none()
+        assert other.take_liveliness_lost()? == .Some(LivelinessLostStatus { total_count: 1, total_count_change: 1 })
+        assert reader.take_subscription_matched()?.is_none()
+        assert writer.take_publication_matched()?.is_none()
+        assert reader.take()? is .Some(message) && message.data == "first write"
+
+        writer.publish(bros.std_msgs.msg.String { data: "recovered" })?
+        assert reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 1, alive_count_change: 1, not_alive_count_change: -1,
+        })
+        other.destroy()?
+        assert reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 0, not_alive_count_change: -1,
+        })
+        writer.destroy()?
+        assert reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 0, alive_count_change: -1, not_alive_count_change: 0,
+        })
+        assert reader.take_subscription_matched()? is .Some(status) && status.current_count_change == -2
+        assert reader.take()? is .Some(message) && message.data == "recovered"
+        reader.destroy()?
+        assert (try writer.assert_liveliness()) is .Err(.UnknownPublisher)
+        assert (try writer.take_liveliness_lost()) is .Err(.UnknownPublisher)
+        assert (try reader.take_liveliness_changed()) is .Err(.UnknownSubscription)
+    }
+}
+
+test "TimedMemory reports an unseen liveliness loss and recovery even when deltas cancel" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("liveliness", "/")?
+        let qos = QoS { liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(10), ..QoS.default() }
+        let writer = node.create_publisher<bros.std_msgs.msg.String>("data", qos)?
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("data", qos)?
+        writer.assert_liveliness()?
+        assert reader.take_liveliness_changed()?.is_some()
+        std.sys.Clock.Test.advance(std.time.nanos(9))
+        writer.assert_liveliness()?
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert writer.take_liveliness_lost()?.is_none()
+        assert reader.take_liveliness_changed()?.is_none()
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        writer.assert_liveliness()?
+        assert writer.take_liveliness_lost()? == .Some(LivelinessLostStatus { total_count: 1, total_count_change: 1 })
+        assert reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 0, not_alive_count_change: 0,
+        })
+        assert reader.take_liveliness_changed()?.is_none()
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        assert reader.take_liveliness_changed()? is .Some(status) && status.not_alive_count == 1
+        assert writer.take_liveliness_lost()? == .Some(LivelinessLostStatus { total_count: 2, total_count_change: 1 })
+    }
+}
+
+test "TimedMemory keeps automatic liveliness and ignores infinite leases" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("liveliness", "/")?
+        let automatic = QoS { liveliness_lease_duration_ns: .Some(10), ..QoS.default() }
+        let auto_writer = node.create_publisher<bros.std_msgs.msg.String>("auto", automatic)?
+        let auto_reader = node.create_subscription<bros.std_msgs.msg.String>("auto", automatic)?
+        assert auto_reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+        })
+        let infinite = QoS { liveliness: .ManualByTopic, ..QoS.default() }
+        let writer = node.create_publisher<bros.std_msgs.msg.String>("manual", infinite)?
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("manual", infinite)?
+        let finite_writer = node.create_publisher<bros.std_msgs.msg.String>("manual", QoS {
+            liveliness_lease_duration_ns: .Some(10), ..infinite
+        })?
+        writer.assert_liveliness()?
+        finite_writer.assert_liveliness()?
+        auto_writer.assert_liveliness()?
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        assert auto_writer.take_liveliness_lost()?.is_none()
+        assert auto_reader.take_liveliness_changed()?.is_none()
+        assert reader.take_liveliness_changed()?.is_none()
+        assert writer.take_liveliness_lost()?.is_none()
+        assert finite_writer.take_liveliness_lost()? == .Some(LivelinessLostStatus { total_count: 1, total_count_change: 1 })
+        auto_writer.destroy()?
+        assert auto_reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 0, alive_count_change: -1, not_alive_count_change: 0,
+        })
+    }
+}
+
+test "TimedMemory seeds late subscriptions using their own lease" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("liveliness", "/")?
+        let offered = QoS { liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(10), ..QoS.default() }
+        let requested = QoS { liveliness_lease_duration_ns: .Some(20), ..offered }
+        let writer = node.create_publisher<bros.std_msgs.msg.String>("data", offered)?
+        writer.assert_liveliness()?
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        assert writer.take_liveliness_lost()?.is_some()
+        let early = node.create_subscription<bros.std_msgs.msg.String>("data", requested)?
+        assert early.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: 0,
+        })
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        let late = node.create_subscription<bros.std_msgs.msg.String>("data", requested)?
+        assert late.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 0, not_alive_count: 1, alive_count_change: 0, not_alive_count_change: 1,
+        })
+        writer.assert_liveliness()?
+        assert late.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
+            alive_count: 1, not_alive_count: 0, alive_count_change: 1, not_alive_count_change: -1,
+        })
     }
 }
 

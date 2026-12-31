@@ -649,8 +649,32 @@ reader's requested kind, from `.Automatic` through the DDS-only
 finite offer. `.None` is infinite; `.Some(0)` encodes an explicit zero lease.
 DDS advertises non-default liveliness in SEDP and rejects leases with more
 than `2_147_483_647` whole seconds. Memory and DDS use these settings for
-matching only. They do not assert liveliness, emit liveliness heartbeats,
-enforce lease expiry, or report liveliness-changed or liveliness-lost events.
+matching. `Transport.TimedMemory()` additionally provides `LivelinessEvents`:
+
+- Call `publisher.assert_liveliness()` to renew a `.ManualByTopic` publisher
+  without publishing a sample. The first write or assertion starts tracking;
+  either operation renews the lease or restores liveliness after loss.
+- The publisher loses liveliness once per lapse of its finite offered lease.
+  Each matched subscription tracks the writer using its own requested lease.
+  `.Some(0)` expires at the assertion time; `.None` has no liveliness events
+  for that endpoint. TimedMemory keeps `.Automatic` publishers alive while
+  registered and accepts explicit assertions for them as a no-op.
+- Call `publisher.take_liveliness_lost()` for the lifetime loss count and new
+  losses, or `subscription.take_liveliness_changed()` for the current alive
+  and not-alive counts and their signed net changes. `Transport.poll()` and
+  the liveliness takes process due expiries. Taking clears the changes and
+  returns `None` only when no event is pending; loss followed by recovery can
+  leave a pending subscription event with two zero deltas. The signed
+  32-bit status fields saturate instead of wrapping.
+- Loss and recovery preserve matches and queued samples. Destroying a writer
+  removes it from the appropriate liveliness count and disconnects the match.
+
+The TimedMemory model uses the injected clock and does not simulate periodic
+automatic heartbeats, DDS-only `.ManualByParticipant` assertion, or wire
+liveliness. TimedMemory counts automatic writers when the endpoints match.
+A late TimedMemory reader starts from the last assertion and its own lease.
+Clock-driven Blood tests cover independent leases, first write and assertion,
+loss and recovery, removal, and counter and timer limits.
 
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `IncompatibleQoSEvents`. For a publisher

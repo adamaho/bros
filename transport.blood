@@ -126,6 +126,33 @@ pub service MatchedEvents {
     fn take_subscription_matched(id: SubscriptionId) -> Option<MatchedStatus> fails { TransportError }
 }
 
+/// ROS publisher liveliness losses. Taking the event clears only the change.
+@derive(Copy, std.Eq)
+pub struct LivelinessLostStatus {
+    pub total_count: i32
+    pub total_count_change: i32
+}
+
+/// ROS subscription liveliness counts with signed net changes since the last take.
+@derive(Copy, std.Eq)
+pub struct LivelinessChangedStatus {
+    pub alive_count: i32
+    pub not_alive_count: i32
+    pub alive_count_change: i32
+    pub not_alive_count_change: i32
+}
+
+/// Optional liveliness capability for the Transport in the same provider scope.
+pub service LivelinessEvents {
+    /// Assert a publisher's liveliness without publishing a sample.
+    /// Unknown or removed IDs fail with UnknownPublisher.
+    fn assert_liveliness(id: PublisherId) fails { TransportError }
+    /// Update and take pending losses, or return None. Unknown IDs fail with UnknownPublisher.
+    fn take_liveliness_lost(id: PublisherId) -> Option<LivelinessLostStatus> fails { TransportError }
+    /// Update and take pending changes, or return None. Unknown IDs fail with UnknownSubscription.
+    fn take_liveliness_changed(id: SubscriptionId) -> Option<LivelinessChangedStatus> fails { TransportError }
+}
+
 @derive(Copy)
 pub struct DeadlineCounter {
     priv period: u64 = 0
@@ -301,11 +328,83 @@ test "matched counter clamps the net signed change on take and resets it" {
     })
 }
 
+@derive(Copy)
+priv enum MemoryLiveliness {
+    Unasserted,
+    Automatic,
+    Alive { asserted_at: u64 },
+    NotAlive { asserted_at: u64 },
+}
+
+priv fn MemoryLiveliness.counts(state: MemoryLiveliness) -> (i64, i64) {
+    match state {
+        .Unasserted => (0, 0),
+        .Automatic | .Alive { .. } => (1, 0),
+        .NotAlive { .. } => (0, 1),
+    }
+}
+
+priv fn MemoryLiveliness.expire(state: MemoryLiveliness, lease: u64, now: u64) -> Option<MemoryLiveliness> {
+    let .Alive { asserted_at } = state else { return .None }
+    // Compare elapsed time rather than adding a lease that may exceed the clock's range.
+    if now >= asserted_at && now - asserted_at >= lease { .Some(.NotAlive { asserted_at }) } else { .None }
+}
+
+priv fn MemoryLiveliness.for_reader(state: MemoryLiveliness, lease: u64, now: u64) -> MemoryLiveliness {
+    let asserted_at = match state {
+        .Alive { asserted_at } | .NotAlive { asserted_at } => asserted_at,
+        _ => return state,
+    }
+    let alive = MemoryLiveliness.Alive { asserted_at }
+    alive.expire(lease, now) ?? alive
+}
+
+@derive(Copy)
+priv struct LivelinessChangedCounter {
+    alive: i64 = 0
+    not_alive: i64 = 0
+    alive_change: i64 = 0
+    not_alive_change: i64 = 0
+    // A loss and recovery between takes can cancel both deltas.
+    pending: bool = false
+}
+
+priv fn LivelinessChangedCounter.record(mut counter: LivelinessChangedCounter, before: MemoryLiveliness, after: MemoryLiveliness) {
+    let (old_alive, old_not_alive) = before.counts()
+    let (new_alive, new_not_alive) = after.counts()
+    let alive_change = new_alive - old_alive
+    let not_alive_change = new_not_alive - old_not_alive
+    if alive_change == 0 && not_alive_change == 0 { return }
+    counter.alive += alive_change
+    counter.not_alive += not_alive_change
+    counter.alive_change += alive_change
+    counter.not_alive_change += not_alive_change
+    counter.pending = true
+}
+
+priv fn LivelinessChangedCounter.take(mut counter: LivelinessChangedCounter) -> Option<LivelinessChangedStatus> {
+    if !counter.pending { return .None }
+    let low = std.i32.MIN.to_i64()
+    let high = std.i32.MAX.to_i64()
+    let status = LivelinessChangedStatus {
+        alive_count: std.num.min(counter.alive, high).to_i32(),
+        not_alive_count: std.num.min(counter.not_alive, high).to_i32(),
+        alive_count_change: std.num.clamp(counter.alive_change, low, high).to_i32(),
+        not_alive_count_change: std.num.clamp(counter.not_alive_change, low, high).to_i32(),
+    }
+    counter.alive_change = 0
+    counter.not_alive_change = 0
+    counter.pending = false
+    .Some(status)
+}
+
 priv struct MemoryPublisher {
     config: EndpointConfig
     deadline: DeadlineCounter
     incompatible_qos: IncompatibleQoSCounter = IncompatibleQoSCounter {}
     matched: MatchedCounter = MatchedCounter {}
+    liveliness: MemoryLiveliness = .Unasserted
+    liveliness_lost: LivelinessLostStatus = LivelinessLostStatus { total_count: 0, total_count_change: 0 }
 }
 
 priv struct MemorySubscription {
@@ -314,6 +413,71 @@ priv struct MemorySubscription {
     deadline: DeadlineCounter
     incompatible_qos: IncompatibleQoSCounter = IncompatibleQoSCounter {}
     matched: MatchedCounter = MatchedCounter {}
+    // Readers can have different lease lengths from their matched writers.
+    writer_liveliness: Map<u64, MemoryLiveliness>
+    liveliness_changed: LivelinessChangedCounter = LivelinessChangedCounter {}
+}
+
+priv fn MemoryPublisher.expire_liveliness(mut publisher: MemoryPublisher, now: u64) {
+    let .Some(lease) = publisher.config.qos.liveliness_lease_duration_ns else { return }
+    let .Some(expired) = publisher.liveliness.expire(lease, now) else { return }
+    publisher.liveliness = expired
+    publisher.liveliness_lost.total_count = std.i32.saturating_add(publisher.liveliness_lost.total_count, 1)
+    publisher.liveliness_lost.total_count_change = std.i32.saturating_add(publisher.liveliness_lost.total_count_change, 1)
+}
+
+priv fn MemoryPublisher.take_liveliness_lost(mut publisher: MemoryPublisher, now: u64) -> Option<LivelinessLostStatus> {
+    publisher.expire_liveliness(now)
+    let status = publisher.liveliness_lost
+    if status.total_count_change == 0 { return .None }
+    publisher.liveliness_lost.total_count_change = 0
+    .Some(status)
+}
+
+priv fn MemorySubscription.track_liveliness(
+    mut sub: MemorySubscription, id: u64, publisher: MemoryPublisher, now: u64,
+) {
+    let .Some(lease) = sub.config.qos.liveliness_lease_duration_ns else { return }
+    if publisher.config.qos.liveliness is .ManualByParticipant { return }
+    let state = publisher.liveliness.for_reader(lease, now)
+    sub.writer_liveliness.insert(id, state)
+    sub.liveliness_changed.record(.Unasserted, state)
+}
+
+priv fn MemorySubscription.update_liveliness(mut sub: MemorySubscription, now: u64) {
+    let .Some(lease) = sub.config.qos.liveliness_lease_duration_ns else { return }
+    let writers = sub.writer_liveliness.values_view_mut()
+    for index in 0..writers.len() {
+        if writers[index].expire(lease, now) is .Some(expired) {
+            sub.liveliness_changed.record(writers[index], expired)
+            writers[index] = expired
+        }
+    }
+}
+
+priv fn MemoryTransport.assert_writer_liveliness(
+    mut memory: MemoryTransport, id: PublisherId, index: u64, now: u64,
+) {
+    let publishers = memory.publishers.values_view_mut()
+    let qos = publishers[index].config.qos
+    if qos.liveliness != .ManualByTopic || qos.liveliness_lease_duration_ns.is_none() { return }
+    publishers[index].expire_liveliness(now)
+    let alive = MemoryLiveliness.Alive { asserted_at: now }
+    publishers[index].liveliness = alive
+    let subscriptions = memory.subscriptions.values_view_mut()
+    for sub in mut subscriptions {
+        let .Some(lease) = sub.config.qos.liveliness_lease_duration_ns else { continue }
+        let .Some(index) = sub.writer_liveliness.index_of_opt(id.value) else { continue }
+        let writers = sub.writer_liveliness.values_view_mut()
+        let previous = writers[index]
+        writers[index] = alive
+        if previous.expire(lease, now) is .Some(expired) {
+            sub.liveliness_changed.record(previous, expired)
+            sub.liveliness_changed.record(expired, alive)
+        } else {
+            sub.liveliness_changed.record(previous, alive)
+        }
+    }
 }
 
 priv struct MemorySample {
@@ -409,6 +573,7 @@ priv fn memory_replay(state: MemoryTransport, mut sub: MemorySubscription) {
 
 priv fn MemoryTransport.publish(mut state: MemoryTransport, id: PublisherId, payload: [u8], now: Option<u64>) fails { TransportError } {
     let .Some(index) = state.publishers.index_of_opt(id.value) else { fail .UnknownPublisher }
+    if now is .Some(time) { state.assert_writer_liveliness(id, index, time) }
     let publishers = state.publishers.values_view_mut()
     if now is .Some(time) { publishers[index].deadline.record_activity(time) }
     let offered = publishers[index].config
@@ -457,7 +622,7 @@ priv fn memory_state() -> std.sync.Shared<std.sync.Mutex<MemoryTransport>> {
     })
 }
 
-priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointConfig, timed: bool) -> PublisherId {
+priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointConfig, now: Option<u64>) -> PublisherId {
     let id = std.sync.next_unique_id()
     let writer_config = config.clone()
     if writer_config.qos.durability is .TransientLocal {
@@ -466,10 +631,13 @@ priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointC
         }
         memory.histories.insert(id, std.VecDeque.new())
     }
-    let deadline = DeadlineCounter.new(if timed { writer_config.qos.deadline_ns } else { .None })
+    let deadline = DeadlineCounter.new(if now.is_some() { writer_config.qos.deadline_ns } else { .None })
     let publisher = MemoryPublisher { config: move writer_config, deadline }
     // Registration sees each pair once and retains its event across peer removal.
-    if timed {
+    if now is .Some(time) {
+        if publisher.config.qos.liveliness is .Automatic && publisher.config.qos.liveliness_lease_duration_ns.is_some() {
+            publisher.liveliness = .Automatic
+        }
         let subscriptions = memory.subscriptions.values_view_mut()
         for sub in mut subscriptions {
             if !memory_same_topic_type(publisher.config, sub.config) { continue }
@@ -479,6 +647,7 @@ priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointC
             } else {
                 publisher.matched.connect()
                 sub.matched.connect()
+                sub.track_liveliness(id, publisher, time)
             }
         }
     }
@@ -495,6 +664,9 @@ priv fn MemoryTransport.unadvertise(mut memory: MemoryTransport, id: PublisherId
     let subscriptions = memory.subscriptions.values_view_mut()
     for sub in mut subscriptions {
         if memory_matches(publisher.config, sub.config) { sub.matched.disconnect() }
+        if sub.writer_liveliness.remove(id.value) is .Some(previous) {
+            sub.liveliness_changed.record(previous, .Unasserted)
+        }
     }
 }
 
@@ -509,22 +681,24 @@ priv fn MemoryTransport.subscribe(mut memory: MemoryTransport, config: EndpointC
         config: reader_config,
         queue: std.VecDeque.new(),
         deadline,
+        writer_liveliness: Map.new(),
     }
     if sub.config.qos.durability is .TransientLocal {
         if now is .Some(time) { memory_prune_histories(mut memory, time) }
         memory_replay(memory, mut sub)
         if now is .Some(time) && !sub.queue.is_empty() { sub.deadline.record_activity(time) }
     }
-    if now.is_some() {
-        let publishers = memory.publishers.values_view_mut()
-        for publisher in mut publishers {
-            if !memory_same_topic_type(publisher.config, sub.config) { continue }
-            if qos_incompatible_policy(publisher.config.qos, sub.config.qos) is .Some(policy) {
-                publisher.incompatible_qos.record(policy)
-                sub.incompatible_qos.record(policy)
-            } else {
-                publisher.matched.connect()
-                sub.matched.connect()
+    if now is .Some(time) {
+        memory.publishers.for_each_mut { writer_id, mut publisher =>
+            if memory_same_topic_type(publisher.config, sub.config) {
+                if qos_incompatible_policy(publisher.config.qos, sub.config.qos) is .Some(policy) {
+                    publisher.incompatible_qos.record(policy)
+                    sub.incompatible_qos.record(policy)
+                } else {
+                    publisher.matched.connect()
+                    sub.matched.connect()
+                    sub.track_liveliness(writer_id, publisher, time)
+                }
             }
         }
     }
@@ -546,10 +720,12 @@ priv fn MemoryTransport.poll(mut memory: MemoryTransport, now: u64) {
     let publishers = memory.publishers.values_view_mut()
     for publisher in mut publishers {
         update_deadline(mut publisher.deadline, now)
+        publisher.expire_liveliness(now)
     }
     let subscriptions = memory.subscriptions.values_view_mut()
     for sub in mut subscriptions {
         update_deadline(mut sub.deadline, now)
+        sub.update_liveliness(now)
         memory_prune_queue(mut sub.queue, now)
     }
 }
@@ -581,7 +757,7 @@ pub layer Transport.Memory(): Transport, SubscriptionReadiness {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
 
     fn advertise(config: EndpointConfig, _owner: Option<EndpointOwner>) -> PublisherId {
-        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| memory.advertise(config, false))
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| memory.advertise(config, .None))
     }
 
     fn unadvertise(id: PublisherId) fails { TransportError } {
@@ -618,13 +794,15 @@ pub layer Transport.Memory(): Transport, SubscriptionReadiness {
     }
 }
 
-/// Like Memory, with clock-based publisher lifespan, deadline, incompatible QoS, and matched events.
-pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEvents, IncompatibleQoSEvents, MatchedEvents
+/// Like Memory, with clock-based lifespan, deadline and liveliness, and QoS and match events.
+pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEvents, IncompatibleQoSEvents, MatchedEvents, LivelinessEvents
     needs { std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
 
     fn advertise(config: EndpointConfig, _owner: Option<EndpointOwner>) -> PublisherId {
-        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| memory.advertise(config, true))
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            memory.advertise(config, .Some(std.sys.Clock.now()))
+        })
     }
 
     fn unadvertise(id: PublisherId) fails { TransportError } {
@@ -735,6 +913,36 @@ pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEve
             }
         })?
     }
+
+    fn assert_liveliness(id: PublisherId) fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            try {
+                let .Some(index) = memory.publishers.index_of_opt(id.value) else { fail TransportError.UnknownPublisher }
+                memory.assert_writer_liveliness(id, index, std.sys.Clock.now())
+            }
+        })?
+    }
+
+    fn take_liveliness_lost(id: PublisherId) -> Option<LivelinessLostStatus> fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            try {
+                let .Some(index) = memory.publishers.index_of_opt(id.value) else { fail TransportError.UnknownPublisher }
+                let publishers = memory.publishers.values_view_mut()
+                publishers[index].take_liveliness_lost(std.sys.Clock.now())
+            }
+        })?
+    }
+
+    fn take_liveliness_changed(id: SubscriptionId) -> Option<LivelinessChangedStatus> fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            try {
+                let .Some(index) = memory.subscriptions.index_of_opt(id.value) else { fail TransportError.UnknownSubscription }
+                let subscriptions = memory.subscriptions.values_view_mut()
+                subscriptions[index].update_liveliness(std.sys.Clock.now())
+                subscriptions[index].liveliness_changed.take()
+            }
+        })?
+    }
 }
 
 priv fn test_endpoint(topic: str, qos: QoS) -> EndpointConfig {
@@ -743,6 +951,43 @@ priv fn test_endpoint(topic: str, qos: QoS) -> EndpointConfig {
         type_name: "std_msgs/msg/String",
         qos,
     }
+}
+
+test "liveliness counters saturate RMW fields and preserve changes after a take" {
+    let max = std.i32.MAX
+    let writer = MemoryPublisher {
+        config: test_endpoint("/data", QoS {
+            liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(2), ..QoS.default()
+        }),
+        deadline: DeadlineCounter.new(.None),
+        liveliness: .Alive { asserted_at: 0 },
+        liveliness_lost: LivelinessLostStatus { total_count: max, total_count_change: max },
+    }
+    assert writer.take_liveliness_lost(2) == .Some(LivelinessLostStatus { total_count: max, total_count_change: max })
+    writer.liveliness = .Alive { asserted_at: 2 }
+    assert writer.take_liveliness_lost(4) == .Some(LivelinessLostStatus { total_count: max, total_count_change: 1 })
+    assert writer.take_liveliness_lost(8).is_none()
+    writer.liveliness = .Alive { asserted_at: std.u64.MAX - 1 }
+    assert writer.take_liveliness_lost(std.u64.MAX).is_none()
+    writer.config.qos.liveliness_lease_duration_ns = .Some(0)
+    writer.liveliness = .Alive { asserted_at: std.u64.MAX }
+    assert writer.take_liveliness_lost(std.u64.MAX) == .Some(LivelinessLostStatus { total_count: max, total_count_change: 1 })
+
+    let min = std.i32.MIN
+    let reader = LivelinessChangedCounter {
+        alive: 2, not_alive: max.to_i64(), alive_change: min.to_i64(), not_alive_change: max.to_i64(),
+    }
+    let alive = MemoryLiveliness.Alive { asserted_at: 0 }
+    let expired = MemoryLiveliness.NotAlive { asserted_at: 0 }
+    reader.record(alive, expired)
+    assert reader.take() == .Some(LivelinessChangedStatus {
+        alive_count: 1, not_alive_count: max, alive_count_change: min, not_alive_count_change: max,
+    })
+    assert reader.take().is_none()
+    reader.record(expired, alive)
+    assert reader.take() == .Some(LivelinessChangedStatus {
+        alive_count: 2, not_alive_count: max, alive_count_change: 1, not_alive_count_change: -1,
+    })
 }
 
 test "memory subscription readiness leaves queued samples untouched" {
