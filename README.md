@@ -72,12 +72,21 @@ It provides `bros.dds.Loopback(0, 1, 0)` for domain 0, local slot 1 and peer
 slot 0. Each endpoint owns a participant and a loopback socket pair. The
 layer uses the requested slot and scans up to 15 more slots, skipping busy
 ports and the peer slot. All endpoints target the same remote participant.
-The default example uses volatile, best-effort QoS.
+The default example uses volatile, best-effort QoS. Add `--reliable` to
+any mode for the ROS default profile (reliable, volatile, KeepLast 10).
 Publish and take calls advance discovery. Volatile samples sent before
 matching are dropped, so check delivery at the receiver.
 Readers may advertise loopback unicast locators in SEDP or inherit them
 from SPDP. Large best-effort samples use RTPS fragmentation. The receiver
 bounds pending reassembly to 32 samples and 16 MiB.
+
+Reliable writers retain up to 32 samples per endpoint and accept serialized
+samples up to 65,447 bytes. The reader requests missing sequence numbers
+and releases repaired messages in order. Once history evicts a requested
+sample, the writer sends a GAP so the reader can continue. Repair requires
+continued polling. A caller using `Session` directly can call `Session.poll`
+after the last publish. Reliable fragmentation and live transient-local
+durability remain unsupported.
 
 **Keep this demo isolated.** Its `--send-twist` mode publishes velocity
 commands on `/cmd_vel`. Use a fresh container with networking disabled for
@@ -110,6 +119,9 @@ timeout 13s ros2 topic echo /cmd_vel geometry_msgs/msg/Twist \
 Expect repeated `/chatter: hello from ROS` lines in the first run. In the
 second, linear x increases by 0.01 per publish and angular z stays at −0.5.
 Use `--send` for String publication and `--receive-twist` for Twist reception.
+To repeat either direction with reliable QoS, change the stock CLI option
+to `--qos-reliability reliable` and append `--reliable` to the `/typed`
+command. A best-effort publisher cannot satisfy a reliable subscription.
 
 ### Live discovery probe
 
