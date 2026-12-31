@@ -93,21 +93,46 @@ priv fn append_message_index(mut bytes: std.bytes.Bytes, id: u16, entries: [(u64
 }
 
 priv fn append_chunk(mut bytes: std.bytes.Bytes, compression: str, uncompressed_size: u64, records: [u8]) {
-    append_chunk_with_crc(mut bytes, compression, uncompressed_size, records, 0)
+    append_chunk_with_crc(mut bytes, compression, uncompressed_size, records, 0, (0, 0))
 }
 
 priv fn append_chunk_with_crc(
-    mut bytes: std.bytes.Bytes, compression: str, uncompressed_size: u64, records: [u8], crc: u32,
+    mut bytes: std.bytes.Bytes, compression: str, uncompressed_size: u64, records: [u8], crc: u32, times: (u64, u64),
 ) {
+    let (start_time, end_time) = times
     let chunk = std.bytes.Bytes.new()
-    chunk.push_u64_le(0)
-    chunk.push_u64_le(0)
+    chunk.push_u64_le(start_time)
+    chunk.push_u64_le(end_time)
     chunk.push_u64_le(uncompressed_size)
     chunk.push_u32_le(crc)
     append_string(mut chunk, compression)
     chunk.push_u64_le(records.len())
     chunk.push_bytes(records)
     append_record(mut bytes, 0x06, chunk)
+}
+
+priv fn chunk_index_fields(
+    times: (u64, u64), chunk: (u64, u64), indexes: [(u16, u64)], index_length: u64,
+    compression: str, sizes: (u64, u64),
+) -> std.bytes.Bytes {
+    let (start_time, end_time) = times
+    let (start, length) = chunk
+    let (compressed_size, uncompressed_size) = sizes
+    let body = std.bytes.Bytes.new()
+    body.push_u64_le(start_time)
+    body.push_u64_le(end_time)
+    body.push_u64_le(start)
+    body.push_u64_le(length)
+    body.push_u32_le((10 * indexes.len()).to_u32())
+    for (channel, offset) in indexes {
+        body.push_u16_le(channel)
+        body.push_u64_le(offset)
+    }
+    body.push_u64_le(index_length)
+    append_string(mut body, compression)
+    body.push_u64_le(compressed_size)
+    body.push_u64_le(uncompressed_size)
+    body
 }
 
 test "MCAP reads direct and uncompressed chunk messages in file order" {
@@ -297,7 +322,7 @@ test "MCAP rejects altered uncompressed records with a nonzero chunk CRC" {
             "zstd" => compressed.view_of(),
             _ => altered.view_of(),
         }
-        append_chunk_with_crc(mut bytes, compression, records.len(), payload, crc)
+        append_chunk_with_crc(mut bytes, compression, records.len(), payload, crc, (0, 0))
         finish_file(mut bytes)
         let rejected_at_crc = try {
             let _bag = read(bytes)?
@@ -440,6 +465,99 @@ test "MCAP bounds Message Index arrays to their record and requires adjacency" {
     append_message_index(mut bytes, 7, [(100, message)])
     finish_file(mut bytes)
     assert malformed_at(bytes, index_start + 9)
+}
+
+test "MCAP validates Chunk Index fields against a compressed chunk and reordered Message Index offsets" {
+    let bytes = file_header()
+    let chunk = std.bytes.Bytes.new()
+    append_schema(mut chunk, "string data\n")
+    append_channel(mut chunk, 2)
+    append_channel_with_metadata(mut chunk, 8, 0, [])
+    let first = chunk.len()
+    append_message(mut chunk, 300, [])
+    let second = chunk.len()
+    append_message_on_channel(mut chunk, 8, 100, [])
+    let compressed = lz4.compress_frame(chunk)
+    let chunk_start = bytes.len()
+    append_chunk_with_crc(mut bytes, "lz4", chunk.len(), compressed, 0, (100, 300))
+    let index_first = bytes.len()
+    append_message_index(mut bytes, 7, [(300, first)])
+    let index_second = bytes.len()
+    append_message_index(mut bytes, 8, [(100, second)])
+    let index_length = bytes.len() - index_first
+    append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
+    append_schema(mut bytes, "string data\n")
+    append_channel(mut bytes, 2)
+    append_channel_with_metadata(mut bytes, 8, 0, [])
+    let index_body = bytes.len() + 9
+    let fields = chunk_index_fields(
+        (100, 300), (chunk_start, index_first - chunk_start), [(8, index_second), (7, index_first)],
+        index_length, "lz4", (compressed.len(), chunk.len()),
+    )
+    fields.push_byte(0xab) // Unknown trailing fields are allowed.
+    let prefix = bytes.clone()
+    append_record(mut bytes, 0x08, fields)
+    append_footer(mut bytes, summary, 0)
+    assert read(bytes)?.messages.len() == 2
+
+    let bad_chunk_times = bytes.view_of().to_vec()
+    bad_chunk_times[chunk_start + 9] ^= 1
+    assert malformed_at(bad_chunk_times, chunk_start + 9)
+    let bad_chunk_times = bytes.view_of().to_vec()
+    bad_chunk_times[chunk_start + 17] ^= 1
+    assert malformed_at(bad_chunk_times, chunk_start + 17)
+
+    // Times, chunk offset/length, map length, channel and record offset,
+    // Message Index length, compression, and both sizes.
+    let invalid_fields: [u64; 12] = [0, 8, 16, 24, 32, 36, 38, 56, 64, 68, 71, 79]
+    for relative in invalid_fields {
+        let invalid = bytes.view_of().to_vec()
+        invalid[index_body + relative] ^= 1
+        assert malformed_at(invalid, index_body + relative)
+    }
+    let duplicate_channel = bytes.view_of().to_vec()
+    duplicate_channel[index_body + 46] = 8
+    assert malformed_at(duplicate_channel, index_body + 46)
+
+    // Truncation cannot pull fields from the next record.
+    for size in [0u64, 35, 55, 68, 78, 86] {
+        let invalid = prefix.clone()
+        append_record(mut invalid, 0x08, fields.view_of()[..size])
+        append_footer(mut invalid, summary, 0)
+        assert (try read(invalid)).is_err()
+    }
+}
+
+test "MCAP Chunk Indexes are optional and cover each chunk once when present" {
+    let bytes = file_header()
+    let first = bytes.len()
+    append_chunk(mut bytes, "", 0, [])
+    let second = bytes.len()
+    append_chunk(mut bytes, "", 0, [])
+    let end = bytes.len()
+    let without_indexes = bytes.clone()
+    finish_file(mut without_indexes)
+    assert read(without_indexes)?.messages.is_empty()
+
+    append_record(mut bytes, 0x0f, [0; 4])
+    let summary = bytes.len()
+    let first_index = chunk_index_fields((0, 0), (first, second - first), [], 0, "", (0, 0))
+    let second_index = chunk_index_fields((0, 0), (second, end - second), [], 0, "", (0, 0))
+    append_record(mut bytes, 0x08, second_index)
+    let next = bytes.len()
+    let incomplete = bytes.clone()
+    append_footer(mut incomplete, summary, 0)
+    assert malformed_at(incomplete, next)
+
+    let duplicate = bytes.clone()
+    append_record(mut duplicate, 0x08, second_index)
+    append_footer(mut duplicate, summary, 0)
+    assert malformed_at(duplicate, next + 25)
+
+    append_record(mut bytes, 0x08, first_index)
+    append_footer(mut bytes, summary, 0)
+    assert read(bytes)?.messages.is_empty()
 }
 
 priv fn attachment_fields() -> std.bytes.Bytes {
@@ -759,6 +877,14 @@ test "MCAP reads checksummed chunks written by stock ROS 2" {
             let wrong_time = bytes.view_of().to_vec()
             wrong_time[time_at] ^= 1
             assert malformed_at(wrong_time, time_at)
+            let chunk_index = std.bytes.load_u64_le(bytes, bytes.len() - 28)
+            while bytes[chunk_index] != 0x08 {
+                chunk_index += 9 + std.bytes.load_u64_le(bytes, chunk_index + 1)
+            }
+            let length_at = chunk_index + 33
+            let wrong_length = bytes.view_of().to_vec()
+            wrong_length[length_at] ^= 1
+            assert malformed_at(wrong_length, length_at)
 
             let bag = read(bytes)?
             assert bag.header.profile == "ros2"
@@ -953,7 +1079,7 @@ test "MCAP reads LZ4 frame chunk records in file order" {
     assert compressed.len() < chunk.len()
     let crc = std.hash.crc32(chunk)
     assert crc != 0
-    append_chunk_with_crc(mut bytes, "lz4", chunk.len(), compressed, crc)
+    append_chunk_with_crc(mut bytes, "lz4", chunk.len(), compressed, crc, (0, 0))
     finish_file(mut bytes)
 
     let bag = read(bytes)?
