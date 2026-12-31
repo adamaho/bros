@@ -424,6 +424,7 @@ the smoke-test report. `--mcap` runs the same checks and writes a standalone
 MCAP to stdout containing 200 `/clock`, 200 `/odom` and 20 `/scan` samples,
 with simulation timestamps and bundled ROS 2 message definitions.
 The bag has no message index, so stock playback reads in file order.
+For writing a bag incrementally from Blood, see the [MCAP writer API](bag/README.md).
 
 ```sh
 mkdir -p .blood

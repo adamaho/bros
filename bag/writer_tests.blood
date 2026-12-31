@@ -5,14 +5,19 @@ priv fn string_schema() -> Schema {
 }
 
 test "MCAP writer roundtrips ROS 2 CDR messages and timestamps in file order" {
-    let schemas = [string_schema()]
+    let schemas = [
+        string_schema(),
+        Schema { id: 12, name: "rosgraph_msgs/msg/Clock", definition: "builtin_interfaces/Time clock\n" },
+    ]
     let channels = [
         Channel { id: 24, schema_id: 11, topic: "/mcap_string" },
-        Channel { id: 30, schema_id: 11, topic: "/other" },
+        Channel { id: 30, schema_id: 12, topic: "/clock" },
         Channel { id: 42, schema_id: 11, topic: "/unused" },
     ]
     let first = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "first" })?
-    let second = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "second" })?
+    let second = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 123 },
+    })?
     let messages = [
         bros.bag.mcap.Message { channel_id: 24, sequence: 12, log_time_ns: 300, publish_time_ns: 250, data: first },
         bros.bag.mcap.Message { channel_id: 30, sequence: 0, log_time_ns: 100, publish_time_ns: 0, data: second },
@@ -20,12 +25,13 @@ test "MCAP writer roundtrips ROS 2 CDR messages and timestamps in file order" {
     let bytes = write(schemas, channels, messages)?
     let bag = bros.bag.mcap.read(bytes)?
     assert bag.header.profile == "ros2"
-    assert bag.schemas.len() == 1
+    assert bag.schemas.len() == 2
     assert bag.schemas.get(11)?.name == "std_msgs/msg/String"
     assert bag.schemas.get(11)?.encoding == "ros2msg"
     assert bag.channels.len() == 3
     assert bag.channels.get(24)?.topic == "/mcap_string"
-    assert bag.channels.get(30)?.schema_id == 11
+    assert bag.channels.get(30)?.schema_id == 12
+    assert bag.schemas.get(12)?.name == "rosgraph_msgs/msg/Clock"
     assert bag.channels.get(42)?.message_encoding == "cdr"
     assert bag.messages.len() == messages.len()
     for index in 0..messages.len() {
@@ -36,7 +42,8 @@ test "MCAP writer roundtrips ROS 2 CDR messages and timestamps in file order" {
         assert bag.messages[index].data == messages[index].data
     }
     assert bros.std_msgs.msg.String.decode(bag.messages[0].data)?.data == "first"
-    assert bros.std_msgs.msg.String.decode(bag.messages[1].data)?.data == "second"
+    let time = bros.rosgraph_msgs.msg.Clock.decode(bag.messages[1].data)?.clock
+    assert time.sec == 42 && time.nanosec == 123
 
     // The reader skips Statistics; check its framing, log-time range and counts.
     let footer = bytes.len() - 37
@@ -48,7 +55,7 @@ test "MCAP writer roundtrips ROS 2 CDR messages and timestamps in file order" {
     assert std.bytes.load_u64_le(bytes, statistics + 1) == 76
     let body = statistics + 9
     assert std.bytes.load_u64_le(bytes, body) == 2
-    assert std.bytes.load_u16_le(bytes, body + 8) == 1
+    assert std.bytes.load_u16_le(bytes, body + 8) == 2
     assert std.bytes.load_u32_le(bytes, body + 10) == 3
     assert std.bytes.load_u64_le(bytes, body + 26) == 100
     assert std.bytes.load_u64_le(bytes, body + 34) == 300
@@ -89,4 +96,65 @@ test "MCAP writer supports empty bags and rejects invalid references and duplica
     assert (try write([], [], [
         bros.bag.mcap.Message { channel_id: 24, sequence: 0, log_time_ns: 0, publish_time_ns: 0, data: [] },
     ])).is_err()
+}
+
+test "MCAP streaming writer reserves the full trailer before accepting a message" {
+    let schemas = [string_schema()]
+    let channels = [Channel { id: 24, schema_id: 11, topic: "/mcap_string" }]
+    let data = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "bounded" })?
+    let message = bros.bag.mcap.Message {
+        channel_id: 24, sequence: 1, log_time_ns: 20, publish_time_ns: 15, data,
+    }
+    let expected = write(schemas, channels, [message])?
+    let limits = Limits { max_file_bytes: expected.len(), max_message_bytes: message.data.len(), ..Limits.default() }
+    provide { MemorySink } {
+        assert (try Writer.open(schemas, channels, Limits { max_definition_bytes: 1, ..limits }))
+            is .Err(Error.DefinitionLimit)
+        assert (try Writer.open(schemas, channels, Limits { max_file_bytes: 1, ..limits }))
+            is .Err(Error.FileLimit)
+        assert MemoryOutput.take().is_empty()
+
+        let writer = Writer.open(schemas, channels, limits)?
+        assert (try writer.append(bros.bag.mcap.Message { channel_id: 11, ..message })) is .Err(Error.UnknownChannel { id: 11 })
+        let oversized = Vec.filled<u8>(message.data.len() + 1, 0)
+        assert (try writer.append(bros.bag.mcap.Message { data: oversized, ..message })) is .Err(Error.MessageLimit)
+        writer.append(message)?
+        assert (try writer.append(message)) is .Err(Error.FileLimit)
+        assert Writer.finish(move writer)? == expected.len()
+        assert MemoryOutput.take() == expected
+    }
+}
+
+priv service WriteAttempts {
+    fn count() -> u64
+}
+
+priv layer FailMessagePayload(): Sink, WriteAttempts {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn write_all(_bytes: [u8]) fails { std.sys.IoError } {
+        let count = std.sync.Shared.with_mutex(calls, |mut n: u64| {
+            n += 1
+            n
+        })
+        if count == 4 { fail std.sys.io(.BrokenPipe, "bag") }
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(calls, |mut n: u64| { n })
+    }
+}
+
+test "MCAP streaming writer stops after a sink failure partway through a message" {
+    provide { FailMessagePayload } {
+        let writer = Writer.open([string_schema()], [Channel { id: 24, schema_id: 11, topic: "/mcap_string" }], Limits.default())?
+        let data = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "failed" })?
+        let message = bros.bag.mcap.Message {
+            channel_id: 24, sequence: 1, log_time_ns: 20, publish_time_ns: 15, data,
+        }
+        assert (try writer.append(message)) is .Err(Error.SinkFailure { cause }) && cause.kind is .BrokenPipe
+        assert (try writer.append(message)) is .Err(Error.Poisoned)
+        assert (try Writer.finish(move writer)) is .Err(Error.Poisoned)
+        assert WriteAttempts.count() == 4
+    }
 }
