@@ -9,6 +9,7 @@ priv struct NodeListOptions {
     spin_ns: u64,
     include_hidden: bool,
     peer_slot: u64,
+    local_slot: u64,
 }
 
 priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
@@ -17,6 +18,7 @@ priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
     }
     let spin_ns: Option<u64> = .None
     let peer_slot: Option<u64> = .None
+    let local_slot: Option<u64> = .None
     let include_hidden = false
     let at: u64 = 2
     while at < args.len() {
@@ -38,16 +40,30 @@ priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
                 peer_slot = .Some(decimal(args[at]) catch { _ => fail error })
                 at += 1
             },
+            "--local-slot" if local_slot.is_none() => {
+                let error = UsageError { message: "--local-slot requires a nonnegative decimal integer" }
+                if at == args.len() { fail error }
+                local_slot = .Some(decimal(args[at]) catch { _ => fail error })
+                at += 1
+            },
             _ => fail UsageError { message: "unexpected or repeated option: $flag" },
         }
     }
-    NodeListOptions { spin_ns: spin_ns ?? DEFAULT_NODE_SPIN_NS, include_hidden, peer_slot: peer_slot ?? 0 }
+    let peer = peer_slot ?? 0
+    let local = local_slot ?? (if peer == 1 { 0 } else { 1 })
+    if local == peer {
+        fail UsageError { message: "--local-slot and --peer-slot must be different" }
+    }
+    NodeListOptions { spin_ns: spin_ns ?? DEFAULT_NODE_SPIN_NS, include_hidden, peer_slot: peer, local_slot: local }
 }
 
-priv fn node_list_domain(value: Option<str>, peer_slot: u64) -> u32 fails { UsageError } {
+priv fn node_list_domain(value: Option<str>, options: NodeListOptions) -> u32 fails { UsageError } {
     let domain = parse_domain(value)?
-    let _ = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
-        std.Overflow { .. } => fail UsageError { message: "--peer-slot $peer_slot is out of range for ROS_DOMAIN_ID $domain" },
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), options.peer_slot) catch {
+        std.Overflow { .. } => fail UsageError { message: "--peer-slot ${options.peer_slot} is out of range for ROS_DOMAIN_ID $domain" },
+    }
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), options.local_slot) catch {
+        std.Overflow { .. } => fail UsageError { message: "--local-slot ${options.local_slot} is out of range for ROS_DOMAIN_ID $domain" },
     }
     domain
 }
@@ -66,8 +82,7 @@ priv fn visible_node_names(nodes: [bros.graph.NodeInfo], include_hidden: bool) -
 priv fn discover_node_names(domain: u32, options: NodeListOptions) -> Vec<str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let cache = bros.graph.Cache.new()
-    let local_slot: u64 = if options.peer_slot == 1 { 0 } else { 1 }
-    let reader = bros.dds.GraphReader.open(domain, local_slot, options.peer_slot)?
+    let reader = bros.dds.GraphReader.open(domain, options.local_slot, options.peer_slot)?
     defer reader.close(mut cache)
 
     let timer = std.time.Timer.start()
@@ -84,7 +99,7 @@ priv fn node_command(args: [str])
     needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { UsageError, bros.TransportError, std.sys.IoError } {
     let options = parse_node_list(args)?
-    let domain = node_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), options.peer_slot)?
+    let domain = node_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), options)?
     let names = discover_node_names(domain, options)?
     if names.is_empty() { return }
     for at in 1..names.len() {

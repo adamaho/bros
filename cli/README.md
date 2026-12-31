@@ -50,11 +50,12 @@ Invalid arguments exit 2; transport and output errors exit 1.
 This is direct UDPv4 loopback discovery in `ROS_DOMAIN_ID` for a single peer
 that publishes the ROS DDS graph. `--peer-slot` accepts a nonnegative decimal
 participant slot (default `0`) whose DDS discovery and data ports fit in
-`ROS_DOMAIN_ID`. `bros` uses local slot `1` unless the peer is at slot `1`,
-in which case it uses local slot `0`. Run the peer first, and run only one
-`bros` CLI per domain. There is no daemon, multi-participant aggregation, or
-discovery across hosts. A short window or an incompatible peer can yield an
-empty list.
+`ROS_DOMAIN_ID`. `--local-slot` accepts a slot in the same range and must
+differ from `--peer-slot`. If omitted, `bros` uses local slot `1` unless
+the peer is at slot `1`, in which case it uses local slot `0`. Run the peer
+first and choose an unused local slot. There is no daemon, multi-participant
+aggregation, or discovery across hosts. A short window or an incompatible
+peer can yield an empty list.
 
 The Blood Burger simulator uses domain `0` and slot `1`. To discover it
 with the Blood CLI, run both binaries in the same loopback environment:
@@ -68,6 +69,25 @@ wait "$sim"
 ```
 
 Expect `/burger`.
+
+To list `/burger` while the Blood driver is using slot `0`, run the
+simulator in `--multi-peer` mode (slot `1`) and use slot `2` for `bros`.
+In a fresh Docker container with loopback only:
+
+```sh
+blood build burger_drive.main -o .blood/burger_drive
+docker run --rm --network none \
+  -v "$PWD/.blood/burger_udp:/burger:ro" \
+  -v "$PWD/.blood/burger_drive:/drive:ro" \
+  -v "$PWD/.blood/bros:/bros:ro" \
+  ubuntu:26.04 sh -ec '
+    /burger --multi-peer & sim=$!
+    /drive --simulate & drive=$!
+    /bros node list --peer-slot 1 --local-slot 2 --spin-time 2
+    wait "$drive"
+    wait "$sim"
+  '
+```
 
 ## Read and set node parameters
 
