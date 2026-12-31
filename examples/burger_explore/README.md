@@ -514,3 +514,10 @@ scan invalidated the first route, then replanning reported `NoFrontier`
 once and `StartBlocked` twice. Translation feedback without replanning
 completed 48/48. All 240 runs including controls ended at zero twist
 without a reported collision veto or drive error.
+
+Repeating the same comparison at Y offsets of −10, −5, +5 and +10 mm
+gave 47/48 completions for each controller. The longest route was 1.55 m.
+Again, no waypoints were skipped and all 48 paired reports agreed. At
+−10 mm, stationary seed 101 and left/right encoder errors of −1%/+3%,
+both controllers stopped after 117 ticks with `NoFrontier`. All 240 runs
+ended at zero twist without a reported collision veto or drive error.
