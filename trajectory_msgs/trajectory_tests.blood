@@ -1,0 +1,126 @@
+namespace bros.trajectory_msgs.msg
+
+priv const NAN_BITS: u64 = 0x7ff8000000001234
+priv const NEG_ZERO_BITS: u64 = 0x8000000000000000
+priv const POS_INF_BITS: u64 = 0x7ff0000000000000
+priv const NEG_INF_BITS: u64 = 0xfff0000000000000
+
+priv fn write_trajectory_prefix(mut writer: bros.cdr.Writer) fails { std.Overflow, std.Malformed } {
+    writer.write_i32(-3)
+    writer.write_u32(123)
+    writer.write_string("map")?
+    writer.write_u32(2)
+    writer.write_string("a")?
+    writer.write_string("測")?
+    writer.write_u32(2)
+}
+
+priv fn assert_bad_counts<T: bros.Message>(fixture: [u8], offsets: [u64]) {
+    for offset in offsets {
+        let corrupt = fixture.to_vec()
+        for byte in offset..offset + 4 { corrupt[byte] = 0xff }
+        let rejected: Result<T, std.Malformed> = try bros.Message.decode(corrupt)
+        assert rejected.is_err()
+    }
+    for size in 0..fixture.len() {
+        let rejected: Result<T, std.Malformed> = try bros.Message.decode(fixture[..size])
+        assert rejected.is_err()
+    }
+}
+
+priv fn write_joint_point(mut writer: bros.cdr.Writer) {
+    writer.write_u32(2)
+    writer.write_u64(NAN_BITS)
+    writer.write_u64(NEG_ZERO_BITS)
+    writer.write_u32(1)
+    writer.write_u64(POS_INF_BITS)
+    writer.write_u32(1)
+    writer.write_u64(NEG_INF_BITS)
+    writer.write_u32(1)
+    writer.write_f64(-4.25)
+    writer.write_i32(-1)
+    writer.write_u32(750_000_000)
+}
+
+test "JointTrajectory and JointTrajectoryPoint CDR preserve nested arrays, signed Duration and IEEE bits" {
+    let writer = bros.cdr.Writer.new()
+    write_trajectory_prefix(mut writer)?
+    write_joint_point(mut writer)
+    for _ in 0..4 { writer.write_u32(0) }
+    writer.write_i32(2)
+    writer.write_u32(125)
+    let fixture = writer.finish()
+    let trajectory: JointTrajectory = bros.Message.decode(fixture)?
+    assert trajectory.header.frame_id == "map" && trajectory.header.stamp.sec == -3
+    assert trajectory.joint_names == ["a", "測"] && trajectory.points.len() == 2
+    assert trajectory.points[1].positions.is_empty() && trajectory.points[1].time_from_start.nanosec == 125
+    assert trajectory.encode()? == fixture
+
+    let writer = bros.cdr.Writer.new()
+    write_joint_point(mut writer)
+    let standalone = writer.finish()
+    assert trajectory.points[0].encode()? == standalone
+    let point: JointTrajectoryPoint = bros.Message.decode(standalone)?
+    assert point.positions[0].to_bits() == NAN_BITS && point.positions[1].to_bits() == NEG_ZERO_BITS
+    assert point.velocities[0].to_bits() == POS_INF_BITS && point.accelerations[0].to_bits() == NEG_INF_BITS
+    assert point.effort[0] == -4.25 && point.time_from_start.to_ns()? == -250_000_000
+    assert_bad_counts<JointTrajectory>(fixture, [20, 24, 40, 44])
+    assert_bad_counts<JointTrajectoryPoint>(standalone, [4, 28, 44, 60])
+}
+
+priv fn write_multi_dof_point(mut writer: bros.cdr.Writer) {
+    writer.write_u32(2)
+    writer.write_u64(NEG_ZERO_BITS)
+    for value in [2.0, 3.0, 0.0, 0.0, 0.0, 1.0] { writer.write_f64(value) }
+    for value in [4.0, 5.0, 6.0, 0.0, 0.0, 1.0, 0.0] { writer.write_f64(value) }
+    writer.write_u32(1)
+    writer.write_u64(NAN_BITS)
+    for value in [7.0, 8.0, 9.0, 10.0, 11.0] { writer.write_f64(value) }
+    writer.write_u32(1)
+    for value in [12.0, 13.0, 14.0, 15.0, 16.0] { writer.write_f64(value) }
+    writer.write_u64(POS_INF_BITS)
+    writer.write_i32(8)
+    writer.write_u32(500_000_000)
+}
+
+test "MultiDOFJointTrajectory and MultiDOFJointTrajectoryPoint CDR preserve Transform and Twist arrays" {
+    let writer = bros.cdr.Writer.new()
+    write_trajectory_prefix(mut writer)?
+    write_multi_dof_point(mut writer)
+    for _ in 0..3 { writer.write_u32(0) }
+    writer.write_i32(9)
+    writer.write_u32(125)
+    let fixture = writer.finish()
+    let trajectory: MultiDOFJointTrajectory = bros.Message.decode(fixture)?
+    assert trajectory.header.stamp.nanosec == 123 && trajectory.joint_names == ["a", "測"]
+    assert trajectory.points.len() == 2 && trajectory.points[1].transforms.is_empty()
+    assert trajectory.points[1].time_from_start.sec == 9 && trajectory.encode()? == fixture
+
+    let writer = bros.cdr.Writer.new()
+    write_multi_dof_point(mut writer)
+    let standalone = writer.finish()
+    assert trajectory.points[0].encode()? == standalone
+    let point: MultiDOFJointTrajectoryPoint = bros.Message.decode(standalone)?
+    assert point.transforms.len() == 2 && point.transforms[0].translation.x.to_bits() == NEG_ZERO_BITS
+    assert point.transforms[1].translation.x == 4.0 && point.transforms[1].rotation.z == 1.0
+    assert point.velocities[0].linear.x.to_bits() == NAN_BITS && point.velocities[0].angular.z == 11.0
+    assert point.accelerations[0].linear.x == 12.0 && point.accelerations[0].angular.z.to_bits() == POS_INF_BITS
+    assert point.time_from_start.to_ns()? == 8_500_000_000
+    assert_bad_counts<MultiDOFJointTrajectory>(fixture, [20, 24, 40, 44])
+    assert_bad_counts<MultiDOFJointTrajectoryPoint>(standalone, [4, 124, 180])
+}
+
+test "Empty trajectory_msgs trajectories keep their header and both empty sequences" {
+    let writer = bros.cdr.Writer.new()
+    writer.write_i32(10)
+    writer.write_u32(20)
+    writer.write_string("")?
+    writer.write_u32(0)
+    writer.write_u32(0)
+    let fixture = writer.finish()
+    let joint: JointTrajectory = bros.Message.decode(fixture)?
+    let multi_dof: MultiDOFJointTrajectory = bros.Message.decode(fixture)?
+    assert joint.header.stamp.sec == 10 && joint.joint_names.is_empty() && joint.points.is_empty()
+    assert multi_dof.header.stamp.nanosec == 20 && multi_dof.joint_names.is_empty() && multi_dof.points.is_empty()
+    assert joint.encode()? == fixture && multi_dof.encode()? == fixture
+}
