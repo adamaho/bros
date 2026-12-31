@@ -42,6 +42,19 @@ pub fn plan(
     goal: bros.geometry_msgs.msg.PoseStamped,
     footprint_radius: f64,
 ) -> bros.nav_msgs.msg.Path fails { PlanError } {
+    plan_with_tolerance(grid, start, goal, footprint_radius, 0.0)?
+}
+
+/// Plans as `plan` does, allowing a fallback for a blocked, in-bounds goal.
+/// A finite positive tolerance in meters selects the nearest reachable clear
+/// center within that Euclidean distance. Ties favor the lowest row-major index.
+pub fn plan_with_tolerance(
+    grid: bros.nav_msgs.msg.OccupancyGrid,
+    start: bros.geometry_msgs.msg.PoseStamped,
+    goal: bros.geometry_msgs.msg.PoseStamped,
+    footprint_radius: f64,
+    tolerance: f64,
+) -> bros.nav_msgs.msg.Path fails { PlanError } {
     if grid.header.frame_id.is_empty() || start.header.frame_id != grid.header.frame_id ||
         goal.header.frame_id != grid.header.frame_id {
         fail .FrameMismatch
@@ -66,12 +79,16 @@ pub fn plan(
         !geometry.clear_at(data, source_x, source_y, radius, mut probes)? {
         fail .StartBlocked
     }
-    if (radius > 0.0 && !geometry.clear_at(data, goal_x, goal_y, radius, mut probes)?) ||
-        !geometry.clear_at(data, target_x, target_y, radius, mut probes)? {
-        fail .GoalBlocked
+    let goal_clear = (radius == 0.0 || geometry.clear_at(data, goal_x, goal_y, radius, mut probes)?) &&
+        geometry.clear_at(data, target_x, target_y, radius, mut probes)?
+    let fallback: Option<(f64, f64, f64)> = if goal_clear {
+        .None
+    } else {
+        if !tolerance.is_finite() || tolerance <= 0.0 { fail .GoalBlocked }
+        .Some((goal_x, goal_y, tolerance))
     }
 
-    let cells = geometry.shortest_path(data, source, target, radius, mut probes)?
+    let cells = geometry.shortest_path(data, source, target, fallback, radius, mut probes)?
     let poses = Vec.with_capacity<bros.geometry_msgs.msg.PoseStamped>(cells.len())
     for cell in cells {
         poses.push(bros.geometry_msgs.msg.PoseStamped {
@@ -196,16 +213,28 @@ priv fn GridGeometry.clear_at(geometry: GridGeometry, data: [i8], x: f64, y: f64
 }
 
 priv fn GridGeometry.shortest_path(geometry: GridGeometry, data: [i8], source: u64, target: u64,
-    radius: f64, mut probes: u64) -> Vec<u64> fails { PlanError } {
+    fallback: Option<(f64, f64, f64)>, radius: f64, mut probes: u64) -> Vec<u64> fails { PlanError } {
     let count = data.len()
     let parent = Vec.filled(count, UNSEEN)
     let queue = Vec.with_capacity<u64>(count)
     parent[source] = source
     queue.push(source)
     let head: u64 = 0
-    while head < queue.len() && parent[target] == UNSEEN {
+    let nearest = UNSEEN
+    let nearest_distance = std.f64.INFINITY
+    while head < queue.len() && (fallback.is_some() || parent[target] == UNSEEN) {
         let cell = queue[head]
         head += 1
+        if fallback is .Some((goal_x, goal_y, tolerance)) {
+            let (cx, cy) = geometry.center(cell)
+            // The inverse rotation preserves distance; convert cells back to meters.
+            let distance = std.f64.hypot(cx - goal_x, cy - goal_y) * geometry.resolution
+            if distance <= tolerance && (distance < nearest_distance ||
+                (distance == nearest_distance && cell < nearest)) {
+                nearest = cell
+                nearest_distance = distance
+            }
+        }
         let x = cell % geometry.width
         let neighbors: [u64; 4] = [
             if x + 1 < geometry.width { cell + 1 } else { UNSEEN },
@@ -215,7 +244,7 @@ priv fn GridGeometry.shortest_path(geometry: GridGeometry, data: [i8], source: u
         ]
         for neighbor in neighbors {
             if neighbor == UNSEEN || parent[neighbor] != UNSEEN { continue }
-            if neighbor == target {
+            if fallback.is_none() && neighbor == target {
                 parent[neighbor] = cell
                 break
             }
@@ -230,10 +259,16 @@ priv fn GridGeometry.shortest_path(geometry: GridGeometry, data: [i8], source: u
             }
         }
     }
-    if parent[target] == UNSEEN { fail .NoPath }
+    let destination = if fallback.is_some() {
+        if nearest == UNSEEN { fail .GoalBlocked }
+        nearest
+    } else {
+        if parent[target] == UNSEEN { fail .NoPath }
+        target
+    }
 
     queue.clear()
-    let cell = target
+    let cell = destination
     while cell != source {
         queue.push(cell)
         cell = parent[cell]
