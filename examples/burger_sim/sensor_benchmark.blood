@@ -165,14 +165,129 @@ priv fn compare<M: bros.Message>(name: str, make: fn(u64, u64) -> M, checksum: f
     }
 }
 
+priv const SCAN_PERIOD_NS: u64 = 200_000_000
+
+priv fn moving_scan(mut drive: bros.sim.Drive, sequence: u64) -> bros.sensor_msgs.msg.LaserScan
+    fails { bros.sim.DriveError } {
+    // A 0.4 m radius circle stays inside the simulated room.
+    drive.step(0.2, 0.5, SCAN_PERIOD_NS)?
+    let ns = (sequence + 1) * SCAN_PERIOD_NS
+    let stamp = bros.builtin_interfaces.msg.Time {
+        sec: (ns / 1_000_000_000).to_i32(),
+        nanosec: (ns % 1_000_000_000).to_u32(),
+    }
+    bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp)
+}
+
+priv struct BurgerScanPaths {
+    queue: bros.local.SensorQueue<bros.sensor_msgs.msg.LaserScan>
+    publisher: bros.Publisher<bros.sensor_msgs.msg.LaserScan>
+    subscription: bros.Subscription<bros.sensor_msgs.msg.LaserScan>
+}
+
+priv fn BurgerScanPaths.project(mut paths: BurgerScanPaths, local: bool, move scan: bros.sensor_msgs.msg.LaserScan)
+    -> bros.sensor_msgs.msg.PointCloud2
+    needs { bros.Transport } fails { bros.TransportError, std.Overflow, std.Malformed, NotFound } {
+    let received = if local {
+        let dropped = paths.queue.publish(move scan)
+        assert !dropped
+        paths.queue.take().get()?
+    } else {
+        paths.publisher.publish(scan)?
+        paths.subscription.take()?.get()?
+    }
+    bros.laser_geometry.project_laser(received)?
+}
+
+priv fn cloud_checksum(cloud: bros.sensor_msgs.msg.PointCloud2, sequence: u64) -> u64 {
+    let stamp = cloud.header.stamp
+    let point = sequence.black_box() % cloud.width.to_u64()
+    let offset = point * cloud.point_step.to_u64()
+    stamp.sec.to_u64() * 1_000_000_000 + stamp.nanosec.to_u64() + cloud.width.to_u64() +
+        cloud.data[offset + 2].to_u64() + cloud.data[offset + 6].to_u64()
+}
+
+priv fn verify_burger_pipeline(mut paths: BurgerScanPaths, scans: u64) -> u64
+    needs { bros.Transport }
+    fails { bros.TransportError, std.Overflow, std.Malformed, NotFound, bros.sim.DriveError } {
+    let drive = bros.sim.Drive.new()
+    let checksum: u64 = 0
+    for sequence in 0..scans {
+        let scan = moving_scan(mut drive, sequence)?
+        let expected = bros.laser_geometry.project_laser(scan)?
+        let expected_cdr = expected.encode()?
+        let memory = paths.project(false, move scan.clone())?
+        let local = paths.project(true, move scan)?
+        assert std.bytes.cmp(memory.encode()?, expected_cdr) == .Equal
+        assert std.bytes.cmp(local.encode()?, expected_cdr) == .Equal
+        checksum += cloud_checksum(expected, sequence)
+    }
+    assert paths.queue.take().is_none()
+    assert paths.subscription.take()?.is_none()
+    checksum
+}
+
+priv fn run_burger_pipeline(mut paths: BurgerScanPaths, local: bool, scans: u64) -> u64
+    needs { bros.Transport }
+    fails { bros.TransportError, std.Overflow, std.Malformed, NotFound, bros.sim.DriveError } {
+    let drive = bros.sim.Drive.new()
+    let checksum: u64 = 0
+    for sequence in 0..scans {
+        let scan = moving_scan(mut drive, sequence)?
+        let cloud = paths.project(local, move scan)?
+        checksum += cloud_checksum(cloud, sequence).black_box()
+    }
+    checksum
+}
+
+priv fn compare_burger_pipeline() needs { std.sys.Stdio }
+    fails { std.sys.IoError, bros.NameError, bros.TransportError, std.Overflow, std.Malformed, NotFound, bros.sim.DriveError } {
+    provide { bros.Transport.Memory } {
+        let scans: u64 = 4096
+        let qos = bros.QoS.sensor_data()
+        let robot = bros.Node.new("burger", "/")?
+        let observer = bros.Node.new("projector", "/")?
+        let publisher = robot.create_publisher<bros.sensor_msgs.msg.LaserScan>("/scan", qos)?
+        defer publisher.destroy()?
+        let subscription = observer.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", qos)?
+        defer subscription.destroy()?
+        let paths = BurgerScanPaths { queue: bros.local.SensorQueue.new(), publisher, subscription }
+        let expected = verify_burger_pipeline(mut paths, scans)?
+        std.sys.Stdio.write_out("Burger/room_scan -> XYZ PointCloud2: $scans scans/trial (all outputs verified against direct projection CDR)\n")?
+        for trial in 0..6 {
+            for order in 0..2 {
+                let local = (trial + order) % 2 == 0
+                let path = if local { "SensorQueue" } else { "Node/Memory" }
+                let allocs_before = std.perf.heap_allocs()
+                let bytes_before = std.perf.heap_bytes()
+                let start = std.perf.now_ns()
+                // Scan and cloud buffers are out of scope when the timed call returns.
+                let checksum = run_burger_pipeline(mut paths, local, scans)?
+                let elapsed = std.perf.now_ns() - start
+                let allocs = std.perf.heap_allocs() - allocs_before
+                let bytes = std.perf.heap_bytes() - bytes_before
+                assert checksum == expected
+                assert paths.queue.take().is_none()
+                assert paths.subscription.take()?.is_none()
+                let ns_per_scan = elapsed.to_f64() / scans.to_f64()
+                let allocs_per_scan = allocs.to_f64() / scans.to_f64()
+                let bytes_per_scan = bytes.to_f64() / scans.to_f64()
+                std.sys.Stdio.write_out("$trial $path $ns_per_scan ns/scan $allocs_per_scan allocs/scan $bytes_per_scan allocated B/scan checksum=$checksum\n")?
+            }
+        }
+    }
+}
+
 /// Run with `blood run --release burger_sim.sensor_benchmark.main`.
-/// Timed batches cover same-thread, single-reader delivery and consumption,
-/// with an immediate take per publish. Setup, production and CDR checks are
-/// untimed. Runtime allocation deltas are per thread; this does not measure DDS.
-pub fn main() fails { std.sys.IoError, bros.NameError, bros.TransportError, std.Overflow, std.Malformed, NotFound } {
-    provide { std.sys.Host } {
+/// The synthetic cases time handoff only; the Burger case also times production
+/// and projection. Both immediately take every publish on the same thread.
+pub fn main() fails {
+    std.sys.IoError, bros.NameError, bros.TransportError, std.Overflow, std.Malformed, NotFound, bros.sim.DriveError,
+} {
+    provide { std.sys.SystemStdio } {
         compare<bros.sensor_msgs.msg.LaserScan>("LaserScan/360", scan, scan_checksum, 360, 128, 200)?
         compare<bros.sensor_msgs.msg.LaserScan>("LaserScan/1080", scan, scan_checksum, 1080, 128, 200)?
         compare<bros.sensor_msgs.msg.Image>("Image/640x480/rgb8", image, image_checksum, 640, 16, 64)?
+        compare_burger_pipeline()?
     }
 }
