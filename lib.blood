@@ -2,15 +2,31 @@ namespace bros
 
 // std_msgs/msg/String, little-endian CDR1. Emit unpadded serialized messages.
 pub fn encode_string(data: str) -> Vec<u8> fails { std.Overflow, std.Malformed } {
+    validate_string_data(data)?
+    let out = std.bytes.Bytes.with_capacity(data.len() + 9)
+    write_string(mut out, data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Replace the serialized message, keeping the buffer unchanged on error.
+pub fn encode_string_into(mut out: std.bytes.Bytes, data: str) fails { std.Overflow, std.Malformed } {
+    validate_string_data(data)?
+    out.clear()
+    out.reserve(data.len() + 9)
+    write_string(mut out, data)
+}
+
+priv fn validate_string_data(data: str) fails { std.Overflow, std.Malformed } {
     if data.len() >= std.u32.MAX.to_u64() { fail std.Overflow {} }
     let nul = std.bytes.find_byte(data, 0, data.len(), 0)
     if nul != data.len() { fail std.Malformed { at: nul } }
-    let out = std.bytes.Bytes.with_capacity(data.len() + 9)
+}
+
+priv fn write_string(mut out: std.bytes.Bytes, data: str) {
     out.push_u32_le(256) // Encapsulation: 00 01 00 00
     out.push_u32_le((data.len() + 1).to_u32())
     out.push_str(data)
     out.push_byte(0)
-    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn decode_string(raw: [u8]) -> str fails { std.Malformed } {
@@ -44,6 +60,31 @@ test "Lyrical String counts UTF-8 bytes including the terminator" {
     fixture("", [0, 1, 0, 0, 1, 0, 0, 0, 0])?
     fixture("bros", [0, 1, 0, 0, 5, 0, 0, 0, 98, 114, 111, 115, 0])?
     fixture("🤖", [0, 1, 0, 0, 5, 0, 0, 0, 240, 159, 164, 150, 0])?
+}
+
+test "encode String into one buffer across growing and shrinking payloads" {
+    let out = std.bytes.Bytes.new()
+    let texts = ["bros", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "", "🤖"]
+    for text in texts {
+        let expected = encode_string(text)?
+        encode_string_into(mut out, text)?
+        assert out.view_of() == expected.view_of()
+    }
+}
+
+test "encoding a String with embedded NUL leaves the output unchanged" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("previous bytes")
+    let with_nul = std.text.from_utf8_slice([97, 0, 98])?
+    let rejected = try {
+        encode_string_into(mut out, with_nul)?
+        false
+    } catch {
+        std.Malformed { at } => at == 1,
+        std.Overflow { .. } => false,
+    }
+    assert rejected
+    assert out.view_of() == b"previous bytes"
 }
 
 test "reject truncated, inconsistent or unterminated payloads" {
