@@ -416,6 +416,34 @@ done
 )
 ```
 
+## Stock C++ client feasibility for GetParameters
+
+The comparisons above use a Blood client. A matched run with a stock C++
+client would use the same client against each server and time repeated
+`GetParameters(["use_sim_time"])` calls after discovery and warmup, with one
+outstanding request and a verified `true` reply.
+
+In the pinned Lyrical `ros-base` image, a `docker run --pull=never --network
+none` check found rclcpp 32.0.7, the `GetParameters` interface, and enabled
+tracing. `ros2 pkg executables` found no C++ service-client benchmark, and
+`ros2 pkg prefix` found no `demo_nodes_cpp`, `example_interfaces`,
+`performance_test_fixture`, `test_msgs`, or `test_tracetools`. The installed
+`ros2 service call` supports repeated calls but uses `rclpy`.
+
+The upstream `performance_test_fixture` package supplies benchmark support.
+The [rclcpp benchmarks](https://github.com/ros2/rclcpp/tree/53681ba39c7c0bd2f889108bad85793c0ab39828/rclcpp/test/benchmark)
+create their own servers: `benchmark_client` uses `test_msgs/srv/Empty`,
+and `benchmark_parameter_client` points its client at the node it starts.
+The `demo_nodes_cpp` parameter demos target their own nodes, while its
+AddTwoInts clients use a different interface. The `test_tracetools`
+`test_service_ping` executable sends one `std_srvs/srv/Empty` request per
+process. Installing those packages would not supply the required workload.
+
+No matched stock-client trials were run. The missing piece is a reusable
+stock C++ client that can target an external `GetParameters` service and
+issue the same verified request repeatedly; timing CLI launches or
+substituting a different service would not measure this comparison.
+
 ## Historical GetParameters round trips to a stock C++ node
 
 In the [isolated parameter example](README.md#exchange-a-parameter-service-request),
