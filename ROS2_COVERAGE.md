@@ -152,6 +152,12 @@ run with stock `ros2 topic echo` as a third participant, the observer's
 last two `/odom` samples reported the same x coordinate as both processes
 (0.300060 m). The target was 0.30 m.
 
+In a separate isolated Lyrical run, `burger_drive --simulate --turn-left`
+and `burger_udp --multi-peer` reported a 1.570899 rad turn. The simulator
+reported no XY displacement and zero final linear and angular velocities.
+Stock `ros2 topic echo` observed the `/odom` quaternion's z component
+settle at 0.707143, consistent with the reported yaw for a planar turn.
+
 The [paired TF2 examples](examples/buffer_server/README.md) ran in an
 isolated Ubuntu container without ROS. The client verified an identity
 transform, `LOOKUP_ERROR` for an unknown frame and terminal cancellation
@@ -210,6 +216,8 @@ dependency only once.
 In an isolated `ros:lyrical-ros-base` container, `bros pkg list` and
 `ros2 pkg list` produced byte-identical output for all 194 installed
 packages. Both CLIs returned the same `pkg prefix --share std_msgs` path.
+`bros interface list` and `ros2 interface list` also produced identical
+output (222 lines including section headings).
 These checks exercise lookup against an existing ament index. They do
 not establish that Blood can build or install those packages.
 
