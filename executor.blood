@@ -1,0 +1,46 @@
+namespace bros
+
+@derive(Copy)
+pub enum SpinResult {
+    Dispatched
+    Idle
+    TimedOut
+    Cancelled
+    Destroyed
+}
+
+/// Poll one subscription and invoke its callback synchronously for at most one sample.
+/// Nonpositive timeouts poll once without sleeping. A positive timeout bounds the wait
+/// for a sample; it does not interrupt a transport operation or a running callback.
+/// The monotonic clock must advance during sleeps. Cancellation is checked before
+/// the first poll and after idle sleeps, which are capped at 1 ms.
+/// The handle must belong to the active transport; an unknown subscription ends the
+/// call with `Destroyed`. Other transport, decode, and callback failures propagate.
+pub fn spin_once<M: Message>(
+    subscription: Subscription<M>,
+    timeout: std.time.Duration,
+    cancellation: std.tasks.CancelSource,
+    callback: (M) -> () fails E,
+) -> SpinResult needs { Transport, std.sys.Clock } fails { TransportError, std.Malformed, E } {
+    if cancellation.is_cancelled() { return .Cancelled }
+    let budget = std.num.max(timeout.ns, 0).to_u64()
+    let deadline = std.sys.Clock.now().saturating_add(budget)
+    loop {
+        let sample = subscription.take() catch {
+            TransportError.UnknownSubscription => return .Destroyed,
+            _ => ?,
+        }
+        if sample is .Some(message) {
+            callback(message)?
+            return .Dispatched
+        }
+        if budget == 0 { return .Idle }
+
+        let remaining = deadline.saturating_sub(std.sys.Clock.now())
+        if remaining == 0 { return .TimedOut }
+        let pause = std.num.min(remaining, 1_000_000)
+        std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
+        if cancellation.is_cancelled() { return .Cancelled }
+        if std.sys.Clock.now() >= deadline { return .TimedOut }
+    }
+}

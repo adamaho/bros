@@ -1,0 +1,105 @@
+namespace bros
+
+test "executor dispatches one typed sample and the callback publishes a response" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let client = Node.new("client", "/")?
+        let server = Node.new("server", "/")?
+        let request = client.create_publisher<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer request.destroy()?
+        let incoming = server.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer incoming.destroy()?
+        let response = server.create_publisher<bros.std_msgs.msg.String>("response", QoS.default())?
+        defer response.destroy()?
+        let outgoing = client.create_subscription<bros.std_msgs.msg.String>("response", QoS.default())?
+        defer outgoing.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+
+        request.publish(bros.std_msgs.msg.String { data: "first" })?
+        request.publish(bros.std_msgs.msg.String { data: "second" })?
+        let result = spin_once(incoming, std.time.millis(10), cancellation) { message =>
+            response.publish(bros.std_msgs.msg.String { data: "reply: ${message.data}" })?
+        }?
+        assert result is .Dispatched
+        assert std.sys.Clock.Test.reading() == 0
+        assert outgoing.take()? is .Some(reply) && reply.data == "reply: first"
+        assert outgoing.take()?.is_none()
+        assert incoming.take()? is .Some(next) && next.data == "second"
+    }
+}
+
+test "executor reports immediate idle and expires an empty subscription on its deadline" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer incoming.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let calls: u64 = 0
+
+        let idle = spin_once(incoming, std.time.millis(0), cancellation) { _ => calls += 1 }?
+        assert idle is .Idle
+        assert std.sys.Clock.Test.reading() == 0
+        let timeout = std.time.Duration { ns: 2_500_000 }
+        let expired = spin_once(incoming, timeout, cancellation) { _ => calls += 1 }?
+        assert expired is .TimedOut
+        assert std.sys.Clock.Test.reading() == 2_500_000
+        assert calls == 0
+
+        let stopped = spin_once(incoming, std.time.millis(-1), cancellation) { _ => calls += 1 }?
+        assert stopped is .Idle
+        assert std.sys.Clock.Test.reading() == 2_500_000
+        assert calls == 0
+    }
+}
+
+test "executor leaves queued samples on cancellation and reports a destroyed subscription" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer publisher.destroy()?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        let cancelled = std.tasks.CancelSource.new()
+        defer cancelled.close()
+        let active = std.tasks.CancelSource.new()
+        defer active.close()
+        let calls: u64 = 0
+
+        publisher.publish(bros.std_msgs.msg.String { data: "queued" })?
+        cancelled.cancel()
+        let stopped = spin_once(incoming, std.time.millis(10), cancelled) { _ => calls += 1 }?
+        assert stopped is .Cancelled
+        assert incoming.take()? is .Some(message) && message.data == "queued"
+
+        incoming.destroy()?
+        let destroyed = spin_once(incoming, std.time.millis(10), active) { _ => calls += 1 }?
+        assert destroyed is .Destroyed
+        assert std.sys.Clock.Test.reading() == 0
+        assert calls == 0
+    }
+}
+
+priv layer CancelOnSleep(source: std.tasks.CancelSource): std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        std.sys.Clock.Test.advance(duration)
+        source.cancel()
+    }
+}
+
+test "executor checks for cancellation after sleeping on an empty subscription" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer incoming.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let result = provide { CancelOnSleep(cancellation) } {
+            spin_once(incoming, std.time.millis(10), cancellation) { _ => () }?
+        }
+        assert result is .Cancelled
+        assert std.sys.Clock.Test.reading() == 1_000_000
+    }
+}
