@@ -142,6 +142,54 @@ test "lifecycle server serves the state list, current transitions, and full grap
     }
 }
 
+test "lifecycle server accepts sequential clients reusing one request and reply pair" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, TransitionCallbacks.Noop } {
+        let domain = LIFECYCLE_TEST_DOMAIN
+        let slot: u64 = 20
+        let peer: u64 = 32
+        let name = LIFECYCLE_TEST_NODE
+        let server = LifecycleServer.open_client_pair(name, domain, slot, peer, 1)?
+        defer server.close()
+        {
+            let get = bros.services.SerializedClient.open(domain, peer, slot, slot + 1,
+                "$name/get_state", "lifecycle_msgs/srv/GetState", 1)?
+            defer get.close()
+            match_lifecycle_client(mut server, mut get)?
+            let call = get.send_request(bros.lifecycle_msgs.srv.GetStateRequest {}.encode())?
+            assert server.poll()? == 1
+            let response = bros.lifecycle_msgs.srv.GetStateResponse.decode(lifecycle_test_reply(mut get, call)?)?
+            assert response.current_state.label == "unconfigured"
+        }
+        {
+            let graph = bros.services.SerializedClient.open(domain, peer, slot + 8, slot + 9,
+                "$name/get_transition_graph", "lifecycle_msgs/srv/GetAvailableTransitions", 1)?
+            defer graph.close()
+            match_lifecycle_client(mut server, mut graph)?
+            let call = graph.send_request(bros.lifecycle_msgs.srv.GetAvailableTransitionsRequest {}.encode())?
+            assert server.poll()? == 1
+            let response = bros.lifecycle_msgs.srv.GetAvailableTransitionsResponse.decode(lifecycle_test_reply(mut graph, call)?)?
+            assert response.available_transitions.len() == 25
+        }
+    }
+}
+
+test "lifecycle server rejects shared client pair overflow and either slot overlapping the server" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let slot: u64 = 8
+        for peer in [std.u64.MAX, slot - 1, slot + 9] {
+            let rejected = try {
+                let server = LifecycleServer.open_client_pair(LIFECYCLE_TEST_NODE, LIFECYCLE_TEST_DOMAIN, slot, peer, 1)?
+                server.close()
+                false
+            } catch {
+                bros.TransportError.Backend { .. } => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+}
+
 priv fn is_lifecycle_test_data(bytes: [u8]) -> bool {
     try {
         let message = bros.rtps.parse_message(bytes)?
