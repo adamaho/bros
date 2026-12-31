@@ -120,6 +120,8 @@ priv fn read_summary(mut state: ReadState, records: Cursor) fails { Error } {
     let summary_offset_start: u64 = 0
     let chunk_index_count: u64 = 0
     let groups: [SummaryGroup; 256] = [SummaryGroup { start: 0, length: 0, indexed: false }; 256]
+    let schema_ids = std.BitSet.new()
+    let channel_ids = std.BitSet.new()
     loop {
         let at = cursor.pos()
         let record = cursor.record()?
@@ -131,8 +133,9 @@ priv fn read_summary(mut state: ReadState, records: Cursor) fails { Error } {
                 }
                 let bytes = state.bytes
                 let summary_end = if summary_offset_start == 0 { at } else { summary_offset_start }
-                if chunk_index_count != 0 && chunk_index_count != state.chunks.len() {
-                    fail .Malformed { at: summary_end }
+                if chunk_index_count != 0 {
+                    if chunk_index_count != state.chunks.len() { fail .Malformed { at: summary_end } }
+                    validate_indexed_definitions(state, schema_ids, channel_ids, summary_end)?
                 }
                 validate_footer(body, bytes, summary_start, summary_end, summary_offset_start, at)?
                 if summary_offset_start != 0 {
@@ -161,6 +164,30 @@ priv fn read_summary(mut state: ReadState, records: Cursor) fails { Error } {
             chunk_index_count += 1
         } else {
             read_data_record(mut state, record, .Summary)?
+            // The existing definition checks ensure these are copies of the data records.
+            if record.opcode == 0x03 {
+                let _marked = schema_ids.set(std.bytes.load_u16_le(state.bytes, body.offset).to_u64())
+            } else if record.opcode == 0x04 {
+                let _marked = channel_ids.set(std.bytes.load_u16_le(state.bytes, body.offset).to_u64())
+            }
+        }
+    }
+}
+
+priv fn validate_indexed_definitions(
+    state: ReadState, schema_ids: std.BitSet, channel_ids: std.BitSet, at: u64,
+) fails { Error } {
+    let checked = std.BitSet.new()
+    for chunk in state.chunks {
+        for i in chunk.first_message..chunk.message_end {
+            let id = state.bag.messages[i].channel_id
+            if checked.get(id.to_u64()) { continue }
+            if !channel_ids.get(id.to_u64()) { fail .Malformed { at } }
+            let .Some(channel) = state.bag.channels.get_view(id) else { fail .Malformed { at } }
+            if channel.schema_id != 0 && !schema_ids.get(channel.schema_id.to_u64()) {
+                fail .Malformed { at }
+            }
+            let _marked = checked.set(id.to_u64())
         }
     }
 }
@@ -251,8 +278,8 @@ priv struct ChunkInfo {
     first_index: u64,
     index_count: u64,
     index_end: u64,
-    start_time: u64,
-    end_time: u64,
+    first_message: u64,
+    message_end: u64,
     compression_start: u64,
     compression_end: u64,
     compressed_size: u64,
@@ -273,10 +300,11 @@ priv fn validate_chunk_index(mut state: ReadState, cursor: Cursor) fails { Error
     let chunk = state.chunks[index]
     if chunk.indexed { fail .Malformed { at: chunk_start_at } }
     let times_at = chunk.start + 9
-    if std.bytes.load_u64_le(state.bytes, times_at) != chunk.start_time { fail .Malformed { at: times_at } }
-    if std.bytes.load_u64_le(state.bytes, times_at + 8) != chunk.end_time { fail .Malformed { at: times_at + 8 } }
-    if start_time != chunk.start_time { fail .Malformed { at: body.offset } }
-    if end_time != chunk.end_time { fail .Malformed { at: body.offset + 8 } }
+    let (first, last) = chunk_time_range(state.bag.messages.view_of()[chunk.first_message..chunk.message_end])
+    if std.bytes.load_u64_le(state.bytes, times_at) != first { fail .Malformed { at: times_at } }
+    if std.bytes.load_u64_le(state.bytes, times_at + 8) != last { fail .Malformed { at: times_at + 8 } }
+    if start_time != first { fail .Malformed { at: body.offset } }
+    if end_time != last { fail .Malformed { at: body.offset + 8 } }
     let chunk_length_at = body.pos()
     if body.u64_le()? != chunk.end - chunk.start { fail .Malformed { at: chunk_length_at } }
 
@@ -296,6 +324,16 @@ priv fn validate_chunk_index(mut state: ReadState, cursor: Cursor) fails { Error
     let uncompressed_size_at = body.pos()
     if body.u64_le()? != chunk.uncompressed_size { fail .Malformed { at: uncompressed_size_at } }
     state.chunks[index].indexed = true
+}
+
+priv fn chunk_time_range(messages: [Message]) -> (u64, u64) {
+    let first: u64 = if messages.is_empty() { 0 } else { messages[0].log_time_ns }
+    let last = first
+    for message in messages {
+        first = std.num.min(first, message.log_time_ns)
+        last = std.num.max(last, message.log_time_ns)
+    }
+    (first, last)
 }
 
 priv fn validate_chunk_index_offsets(bytes: [u8], mut body: Cursor, offsets: [u64]) fails { Error } {
@@ -361,22 +399,14 @@ priv fn read_chunk(mut state: ReadState, mut data: Cursor, body: Cursor) -> Chun
         read_chunk_payload(mut state, mut data, decoded, offset, .Decompressed)?
     }
 
-    let message_end = state.bag.messages.len()
-    let start_time: u64 = if first_message == message_end { 0 } else { state.bag.messages[first_message].log_time_ns }
-    let end_time = start_time
-    for i in first_message..message_end {
-        let time = state.bag.messages[i].log_time_ns
-        start_time = std.num.min(start_time, time)
-        end_time = std.num.max(end_time, time)
-    }
     ChunkInfo {
         start,
         end,
         first_index,
         index_count: state.message_index_offsets.len() - first_index,
         index_end: data.pos(),
-        start_time,
-        end_time,
+        first_message,
+        message_end: state.bag.messages.len(),
         compression_start: compression_end - compression.len(),
         compression_end,
         compressed_size: size,
