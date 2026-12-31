@@ -1,0 +1,124 @@
+namespace bros.dds
+
+priv layer CaptureMultiSpdp(group: std.sys.SocketAddr, capture: std.sys.SocketAddr):
+    std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        assert addr == group
+        std.sys.Net.send_to(fd, capture, bytes)?
+    }
+    ..
+}
+
+test "dynamic MultiLoopback opts into periodic SPDP before any peers are admitted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let domain: u32 = 7
+        let slot: u64 = 31
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), slot)?
+        let group = bros.addressing.multicast_destinations(domain.to_u64())?.discovery
+        let capture_addr = std.sys.SocketAddr.localhost(9001)
+        let capture = bros.udp.bind(capture_addr)?
+        defer std.sys.Net.close_quiet(move capture)
+        let bytes = std.bytes.Bytes.new()
+
+        provide { CaptureMultiSpdp(group, capture_addr), MultiLoopback(domain, slot, []) } {
+            bros.Transport.poll()?
+            assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+            let rejected = try {
+                SharedSpdp.configure { _, _ =>
+                    .Err(bros.TransportError.Backend { message: "injected SPDP setup failure" })
+                }?
+                false
+            } catch {
+                bros.TransportError.Backend { message: "injected SPDP setup failure" } => true,
+                err => fail err,
+            }
+            assert rejected
+            bros.Transport.poll()?
+            assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+
+            SharedSpdp.configure { _, configured_domain =>
+                assert configured_domain == domain
+                .Ok(SharedSpdpMulticast { destination: group })
+            }?
+            bros.Transport.poll()?
+            let .Some(first) = bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)? else {
+                fail std.Malformed { at: 0 }
+            }
+            assert first.addr == std.sys.SocketAddr.localhost(ports.discovery)
+            let prefix = bros.rtps.parse_message(bytes)?.header.guid_prefix
+            let sedp = SharedSedp.new(prefix, ports.user)?
+            assert std.bytes.eq(bytes, sedp.participant_packet(domain, slot, 1)?)
+
+            SharedSpdp.configure { _, _ =>
+                .Err(bros.TransportError.Backend { message: "SPDP socket already configured" })
+            }?
+            bytes.clear()
+            std.sys.Clock.sleep(std.time.nanos(ANNOUNCE_NS - 1))
+            bros.Transport.poll()?
+            assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+            std.sys.Clock.sleep(std.time.nanos(1))
+            bros.Transport.poll()?
+            assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_some()
+            assert std.bytes.eq(bytes, sedp.participant_packet(domain, slot, 2)?)
+        }
+    }
+}
+
+test "MultiLoopback with fixed slots rejects multicast setup" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed,
+        MultiLoopback(7, 31, [32]) } {
+        let rejected = try {
+            SharedSpdp.configure { _, _ =>
+                assert false
+                .Err(bros.TransportError.Backend { message: "unexpected SPDP setup" })
+            }?
+            false
+        } catch {
+            bros.TransportError.Backend { message: "multicast SPDP requires MultiLoopback without fixed peer slots" } => true,
+            err => fail err,
+        }
+        assert rejected
+    }
+}
+
+test "dynamic multi SPDP bounds multicast failures independently of unicast" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let domain: u32 = 7
+        let state = new_dynamic_multi_participant([27; 12], domain, 31)?
+        let sockets = bind_loopback_primary(state.slots.local)?
+        defer close_loopback_sockets(move sockets)
+        let group = bros.addressing.multicast_destinations(domain.to_u64())?.discovery
+        state.spdp_multicast = .Some(group)
+
+        provide { FailSpdpSend(group, .WouldBlock, false) } {
+            poll_multi_sockets(mut state, sockets)?
+            assert state.spdp_sn == 1
+            poll_multi_sockets(mut state, sockets)?
+            assert state.spdp_sn == 1
+        }
+
+        // Admission owes a unicast reply immediately, even with multicast still on cooldown.
+        let remote = participant_packet([28; 12], domain, 32, false, 1)?
+        provide { FailSpdpSend(group, .Denied, true) } {
+            let now = std.sys.Clock.now()
+            assert admit_multi_peer(mut state, sockets.meta, 32, remote, now)? == .Some(0)
+            assert state.spdp_sn == 2
+            poll_multi_sockets(mut state, sockets)?
+            assert state.spdp_sn == 2
+
+            std.sys.Clock.sleep(std.time.nanos(ANNOUNCE_NS))
+            let rejected = try {
+                poll_multi_sockets(mut state, sockets)?
+                false
+            } catch {
+                std.sys.IoError { kind: .Denied, path: "injected SPDP failure" } => true,
+                err => fail err,
+            }
+            assert rejected && state.spdp_sn == 3
+            assert state.peers[0].next_spdp == state.next_spdp_multicast
+            poll_multi_sockets(mut state, sockets)?
+            assert state.spdp_sn == 3
+        }
+    }
+}
