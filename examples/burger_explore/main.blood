@@ -50,6 +50,12 @@ priv enum PoseSource {
     Benchmark(WheelCalibration, BenchmarkImu)
 }
 
+@derive(Copy)
+priv enum WaypointControl {
+    Nominal
+    MeasuredTranslation
+}
+
 priv struct Explorer {
     mapper: bros.mapping.Mapper,
     wheels: bros.sim.WheelOdometry,
@@ -222,8 +228,10 @@ priv fn sample_odometry(mut explorer: Explorer, drive: bros.sim.Drive)
 }
 
 priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle],
-    grid: bros.nav_msgs.msg.OccupancyGrid, target: bros.geometry_msgs.msg.Pose, face: bool, limit: u64)
+    grid: bros.nav_msgs.msg.OccupancyGrid, target: bros.geometry_msgs.msg.Pose, face: bool, limit: u64,
+    control: WaypointControl)
     fails { ExploreError } {
+    let linear_gain: Option<f64> = .None
     while true {
         let pose = explorer.odom.pose
         let dx = target.position.x - pose.position.x
@@ -239,19 +247,28 @@ priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obsta
         let velocity: (f64, f64) = if turn.abs() > TOLERANCE {
             (0.0, std.f64.clamp(turn / DT, -MAX_ANGULAR, MAX_ANGULAR))
         } else {
-            (std.f64.min(distance / DT, MAX_LINEAR), 0.0)
+            // An encoder overestimate can carry the estimated pose past the
+            // target and make the next tick start a needless half-turn.
+            // Approach conservatively until a straight step measures the gain.
+            let gain = if control is .MeasuredTranslation { linear_gain ?? 2.0 } else { 1.0 }
+            (std.f64.min(distance / (DT * gain), MAX_LINEAR), 0.0)
         }
         let (linear, angular) = velocity
         if !motion_clear(grid, pose.position, linear * DT) { fail .UnsafeMotion }
         drive.step_with_obstacles(linear, angular, obstacles) catch { _ => fail .Drive }
         explorer.ticks += 1
         let twist = sample_odometry(mut explorer, drive)?
-        if linear > 0.0 && twist.linear.x <= 0.0 { fail .CollisionVeto }
+        if linear > 0.0 {
+            if twist.linear.x <= 0.0 { fail .CollisionVeto }
+            if control is .MeasuredTranslation {
+                linear_gain = .Some(std.f64.max(1.0, twist.linear.x / linear))
+            }
+        }
     }
 }
 
 priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle],
-    before: Coverage, limit: u64) fails { ExploreError } {
+    before: Coverage, limit: u64, control: WaypointControl) fails { ExploreError } {
     for _route in 0..MAX_ROUTES {
         let grid = planning_grid(explorer.mapper)
         let result = bros.navigation.plan_frontier(grid, explorer.odom, PLAN_RADIUS) catch { error => fail .Plan(error) }
@@ -259,7 +276,7 @@ priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [b
         for index in 0..path.poses.len() {
             let previous_tick = explorer.ticks
             let final_waypoint = index + 1 == path.poses.len()
-            follow_waypoint(mut explorer, mut drive, obstacles, grid, path.poses[index].pose, final_waypoint, limit)?
+            follow_waypoint(mut explorer, mut drive, obstacles, grid, path.poses[index].pose, final_waypoint, limit, control)?
             if explorer.ticks != previous_tick {
                 scan_room(mut explorer, drive, obstacles)?
                 grid = planning_grid(explorer.mapper)
@@ -343,7 +360,8 @@ priv fn new_explorer(mut drive: bros.sim.Drive, pose_source: PoseSource,
     move explorer
 }
 
-priv fn run(limit: u64, pose_source: PoseSource, correction: GyroCorrection = .Raw, motion_seed: u64 = GYRO_SEED) -> Run fails {
+priv fn run(limit: u64, pose_source: PoseSource, correction: GyroCorrection = .Raw, motion_seed: u64 = GYRO_SEED,
+    control: WaypointControl = .Nominal) -> Run fails {
     bros.mapping.MappingError, bros.sim.WheelOdometryError, ExploreError, bros.sim.DriveError
 } {
     let drive = bros.sim.Drive.new()
@@ -351,7 +369,7 @@ priv fn run(limit: u64, pose_source: PoseSource, correction: GyroCorrection = .R
     let obstacles: [bros.sim.RoomObstacle; 1] = [OBSTACLE]
     scan_room(mut explorer, drive, obstacles[..])?
     let before = coverage(explorer.mapper.snapshot())
-    let outcome = try explore(mut explorer, mut drive, obstacles[..], before, std.num.min(limit, MAX_TICKS))
+    let outcome = try explore(mut explorer, mut drive, obstacles[..], before, std.num.min(limit, MAX_TICKS), control)
 
     // Send one stationary tick on completion or failure, even if the
     // physical room guard rejected the preceding motion.
@@ -386,12 +404,15 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--drift-benchmark" && args[1] == "--imu-calibration-stress" {
             return imu_calibration_stress_benchmark()
         }
+        if args.len() == 2 && args[0] == "--drift-benchmark" && args[1] == "--imu-calibration-stress-feedback" {
+            return imu_calibration_stress_feedback_benchmark()
+        }
         let pose_source: PoseSource = if args.is_empty() {
             .Truth
         } else if args.len() == 1 && args[0] == "--wheel-pose" {
             .Wheels
         } else {
-            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu | --imu-sensitivity | --imu-calibration | --imu-calibration-stress]]")
+            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu | --imu-sensitivity | --imu-calibration | --imu-calibration-stress | --imu-calibration-stress-feedback]]")
             return 1
         }
         try {

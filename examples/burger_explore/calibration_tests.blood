@@ -156,3 +156,40 @@ test "non-cancelling encoder errors give scored partial and completed wheel-assi
         }
     }
 }
+
+test "translation feedback reaches a short waypoint without turning back after encoder overshoot" {
+    let source = PoseSource.Benchmark(STRESS_CALIBRATIONS[0], .Noisy)
+    let nominal_drive = bros.sim.Drive.new()
+    let nominal = new_explorer(mut nominal_drive, source, .WheelAssisted)?
+    let feedback_drive = bros.sim.Drive.new()
+    let feedback = new_explorer(mut feedback_drive, source, .WheelAssisted)?
+    scan_room(mut nominal, nominal_drive, [])?
+    let grid = planning_grid(nominal.mapper)
+    let target = nominal.odom.pose
+    target.position.x = 0.002
+
+    let overrun = try follow_waypoint(mut nominal, mut nominal_drive, [], grid, target, false, 1, .Nominal)
+    assert overrun is .Err(.TickLimit)
+    assert nominal.odom.pose.position.x > target.position.x + TOLERANCE
+    let turning = try follow_waypoint(mut nominal, mut nominal_drive, [], grid, target, false, 2, .Nominal)
+    assert turning is .Err(.TickLimit)
+    assert heading(nominal.odom.pose.orientation).abs() > 0.01
+
+    follow_waypoint(mut feedback, mut feedback_drive, [], grid, target, false, 2, .MeasuredTranslation)?
+    assert feedback.ticks == 2
+    assert (feedback.odom.pose.position.x - target.position.x).abs() <= TOLERANCE
+    assert heading(feedback.odom.pose.orientation).abs() <= TOLERANCE
+}
+
+test "wheel-assisted translation feedback completes both non-cancelling encoder stresses" {
+    for calibration in STRESS_CALIBRATIONS {
+        let source = PoseSource.Benchmark(calibration, .Noisy)
+        for seed in STRESS_MOTION_SEEDS {
+            let report = run(MAX_TICKS, source, .WheelAssisted, seed, .MeasuredTranslation)?
+            assert report.outcome.is_ok()
+            assert report.ticks < MAX_TICKS && report.frontiers_reached > 0 && report.scans > 1
+            assert report.after.free > report.before.free && report.after.occupied > report.before.occupied
+            assert report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+        }
+    }
+}

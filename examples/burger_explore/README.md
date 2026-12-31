@@ -9,6 +9,8 @@ blood run burger_explore.main -- --drift-benchmark
 blood run burger_explore.main -- --drift-benchmark --compare-imu
 blood run burger_explore.main -- --drift-benchmark --imu-sensitivity
 blood run burger_explore.main -- --drift-benchmark --imu-calibration
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-stress
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-stress-feedback
 blood test examples/burger_explore
 ```
 
@@ -206,3 +208,47 @@ The raw ideal profiles also completed. The four raw perturbed profiles hit
 `TickLimit` at 1,200 ticks with no frontiers and only the startup scan, so
 neither coverage count grew. Bias-only yaw error was 0.24020 rad; biased,
 noisy yaw error was 0.23664 rad. All 12 trials stopped at zero twist.
+
+### Non-cancelling encoder stress and translation feedback
+
+`--imu-calibration-stress` keeps the original comparison: raw gyro, stationary
+bias subtraction, and wheel-assisted yaw, all with the original controller. The
+left/right encoder errors are +1.5% / −0.5% and −1.5% / +0.5%, with motion noise
+seeds 137, 541, and 1729 for each pair. All other fixture settings are the same
+as in the stationary calibration benchmark. Only the wheel-assisted cases have
+to complete for this command to return zero.
+
+The encoder means are 1.005 and 0.995 times the actual travel on a straight.
+The original controller commands the entire remaining waypoint distance in
+the last tick. With the higher encoder mean, the estimated pose crosses the
+waypoint and the next bearing points back by about π radians. A small distance
+error therefore triggers a large turn and repeated approach attempts. The lower
+encoder mean undershoots instead, so the straight approach converges without
+turning back. A regression test isolates this behavior at a single waypoint.
+
+`--imu-calibration-stress-feedback` repeats the six wheel-assisted cases with
+translation feedback. At each waypoint it measures the last straight tick's
+odometry speed divided by its commanded speed. The next speed target divides
+by that ratio when it exceeds one; before the first straight sample it commands
+at most half the remaining distance per tick. This estimates the response seen
+by the controller using commands and wheel odometry, without calibrating the
+odometry against simulator truth or looking up the injected sensor errors.
+It uses the same distance and heading tolerances, speed caps, clearance checks,
+collision guard, and 1,200-tick limit. At a given pose it never requests a
+longer straight step than the original controller.
+
+All three motion noise seeds gave the same results within each row:
+
+| Left/right error | Wheel-assisted controller | Outcome | Ticks | Scans | Position error | Yaw error | Free IoU | Occupied IoU |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| +1.5% / −0.5% | Original | `TickLimit` | 1200 | 8 | 1.147 mm | 0.007394 rad | 0.9990 | 0.9803 |
+| +1.5% / −0.5% | Translation feedback | Completed | 340 | 11 | 1.003 mm | 0.007815 rad | 0.9952 | 0.9060 |
+| −1.5% / +0.5% | Original | Completed | 383 | 11 | 1.002 mm | 0.007893 rad | 0.9947 | 0.8972 |
+| −1.5% / +0.5% | Translation feedback | Completed | 383 | 11 | 1.002 mm | 0.007893 rad | 0.9947 | 0.8972 |
+
+The recovered runs reached one frontier and increased free coverage from
+6,119 to 6,255 cells and occupied coverage from 297 to 306 cells. Their map
+scores include three scans the stalled runs never reached; each score uses
+the true-pose replay of that run's own scans. Raw and bias-subtraction-only
+controls hit `TickLimit` in every case. All runs stopped at zero twist. The
+original stress command exited 1; the feedback command exited 0.
