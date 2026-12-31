@@ -193,6 +193,12 @@ The [Burger route example](examples/burger_route/README.md) plans around a
 solid obstacle in the room map, follows the detour using odometry, and
 verifies that the simulated drive stops at the goal.
 
+Run `blood run burger_explore.main` to [explore a partially mapped room](examples/burger_explore/README.md).
+The robot plans from lidar observations and a surveyed 17 cm starting
+area, follows the route using wheel odometry, and stops after observing
+more free and occupied space. The baseline uses simulator poses to place
+the scans on the map.
+
 ### Build an occupancy grid from laser scans
 
 The [known-pose mapper](mapping/README.md) starts with an unknown grid.
