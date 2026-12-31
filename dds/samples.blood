@@ -378,6 +378,7 @@ priv enum SampleShape {
     Opaque
     String
     ShortScalar { serialized_size: u64 }
+    ShortMultiArray { element_size: u64 }
 }
 
 priv fn sample_shape(type_name: str) -> SampleShape {
@@ -386,6 +387,10 @@ priv fn sample_shape(type_name: str) -> SampleShape {
         "std_msgs/msg/Bool" | "std_msgs/msg/Byte" | "std_msgs/msg/Char" |
         "std_msgs/msg/Empty" | "std_msgs/msg/Int8" | "std_msgs/msg/UInt8" => .ShortScalar { serialized_size: 5 },
         "std_msgs/msg/Int16" | "std_msgs/msg/UInt16" => .ShortScalar { serialized_size: 6 },
+        "std_msgs/msg/ByteMultiArray" | "std_msgs/msg/Int8MultiArray" |
+        "std_msgs/msg/UInt8MultiArray" => .ShortMultiArray { element_size: 1 },
+        "std_msgs/msg/Int16MultiArray" | "std_msgs/msg/UInt16MultiArray" =>
+            .ShortMultiArray { element_size: 2 },
         _ => .Opaque,
     }
 }
@@ -395,6 +400,7 @@ priv fn data_sample_length(shape: SampleShape, payload: [u8]) -> u64 fails { std
     match shape {
         .Opaque => payload.len(),
         .String => string_sample_length(payload)?,
+        .ShortMultiArray { element_size } => short_multi_array_sample_length(payload, element_size)?,
         .ShortScalar { serialized_size } => {
             if payload.len() == 8 && std.bytes.load_u32_be(payload, 0) == 0x00010000 {
                 serialized_size
@@ -403,6 +409,26 @@ priv fn data_sample_length(shape: SampleShape, payload: [u8]) -> u64 fails { std
             }
         },
     }
+}
+
+priv fn short_multi_array_sample_length(payload: [u8], element_size: u64) -> u64 fails { std.Malformed } {
+    let end = payload.len()
+    if end < 16 || end % 4 != 0 || std.bytes.load_u32_be(payload, 0) != 0x00010000 { return end }
+
+    // Walk MultiArrayLayout without allocating or decoding the dimension labels.
+    let reader = bros.cdr.Reader.new(payload)?
+    let dimensions = reader.read_u32()?.to_u64()
+    for _ in 0..dimensions {
+        let label_size = reader.read_u32()?.to_u64()
+        let _ = reader.read_bytes(label_size)?
+        let _ = reader.read_u32()? // size
+        let _ = reader.read_u32()? // stride
+    }
+    let _ = reader.read_u32()? // data_offset
+    let count = reader.read_u32()?.to_u64()
+    let _ = reader.read_bytes(count * element_size)?
+    let padding = reader.remaining()
+    if padding <= 3 { end - padding } else { end }
 }
 
 priv fn fragmented_sample_length(shape: SampleShape, payload: [u8]) -> u64 fails { std.Malformed } {
