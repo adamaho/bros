@@ -82,7 +82,9 @@ in which case it defaults to `0`. Both slots must be distinct nonnegative
 decimal integers whose DDS ports fit the domain. Choose an unused local slot.
 
 `echo --once` prints one sample followed by `---` and exits. String
-output is a `data:` mapping with a double-quoted string. Odometry output
+output is a `data:` mapping with a double-quoted string. For the full
+unquoted value, use `--field data` with an explicit or inferred String
+type. This preserves embedded newlines. Odometry output
 includes the full message and both covariance arrays. To print just one
 Odometry value, supply one `--field PATH`: `pose.pose.position.x`,
 `pose.pose.position.y`, `pose.pose.position.z`, `twist.twist.linear.x`,
