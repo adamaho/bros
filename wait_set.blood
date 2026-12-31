@@ -126,29 +126,88 @@ pub fn WaitSet.wait_loopback_subscription(
     if set.cancellation.is_cancelled() { return .Cancelled }
     if timeout.ns == 0 { return wait_for_subscriptions(set, subscriptions, timers, clock, .Relative(timeout))? }
     let started = std.sys.Clock.now()
-    let setup = try {
-        let poller = std.sys.Poll.open()?
-        errdefer { std.sys.Poll.close(mut poller) ?? () }
-        // Edges avoid spinning on unread packets under transport backpressure.
-        // The periodic progress scan also drains busy sockets.
-        let interest = std.sys.Interest.of(.Readable).with(.Edge)
-        if !bros.dds.LoopbackReadiness.register_primary_reader(subscription, |meta, user| try {
-            std.sys.Poll.register_fd(mut poller, meta, std.sys.Token { raw: 0 }, interest)?
-            std.sys.Poll.register_fd(mut poller, user, std.sys.Token { raw: 1 }, interest)?
-        })? {
-            std.sys.Poll.close(mut poller) ?? ()
-            Option<std.sys.Poller>.None
-        } else {
-            Option<std.sys.Poller>.Some(poller)
-        }
-    }
-    let .Ok(.Some(poller)) = move setup else {
-        let remaining = remaining_wait_timeout(timeout, started)
-        return wait_for_subscriptions(set, subscriptions, timers, clock, remaining)?
+    let deadline = remaining_wait_timeout(timeout, started)
+    let .Some(poller) = move (open_loopback_poller(subscription) ?? .None) else {
+        return wait_for_subscriptions(set, subscriptions, timers, clock, deadline)?
     }
     defer { std.sys.Poll.close(mut poller) ?? () }
     let events: Vec<std.sys.PollEvent> = []
-    wait_loop(set, timers, clock, remaining_wait_timeout(timeout, started), true,
+    wait_with_poller(set, subscriptions, timers, clock, deadline, mut poller, mut events)?
+}
+
+pub service LoopbackWait {
+    fn wait(timers: [bros.time.Timer], clock: bros.time.Clock, timeout: std.time.Duration)
+        -> WaitResult fails { WaitSetError, std.Overflow, TransportError }
+}
+
+priv struct LoopbackWaitStorage {
+    poller: Option<std.sys.Poller>
+    events: Vec<std.sys.PollEvent>
+}
+
+priv fn create_loopback_wait_storage() -> std.sync.Mutex<LoopbackWaitStorage> {
+    std.sync.Mutex.new(LoopbackWaitStorage { poller: .None, events: [] })
+}
+
+priv fn close_loopback_wait_storage(move storage: std.sync.Mutex<LoopbackWaitStorage>)
+    needs { std.sys.Poll } {
+    let state = std.sync.Mutex.into_inner(move storage)
+    if move state.poller is .Some(active) { std.sys.Poll.close(mut active) ?? () }
+}
+
+/// Reuse socket registrations and event storage for successive waits on one
+/// subscription. Install inside the `dds.Loopback` layer that created the
+/// subscription. The registrations are released when this layer exits.
+pub layer LoopbackWait.Reuse(
+    set: WaitSet,
+    subscription: SubscriptionId,
+): LoopbackWait needs { std.sys.Clock, std.sys.Poll, Transport, SubscriptionReadiness, bros.dds.LoopbackReadiness } {
+    let storage: std.sync.Mutex<LoopbackWaitStorage> = create_loopback_wait_storage()
+    defer close_loopback_wait_storage(move storage)
+
+    fn wait(timers: [bros.time.Timer], clock: bros.time.Clock, timeout: std.time.Duration)
+        -> WaitResult fails { WaitSetError, std.Overflow, TransportError } {
+        storage.with { mut state =>
+            wait_on_loopback(set, subscription, timers, clock, timeout, mut state)?
+        }
+    }
+}
+
+priv fn wait_on_loopback(
+    set: WaitSet,
+    subscription: SubscriptionId,
+    timers: [bros.time.Timer],
+    clock: bros.time.Clock,
+    timeout: std.time.Duration,
+    mut state: LoopbackWaitStorage,
+) -> WaitResult needs { std.sys.Clock, std.sys.Poll, Transport, SubscriptionReadiness, bros.dds.LoopbackReadiness }
+    fails { WaitSetError, std.Overflow, TransportError } {
+    let subscriptions = [subscription]
+    if set.cancellation.is_cancelled() { return .Cancelled }
+    if timeout.ns == 0 { return wait_for_subscriptions(set, subscriptions, timers, clock, .Relative(timeout))? }
+    let started = std.sys.Clock.now()
+    let deadline = remaining_wait_timeout(timeout, started)
+    if state.poller.is_none() { state.poller = open_loopback_poller(subscription) ?? .None }
+    // The registered sockets belong to the captured Loopback layer, not to
+    // the reader. Every scan still validates the reader ID before pausing.
+    let .Some(poller) = move std.mem.take(mut state.poller) else {
+        return wait_for_subscriptions(set, subscriptions, timers, clock, deadline)?
+    }
+    defer { state.poller = .Some(poller) }
+    wait_with_poller(set, subscriptions, timers, clock, deadline, mut poller, mut state.events)?
+}
+
+priv fn wait_with_poller(
+    set: WaitSet,
+    subscriptions: [SubscriptionId],
+    timers: [bros.time.Timer],
+    clock: bros.time.Clock,
+    timeout: WaitTimeout,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> WaitResult needs { std.sys.Clock, std.sys.Poll, Transport, SubscriptionReadiness }
+    fails { WaitSetError, std.Overflow, TransportError } {
+    wait_loop(set, timers, clock, timeout, true,
         || scan_wait_subscriptions(subscriptions)?,
         |pause_ns| {
             let before = std.sys.Clock.now()
@@ -159,6 +218,23 @@ pub fn WaitSet.wait_loopback_subscription(
             }
         },
     )?
+}
+
+priv fn open_loopback_poller(subscription: SubscriptionId) -> Option<std.sys.Poller>
+    needs { std.sys.Poll, bros.dds.LoopbackReadiness } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    // Edges avoid spinning on unread packets under transport backpressure.
+    // The periodic progress scan also drains busy sockets.
+    let interest = std.sys.Interest.of(.Readable).with(.Edge)
+    if !bros.dds.LoopbackReadiness.register_primary_reader(subscription, |meta, user| try {
+        std.sys.Poll.register_fd(mut poller, meta, std.sys.Token { raw: 0 }, interest)?
+        std.sys.Poll.register_fd(mut poller, user, std.sys.Token { raw: 1 }, interest)?
+    })? {
+        std.sys.Poll.close(mut poller) ?? ()
+        return .None
+    }
+    .Some(poller)
 }
 
 priv fn remaining_wait_timeout(timeout: std.time.Duration, started: u64) -> WaitTimeout {

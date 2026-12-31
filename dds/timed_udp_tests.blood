@@ -101,6 +101,104 @@ test "DDS Loopback wait wakes for delayed user traffic before its next scheduled
     }
 }
 
+test "DDS reusable Loopback wait keeps one poller across exact deadlines, readiness and shutdown" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, Loopback(198, 2, 3) } {
+        let sockets = bind_loopback_primary(loopback_ports(198, 3, 2)?)?
+        defer close_loopback_sockets(move sockets)
+        let config = bros.EndpointConfig {
+            topic: "/reuse_wait_samples", type_name: "std_msgs/msg/UInt8", qos: bros.QoS.sensor_data(),
+        }
+        let writer = Session.new([81; 12], 198, 3, 2, config, true)?
+        let reader = bros.Transport.subscribe(config)?
+        for _ in 0..8 {
+            writer.poll(sockets.meta, sockets.user)?
+            bros.Transport.poll()?
+        }
+        assert writer.matched()
+        let context = bros.Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let _slot = set.add_guard(guard)?
+        let clock = bros.time.Clock.new(.Steady)
+        let payload: Vec<u8> = [0, 1, 0, 0, 7]
+        provide { bros.LoopbackWait.Reuse(set, reader) } {
+            assert bros.LoopbackWait.wait([], clock, std.time.nanos(0))? is .TimedOut
+            assert std.sim.NetCtrl.live_pollers().is_empty()
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 200_000 })
+            writer.publish(sockets.meta, sockets.user, payload)?
+            let start = std.sys.Clock.now()
+            assert bros.LoopbackWait.wait([], clock, std.time.nanos(100_000))? is .TimedOut
+            assert std.sys.Clock.now() - start == 100_000
+            let pollers = std.sim.NetCtrl.live_pollers()
+            assert pollers.len() == 1
+            let .Ready(ready) = bros.LoopbackWait.wait([], clock, std.time.millis(1))? else { assert false }
+            assert ready.subscriptions == [0u64]
+            assert std.sys.Clock.now() - start == 200_000
+            assert bros.Transport.take(reader)? == .Some(payload)
+            assert std.sim.NetCtrl.live_pollers() == pollers
+
+            guard.trigger()?
+            let .Ready(ready) = bros.LoopbackWait.wait([], clock, std.time.millis(1))? else { assert false }
+            assert ready.guards == [0u64] && ready.subscriptions.is_empty()
+            bros.Transport.unsubscribe(reader)?
+            let replacement = bros.Transport.subscribe(config)?
+            defer bros.Transport.unsubscribe(replacement)?
+            guard.trigger()?
+            let invalidated = try {
+                let _ = bros.LoopbackWait.wait([], clock, std.time.millis(1))?
+                false
+            } catch {
+                bros.TransportError.UnknownSubscription => true,
+                err => fail err,
+            }
+            assert invalidated
+            context.shutdown()
+            assert bros.LoopbackWait.wait([], clock, std.time.Duration { ns: -1 })? is .Cancelled
+            assert guard.reset()
+        }
+        assert std.sim.NetCtrl.live_pollers().is_empty()
+    }
+}
+
+priv layer FailSecondReaderRegistration(fd: std.os.BorrowedFd): LoopbackReadiness needs { std.sim.ClockCtrl } {
+    fn register_primary_reader(
+        _id: bros.SubscriptionId,
+        register: |std.os.BorrowedFd, std.os.BorrowedFd| -> Result<(), std.sys.IoError>,
+    ) -> bool fails { std.sys.IoError } {
+        std.sim.ClockCtrl.advance(60_000)
+        register(fd, fd)?
+        true
+    }
+}
+
+test "DDS reusable Loopback wait closes partial registrations and counts setup against the deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sys.Random.Fixed, Loopback(198, 2, 3) } {
+        let sockets = bind_loopback_primary(loopback_ports(198, 3, 2)?)?
+        defer close_loopback_sockets(move sockets)
+        let config = bros.EndpointConfig {
+            topic: "/reused_wait_setup", type_name: "std_msgs/msg/UInt8", qos: bros.QoS.sensor_data(),
+        }
+        let reader = bros.Transport.subscribe(config)?
+        defer bros.Transport.unsubscribe(reader)?
+        let context = bros.Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let clock = bros.time.Clock.new(.Steady)
+        provide { FailSecondReaderRegistration(sockets.meta.borrow()), bros.LoopbackWait.Reuse(set, reader) } {
+            let start = std.sys.Clock.now()
+            assert bros.LoopbackWait.wait([], clock, std.time.nanos(100_000))? is .TimedOut
+            assert std.sys.Clock.now() - start == 100_000
+            assert std.sim.NetCtrl.live_pollers().is_empty()
+        }
+    }
+}
+
 test "DDS SharedLoopback readiness checks best-effort samples without polling or taking" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, SharedLoopback(198, 2, 3) } {
         check_subscription_readiness(198, .BestEffort)?
