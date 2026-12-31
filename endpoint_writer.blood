@@ -4,7 +4,7 @@ namespace bros.rtps
 /// Supply DDS wire names (e.g. rt/chatter and std_msgs::msg::dds_::String_).
 /// For bundled Lyrical types, the wire names select fixed ROS type hashes.
 /// Use those names only for their exact standard definitions.
-/// Infinite deadline and lifespan are omitted. Malformed offsets are relative
+/// Infinite deadline and lifespan and default liveliness are omitted. Malformed offsets are relative
 /// to the payload. Overflow indicates a name or duration beyond DDSI-RTPS limits.
 pub fn encode_sedp(endpoint: SedpEndpoint, kind: SedpKind) -> Vec<u8> fails { std.Malformed, std.Overflow } {
     encode_sedp_parameters(endpoint, kind, .None)?
@@ -50,10 +50,27 @@ priv fn encode_sedp_parameters(endpoint: SedpEndpoint, kind: SedpKind, history_d
     payload.push_u32_le(durability)
 
     if endpoint.deadline_ns is .Some(deadline_ns) {
-        sedp_write_duration(mut payload, PID_DEADLINE, deadline_ns)?
+        sedp_write_parameter(mut payload, PID_DEADLINE, 8)
+        sedp_write_duration(mut payload, deadline_ns)?
     }
     if endpoint.lifespan_ns is .Some(lifespan_ns) {
-        sedp_write_duration(mut payload, PID_LIFESPAN, lifespan_ns)?
+        sedp_write_parameter(mut payload, PID_LIFESPAN, 8)
+        sedp_write_duration(mut payload, lifespan_ns)?
+    }
+    if endpoint.liveliness != .Automatic || endpoint.liveliness_lease_duration_ns.is_some() {
+        sedp_write_parameter(mut payload, PID_LIVELINESS, 12)
+        let kind_octet: u32 = match endpoint.liveliness {
+            .Automatic => 0,
+            .ManualByParticipant => 1,
+            .ManualByTopic => 2,
+        }
+        payload.push_u32_le(kind_octet) // kind octet and alignment padding
+        if endpoint.liveliness_lease_duration_ns is .Some(lease_ns) {
+            sedp_write_duration(mut payload, lease_ns)?
+        } else {
+            payload.push_u32_le(std.i32.MAX.to_u32())
+            payload.push_u32_le(std.u32.MAX)
+        }
     }
 
     if history_depth is .Some(depth) {
@@ -102,13 +119,12 @@ priv fn sedp_write_parameter(mut payload: std.bytes.Bytes, pid: u16, size: u16) 
     payload.push_u16_le(size)
 }
 
-priv fn sedp_write_duration(mut payload: std.bytes.Bytes, pid: u16, duration_ns: u64) fails { std.Overflow } {
+priv fn sedp_write_duration(mut payload: std.bytes.Bytes, duration_ns: u64) fails { std.Overflow } {
     let seconds = duration_ns / SEDP_NS_PER_SECOND
     if seconds > std.i32.MAX.to_u64() { fail std.Overflow {} }
     // Round up so peers that truncate the binary fraction recover the original nanoseconds.
     let nanos = duration_ns % SEDP_NS_PER_SECOND
     let fraction = ((nanos << 32) + SEDP_NS_PER_SECOND - 1) / SEDP_NS_PER_SECOND
-    sedp_write_parameter(mut payload, pid, 8)
     payload.push_u32_le(seconds.to_u32())
     payload.push_u32_le(fraction.to_u32())
 }

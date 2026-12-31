@@ -9,13 +9,16 @@ priv fn send_qos_meta(socket: std.os.Fd, domain: u32, local_slots: [u64], packet
 }
 
 priv fn check_dds_incompatible_qos(domain: u32, local_slots: [u64])
-    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.IncompatibleQoSEvents }
+    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.IncompatibleQoSEvents, bros.MatchedEvents }
     fails { bros.TransportError, std.sys.IoError, std.Malformed, std.Overflow } {
     let socket = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move socket)
     let best_effort = match_config()
     let reliable = best_effort.clone()
-    reliable.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.default() }
+    reliable.qos = bros.QoS {
+        durability: .TransientLocal, liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(10),
+        ..bros.QoS.default()
+    }
     let publisher = bros.Transport.advertise(best_effort)?
     let subscriber = bros.Transport.subscribe(reliable)?
     let remote_ports = bros.addressing.unicast_ports(domain.to_u64(), 3)?
@@ -41,6 +44,8 @@ priv fn check_dds_incompatible_qos(domain: u32, local_slots: [u64])
         .Some(bros.IncompatibleQoSStatus { total_count: 1, total_count_change: 1, last_policy_kind: .Reliability })
     assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)? ==
         .Some(bros.IncompatibleQoSStatus { total_count: 2, total_count_change: 2, last_policy_kind: .Reliability })
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
+    assert bros.MatchedEvents.take_publication_matched(publisher)?.is_none()
 
     // The same announcement and a newer copy for the same GUID do not count.
     send_qos_meta(socket, domain, local_slots, initial)?
@@ -53,23 +58,31 @@ priv fn check_dds_incompatible_qos(domain: u32, local_slots: [u64])
     assert bros.Transport.take(subscriber)?.is_none()
 
     let changed = best_effort.clone()
-    changed.qos.reliability = .Reliable
+    changed.qos = bros.QoS { liveliness: .Automatic, ..reliable.qos }
     let update = match_packet(MATCH_REMOTE)
     update.push_bytes(sedp.announce(writer_id, changed)?.wire)
     send_qos_meta(socket, domain, local_slots, update)?
     bros.Transport.poll()?
     assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)? ==
-        .Some(bros.IncompatibleQoSStatus { total_count: 3, total_count_change: 1, last_policy_kind: .Durability })
+        .Some(bros.IncompatibleQoSStatus { total_count: 3, total_count_change: 1, last_policy_kind: .Liveliness })
 
     // A compatible replacement clears the incompatibility, so the same
     // policy can be reported again if this endpoint becomes incompatible.
-    let compatible = match_packet(MATCH_REMOTE)
-    compatible.push_bytes(sedp.announce(writer_id, reliable)?.wire)
-    compatible.push_bytes(sedp.announce(writer_id, changed)?.wire)
-    send_qos_meta(socket, domain, local_slots, compatible)?
+    let slow = reliable.clone()
+    slow.qos.liveliness_lease_duration_ns = .Some(11)
+    let rematch = match_packet(MATCH_REMOTE)
+    rematch.push_bytes(sedp.announce(writer_id, reliable)?.wire)
+    send_qos_meta(socket, domain, local_slots, rematch)?
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? is .Some(status) && status.current_count == 1
+
+    let late_lease = match_packet(MATCH_REMOTE)
+    late_lease.push_bytes(sedp.announce(writer_id, slow)?.wire)
+    send_qos_meta(socket, domain, local_slots, late_lease)?
     bros.Transport.poll()?
     assert bros.IncompatibleQoSEvents.take_requested_incompatible_qos(subscriber)? ==
-        .Some(bros.IncompatibleQoSStatus { total_count: 4, total_count_change: 1, last_policy_kind: .Durability })
+        .Some(bros.IncompatibleQoSStatus { total_count: 4, total_count_change: 1, last_policy_kind: .Liveliness })
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? is .Some(status) && status.current_count == 0
 
     let disposed = match_packet(MATCH_REMOTE)
     disposed.push_bytes(sedp.dispose(reader_id)?.wire)

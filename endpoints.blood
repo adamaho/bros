@@ -1,5 +1,6 @@
 namespace bros.rtps
 
+priv const PID_LIVELINESS: u16 = 0x001b
 priv const PID_DEADLINE: u16 = 0x0023
 priv const PID_LIFESPAN: u16 = 0x002b
 priv const SEDP_NS_PER_SECOND: u64 = 1_000_000_000
@@ -17,14 +18,6 @@ pub enum SedpHistory {
     KeepAll { depth: u32 },
 }
 
-@derive(Copy)
-pub enum SedpLiveliness {
-    Automatic,
-    ManualByTopic,
-    /// Includes DDS manual-by-participant, which has no ROS policy equivalent.
-    Unknown,
-}
-
 pub struct SedpEndpoint {
     pub endpoint_guid: [u8; 16]
     pub topic_name: str
@@ -39,9 +32,9 @@ pub struct SedpEndpoint {
     pub deadline_ns: Option<u64> = .None
     /// History is local to the endpoint and may be absent from discovery.
     pub history: SedpHistory = .Unknown
-    pub liveliness: SedpLiveliness = .Automatic
+    pub liveliness: bros.Liveliness = .Automatic
     /// None represents the infinite DDS liveliness lease duration.
-    pub liveliness_lease_ns: Option<u64> = .None
+    pub liveliness_lease_duration_ns: Option<u64> = .None
     /// A ROS RIHS01 type hash from DDS user data, if available.
     pub type_description_hash: Option<str> = .None
 }
@@ -49,7 +42,8 @@ pub struct SedpEndpoint {
 /// Decode an alive user-endpoint SEDP publication or subscription PL_CDR_LE payload, including
 /// its encapsulation. The calling DATA reader supplies the kind from its writer ID.
 /// Names are DDS wire names. Absent policies take DDS defaults: reliable for
-/// publications, best effort for subscriptions, and volatile with infinite deadline for both.
+/// publications, best effort for subscriptions, and volatile with infinite deadline
+/// and automatic liveliness with an infinite lease for both.
 /// Unsupported durability is rejected; non-UDPv4 locators are skipped.
 /// Malformed offsets are relative to the payload.
 pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malformed } {
@@ -68,9 +62,8 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
     let saw_deadline = false
     let history: SedpHistory = .Unknown
     let saw_history = false
-    let liveliness: SedpLiveliness = .Automatic
-    let liveliness_lease_ns: Option<u64> = .None
-    let saw_liveliness = false
+    let liveliness: Option<bros.Liveliness> = .None
+    let liveliness_lease_duration_ns: Option<u64> = .None
     let type_description_hash: Option<str> = .None
     let saw_user_data = false
     let unicast: Vec<Udpv4Locator> = []
@@ -93,8 +86,8 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
                 lifespan_ns,
                 deadline_ns,
                 history,
-                liveliness,
-                liveliness_lease_ns,
+                liveliness: liveliness ?? .Automatic,
+                liveliness_lease_duration_ns,
                 type_description_hash: move type_description_hash,
             }
         }
@@ -159,23 +152,6 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
                     _ => .Unknown,
                 }
             },
-            0x001b => { // PID_LIVELINESS
-                if size != 12 || saw_liveliness { fail std.Malformed { at } }
-                saw_liveliness = true
-                liveliness = match raw[value] {
-                    0 => .Automatic,
-                    2 => .ManualByTopic,
-                    _ => .Unknown,
-                }
-                let seconds = std.bytes.load_u32_le(raw, value + 4).to_u64()
-                let fraction = std.bytes.load_u32_le(raw, value + 8).to_u64()
-                if seconds > std.i32.MAX.to_u64() { fail std.Malformed { at: value + 4 } }
-                liveliness_lease_ns = if seconds == std.i32.MAX.to_u64() && fraction == std.u32.MAX.to_u64() {
-                    .None
-                } else {
-                    .Some(seconds * SEDP_NS_PER_SECOND + ((fraction * SEDP_NS_PER_SECOND) >> 32))
-                }
-            },
             0x002c => { // PID_USER_DATA is a sequence<octet>.
                 if size < 4 || saw_user_data { fail std.Malformed { at } }
                 saw_user_data = true
@@ -184,17 +160,21 @@ pub fn decode_sedp(raw: [u8], kind: SedpKind) -> SedpEndpoint fails { std.Malfor
                     type_description_hash = sedp_type_hash(raw[value + 4..value + 4 + length])
                 }
             },
+            PID_LIVELINESS => {
+                if size != 12 || liveliness.is_some() { fail std.Malformed { at } }
+                // One kind octet followed by three alignment octets before Duration_t.
+                liveliness = match raw[value] {
+                    0 => .Some(.Automatic),
+                    1 => .Some(.ManualByParticipant),
+                    2 => .Some(.ManualByTopic),
+                    _ => fail std.Malformed { at: value },
+                }
+                liveliness_lease_duration_ns = sedp_read_duration(raw, value + 4)?
+            },
             PID_DEADLINE => {
                 if size != 8 || saw_deadline { fail std.Malformed { at } }
                 saw_deadline = true
-                let seconds = std.bytes.load_u32_le(raw, value).to_u64()
-                let fraction = std.bytes.load_u32_le(raw, value + 4).to_u64()
-                let max_seconds = std.i32.MAX.to_u64()
-                if seconds > max_seconds { fail std.Malformed { at: value } }
-                if seconds != max_seconds || fraction != std.u32.MAX.to_u64() {
-                    // Only the complete RTPS infinity pair is special. Truncate finite fractions to nanoseconds.
-                    deadline_ns = .Some(seconds * SEDP_NS_PER_SECOND + ((fraction * SEDP_NS_PER_SECOND) >> 32))
-                }
+                deadline_ns = sedp_read_duration(raw, value)?
             },
             PID_LIFESPAN => {
                 if size != 8 || saw_lifespan { fail std.Malformed { at } }
@@ -242,6 +222,16 @@ priv fn sedp_type_hash(data: [u8]) -> Option<str> {
         hash = .Some(move candidate)
     }
     hash
+}
+
+priv fn sedp_read_duration(raw: [u8], value: u64) -> Option<u64> fails { std.Malformed } {
+    let seconds = std.bytes.load_u32_le(raw, value).to_u64()
+    let fraction = std.bytes.load_u32_le(raw, value + 4).to_u64()
+    let max_seconds = std.i32.MAX.to_u64()
+    if seconds > max_seconds { fail std.Malformed { at: value } }
+    if seconds == max_seconds && fraction == std.u32.MAX.to_u64() { return .None }
+    // Fast DDS truncates the binary fraction to nanoseconds.
+    .Some(seconds * SEDP_NS_PER_SECOND + ((fraction * SEDP_NS_PER_SECOND) >> 32))
 }
 
 priv fn sedp_name(raw: [u8], value: u64, size: u64) -> str fails { std.Malformed } {

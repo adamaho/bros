@@ -46,7 +46,7 @@ The first eligible rule wins. `Node.with_topic_remaps` and `--ros-args` reject
 wildcards and backreferences, as stock Lyrical does.
 
 The memory transport supports volatile queues, transient-local KeepLast replay and
-reliability, durability and deadline matching. Use `bros.Transport.TimedMemory()` with an injected
+reliability, durability, deadline and liveliness matching. Use `bros.Transport.TimedMemory()` with an injected
 `std.sys.Clock` to expire queued and retained samples by publisher lifespan.
 TimedMemory and the DDS topic transport layers provide `bros.DeadlineEvents`
 for taking missed deadline status.
@@ -581,6 +581,16 @@ announces finite deadlines in SEDP and rejects durations whose whole seconds
 exceed the signed 32-bit wire limit. Deadline does not schedule publication
 or expire samples.
 
+`QoS.liveliness` defaults to `.Automatic`. A writer must offer at least the
+reader's requested kind, from `.Automatic` through the DDS-only
+`.ManualByParticipant` to `.ManualByTopic`. A finite
+`QoS.liveliness_lease_duration_ns` request also requires an equal or shorter
+finite offer. `.None` is infinite; `.Some(0)` encodes an explicit zero lease.
+DDS advertises non-default liveliness in SEDP and rejects leases with more
+than `2_147_483_647` whole seconds. Memory and DDS use these settings for
+matching only. They do not assert liveliness, emit liveliness heartbeats,
+enforce lease expiry, or report liveliness-changed or liveliness-lost events.
+
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `IncompatibleQoSEvents`. For a publisher
 and subscription with the same topic and type, an incompatible pair raises
@@ -592,8 +602,9 @@ unchanged. Call `publisher.take_offered_incompatible_qos()` or
 `total_count_change` and `last_policy_kind`. Each take clears only the
 change count and returns `None` if no new incompatibility occurred.
 When several policies conflict, the reported policy is the first of
-reliability, deadline and durability, in that order. Use `.rmw_id()` on
-the policy to get its Lyrical RMW value.
+reliability, liveliness, deadline and durability, in that order. Both
+liveliness kind and lease mismatches report `.Liveliness` (RMW value `8`).
+Use `.rmw_id()` on the policy to get its Lyrical RMW value.
 
 The [incompatible QoS probe](examples/typed_loopback/incompatible_qos_probe.blood)
 checks the event count and policy for one Fast DDS peer on slot 0.
@@ -601,6 +612,22 @@ Build it with `blood build typed_loopback.main -o .blood/typed-loopback`.
 Run `--incompatible-requested` alongside a best-effort String publisher, or `--incompatible-offered`
 alongside a reliable String subscription. Both use `/incompatible_qos_probe`
 on domain 0. Use a fresh network-isolated container for each direction.
+
+For liveliness, use the same topic, domain and reliable String peers. Each
+row is a separate `ros:lyrical-ros-base` container with `--network none` and
+`RMW_IMPLEMENTATION=rmw_fastrtps_cpp`. Start the stock command in the
+background and run the corresponding Blood probe:
+
+| Blood probe flag | Stock command and QoS options |
+| --- | --- |
+| `--incompatible-offered-kind` | `ros2 topic echo --no-daemon --qos-reliability reliable --qos-liveliness manual_by_topic /incompatible_qos_probe std_msgs/msg/String` |
+| `--incompatible-requested-kind` | `ros2 topic pub -r 10 --qos-reliability reliable --qos-liveliness automatic /incompatible_qos_probe std_msgs/msg/String '{data: stock}'` |
+| `--incompatible-offered-lease` | `ros2 topic echo --no-daemon --qos-reliability reliable --qos-liveliness-lease-duration-seconds 1 /incompatible_qos_probe std_msgs/msg/String` |
+| `--incompatible-requested-lease` | `ros2 topic pub -r 10 --qos-reliability reliable --qos-liveliness-lease-duration-seconds 2 /incompatible_qos_probe std_msgs/msg/String '{data: stock}'` |
+
+In all four probes against Lyrical with Fast DDS 3.6.3, Blood reported
+`Incompatible LIVELINESS: total_count=1, total_count_change=1` with no
+endpoint match or message delivery. The stock CLI also reported `LIVELINESS`.
 
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `MatchedEvents`. Call

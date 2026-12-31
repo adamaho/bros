@@ -63,6 +63,36 @@ test "typed endpoints count distinct incompatible QoS peers in both directions" 
     }
 }
 
+test "TimedMemory rejects both liveliness mismatches and delivers from a compatible publisher" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("liveliness", "/")?
+        let requested = QoS { liveliness: .ManualByTopic, liveliness_lease_duration_ns: .Some(10), ..QoS.default() }
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("data", requested)?
+        let weak = node.create_publisher<bros.std_msgs.msg.String>("data", QoS { liveliness: .Automatic, ..requested })?
+        let slow = node.create_publisher<bros.std_msgs.msg.String>("data", QoS {
+            liveliness_lease_duration_ns: .Some(11), ..requested
+        })?
+        let status = IncompatibleQoSStatus { total_count: 1, total_count_change: 1, last_policy_kind: .Liveliness }
+        assert weak.take_offered_incompatible_qos()? == .Some(status)
+        assert slow.take_offered_incompatible_qos()? == .Some(status)
+        assert reader.take_requested_incompatible_qos()? == .Some(IncompatibleQoSStatus {
+            total_count: 2, total_count_change: 2, last_policy_kind: .Liveliness,
+        })
+        assert reader.take_subscription_matched()?.is_none()
+        weak.publish(bros.std_msgs.msg.String { data: "weak" })?
+        slow.publish(bros.std_msgs.msg.String { data: "slow" })?
+        assert reader.take()?.is_none()
+
+        let compatible = node.create_publisher<bros.std_msgs.msg.String>("data", requested)?
+        assert reader.take_subscription_matched()? is .Some(status) && status.current_count == 1
+        assert compatible.take_publication_matched()? is .Some(status) && status.current_count == 1
+        assert compatible.take_offered_incompatible_qos()?.is_none()
+        assert reader.take_requested_incompatible_qos()?.is_none()
+        compatible.publish(bros.std_msgs.msg.String { data: "matched" })?
+        assert reader.take()? is .Some(message) && message.data == "matched"
+    }
+}
+
 test "typed matched events accumulate connections and disconnects until taken" {
     provide { std.sys.Clock.Test, Transport.TimedMemory } {
         let node = Node.new("matches", "/")?

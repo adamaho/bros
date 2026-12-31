@@ -12,12 +12,22 @@ pub enum Durability {
     TransientLocal,
 }
 
+/// Endpoint liveliness kind, ordered from weakest to strongest in DDS.
+@derive(Copy, std.Eq, std.Ord)
+pub enum Liveliness {
+    Automatic,
+    /// DDS-only kind; ROS 2 Lyrical exposes Automatic and ManualByTopic.
+    ManualByParticipant,
+    ManualByTopic,
+}
+
 /// A policy that can reject a match between the QoS profiles supported here.
 @derive(Copy, std.Eq)
 pub enum QoSPolicyKind {
     Durability,
     Deadline,
     Reliability,
+    Liveliness,
 }
 
 /// The ROS 2 Lyrical `rmw_qos_policy_kind_t` value for this policy.
@@ -25,6 +35,7 @@ pub fn QoSPolicyKind.rmw_id(kind: QoSPolicyKind) -> u32 {
     match kind {
         .Durability => 1 << 1,
         .Deadline => 1 << 2,
+        .Liveliness => 1 << 3,
         .Reliability => 1 << 4,
     }
 }
@@ -42,6 +53,11 @@ pub struct QoS {
     /// Offered or requested maximum interval between samples in nanoseconds.
     /// None is the infinite default. Used for matching and TimedMemory deadline events.
     pub deadline_ns: Option<u64> = .None,
+    /// Effective DDS kind for matching. Automatic is the middleware default.
+    pub liveliness: Liveliness = .Automatic,
+    /// Maximum interval between liveliness assertions in nanoseconds. None is
+    /// infinite. Used only for matching; transports do not enforce the lease.
+    pub liveliness_lease_duration_ns: Option<u64> = .None,
 }
 
 /// ROS 2 Lyrical `rmw_qos_profile_default`.
@@ -68,17 +84,24 @@ pub fn qos_check_compatible(offered: QoS, requested: QoS) -> bool {
 /// The highest-priority incompatible policy, or None if the offer satisfies the request.
 pub fn qos_incompatible_policy(offered: QoS, requested: QoS) -> Option<QoSPolicyKind> {
     // Lyrical's Fast DDS picks the highest DDS policy ID before rmw_fastrtps
-    // translates it to the RMW kind: reliability (11), deadline (4), durability (2).
+    // translates it to RMW: reliability (11), liveliness (8), deadline (4), durability (2).
     if offered.reliability is .BestEffort && requested.reliability is .Reliable {
         return .Some(.Reliability)
     }
-    if requested.deadline_ns is .Some(requested_ns) {
-        if !(offered.deadline_ns is .Some(offered_ns) && offered_ns <= requested_ns) {
-            return .Some(.Deadline)
-        }
+    if offered.liveliness < requested.liveliness
+        || !qos_duration_compatible(offered.liveliness_lease_duration_ns, requested.liveliness_lease_duration_ns) {
+        return .Some(.Liveliness)
+    }
+    if !qos_duration_compatible(offered.deadline_ns, requested.deadline_ns) {
+        return .Some(.Deadline)
     }
     if offered.durability is .Volatile && requested.durability is .TransientLocal {
         return .Some(.Durability)
     }
     .None
+}
+
+priv fn qos_duration_compatible(offered: Option<u64>, requested: Option<u64>) -> bool {
+    let .Some(requested_ns) = requested else { return true }
+    offered is .Some(offered_ns) && offered_ns <= requested_ns
 }

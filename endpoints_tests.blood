@@ -45,6 +45,8 @@ test "SEDP QoS defaults can be overridden and locators may be absent" {
     assert reader.durability is .Volatile
     assert reader.lifespan_ns.is_none()
     assert reader.deadline_ns.is_none()
+    assert reader.liveliness is .Automatic
+    assert reader.liveliness_lease_duration_ns.is_none()
     assert reader.unicast.is_empty()
     assert (try decode_sedp(subscription, .Publication)).is_err()
 
@@ -56,7 +58,7 @@ test "SEDP QoS defaults can be overridden and locators may be absent" {
     assert writer.deadline_ns.is_none()
     assert writer.history is .Unknown
     assert writer.liveliness is .Automatic
-    assert writer.liveliness_lease_ns.is_none()
+    assert writer.liveliness_lease_duration_ns.is_none()
     assert writer.type_description_hash.is_none()
     assert writer.unicast.is_empty()
 
@@ -81,7 +83,7 @@ test "SEDP retains advertised history, liveliness, and ROS topic type hash" {
     let endpoint = decode_sedp(payload, .Publication)?
     assert endpoint.history is .KeepLast { depth: 21 }
     assert endpoint.liveliness is .ManualByTopic
-    assert endpoint.liveliness_lease_ns == .Some(3_500_000_000)
+    assert endpoint.liveliness_lease_duration_ns == .Some(3_500_000_000)
     assert endpoint.type_description_hash == .Some("RIHS01_df668c740482bbd48fb39d76a70dfd4bd59db1288021743503259e948f6b1a18")
 
     let unknown = sedp_chatter_fixture(0x03)
@@ -90,8 +92,8 @@ test "SEDP retains advertised history, liveliness, and ROS topic type hash" {
     unknown.push_bytes(b"\x2c\x00\x10\x00\x0b\x00\x00\x00typehash=x;\0\x01\x00\x00\x00")
     let endpoint = decode_sedp(unknown, .Publication)?
     assert endpoint.history is .Unknown
-    assert endpoint.liveliness is .Unknown
-    assert endpoint.liveliness_lease_ns.is_none()
+    assert endpoint.liveliness is .ManualByParticipant
+    assert endpoint.liveliness_lease_duration_ns.is_none()
     assert endpoint.type_description_hash.is_none()
 }
 
@@ -144,6 +146,35 @@ test "SEDP rejects malformed and duplicate deadline parameters" {
         let payload = sedp_chatter_fixture(0x03)
         payload.push_bytes(parameters)
         payload.push_bytes(b"\x01\x00\x00\x00")
+        assert (try decode_sedp(payload, .Publication)).is_err()
+    }
+}
+
+test "SEDP decodes liveliness kind, ignores alignment padding and recognizes the infinite lease" {
+    let publication = sedp_chatter_fixture(0x03)
+    publication.push_bytes(b"\x1b\0\x0c\0\x02\xaa\xbb\xcc\xff\xff\xff\x7f\xff\xff\xff\xff\x01\0\0\0")
+    let writer = decode_sedp(publication, .Publication)?
+    assert writer.liveliness is .ManualByTopic
+    assert writer.liveliness_lease_duration_ns.is_none()
+
+    let subscription = sedp_chatter_fixture(0x04)
+    subscription.push_bytes(b"\x1b\0\x0c\0\x01\0\0\0\x02\0\0\0\x05\0\0\x80\x01\0\0\0")
+    let reader = decode_sedp(subscription, .Subscription)?
+    assert reader.liveliness is .ManualByParticipant
+    assert reader.liveliness_lease_duration_ns == .Some(2_500_000_001)
+}
+
+test "SEDP rejects malformed and duplicate liveliness parameters" {
+    let invalid_parameters: Vec<[u8]> = [
+        b"\x1b\0\x08\0\0\0\0\0\0\0\0\0", // Wrong size.
+        b"\x1b\0\x0c\0\x03\0\0\0\0\0\0\0\0\0\0\0", // Unknown kind.
+        b"\x1b\0\x0c\0\0\0\0\0\xff\xff\xff\xff\0\0\0\0", // Negative seconds.
+        b"\x1b\0\x0c\0\0\0\0\0\xff\xff\xff\x7f\xff\xff\xff\xff\x1b\0\x0c\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    ]
+    for parameters in invalid_parameters {
+        let payload = sedp_chatter_fixture(0x03)
+        payload.push_bytes(parameters)
+        payload.push_bytes(b"\x01\0\0\0")
         assert (try decode_sedp(payload, .Publication)).is_err()
     }
 }
