@@ -81,6 +81,57 @@ test "quoted values and homogeneous arrays preserve ROS types" {
     assert parse(text, "/initial_params_node")?.is_empty()
 }
 
+test "Lyrical YAML wildcard selectors match whole path tokens in document order" {
+    let text = """
+        /*:
+          ros__parameters:
+            mode: 1
+        "/**/probe":
+          ros__parameters:
+            mode: 2
+        /a/b/probe:
+          ros__parameters:
+            mode: 3
+        /a:
+          '**':
+            probe:
+              ros__parameters:
+                nested: true
+        "**":
+          ros__parameters:
+            global: true
+        """
+    let root = parse(text, "/probe")?
+    assert root.len() == 3
+    assert root[0].value is .Integer(1)
+    assert root[1].value is .Integer(2)
+    assert root[2].name == "global"
+
+    let deep = parse(text, "/a/b/probe")?
+    assert deep.len() == 4
+    assert deep[0].value is .Integer(2)
+    assert deep[1].value is .Integer(3)
+    assert deep[2].name == "nested"
+    assert deep[3].name == "global"
+
+    let other = parse(text, "/ab/probe_extra")?
+    assert other.len() == 1
+    assert other[0].name == "global"
+}
+
+test "Lyrical YAML selector wildcards can mix, repeat and consume zero tokens" {
+    let text = "/a/**/b/*/**/probe/**:\n  ros__parameters:\n    matched: true\n"
+    for name in ["/a/b/x/probe", "/a/x/a/b/z/c/probe/t", "/a/b/b/z/probe/t"] {
+        assert parse(text, name)?.len() == 1
+    }
+    for name in ["/a/b/probe", "/a/b/x/probe_extra", "/ab/b/x/probe", "/z/a/b/x/probe"] {
+        assert parse(text, name)?.is_empty()
+    }
+    let trailing = "/a/**:\n  ros__parameters:\n    matched: true\n"
+    assert parse(trailing, "/a")?.len() == 1
+    assert parse(trailing, "/ab")?.is_empty()
+}
+
 test "invalid or unsupported parameter YAML reports the file line" {
     for value in ["[]", "[true, 1]", "[1, 2.0]", "[1,,2]", "[[1]]", "[1", "null",
         "plain", "!tag 1", "&anchor 1", "*alias", "|", "{a: 1}", "012", "1e", "1e999",
@@ -98,8 +149,12 @@ test "invalid or unsupported parameter YAML reports the file line" {
         is .Err(.InvalidFile { line: 5, .. })
     assert (try parse("node:\n  ros__parameters: {}\n---\nnode:\n  ros__parameters: {}", "node"))
         is .Err(.InvalidFile { line: 3, .. })
-    assert (try parse("/**:\n  ros__parameters:\n    a: 1", "node"))
-        is .Err(.InvalidFile { line: 1, .. })
+    for scope in ["*/probe", "/pro*", "/***", "/a/**/", "/a//**", "//**"] {
+        let text = "$scope:\n  ros__parameters:\n    a: 1"
+        assert (try parse(text, "node")) is .Err(.InvalidFile { line: 1, .. })
+    }
+    assert (try parse("/**:\n  ros__parameters:\n    unquoted*: 1", "node"))
+        is .Err(.InvalidFile { line: 3, .. })
     assert (try parse("node:\n  ros__parameters: {}", "/**")) is .Err(.InvalidSelector)
     assert (try parse("node:\n  ros__parameters: {}", "//node")) is .Err(.InvalidSelector)
     assert parse("node:\n  ros__parameters: {}", "node")?.is_empty()

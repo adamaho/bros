@@ -123,6 +123,38 @@ test "context uses stock Lyrical precedence for mixed YAML and CLI selectors" {
     }
 }
 
+test "context applies Lyrical YAML wildcard groups in first appearance order after remapping" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/wild.yaml", "/**/probe:\n  ros__parameters:\n    rate: 10\n")?
+        std.sys.write_text("/update.yaml", "/**/probe:\n  ros__parameters:\n    rate: 20\n")?
+        std.sys.write_text("/relative.yaml", "'**/probe':\n  ros__parameters:\n    rate: 30\n")?
+        std.sys.write_text("/exact.yaml", "/a/b/probe:\n  ros__parameters:\n    rate: 40\n")?
+        std.sys.write_text("/global.yaml", "/**:\n  ros__parameters:\n    rate: 60\n")?
+        std.sys.write_text("/relative-global.yaml", "'**':\n  ros__parameters:\n    rate: 70\n")?
+        let cases: Vec<(Vec<str>, i64)> = [
+            (["--params-file", "/wild.yaml", "--params-file", "/exact.yaml"], 40),
+            (["--params-file", "/exact.yaml", "--params-file", "/wild.yaml"], 10),
+            (["--params-file", "/wild.yaml", "-p", "rate:=50", "--params-file", "/update.yaml"], 50),
+            (["--params-file", "/wild.yaml", "--params-file", "/update.yaml"], 20),
+            (["--params-file", "/wild.yaml", "--params-file", "/relative.yaml", "--params-file", "/update.yaml"], 30),
+            // Unscoped CLI and /** update one group; '**' is a separate group.
+            (["-p", "rate:=50", "--params-file", "/exact.yaml", "--params-file", "/global.yaml"], 40),
+            (["--params-file", "/global.yaml", "--params-file", "/exact.yaml", "-p", "rate:=50"], 40),
+            (["-p", "rate:=50", "--params-file", "/exact.yaml", "--params-file", "/relative-global.yaml"], 70),
+        ]
+        for (args, expected) in cases {
+            let argv: Vec<str> = ["--ros-args", "-r", "old:__node:=probe", "-r", "probe:__ns:=/a/b"]
+            argv.append_cloned(args)
+            let context = Context.init_with_files(argv)?
+            defer context.close()
+            let node = context.create_node("old", "/")?
+            let .Integer(rate) = node.declare_parameter("rate", .Integer(0), parameters.Descriptor {})?
+                else { assert false; return }
+            assert rate == expected
+        }
+    }
+}
+
 test "context initialization reports unreadable and invalid parameter files before creating nodes" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/encoding.yaml", [255])?

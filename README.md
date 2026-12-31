@@ -22,8 +22,16 @@ offline using `Transport.Memory`. Nodes support exact topic remapping and
 local parameter declarations, reads and atomic updates. `--ros-args -p`
 and `--param` can override declaration defaults for the remapped node.
 Use `Context.init_with_files` with an injected `std.sys.Fs` to load
-`--params-file` at initialization. The YAML reader supports exact node
-selectors and requires quotes around string values.
+`--params-file` at initialization. YAML node selectors match the remapped
+fully qualified name. Use `*` for one slash-delimited token (for example,
+`/robot/*`) and `**` for zero or more (for example, `/**/driver`). Wildcards
+must occupy a whole token. Quote mapping keys that start with `*`, such as
+`'**'`, and quote string values.
+
+Exact and wildcard selectors have equal precedence: matching groups apply in
+order of first appearance across `--params-file` and `-p`, with the last
+assignment within each group winning. Relative and absolute spellings form
+separate groups. An unscoped `-p` assignment shares the `/**` group.
 The memory transport supports volatile queues, transient-local KeepLast replay and
 reliability matching. Use `bros.Transport.TimedMemory()` with an injected
 `std.sys.Clock` to expire queued and retained samples by publisher lifespan.

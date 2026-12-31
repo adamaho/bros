@@ -22,27 +22,59 @@ priv struct Document {
     cursor: u64 = 0
 }
 
-/// Read one ROS 2 parameter document. Match the exact node path (with or
-/// without a leading slash), and return its parameters in file order.
+/// Read one ROS 2 parameter document for a concrete node path (with or
+/// without a leading slash). Return parameters from all matching exact and
+/// wildcard selectors in file order.
 /// Nested node mappings join with `/`; nested parameter mappings join with `.`.
 /// Missing selectors return an empty list. All node sections are validated.
 ///
 /// Supports block mappings, finite decimal numbers, ROS booleans, single-line
 /// quoted strings, and nonempty homogeneous block or single-line flow arrays.
 /// Double quotes support JSON escapes; single quotes support doubled quotes.
-/// Wildcards, tags, anchors, aliases, and other general YAML constructs are
-/// outside this subset.
+/// Tags, anchors, aliases, and other general YAML constructs are outside this subset.
 pub fn parse(text: str, selector: str) -> Vec<bros.parameters.Parameter> fails { Error } {
     let full_selector = if selector.starts_with("/") { selector.clone() } else { "/$selector" }
     if !is_node_path(full_selector) { fail .InvalidSelector }
     let nodes = parse_document(text)?
     let result: Vec<bros.parameters.Parameter> = []
     nodes.for_each { scope, entries =>
-        if scope == full_selector || scope == full_selector[1..full_selector.len()] {
+        if matches_node(scope, full_selector) {
             result.append_cloned(entries)
         }
     }
     result
+}
+
+/// Match a validated file selector against a concrete absolute node path.
+pub fn matches_node(scope: str, node_path: str) -> bool {
+    if !node_path.starts_with("/") { return false }
+    let node = node_path[1..node_path.len()]
+    let start: u64 = if scope.starts_with("/") { 1 } else { 0 }
+    let pattern = scope[start..scope.len()]
+    if pattern == "**" { return true }
+    if !pattern.contains("*") { return pattern == node }
+    // The leading slash leaves an empty first token in an absolute path.
+    let tokens = node_path.split("/")
+    let token_count = tokens.len() - 1
+    let segments = scope.split("/")
+    let matches = Vec.filled(tokens.len(), false)
+    matches[0] = true
+    for index in start..segments.len() {
+        let segment = segments[index]
+        // matches[n] records whether the pattern so far covers n node tokens.
+        if segment == "**" {
+            for n in 1..=token_count {
+                matches[n] = matches[n] || matches[n - 1]
+            }
+        } else {
+            for offset in 0..token_count {
+                let n = token_count - offset
+                matches[n] = matches[n - 1] && (segment == "*" || segment == tokens[n])
+            }
+            matches[0] = false
+        }
+    }
+    matches[token_count]
 }
 
 /// Read and validate the file once, retaining selectors in document order.
@@ -119,7 +151,19 @@ priv fn is_node_path(path: str) -> bool {
         (try bros.validate_node_name(path[(slash + 1)..path.len()])).is_ok()
 }
 
-priv fn read_entry(row: Line) -> Entry fails { Error } {
+priv fn is_node_selector(path: str) -> bool {
+    if !path.contains("*") { return is_node_path(path) }
+    let segments = path.split("/")
+    for index in 1..segments.len() {
+        let segment = segments[index]
+        if segment != "*" && segment != "**" && !(try bros.validate_node_name(segment)).is_ok() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_entry(row: Line, node_key: bool = false) -> Entry fails { Error } {
     let text = row.text
     let quoted = text.starts_with("'") || text.starts_with("\"")
     let key_end = if quoted {
@@ -140,9 +184,12 @@ priv fn read_entry(row: Line) -> Entry fails { Error } {
         fail .InvalidFile { line: row.number, reason: "empty mapping key" }
     }
     if !quoted {
+        // A leading star is a YAML alias indicator, even in a node mapping.
+        let allow_star = node_key && !key.starts_with("*")
         for at in 0..key.len() {
             let b = key.byte(at)
-            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' && b != '/' {
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' && b != '/' &&
+                !(allow_star && b == '*') {
                 fail .InvalidFile { line: row.number, reason: "unsupported unquoted mapping key" }
             }
         }
@@ -162,7 +209,7 @@ priv fn read_nodes(mut doc: Document, prefix: str, mut nodes: Map<str, Vec<bros.
     while doc.cursor < doc.lines.len() && doc.lines[doc.cursor].indent >= indent {
         let row = doc.lines[doc.cursor]
         check_mapping_row(row, indent, depth)?
-        let entry = read_entry(row)?
+        let entry = read_entry(row, true)?
         doc.cursor += 1
         if !keys.insert(entry.key.clone()) {
             fail .InvalidFile { line: row.number, reason: "duplicate mapping key" }
@@ -189,8 +236,8 @@ priv fn read_nodes(mut doc: Document, prefix: str, mut nodes: Map<str, Vec<bros.
                 "$prefix/${entry.key}"
             }
             let absolute_path = if path.starts_with("/") { path.clone() } else { "/$path" }
-            if !(depth == 0 && path == "/") && !is_node_path(absolute_path) {
-                fail .InvalidFile { line: row.number, reason: "expected an exact ROS node or namespace path" }
+            if !(depth == 0 && path == "/") && !is_node_selector(absolute_path) {
+                fail .InvalidFile { line: row.number, reason: "expected a ROS node selector or namespace path" }
             }
             if !entry.value.is_empty() || !has_child(doc, row) {
                 fail .InvalidFile { line: row.number, reason: "expected a nested node or ros__parameters mapping" }
