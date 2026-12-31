@@ -71,6 +71,7 @@ Publish types:
 Publish options:
   -w, --wait-matching-subscriptions COUNT
   --max-wait-time-secs SECONDS
+  --keep-alive N (seconds after the last message, 0 to 60)
   --discover-peers (defaults to local slot 9; cannot be combined with --peer-slot)
 
 For topic hz, bw, and delay, --discover-peers replaces --peer-slot and uses
@@ -112,10 +113,12 @@ priv struct Publication {
     times: u64,
     wait_matches: Option<u64>,
     match_timeout_ns: u64,
+    keep_alive_ns: Option<u64>,
 }
 
 priv const PUB_MATCH_TIMEOUT_NS: u64 = 10_000_000_000
 priv const PUB_MAX_WAIT_SECONDS: u64 = 60
+priv const PUB_MAX_KEEP_ALIVE_SECONDS: u64 = 60
 
 priv enum Action {
     DiscoverEcho { output: EchoOutput, adapt_qos: bool, input_name: str },
@@ -456,6 +459,7 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
     let times: Option<u64> = .None
     let wait_matches: Option<u64> = .None
     let match_timeout_ns: Option<u64> = .None
+    let keep_alive_ns: Option<u64> = .None
     while at < args.len() {
         let flag = args[at]
         if !publishing && is_timeout_option(flag) {
@@ -520,6 +524,18 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
                 match_timeout_ns = .Some((seconds * 1_000_000_000.0).to_u64())
                 at += 1
             },
+            _ if publishing && keep_alive_ns.is_none() && (flag == "--keep-alive" || flag.starts_with("--keep-alive=")) => {
+                let error = UsageError { message: "--keep-alive requires seconds from 0 to $PUB_MAX_KEEP_ALIVE_SECONDS" }
+                let value = if flag == "--keep-alive" {
+                    if at == args.len() { fail error }
+                    let value = args[at]
+                    at += 1
+                    value
+                } else { flag[13..flag.len()] }
+                let seconds = std.num.parse_f64(value.trim()) catch { std.Malformed { .. } => fail error }
+                if !seconds.is_finite() || seconds < 0.0 || seconds > PUB_MAX_KEEP_ALIVE_SECONDS.to_f64() { fail error }
+                keep_alive_ns = .Some((seconds * 1_000_000_000.0).to_u64())
+            },
             _ => fail UsageError { message: "unexpected or repeated option: $flag" },
         }
     }
@@ -560,7 +576,9 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
         if wait_matches.is_none() && (once || match_timeout_ns.is_some()) { wait_matches = .Some(1) }
         let input: Option<str> = if has_yaml { .Some(args[4].clone()) } else { .None }
         let message = parse_publish_message(args[3], input)?
-        Action.Publish(Publication { message, rate, times, wait_matches, match_timeout_ns: match_timeout_ns ?? PUB_MATCH_TIMEOUT_NS })
+        Action.Publish(Publication {
+            message, rate, times, wait_matches, match_timeout_ns: match_timeout_ns ?? PUB_MATCH_TIMEOUT_NS, keep_alive_ns,
+        })
     } else {
         if !once && echo_timeout_ns.is_none() {
             fail UsageError { message: "topic echo requires --once or --timeout" }
