@@ -2,10 +2,63 @@
 
 `bros.tf.FrameGraphServer` serves snapshots of the supplied `bros.tf.Buffer`
 using the installed `tf2_msgs/srv/FrameGraph` binding. This example fills the
-buffer from `/tf` and `/tf_static` and serves `/tf2_frames`. It uses domain 0:
-service slot 1, listener slot 2, and a stock peer on slot 0. Its fixed loopback
-routing is for this example; publishers and callers run sequentially below
-so each can take slot 0.
+buffer from `/tf` and `/tf_static` and serves `/tf2_frames`. The default mode
+uses domain 0: service slot 1, listener slot 2, and a stock peer on slot 0.
+In the stock comparison, publishers and callers run sequentially so each
+can take slot 0.
+
+### Live Burger simulator
+
+Use `--burger` to listen to the separate `burger_udp` simulator on slot 1.
+The listener stays on slot 2; the service moves to slot 4 and accepts the
+Blood client on slot 3 and stock Fast DDS on slot 0. The simulator starts
+first so the listener gets the already published `/tf_static` via
+transient-local replay. The robot remains stationary throughout the demo.
+
+```sh
+mkdir -p .blood/frame-graph
+blood build burger_udp.main -o .blood/frame-graph/burger-udp
+blood build frame_graph_server.main -o .blood/frame-graph/server
+blood build frame_graph_client.main -o .blood/frame-graph/client
+docker run --rm --init --pull never --network none \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/frame-graph:/demo:ro" \
+  ros@sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5 bash -ec '
+    /demo/burger-udp --multi-peer &
+    burger=$!
+    sleep 0.5
+    /demo/server --burger &
+    server=$!
+    trap "kill $server $burger 2>/dev/null || true" EXIT
+    sleep 2
+    /demo/client --burger
+    for call in 1 2; do
+      timeout 3s ros2 service call --timeout 2 /tf2_frames tf2_msgs/srv/FrameGraph "{}"
+    done
+    wait "$burger"
+  '
+```
+
+The Blood client checks two snapshots for all four edges, their retained
+rates and timestamps, and an advancing `most_recent_transform` for
+`odom` → `base_footprint`. In the stock CLI's `frame_yaml` responses,
+look for the same relationships and the advancing dynamic stamp:
+
+| Child | Parent | Reported rate |
+| --- | --- | ---: |
+| `base_footprint` | `odom` | about 50 Hz |
+| `base_link` | `base_footprint` | 10000 Hz (static) |
+| `base_scan` | `base_link` | 10000 Hz (static) |
+| `imu_link` | `base_link` | 10000 Hz (static) |
+
+TF2's static rate is a sentinel with zero oldest and latest stamps and
+zero buffer length. The dynamic rate counts both endpoints of the retained
+time interval, so it can be slightly above 50 Hz. FrameGraph reports
+transform timestamps rather than positions or orientations.
+
+In one isolated run, both callers returned all four edges. The dynamic stamp
+advanced from 2.80 to 3.30 s for the Blood client and from 4.32 to 5.24 s for
+the stock calls. The reported dynamic rate was 50.23–50.51 Hz.
 
 ### Stock Lyrical comparison
 

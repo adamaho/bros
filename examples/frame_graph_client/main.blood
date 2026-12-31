@@ -5,10 +5,8 @@ priv const POLL_MS: i64 = 10
 
 priv struct ProbeError { message: str }
 
-priv fn request_frames() -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random }
-    fails { bros.TransportError, bros.services.Error, std.Malformed, ProbeError } {
-    let client = bros.services.SerializedClient.open(0, 3, 0, 0, "/tf2_frames", "tf2_msgs/srv/FrameGraph", 1)?
-    defer client.close()
+priv fn request_frames(mut client: bros.services.SerializedClient) -> str needs { std.sys.Net, std.sys.Clock }
+    fails { bros.services.Error, std.Malformed, ProbeError } {
     let timer = std.time.Timer.start()
     while !client.poll()? && timer.elapsed_ns() < WAIT_NS {
         std.sys.Clock.sleep(std.time.millis(POLL_MS))
@@ -27,14 +25,80 @@ priv fn request_frames() -> str needs { std.sys.Net, std.sys.Clock, std.sys.Rand
     fail ProbeError { message: "/tf2_frames reply timed out" }
 }
 
+priv fn field(doc: yaml.Doc, edge: yaml.NodeId, child: str, key: str) -> str fails { ProbeError } {
+    if doc.get(edge, key) is .Some(node) {
+        if doc.as_str(node) is .Some(value) { return value }
+    }
+    fail ProbeError { message: "$child: missing $key" }
+}
+
+priv fn burger_stamp(frame_yaml: str) -> f64 fails { ProbeError, yaml.Error, std.Malformed } {
+    let doc = yaml.Doc.parse(frame_yaml)?
+    let .Some(root) = doc.root_id() else { fail ProbeError { message: "empty FrameGraph reply" } }
+    if doc.pair_count(root) != 4 {
+        fail ProbeError { message: "expected four Burger edges, got: $frame_yaml" }
+    }
+    let stamp: f64 = 0.0
+    for (child, parent) in [
+        ("base_footprint", "odom"),
+        ("base_link", "base_footprint"),
+        ("base_scan", "base_link"),
+        ("imu_link", "base_link"),
+    ] {
+        let .Some(edge) = doc.get(root, child) else { fail ProbeError { message: "missing $child" } }
+        if field(doc, edge, child, "parent")? != parent {
+            fail ProbeError { message: "expected $parent → $child" }
+        }
+        let rate = std.num.parse_f64(field(doc, edge, child, "rate")?)?
+        let oldest = std.num.parse_f64(field(doc, edge, child, "oldest_transform")?)?
+        let latest = std.num.parse_f64(field(doc, edge, child, "most_recent_transform")?)?
+        let length = std.num.parse_f64(field(doc, edge, child, "buffer_length")?)?
+        if child == "base_footprint" {
+            // TF2 counts both ends of the 20 ms sample interval in its rate.
+            if !(rate >= 48.0 && rate <= 54.0 && oldest > 0.0 && length >= 0.5 &&
+                (latest - oldest - length).abs() < 0.001) {
+                fail ProbeError { message: "$child: expected a live 50 Hz history, got $rate Hz ($oldest–$latest s, length $length s)" }
+            }
+            stamp = latest
+        } else if rate != 10_000.0 || oldest != 0.0 || latest != 0.0 || length != 0.0 {
+            fail ProbeError { message: "$child: expected static transform statistics" }
+        }
+    }
+    stamp
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let args = std.os.args()
+        let burger = args.len() == 1 && args[0] == "--burger"
+        if !args.is_empty() && !burger {
+            std.sys.Stdio.eprintln("Usage: frame_graph_client [--burger]")
+            return 2
+        }
         try {
-            let yaml = request_frames()?
-            if !yaml.contains("probe_base: \n  parent: 'probe_map'\n") {
-                fail ProbeError { message: "expected probe_map → probe_base, got: $yaml" }
+            let client = if burger {
+                bros.services.SerializedClient.open_owned(0, 3, 4, 4, "/tf2_frames", "tf2_msgs/srv/FrameGraph", 1,
+                    bros.EndpointOwner { name: "frame_graph_client", node_namespace: "/" })?
+            } else {
+                bros.services.SerializedClient.open(0, 3, 0, 0, "/tf2_frames", "tf2_msgs/srv/FrameGraph", 1)?
             }
-            std.sys.Stdio.write_out(yaml)?
+            defer client.close()
+            let first = request_frames(mut client)?
+            if burger {
+                let first_stamp = burger_stamp(first)?
+                std.sys.Clock.sleep(std.time.millis(500))
+                let second = request_frames(mut client)?
+                let second_stamp = burger_stamp(second)?
+                if second_stamp <= first_stamp {
+                    fail ProbeError { message: "odom → base_footprint did not update: $first_stamp → $second_stamp s" }
+                }
+                std.sys.Stdio.write_out("$first\n$second")?
+            } else {
+                if !first.contains("probe_base: \n  parent: 'probe_map'\n") {
+                    fail ProbeError { message: "expected probe_map → probe_base, got: $first" }
+                }
+                std.sys.Stdio.write_out(first)?
+            }
             0
         } catch {
             ProbeError { message } | bros.TransportError.Backend { message } => {
@@ -42,7 +106,11 @@ pub fn main() -> u8 {
                 1
             },
             std.Malformed { at } => {
-                std.sys.Stdio.eprintln("frame_graph_client: invalid reply CDR at byte $at")
+                std.sys.Stdio.eprintln("frame_graph_client: invalid reply data at byte $at")
+                1
+            },
+            yaml.Error { line, col, msg, .. } => {
+                std.sys.Stdio.eprintln("frame_graph_client: invalid reply YAML at $line:$col: $msg")
                 1
             },
             _ => {

@@ -4,6 +4,9 @@ This Blood probe calls the `/tf2_frames` service exposed by stock Lyrical
 `tf2_tools/view_frames`. It checks that the response describes a static
 `probe_map` → `probe_base` transform published by stock `tf2_ros`.
 
+Use `--burger` to call the [live Burger FrameGraph server](../frame_graph_server/README.md#live-burger-simulator)
+and verify topology, rates, and an advancing dynamic transform stamp.
+
 ```sh
 mkdir -p .blood
 blood build frame_graph_client.main -o .blood/frame_graph_client
