@@ -1,0 +1,146 @@
+namespace bros.actions
+
+/// Goal identity and server acceptance stamp, as in `action_msgs/msg/GoalInfo`.
+@derive(Copy)
+pub struct GoalInfo {
+    pub goal_id: [u8; 16]
+    pub stamp: bros.builtin_interfaces.msg.Time
+}
+
+@derive(Copy)
+pub struct RegisteredGoal {
+    pub info: GoalInfo
+    pub status: GoalStatus
+}
+
+@derive(Copy)
+pub enum DuplicateGoal {
+    DuplicateGoalId,
+}
+
+/// Return codes from ROS 2 Lyrical `action_msgs/srv/CancelGoal`.
+@derive(Copy)
+pub enum CancelReturnCode {
+    None,
+    Rejected,
+    UnknownGoalId,
+    GoalTerminated,
+}
+
+pub fn CancelReturnCode.to_i8(code: CancelReturnCode) -> i8 {
+    match code {
+        .None => 0,
+        .Rejected => 1,
+        .UnknownGoalId => 2,
+        .GoalTerminated => 3,
+    }
+}
+
+pub struct CancelSelection {
+    pub return_code: CancelReturnCode
+    pub candidates: Vec<GoalInfo>
+}
+
+pub struct CancelGoalResponse {
+    pub return_code: CancelReturnCode
+    pub goals_canceling: Vec<GoalInfo>
+}
+
+/// The goals known to one local action server, in acceptance order.
+pub struct GoalRegistry {
+    priv goals: Vec<RegisteredGoal>
+}
+
+pub fn GoalRegistry.new() -> GoalRegistry {
+    GoalRegistry { goals: [] }
+}
+
+priv fn goal_index(registry: GoalRegistry, goal_id: [u8; 16]) -> Option<u64> {
+    registry.goals.find_index { goal => goal.info.goal_id == goal_id }
+}
+
+/// Registers an accepted goal with its server-assigned stamp.
+pub fn GoalRegistry.accept(mut registry: GoalRegistry, info: GoalInfo) fails { DuplicateGoal } {
+    if goal_index(registry, info.goal_id).is_some() { fail .DuplicateGoalId }
+    registry.goals.push(RegisteredGoal { info, status: .Accepted })
+}
+
+pub fn GoalRegistry.get(registry: GoalRegistry, goal_id: [u8; 16]) -> Option<RegisteredGoal> {
+    if goal_index(registry, goal_id) is .Some(index) {
+        return .Some(registry.goals[index])
+    }
+    .None
+}
+
+pub fn GoalRegistry.transition(mut registry: GoalRegistry, goal_id: [u8; 16], event: GoalEvent)
+    -> GoalStatus fails { NotFound, GoalTransitionError } {
+    let .Some(index) = goal_index(registry, goal_id) else { fail std.NotFound {} }
+    let status = registry.goals[index].status.transition(event)?
+    registry.goals[index].status = status
+    status
+}
+
+priv const ZERO_GOAL_ID: [u8; 16] = [0; 16]
+
+priv fn stamp_nanoseconds(stamp: bros.builtin_interfaces.msg.Time) -> i64 {
+    stamp.sec.to_i64() * 1_000_000_000 + stamp.nanosec.to_i64()
+}
+
+priv fn can_cancel(goal: RegisteredGoal) -> bool {
+    (try goal.status.transition(.CancelGoal)).is_ok()
+}
+
+priv fn select_cancel_indices(registry: GoalRegistry, request: GoalInfo)
+    -> (CancelReturnCode, Vec<u64>) {
+    let cutoff = stamp_nanoseconds(request.stamp)
+    if request.goal_id != ZERO_GOAL_ID && cutoff == 0 {
+        let .Some(index) = goal_index(registry, request.goal_id) else {
+            return (.UnknownGoalId, [])
+        }
+        // Lyrical reports this for any non-cancelable exact match, including Canceling.
+        if !can_cancel(registry.goals[index]) {
+            return (.GoalTerminated, [])
+        }
+        return (.None, [index])
+    }
+
+    let all = cutoff == 0
+    let indices: Vec<u64> = []
+    for index in 0..registry.goals.len() {
+        let goal = registry.goals[index]
+        if (all || stamp_nanoseconds(goal.info.stamp) <= cutoff ||
+            goal.info.goal_id == request.goal_id) && can_cancel(goal) {
+            indices.push(index)
+        }
+    }
+    (.None, indices)
+}
+
+/// Selects Lyrical `rcl_action_process_cancel_request` candidates without changing any status.
+pub fn GoalRegistry.select_cancel(registry: GoalRegistry, request: GoalInfo) -> CancelSelection {
+    let (return_code, indices) = select_cancel_indices(registry, request)
+    let candidates = Vec.with_capacity<GoalInfo>(indices.len())
+    for index in indices {
+        candidates.push(registry.goals[index].info)
+    }
+    CancelSelection { return_code, candidates }
+}
+
+/// Applies the server's cancellation policy to each candidate and returns the service response.
+pub fn GoalRegistry.cancel(mut registry: GoalRegistry, request: GoalInfo, accept: (GoalInfo) -> bool)
+    -> CancelGoalResponse {
+    let (return_code, indices) = select_cancel_indices(registry, request)
+    let had_candidates = !indices.is_empty()
+    let goals_canceling = Vec.with_capacity<GoalInfo>(indices.len())
+    for index in indices {
+        let info = registry.goals[index].info
+        if accept(info) {
+            registry.goals[index].status = .Canceling
+            goals_canceling.push(info)
+        }
+    }
+    if had_candidates && goals_canceling.is_empty() {
+        return_code = .Rejected
+    }
+    CancelGoalResponse { return_code, goals_canceling }
+}

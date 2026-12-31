@@ -1,0 +1,163 @@
+namespace bros.actions
+
+priv fn registry_goal(id: u8, sec: i32, nanosec: u32) -> GoalInfo {
+    GoalInfo {
+        goal_id: [id; 16],
+        stamp: bros.builtin_interfaces.msg.Time { sec, nanosec },
+    }
+}
+
+test "registry rejects duplicate IDs and preserves the original status and stamp" {
+    let registry = GoalRegistry.new()
+    let goal = registry_goal(1, 25, 10)
+    let unknown = registry_goal(2, 25, 10)
+    assert registry.get(unknown.goal_id).is_none()
+    let unknown_status = try { registry.transition(unknown.goal_id, .Execute)?.to_i8() }
+        catch { std.NotFound { .. } => -1, _ => ? }
+    assert unknown_status == -1
+
+    registry.accept(goal)?
+    let invalid_status = try { registry.transition(goal.goal_id, .Succeed)?.to_i8() }
+        catch { GoalTransitionError.InvalidTransition => -1, _ => ? }
+    assert invalid_status == -1
+    let .Some(accepted) = registry.get(goal.goal_id) else { fail std.NotFound {} }
+    assert accepted.status.to_i8() == 1
+    assert registry.transition(goal.goal_id, .Execute)?.to_i8() == 2
+    assert (try registry.accept(registry_goal(1, 27, 15))).is_err()
+    let .Some(executing) = registry.get(goal.goal_id) else { fail std.NotFound {} }
+    assert executing.info.stamp.sec == 25
+    assert executing.info.stamp.nanosec == 10
+    assert executing.status.to_i8() == 2
+    assert registry.transition(goal.goal_id, .Succeed)?.to_i8() == 4
+    assert (try registry.accept(goal)).is_err()
+    let .Some(finished) = registry.get(goal.goal_id) else { fail std.NotFound {} }
+    assert finished.status.to_i8() == 4
+}
+
+test "Lyrical cancel selectors use exact ID, inclusive signed time, or their union" {
+    let registry = GoalRegistry.new()
+    let late = registry_goal(1, 5, 1)
+    let boundary = registry_goal(2, 5, 0)
+    let early = registry_goal(3, -1, 900_000_000)
+    registry.accept(late)?
+    registry.accept(boundary)?
+    registry.accept(early)?
+
+    let exact = registry.select_cancel(registry_goal(1, 0, 0))
+    assert exact.return_code.to_i8() == 0
+    assert exact.candidates.len() == 1
+    assert exact.candidates[0].goal_id == late.goal_id
+    assert exact.candidates[0].stamp.sec == 5
+    assert exact.candidates[0].stamp.nanosec == 1
+
+    let at_time = registry.select_cancel(registry_goal(0, 5, 0))
+    assert at_time.return_code.to_i8() == 0
+    assert at_time.candidates.len() == 2
+    assert at_time.candidates[0].goal_id == boundary.goal_id
+    assert at_time.candidates[1].goal_id == early.goal_id
+
+    let negative = registry.select_cancel(registry_goal(0, -1, 900_000_000))
+    assert negative.candidates.len() == 1
+    assert negative.candidates[0].goal_id == early.goal_id
+
+    let union = registry.select_cancel(registry_goal(1, 5, 0))
+    assert union.return_code.to_i8() == 0
+    assert union.candidates.len() == 3
+    assert union.candidates[0].goal_id == late.goal_id
+    assert union.candidates[1].goal_id == boundary.goal_id
+    assert union.candidates[2].goal_id == early.goal_id
+    assert registry.select_cancel(registry_goal(2, 5, 0)).candidates.len() == 2
+
+    let all = registry.select_cancel(registry_goal(0, 0, 0))
+    assert all.return_code.to_i8() == 0
+    assert all.candidates.len() == 3
+    assert all.candidates[0].goal_id == late.goal_id
+    assert all.candidates[1].goal_id == boundary.goal_id
+    assert all.candidates[2].goal_id == early.goal_id
+}
+
+test "Lyrical reports unknown and non-cancelable goals only for exact-ID requests" {
+    let registry = GoalRegistry.new()
+    let succeeded = registry_goal(1, 1, 0)
+    let canceled = registry_goal(2, 1, 0)
+    let aborted = registry_goal(3, 1, 0)
+    let canceling = registry_goal(4, 1, 0)
+    let active = registry_goal(5, 2, 0)
+    let unknown = registry_goal(6, 0, 0)
+    let non_cancelable = [succeeded, canceled, aborted, canceling]
+    for goal in non_cancelable { registry.accept(goal)? }
+    registry.accept(active)?
+    registry.transition(succeeded.goal_id, .Execute)?
+    registry.transition(succeeded.goal_id, .Succeed)?
+    registry.transition(canceled.goal_id, .CancelGoal)?
+    registry.transition(canceled.goal_id, .Canceled)?
+    registry.transition(aborted.goal_id, .Execute)?
+    registry.transition(aborted.goal_id, .Abort)?
+    registry.transition(canceling.goal_id, .CancelGoal)?
+
+    for goal in non_cancelable {
+        let exact = registry.select_cancel(GoalInfo { goal_id: goal.goal_id, stamp: unknown.stamp })
+        assert exact.return_code.to_i8() == 3
+        assert exact.candidates.is_empty()
+    }
+    let missing = registry.select_cancel(unknown)
+    assert missing.return_code.to_i8() == 2
+    assert missing.candidates.is_empty()
+
+    let no_match = registry.select_cancel(registry_goal(6, 1, 0))
+    assert no_match.return_code.to_i8() == 0
+    assert no_match.candidates.is_empty()
+    let union_missing = registry.select_cancel(registry_goal(6, 2, 0))
+    assert union_missing.return_code.to_i8() == 0
+    assert union_missing.candidates.len() == 1
+    assert union_missing.candidates[0].goal_id == active.goal_id
+    let union_terminal = registry.select_cancel(registry_goal(1, 2, 0))
+    assert union_terminal.return_code.to_i8() == 0
+    assert union_terminal.candidates.len() == 1
+    assert union_terminal.candidates[0].goal_id == active.goal_id
+}
+
+test "Lyrical includes a registered zero ID by UUID in a time-based request" {
+    let registry = GoalRegistry.new()
+    registry.accept(registry_goal(0, 2, 0))?
+    registry.accept(registry_goal(1, 2, 0))?
+    let selection = registry.select_cancel(registry_goal(0, 1, 0))
+    assert selection.return_code.to_i8() == 0
+    assert selection.candidates.len() == 1
+    assert selection.candidates[0].goal_id == registry_goal(0, 0, 0).goal_id
+}
+
+test "cancel applies policy only to candidates and reports rejection only if all decline" {
+    let registry = GoalRegistry.new()
+    let all = registry_goal(0, 0, 0)
+    let empty = GoalRegistry.cancel(mut registry, all) { _ => false }
+    assert empty.return_code.to_i8() == 0
+    assert empty.goals_canceling.is_empty()
+
+    let first = registry_goal(1, 1, 0)
+    let second = registry_goal(2, 2, 0)
+    registry.accept(first)?
+    registry.accept(second)?
+    registry.transition(second.goal_id, .Execute)?
+
+    let rejected = GoalRegistry.cancel(mut registry, all) { _ => false }
+    assert rejected.return_code.to_i8() == 1
+    assert rejected.goals_canceling.is_empty()
+    let partial = GoalRegistry.cancel(mut registry, all) { goal => goal.goal_id == second.goal_id }
+    assert partial.return_code.to_i8() == 0
+    assert partial.goals_canceling.len() == 1
+    assert partial.goals_canceling[0].goal_id == second.goal_id
+    assert partial.goals_canceling[0].stamp.sec == 2
+    let .Some(still_accepted) = registry.get(first.goal_id) else { fail std.NotFound {} }
+    assert still_accepted.status.to_i8() == 1
+    let .Some(now_canceling) = registry.get(second.goal_id) else { fail std.NotFound {} }
+    assert now_canceling.status.to_i8() == 3
+
+    let repeated = GoalRegistry.cancel(mut registry, registry_goal(2, 0, 0)) { _ => true }
+    assert repeated.return_code.to_i8() == 3
+    assert repeated.goals_canceling.is_empty()
+    assert registry.transition(second.goal_id, .Canceled)?.to_i8() == 5
+    let missing = GoalRegistry.cancel(mut registry, registry_goal(3, 0, 0)) { _ => true }
+    assert missing.return_code.to_i8() == 2
+    assert missing.goals_canceling.is_empty()
+}
