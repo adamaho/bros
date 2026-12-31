@@ -52,6 +52,21 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   Stock Lyrical subscribers decoded samples from `/clock`, `/odom`, `/scan`,
   `/imu`, `/joint_states`, `/tf` and `/points` during playback. The probe
   checked one sample per topic. It did not measure message loss.
+- **Stock re-recording at `dcf4aab`:** In a separate four-second capture,
+  stock Lyrical played the Blood bag in receive order and recorded the
+  replay on domain 42. Both files contained 1,065 messages: 205 each on
+  `/clock`, `/imu`, `/joint_states`, `/odom` and `/tf`, plus 20 each on
+  `/points` and `/scan`. The receive-time spans were 4.082804467 and
+  4.082906926 seconds. This compares counts, not individual payloads.
+- **Retained topics:** Blood and stock Lyrical counted 810 messages across
+  ten topics in a three-second recording, including one sample each on
+  `/map`, `/tf_static` and `/robot_description`. On stock playback a
+  reliable transient-local subscriber read map width 82 and occupancy
+  100 at cell `(45, 41)`.
+- **Trajectory messages:** All four `trajectory_msgs` hashes matched
+  Lyrical. Stock and Blood exchanged `JointTrajectory` and
+  `MultiDOFJointTrajectory` in both directions. The [wire tests](trajectory_msgs/trajectory_tests.blood)
+  cover alignment changes inside nested points.
 - **Live mapping:** After the simulator stopped, a stock subscriber received
   the [mapper's](examples/burger_mapper/README.md) retained 83 × 83 grid.
   The obstacle was occupied and a cell behind it remained unknown.
