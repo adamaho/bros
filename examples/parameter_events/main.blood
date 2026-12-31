@@ -1,0 +1,47 @@
+namespace parameter_events
+
+priv fn serve() needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.NameError, bros.parameters.Error, bros.TransportError, bros.services.Error, bros.ParameterEventError } {
+    let node = bros.Node.new("blood_parameters", "/interop")?
+    let _ = node.declare_parameter("camera.enabled", .Bool(true), bros.parameters.Descriptor {})?
+    let _ = node.declare_parameter("camera.gain", .Double(1.25), bros.parameters.Descriptor {})?
+    let _ = node.declare_parameter("camera.rate", .Integer(30), bros.parameters.Descriptor {})?
+    let _ = node.declare_parameter("camera.model", .String("demo"), bros.parameters.Descriptor { read_only: true })?
+
+    let publisher = node.create_parameter_event_publisher()?
+    defer publisher.destroy()?
+
+    // Local slots 2–13 are for services; the stock CLI caller uses slot 1.
+    let server = bros.ParameterServer.open(move node, 0, 2, 1, 1, 10)?
+    defer server.close()
+
+    // A fixed stamp makes the bytes delivered to the stock subscriber easy to verify.
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 123, nanosec: 456 }
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 30_000 {
+        bros.Transport.poll()?
+        let _ = server.poll_with_events(publisher, .Stamp(stamp))?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        try {
+            // Slot 14 is for the event writer; the stock observer starts first at slot 0.
+            provide { bros.dds.SharedLoopback(0, 14, 0) } {
+                serve()?
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("parameter-events: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("parameter-events: could not serve /interop/blood_parameters")
+                1
+            },
+        }
+    }
+}
