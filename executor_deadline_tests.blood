@@ -1,0 +1,211 @@
+namespace bros
+
+test "deadline executor honors repeated timeouts and dispatches a miss at the wait deadline" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let context = Context.init([])?
+        defer context.close()
+        let cancellation = context.cancellation()
+        defer cancellation.close()
+        let node = context.create_node("node", "/")?
+        let qos = QoS { deadline_ns: .Some(7_000_000), ..QoS.default() }
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("input", qos)?
+        defer publisher.destroy()?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", qos)?
+        defer subscription.destroy()?
+        let endpoints = [publisher.offered_deadline_endpoint(), subscription.requested_deadline_endpoint()]
+        let order = DeadlineSpinOrder.new()
+        publisher.publish(bros.std_msgs.msg.String { data: "queued throughout" })?
+
+        for expected_ns in [2_750_000u64, 5_500_000u64] {
+            let result = spin_once_with_deadlines<bros.std_msgs.msg.String>(
+                .None, endpoints, mut order, std.time.nanos(2_750_000), cancellation,
+                { _ => assert false }, { _, _ => assert false },
+            )?
+            assert result is .TimedOut
+            assert std.sys.Clock.Test.reading() == expected_ns
+        }
+        let due = spin_once_with_deadlines<bros.std_msgs.msg.String>(
+            .None, endpoints, mut order, std.time.nanos(1_500_000), cancellation,
+            { _ => assert false },
+            { index, status =>
+                assert index == 0
+                assert status == DeadlineMissedStatus { total_count: 1, total_count_change: 1 }
+            },
+        )?
+        assert due is .Dispatched
+        assert std.sys.Clock.Test.reading() == 7_000_000
+
+        let pending = spin_once_with_deadlines<bros.std_msgs.msg.String>(
+            .None, endpoints, mut order, std.time.nanos(0), cancellation,
+            { _ => assert false },
+            { index, status =>
+                assert index == 1
+                assert status == DeadlineMissedStatus { total_count: 1, total_count_change: 1 }
+            },
+        )?
+        assert pending is .Dispatched
+        let idle = spin_once_with_deadlines<bros.std_msgs.msg.String>(
+            .None, endpoints, mut order, std.time.millis(-1), cancellation,
+            { _ => assert false }, { _, _ => assert false },
+        )?
+        assert idle is .Idle
+        assert std.sys.Clock.Test.reading() == 7_000_000
+        assert subscription.take()? is .Some(sample) && sample.data == "queued throughout"
+    }
+}
+
+@derive(Copy)
+priv enum DeadlineCallbackError { Failed }
+
+test "deadline executor rotates between ready samples and three ready statuses" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let node = Node.new("node", "/")?
+        let qos = QoS { deadline_ns: .Some(1_000_000), ..QoS.default() }
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("input", qos)?
+        defer publisher.destroy()?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", qos)?
+        defer subscription.destroy()?
+        let observer = node.create_subscription<bros.std_msgs.msg.String>("input", qos)?
+        defer observer.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let endpoints = [
+            publisher.offered_deadline_endpoint(),
+            subscription.requested_deadline_endpoint(),
+            observer.requested_deadline_endpoint(),
+        ]
+        let order = DeadlineSpinOrder.new()
+        let poll = std.time.nanos(0)
+        publisher.publish(bros.std_msgs.msg.String { data: "first" })?
+        publisher.publish(bros.std_msgs.msg.String { data: "second" })?
+        std.sys.Clock.Test.advance(std.time.millis(1))
+
+        let first = spin_once_with_deadlines(
+            .Some(subscription), endpoints, mut order, poll, cancellation,
+            { sample => assert sample.data == "first" }, { _, _ => assert false },
+        )?
+        assert first is .Dispatched
+
+        let failed = try {
+            spin_once_with_deadlines(
+                .Some(subscription), endpoints, mut order, poll, cancellation,
+                { _ => assert false },
+                { index, status =>
+                    assert index == 0 && status.total_count_change == 1
+                    fail DeadlineCallbackError.Failed
+                },
+            )?
+            false
+        } catch {
+            DeadlineCallbackError.Failed => true,
+            _ => ?,
+        }
+        assert failed
+        assert publisher.take_offered_deadline_missed()?.is_none()
+
+        for expected in [1u64, 2u64] {
+            // Earlier slots become ready again while the later slots are waiting.
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let due = spin_once_with_deadlines(
+                .Some(subscription), endpoints, mut order, poll, cancellation,
+                { _ => assert false },
+                { index, status =>
+                    assert index == expected
+                    assert status.total_count == (expected + 1).to_u32()
+                    assert status.total_count_change == status.total_count
+                },
+            )?
+            assert due is .Dispatched
+        }
+        let second = spin_once_with_deadlines(
+            .Some(subscription), endpoints, mut order, poll, cancellation,
+            { sample => assert sample.data == "second" }, { _, _ => assert false },
+        )?
+        assert second is .Dispatched
+        assert subscription.take()?.is_none()
+        assert observer.take()? is .Some(sample) && sample.data == "first"
+    }
+}
+
+priv layer ShutdownOnDeadlineSleep(context: Context): std.sys.Clock needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        std.sys.Clock.Test.advance(duration)
+        context.shutdown()
+    }
+}
+
+test "deadline executor observes shutdown during its final sleep before taking deadline events" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let context = Context.init([])?
+        defer context.close()
+        let cancellation = context.cancellation()
+        defer cancellation.close()
+        let node = context.create_node("node", "/")?
+        let qos = QoS { deadline_ns: .Some(500_000), ..QoS.default() }
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("input", qos)?
+        defer publisher.destroy()?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", qos)?
+        defer subscription.destroy()?
+        let endpoints = [publisher.offered_deadline_endpoint(), subscription.requested_deadline_endpoint()]
+        let order = DeadlineSpinOrder.new()
+        publisher.publish(bros.std_msgs.msg.String { data: "queued" })?
+
+        let stopped = provide { ShutdownOnDeadlineSleep(context) } {
+            spin_once_with_deadlines<bros.std_msgs.msg.String>(
+                .None, endpoints, mut order, std.time.nanos(500_000), cancellation,
+                { _ => assert false }, { _, _ => assert false },
+            )?
+        }
+        assert stopped is .Cancelled
+        assert std.sys.Clock.Test.reading() == 500_000
+        let already_stopped = spin_once_with_deadlines(
+            .Some(subscription), endpoints, mut order, std.time.millis(10), cancellation,
+            { _ => assert false }, { _, _ => assert false },
+        )?
+        assert already_stopped is .Cancelled
+        assert std.sys.Clock.Test.reading() == 500_000
+        assert publisher.take_offered_deadline_missed()? is .Some(offered) && offered.total_count_change == 1
+        assert subscription.take_requested_deadline_missed()? is .Some(requested) && requested.total_count_change == 1
+        assert subscription.take()? is .Some(sample) && sample.data == "queued"
+    }
+}
+
+priv layer ShutdownOnDeadlinePoll(context: Context): Transport needs { Transport } {
+    fn poll() fails { TransportError } {
+        Transport.poll()?
+        context.shutdown()
+    }
+    ..
+}
+
+test "deadline executor advances the transport before taking any already ready work" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let context = Context.init([])?
+        defer context.close()
+        let cancellation = context.cancellation()
+        defer cancellation.close()
+        let node = context.create_node("node", "/")?
+        let qos = QoS { deadline_ns: .Some(1_000_000), ..QoS.default() }
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("input", qos)?
+        defer publisher.destroy()?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", qos)?
+        defer subscription.destroy()?
+        let endpoints = [publisher.offered_deadline_endpoint()]
+        let order = DeadlineSpinOrder.new()
+        publisher.publish(bros.std_msgs.msg.String { data: "queued" })?
+        std.sys.Clock.Test.advance(std.time.millis(1))
+
+        let stopped = provide { ShutdownOnDeadlinePoll(context) } {
+            spin_once_with_deadlines(
+                .Some(subscription), endpoints, mut order, std.time.nanos(0), cancellation,
+                { _ => assert false }, { _, _ => assert false },
+            )?
+        }
+        assert stopped is .Cancelled
+        assert publisher.take_offered_deadline_missed()? is .Some(status) && status.total_count_change == 1
+        assert subscription.take()? is .Some(sample) && sample.data == "queued"
+    }
+}

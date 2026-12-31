@@ -716,6 +716,16 @@ Each returns `None` if nothing new has happened, or a status with lifetime
 `total_count` and `total_count_change` since the last successful event take.
 Taking clears only the change and does not consume samples.
 
+`spin_once_with_deadlines` polls the same transport and dispatches at most one
+missed deadline or one sample from an optional typed subscription. Build the
+deadline list with `publisher.offered_deadline_endpoint()` and
+`subscription.requested_deadline_endpoint()`; the deadline callback receives
+the list index and status. Keep a `DeadlineSpinOrder` across calls with the
+same sources to rotate fairly when several are ready. Only the selected
+status or sample is taken. Pass `context.cancellation()` to stop on shutdown.
+A nonpositive timeout polls once; a positive timeout uses one monotonic
+deadline and checks at intervals of up to 1 ms.
+
 The [deadline listener example](examples/deadline_listener) shows a typed Blood
 subscription detecting a missed deadline and continuing to receive from a
 stock ROS 2 publisher.

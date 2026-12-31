@@ -1,0 +1,94 @@
+namespace bros
+
+/// A deadline status source on the transport that created the endpoint.
+@derive(Copy)
+pub enum DeadlineEndpoint {
+    Offered(PublisherId)
+    Requested(SubscriptionId)
+}
+
+pub fn Publisher.offered_deadline_endpoint<M: Message>(publisher: Publisher<M>) -> DeadlineEndpoint {
+    .Offered(publisher.id)
+}
+
+pub fn Subscription.requested_deadline_endpoint<M: Message>(subscription: Subscription<M>) -> DeadlineEndpoint {
+    .Requested(subscription.id)
+}
+
+/// Keep one order per fixed list of deadline endpoints and optional subscription.
+@derive(Copy)
+pub struct DeadlineSpinOrder {
+    priv next_slot: u64
+}
+
+pub fn DeadlineSpinOrder.new() -> DeadlineSpinOrder {
+    DeadlineSpinOrder { next_slot: 0 }
+}
+
+/// Dispatch at most one callback for a sample or a missed deadline. The optional
+/// subscription goes first initially, followed by the deadline endpoints in
+/// slice order. Keep `order` across calls to resume just after the last dispatch.
+/// `on_deadline` receives the zero-based index into `endpoints` and the status.
+/// A failing callback still consumes its work and advances the order.
+///
+/// Supply the transport that created the handles and its matching DeadlineEvents
+/// provider. Use a single consumer per source. Transport polling precedes each
+/// scan. An unknown endpoint returns `Destroyed` when reached; other errors
+/// propagate. Unselected statuses and samples are not taken.
+///
+/// Like `spin_once`, a nonpositive timeout polls once and a positive timeout
+/// allows a final scan at the monotonic deadline, sleeping at most 1 ms at a
+/// time. Cancellation observed before a take takes precedence over work.
+/// Neither timeout nor cancellation interrupts a transport call or callback.
+/// An empty source list without a subscription returns immediately.
+pub fn spin_once_with_deadlines<M: Message>(
+    subscription: Option<Subscription<M>>,
+    endpoints: [DeadlineEndpoint],
+    mut order: DeadlineSpinOrder,
+    timeout: std.time.Duration,
+    cancellation: std.tasks.CancelSource,
+    on_message: (M) -> () fails E,
+    on_deadline: (u64, DeadlineMissedStatus) -> () fails E,
+) -> SpinResult needs { Transport, DeadlineEvents, std.sys.Clock } fails { TransportError, std.Malformed, E } {
+    let message_slots: u64 = if subscription.is_some() { 1 } else { 0 }
+    let count = message_slots + endpoints.len()
+    if count == 0 {
+        if cancellation.is_cancelled() { return .Cancelled }
+        return .Idle
+    }
+
+    spin_poll(timeout, cancellation) {
+        Transport.poll()?
+        let slot = order.next_slot % count
+        for _ in 0..count {
+            if cancellation.is_cancelled() { return .Cancelled }
+            let next = (slot + 1) % count
+            if slot == 0 && subscription is .Some(incoming) {
+                let result = dispatch_sample(incoming) { message =>
+                    order.next_slot = next
+                    on_message(message)?
+                }?
+                if !(result is .Idle) { return result }
+            } else {
+                let index = slot - message_slots
+                let status = try {
+                    match endpoints[index] {
+                        .Offered(id) => DeadlineEvents.take_offered_deadline_missed(id)?,
+                        .Requested(id) => DeadlineEvents.take_requested_deadline_missed(id)?,
+                    }
+                } catch {
+                    TransportError.UnknownPublisher | TransportError.UnknownSubscription => return .Destroyed,
+                    _ => ?,
+                }
+                if status is .Some(missed) {
+                    order.next_slot = next
+                    on_deadline(index, missed)?
+                    return .Dispatched
+                }
+            }
+            slot = next
+        }
+        if cancellation.is_cancelled() { return .Cancelled }
+        .Idle
+    }?
+}
