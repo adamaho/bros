@@ -1,0 +1,127 @@
+namespace burger_tracking
+
+priv const STEP_NS: i64 = 20_000_000
+priv const STEPS_PER_SCAN: i64 = 10
+priv const SCANS: i64 = 50
+priv const FIRST_DROPOUT_SCAN: i64 = 21
+priv const LAST_DROPOUT_SCAN: i64 = 23
+priv const LEFT_SCALE: f64 = 0.96
+priv const RIGHT_SCALE: f64 = 1.04
+
+@derive(Copy)
+priv enum TrackingError {
+    MissingWheelUpdate,
+}
+
+@derive(Copy)
+priv struct PoseError {
+    xy: f64,
+    yaw: f64,
+}
+
+@derive(Copy)
+priv struct Sample {
+    baseline: PoseError,
+    refined: PoseError,
+    rejection: Option<bros.localization.RefinementError>,
+    fit_ns: u64,
+}
+
+priv fn run() -> Vec<Sample> needs { std.sys.Clock } fails {
+    TrackingError, bros.sim.RoomDriveError, bros.sim.RoomObstacleError, bros.sim.WheelOdometryError, std.Overflow
+} {
+    let start = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let grid = bros.sim.room_map(start)
+    let obstacles = [
+        bros.sim.RoomObstacle.add_cell(mut grid, 52, 34)?,
+        bros.sim.RoomObstacle.add_cell(mut grid, 27, 57)?,
+    ]
+    grid.header.frame_id = "map"
+
+    let drive = bros.sim.Drive.new()
+    let wheels = bros.sim.WheelOdometry.new(bros.sim.WheelOdometryConfig.burger())?
+    let _ = wheels.update(biased_joints(drive.joint_state(start)))?
+    let previous_odom = bros.mapping.SensorPose { x: 0.0, y: 0.0, yaw: 0.0 }
+    // A supplied approximate map pose, shared by both estimates.
+    let baseline = bros.mapping.SensorPose { x: 0.14, y: -0.11, yaw: -0.10 }
+    let refined = baseline
+    let samples = Vec.with_capacity<Sample>(SCANS.to_u64())
+
+    let step: i64 = 0
+    for scan_number in 1..=SCANS {
+        let angular = if scan_number <= 10 { 0.0 } else if scan_number <= 30 { 0.85 } else { -0.25 }
+        for _tick in 0..STEPS_PER_SCAN {
+            step += 1
+            drive.step_with_obstacles(0.18, angular, obstacles[..])?
+            let stamp = bros.builtin_interfaces.msg.Time.from_ns(step * STEP_NS)?
+            let .Some(odom) = wheels.update(biased_joints(drive.joint_state(stamp)))? else {
+                fail .MissingWheelUpdate
+            }
+            if step % STEPS_PER_SCAN != 0 { continue }
+            let current_odom = wheel_pose(odom)
+            baseline = propagate(baseline, previous_odom, current_odom)
+            refined = propagate(refined, previous_odom, current_odom)
+            previous_odom = current_odom
+        }
+
+        // base_scan has only a vertical offset in the Burger description.
+        let truth = bros.mapping.SensorPose { x: drive.x, y: drive.y, yaw: drive.yaw }
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(step * STEP_NS)?
+        let scan = bros.sim.room_scan_with_obstacles(truth.x, truth.y, truth.yaw, stamp, obstacles[..])?
+        if scan_number >= FIRST_DROPOUT_SCAN && scan_number <= LAST_DROPOUT_SCAN {
+            for i in 0..scan.ranges.len() {
+                scan.ranges[i] = std.f32.INFINITY
+            }
+        }
+        let prior = bros.localization.StampedSensorPose {
+            header: bros.std_msgs.msg.Header { stamp: scan.header.stamp, frame_id: grid.header.frame_id.clone() },
+            sensor_frame_id: scan.header.frame_id.clone(),
+            pose: refined,
+        }
+        let started = std.sys.Clock.now()
+        let fit = try bros.localization.refine(grid, scan, prior)
+        let fit_ns = std.sys.Clock.now().saturating_sub(started)
+        let rejection: Option<bros.localization.RefinementError> = match fit {
+            .Ok(correction) => {
+                refined = correction.pose
+                .None
+            },
+            .Err(reason) => .Some(reason),
+        }
+        samples.push(Sample { baseline: pose_error(baseline, truth), refined: pose_error(refined, truth), rejection, fit_ns })
+    }
+    samples
+}
+
+priv fn biased_joints(move joints: bros.sensor_msgs.msg.JointState) -> bros.sensor_msgs.msg.JointState {
+    joints.position[0] *= LEFT_SCALE
+    joints.position[1] *= RIGHT_SCALE
+    joints
+}
+
+priv fn wheel_pose(odom: bros.nav_msgs.msg.Odometry) -> bros.mapping.SensorPose {
+    let position = odom.pose.pose.position
+    let q = odom.pose.pose.orientation
+    bros.mapping.SensorPose { x: position.x, y: position.y, yaw: 2.0 * std.f64.atan2(q.z, q.w) }
+}
+
+priv fn propagate(pose: bros.mapping.SensorPose, from: bros.mapping.SensorPose, to: bros.mapping.SensorPose)
+    -> bros.mapping.SensorPose {
+    // Rotate the odometry displacement from odom axes into the estimate's map axes.
+    let (sine, cosine) = (pose.yaw - from.yaw).sin_cos()
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    bros.mapping.SensorPose {
+        x: pose.x + cosine * dx - sine * dy,
+        y: pose.y + sine * dx + cosine * dy,
+        yaw: pose.yaw + wrap_yaw(to.yaw - from.yaw),
+    }
+}
+
+priv fn wrap_yaw(yaw: f64) -> f64 {
+    (yaw + std.f64.PI).rem_euclid(std.f64.TAU) - std.f64.PI
+}
+
+priv fn pose_error(pose: bros.mapping.SensorPose, truth: bros.mapping.SensorPose) -> PoseError {
+    PoseError { xy: std.f64.hypot(pose.x - truth.x, pose.y - truth.y), yaw: wrap_yaw(pose.yaw - truth.yaw).abs() }
+}
