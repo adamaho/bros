@@ -1,0 +1,72 @@
+namespace bros
+
+@budget(max_heap_allocs: 1)
+priv fn measure_get_parameter_types(node: Node, request: rcl_interfaces.srv.GetParameterTypesRequest)
+    -> rcl_interfaces.srv.GetParameterTypesResponse {
+    node.handle_get_parameter_types(request)
+}
+
+test "GetParameterTypes matches stock Lyrical type codes and preserves name order and duplicates" {
+    // Captured from the rclcpp service using rmw_fastrtps_cpp in ros:lyrical-ros-base
+    // (sha256:fcc6bb91c41241d25100fd7129cc3d290de08d43befef14f6fa091c7ff4bfed5).
+    let stock_request: [u8; 87] = [
+        0, 1, 0, 0, 10, 0, 0, 0,
+        3, 0, 0, 0, 115, 97, 0, 0,
+        2, 0, 0, 0, 105, 0, 0, 0,
+        2, 0, 0, 0, 98, 0, 0, 0,
+        2, 0, 0, 0, 105, 0, 0, 0,
+        2, 0, 0, 0, 100, 0, 0, 0,
+        2, 0, 0, 0, 115, 0, 115, 104,
+        3, 0, 0, 0, 98, 97, 0, 0,
+        3, 0, 0, 0, 98, 98, 0, 0,
+        3, 0, 0, 0, 105, 97, 0, 0,
+        3, 0, 0, 0, 100, 97, 0,
+    ]
+    let stock_response: [u8; 18] = [0, 1, 0, 0, 10, 0, 0, 0, 9, 2, 1, 2, 3, 4, 5, 6, 7, 8]
+    let request = rcl_interfaces.srv.GetParameterTypesRequest.decode(stock_request)?
+    assert request.names.view_of() == ["sa", "i", "b", "i", "d", "s", "ba", "bb", "ia", "da"]
+    let canonical_request = stock_request[..].to_vec()
+    canonical_request.replace(54, 0)?
+    canonical_request.replace(55, 0)?
+    assert request.encode()?.view_of() == canonical_request.view_of()
+
+    let node = Node.new("fixture", "/")?
+    let descriptor = parameters.Descriptor {}
+    let _ = node.declare_parameter("b", .Bool(true), descriptor)?
+    let _ = node.declare_parameter("i", .Integer(5), descriptor)?
+    let _ = node.declare_parameter("d", .Double(1.25), descriptor)?
+    let _ = node.declare_parameter("s", .String("long string to expose a heap allocation if cloned"), descriptor)?
+    let _ = node.declare_parameter("ba", .ByteArray(Vec.filled(64, 9)), descriptor)?
+    let _ = node.declare_parameter("bb", .BoolArray(Vec.filled(64, false)), descriptor)?
+    let _ = node.declare_parameter("ia", .IntegerArray([7]), descriptor)?
+    let _ = node.declare_parameter("da", .DoubleArray([2.0]), descriptor)?
+    let _ = node.declare_parameter("sa", .StringArray(["long array member to expose a clone"]), descriptor)?
+
+    let expected = rcl_interfaces.srv.GetParameterTypesResponse.decode(stock_response)?
+    assert expected.types.view_of() == [9, 2, 1, 2, 3, 4, 5, 6, 7, 8]
+    // The response vector is the only allocation.
+    let response = measure_get_parameter_types(node, request)
+    assert response.types.view_of() == expected.types.view_of()
+    assert response.encode()?.view_of() == stock_response[..]
+}
+
+test "GetParameterTypes returns the stock empty reply for an empty request or one missing name" {
+    let node = Node.new("fixture", "/")?
+    let _ = node.declare_parameter("i", .Integer(5), parameters.Descriptor {})?
+    let _ = node.declare_parameter("b", .Bool(true), parameters.Descriptor {})?
+    let stock_missing: [u8; 34] = [
+        0, 1, 0, 0, 3, 0, 0, 0,
+        2, 0, 0, 0, 105, 0, 0, 0,
+        8, 0, 0, 0, 109, 105, 115, 115, 105, 110, 103, 0,
+        2, 0, 0, 0, 98, 0,
+    ]
+    let stock_empty: [u8; 8] = [0, 1, 0, 0, 0, 0, 0, 0]
+    let missing = rcl_interfaces.srv.GetParameterTypesRequest.decode(stock_missing)?
+    assert missing.names.view_of() == ["i", "missing", "b"]
+    let empty = rcl_interfaces.srv.GetParameterTypesRequest.decode(stock_empty)?
+    assert empty.names.is_empty()
+    assert empty.encode()?.view_of() == stock_empty[..]
+    assert rcl_interfaces.srv.GetParameterTypesResponse.decode(stock_empty)?.types.is_empty()
+    assert node.handle_get_parameter_types(missing).encode()?.view_of() == stock_empty[..]
+    assert node.handle_get_parameter_types(empty).encode()?.view_of() == stock_empty[..]
+}
