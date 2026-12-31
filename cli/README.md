@@ -677,10 +677,11 @@ delivery unless a discovered publisher for the topic offers best effort.
 Queues may drop samples when the recorder cannot keep up.
 
 The recording window starts after discovery, subscription registration and
-opening the MCAP. It requires a positive integer duration up to 60 seconds.
+opening the MCAP. The required `--duration` flag is a Blood extension that
+stops recording after a positive integer number of seconds, up to 60.
 Filesystem writes and finalization can extend the command's wall time.
-`-d` / `--max-bag-duration` ends the recording after one segment; stock Lyrical
-uses that flag to split and continue. `-o` / `--output` requires a new
+Stock Lyrical's `-d` / `--max-bag-duration` splits and continues recording;
+Blood rejects those flags. `-o` / `--output` requires a new
 directory under an existing parent. The recorder writes `recording_0.mcap`
 and `metadata.yaml` there. Stock ROS accepts the directory; Blood's bag
 reader takes the `.mcap` file. `-s mcap` / `--storage mcap` is optional.
