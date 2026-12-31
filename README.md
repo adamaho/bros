@@ -494,8 +494,8 @@ or expire samples.
 
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `DeadlineEvents`. Call
-`take_offered_deadline_missed(publisher_id)` or
-`take_requested_deadline_missed(subscription_id)` in the same provider scope.
+`publisher.take_offered_deadline_missed()` or
+`subscription.take_requested_deadline_missed()` in the same provider scope.
 Each returns `None` if nothing new has happened, or a status with lifetime
 `total_count` and `total_count_change` since the last successful event take.
 Taking clears only the change and does not consume samples.
