@@ -1420,16 +1420,52 @@ ros2 service call /rosbag2_player/set_rate rosbag2_interfaces/srv/SetRate '{rate
 ```
 
 The seven services use the lowest consecutive block of seven DDS participant
-slots that excludes `--local-slot` and `--peer-slot` (slots 2–8 by default).
-Keep that block free of other local DDS participants. Topic data and service
-calls use the same configured loopback peer slot; run separate stock ROS
-subscriber and service processes one at a time so they can each use that slot.
+slots that excludes the player, replay peer, and control peer (slots 2–8 by
+default). Keep that block free of other local DDS participants.
+Service calls use `--peer-slot` by default. With `--start-paused`, set
+`--control-peer-slot SLOT` to let a service client run alongside a separate
+topic subscriber. The control peer must differ from `--local-slot` and have
+valid DDS ports for `ROS_DOMAIN_ID`. For example, with the default player and
+replay slots (1 and 0), `--control-peer-slot 2` reserves slots 3–9 for the
+services.
 
 The duration and absolute timestamp options still limit samples in bag time,
 including samples published by `play_next`. Time spent paused does not count
 toward the playback timeline. With no eligible samples, or after the last
 eligible sample is sent, the player exits after its half-second drain even
 if still paused.
+
+To watch generated `/clock` updates as you step, use the indexed fixture from
+the [Blood writer probe](../bag/README.md#check-stock-lyrical-interoperability).
+Keep stock echo running while calling `play_next`:
+
+```sh
+docker run --rm --init -i --pull never --network none \
+  -e ROS_DOMAIN_ID=0 -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -e PYTHONUNBUFFERED=1 \
+  -v "$PWD/.blood/bros:/bros:ro" \
+  -v "$PWD/.blood/writer-probe-indexed.mcap:/probe.mcap:ro" \
+  ros:lyrical-ros-base bash -se <<'SH'
+timeout -k 1s 30s /bros bag play /probe.mcap --topics /mcap_string \
+  --clock-topics-all --start-paused --control-peer-slot 2 \
+  --start-offset 0.25 --rate 1.3 &
+player=$!
+ros2 topic echo /clock rosgraph_msgs/msg/Clock --no-daemon \
+  --qos-reliability best_effort --qos-durability volatile --timeout 15 &
+echo_pid=$!
+sleep 3
+for step in 1 2 3; do
+  timeout -k 1s 5s ros2 service call --timeout 3 /rosbag2_player/play_next \
+    rosbag2_interfaces/srv/PlayNext '{}'
+done
+wait "$player"
+wait "$echo_pid"
+SH
+```
+
+Expect three `success=True` replies and `/clock` stamps of 1.75 s, 2 s, and
+2.5 s. The first stamp uses the start offset position; the next two use the
+previous step's bag timestamp.
 
 For a stock Lyrical check, generate the indexed fixture with the
 [Blood writer probe](../bag/README.md#check-stock-lyrical-interoperability).

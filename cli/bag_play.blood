@@ -5,12 +5,23 @@ priv const PLAY_DRAIN_NS: u64 = 500_000_000
 priv const PLAY_POLL_NS: u64 = 10_000_000
 priv const PLAYER_CONTROL_SLOTS: u64 = 7
 
-priv fn player_control_slot(local_slot: u64, peer_slot: u64) -> u64 {
-    // Find the first consecutive block that excludes both configured slots.
-    let low = std.num.min(local_slot, peer_slot)
-    let high = std.num.max(local_slot, peer_slot)
-    let first = if low < PLAYER_CONTROL_SLOTS { low + 1 } else { 0 }
-    if high < first + PLAYER_CONTROL_SLOTS { high + 1 } else { first }
+priv fn player_control_slot(domain: u32, playback: BagPlayback) -> u64 fails { UsageError } {
+    let peer = playback.control_peer_slot
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), peer) catch {
+        std.Overflow { .. } => fail UsageError { message: "--control-peer-slot $peer is out of range for ROS_DOMAIN_ID $domain" },
+    }
+    let occupied = [playback.local_slot, playback.peer_slot, peer]
+    occupied.sort()
+    let first: u64 = 0
+    for slot in occupied {
+        if slot >= first + PLAYER_CONTROL_SLOTS { break }
+        first = slot + 1
+    }
+    let last = first + PLAYER_CONTROL_SLOTS - 1
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), last) catch {
+        std.Overflow { .. } => fail UsageError { message: "player control slots $first through $last are out of range for ROS_DOMAIN_ID $domain" },
+    }
+    first
 }
 
 priv fn plan_bag_playback(playback: BagPlayback) -> bros.bag.playback.Plan
@@ -73,17 +84,16 @@ priv fn play_bag(move plan: bros.bag.playback.Plan, delay_ns: u64)
     poll_playback(mut cursor, PLAY_DRAIN_NS)?
 }
 
-priv fn play_bag_paused(move plan: bros.bag.playback.Plan, domain: u32, playback: BagPlayback)
+priv fn play_bag_paused(move plan: bros.bag.playback.Plan, domain: u32, slot: u64, peer_slot: u64, delay_ns: u64)
     needs { bros.Transport, std.sys.Clock, std.sys.Net, std.sys.Random }
     fails { bros.TransportError, bros.services.Error } {
-    let cursor = plan.open_recorded_after(bros.QoS.default(), playback.delay_ns)?
+    let cursor = plan.open_recorded_after(bros.QoS.default(), delay_ns)?
     defer {
         let _ = cursor.close()?
     }
     cursor.pause()
     let owner = bros.EndpointOwner { name: "rosbag2_player", node_namespace: "/" }
-    let slot = player_control_slot(playback.local_slot, playback.peer_slot)
-    let controls = bros.bag.playback.PlayerControls.open_with_rate(owner, domain, slot, playback.peer_slot, 10)?
+    let controls = bros.bag.playback.PlayerControls.open_with_rate(owner, domain, slot, peer_slot, 10)?
     defer controls.close()
     let drain: Option<std.time.Timer> = .None
     while true {
