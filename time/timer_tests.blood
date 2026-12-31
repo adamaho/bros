@@ -79,7 +79,37 @@ test "ROS timer keeps its deadline until a rewind crosses the last call" {
     }
 }
 
-test "invalid timer input and arithmetic overflow leave the schedule intact" {
+test "ROS timer waits until a nonnegative clock reading to dispatch" {
+    provide { std.sys.Clock.Fixed } {
+        let clock = Clock.new(.Ros)
+        clock.set_ros_time_override(-10)?
+        clock.enable_ros_time_override(true)?
+        let timer = Timer.new(clock.now_ns()?, 5, true)?
+
+        clock.set_ros_time_override(-5)?
+        let negative_ns = clock.now_ns()?
+        timer.on_ros_time_jump(negative_ns)?
+        assert !timer.ready(negative_ns)
+        assert try {
+            let _ = timer.call(negative_ns)?
+            false
+        } catch {
+            TimerError.NegativeTime => true,
+            _ => ?,
+        }
+
+        clock.set_ros_time_override(0)?
+        let zero_ns = clock.now_ns()?
+        timer.on_ros_time_jump(zero_ns)?
+        assert timer.ready(zero_ns)
+        let tick = timer.call(zero_ns)?
+        assert tick.expected_call_ns == -5
+        assert tick.since_last_call_ns == 10
+        assert timer.next_call_ns() is .Some(5)
+    }
+}
+
+test "negative periods are rejected and arithmetic overflow leaves the schedule intact" {
     assert try {
         let _ = Timer.new(0, -1, true)?
         false
@@ -90,13 +120,6 @@ test "invalid timer input and arithmetic overflow leave the schedule intact" {
 
     let start_ns = std.i64.MAX - 3
     let timer = Timer.new(start_ns, 2, true)?
-    assert try {
-        let _ = timer.call(-1)?
-        false
-    } catch {
-        TimerError.NegativeTime => true,
-        _ => ?,
-    }
     assert try {
         let _ = timer.call(std.i64.MAX)?
         false
