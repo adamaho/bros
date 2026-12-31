@@ -120,6 +120,76 @@ priv fn clock_bag() -> bros.bag.mcap.Bag {
     }
 }
 
+test "MCAP clock topics follows exact triggers and steps through non-triggering messages" {
+    let bag = clock_bag()
+    bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/trigger", message_encoding: "cdr" })
+    let data = b"\0\x01\0\0\x2a\0\0\0\0\0\0\0"
+    bag.messages.push(sample(1, 10, data))
+    bag.messages.push(sample(1, 20, data))
+    bag.messages.push(sample(2, 30, data))
+    bag.messages.push(sample(2, 50, data))
+    bag.messages.push(sample(2, 60, data))
+    let plan = Plan.with_clock_topics(move bag, ["/clock", "/trigger"], ["/trigger", "/trigger", "/absent"],
+        Options { rate: 2.0, playback_until_ns: .Some(50) })?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let clock = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.sensor_data())?
+        let trigger = subscribe<bros.rosgraph_msgs.msg.Clock>("/trigger", bros.QoS.default())?
+        let cursor = plan.open_recorded_after(bros.QoS.default(), 10)?
+        cursor.pause()
+        assert !cursor.play_next()?
+        assert cursor.step()? is .Pending { wait_ns: 10 }
+        assert bros.Transport.take(clock)?.is_none()
+        std.sys.Clock.Test.advance(std.time.nanos(10))
+        assert cursor.step()? is .Pending { wait_ns: 0 }
+        for _ in 0..2 {
+            assert cursor.play_next()?
+            assert bros.Transport.take(clock)? == .Some(data.to_vec())
+            assert bros.Transport.take(clock)?.is_none()
+            assert bros.Transport.take(trigger)?.is_none()
+        }
+        assert cursor.play_next()?
+        let paused_tick = bros.Transport.take(clock)?.get()?
+        assert bros.rosgraph_msgs.msg.Clock.decode(paused_tick)?.to_ns()? == 20
+        assert bros.Transport.take(clock)?.is_none()
+        assert bros.Transport.take(trigger)? == .Some(data.to_vec())
+        cursor.resume()
+        assert cursor.step()? is .Pending { wait_ns: 10 }
+        std.sys.Clock.Test.advance(std.time.nanos(11))
+        assert cursor.step()? is .Published
+        let running_tick = bros.Transport.take(clock)?.get()?
+        assert bros.rosgraph_msgs.msg.Clock.decode(running_tick)?.to_ns()? == 52
+        assert bros.Transport.take(trigger)? == .Some(data.to_vec())
+        assert cursor.step()? is .Finished
+        assert bros.Transport.take(clock)?.is_none()
+        let _ = cursor.close()?
+    }
+}
+
+test "MCAP clock topics still advertises when all triggers are absent or filtered out" {
+    let bag = clock_bag()
+    bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/selected", message_encoding: "cdr" })
+    let data = b"\0\x01\0\0\0\0\0\0\0\0\0\0"
+    bag.messages.push(sample(1, MAX_CLOCK_NS, data))
+    bag.messages.push(sample(2, MAX_CLOCK_NS + 1, data))
+    assert (try Plan.with_clock_topics(bag.clone(), ["/selected"], ["/selected"], Options {}))
+        is .Err(Error.ClockTimestampOutOfRange { .. })
+    assert (try Plan.with_clock_topics(bag.clone(), ["/selected"], ["/absent"], Options { clock_topics_all: true })).is_ok()
+    let plan = Plan.with_clock_topics(move bag, ["/selected"], ["/clock", "/absent", "selected"], Options {})?
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let clock = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", bros.QoS.sensor_data())?
+        let sub = subscribe<bros.rosgraph_msgs.msg.Clock>("/selected", bros.QoS.default())?
+        let cursor = plan.open(bros.QoS.default())?
+        assert bros.SubscriptionMatches.publisher_count(clock)? == 1
+        assert cursor.step()? is .Pending { wait_ns: 1 }
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(sub)? == .Some(data.to_vec())
+        assert bros.Transport.take(clock)?.is_none()
+        assert cursor.step()? is .Finished
+        let _ = cursor.close()?
+    }
+}
+
 test "MCAP clock topics all pairs clock updates with paused steps and running samples" {
     let bag = clock_bag()
     let log_time_ns: u64 = 1_000_000_007

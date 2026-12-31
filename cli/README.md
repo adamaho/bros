@@ -1338,19 +1338,29 @@ the wait from the cutoff to the first selected sample after it. If no selected
 samples remain, playback succeeds without publishing any messages. An offset
 or cutoff outside the unsigned 64-bit nanosecond range is an error. Without the
 option, playback starts immediately at the first selected sample unless
-`--clock-topics-all` is enabled.
+`--clock-topics` or `--clock-topics-all` is enabled.
 
-Use `bros bag play capture --topics /odom /scan --clock-topics-all` to
+Use `bros bag play capture --topics /odom /scan --clock-topics /scan` to
 publish the current playback time on `/clock` immediately before each
-selected message. This mode starts at the earliest bag timestamp by default.
-Running playback can be ahead of the message timestamp. A paused `PlayNext`
-publishes the clock position before stepping to the next sample.
+replayed `/scan` message. Use `--clock-topics-all` instead to trigger an
+update for every replayed message. The two flags are mutually exclusive.
+`--topics` remains required. Trigger names match recorded topic names
+exactly and do not add topics to the allowlist. Repeating a name does not
+emit extra updates. If `--clock-topics` is supplied more than once, the
+last list wins.
 
-The generated publisher uses best effort, volatile durability and depth 1,
-leaving room for 15 distinct recorded topics. If you explicitly select a
-recorded `/clock` too, both clock streams are published. Omit `/clock`
-from `--topics` to receive only the generated stream. Generated timestamps
-must fit the signed 32-bit seconds field of ROS Time.
+Both modes start at the earliest bag timestamp by default. Running playback
+can be ahead of the message timestamp. A paused `PlayNext` uses the clock
+position before stepping to the next sample, even if the previous step
+published on a topic that did not trigger an update.
+
+The generated publisher uses best effort, volatile durability and depth 1
+and reserves one slot even if no trigger is replayed, leaving room for 15
+distinct recorded topics. A recorded `/clock` is still replayed if selected
+in `--topics`; it can itself trigger a generated update if named in
+`--clock-topics`. Omit `/clock` from `--topics` to receive only the generated
+stream. Generated timestamps must fit the signed 32-bit seconds field of
+ROS Time.
 
 `-r` (`--rate`) sets a positive finite playback rate. The default `1.0`
 preserves exact log-time spacing. `2` plays twice as fast; `0.5` plays half as

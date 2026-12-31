@@ -32,6 +32,7 @@ priv struct Topic {
     name: str,
     type_name: str,
     offers: Offers = Offers {},
+    triggers_clock: bool,
 }
 
 pub struct Plan {
@@ -40,7 +41,7 @@ pub struct Plan {
     priv first_sample: u64,
     priv start_log_time_ns: u64,
     priv rate: f64,
-    priv clock_topics_all: bool,
+    priv publish_clock: bool,
 }
 
 @derive(Copy)
@@ -78,6 +79,16 @@ pub fn Plan.with_start_offset(move bag: bros.bag.mcap.Bag, topics: [str], offset
 /// Validate all selected streams, apply the playback window in bag time, then
 /// scale the remaining delays by the positive finite rate.
 pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Options) -> Plan fails { Error } {
+    Plan.with_clock_topics(move bag, topics, [], options)?
+}
+
+/// Configure generated clock updates for exact topic names without changing
+/// the playback allowlist. Names that are not replayed never trigger updates.
+/// A nonempty list takes precedence over `options.clock_topics_all`.
+pub fn Plan.with_clock_topics(move bag: bros.bag.mcap.Bag, topics: [str], clock_topics: [str], options: Options)
+    -> Plan fails { Error } {
+    let clock_topics_all = options.clock_topics_all && clock_topics.is_empty()
+    let publish_clock = clock_topics_all || !clock_topics.is_empty()
     let rate = options.rate
     if !rate.is_finite() || rate <= 0.0 { fail .InvalidRate }
     if topics.is_empty() { fail .EmptySelection }
@@ -89,7 +100,14 @@ pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Op
         bros.validate_full_topic_name(topic) catch { _ => fail .InvalidTopic { topic: topic.clone() } }
         if selected.contains(topic) { continue }
         selected.insert(topic.clone(), endpoints.len())
-        endpoints.push(Topic { name: topic.clone(), type_name: "" })
+        endpoints.push(Topic {
+            name: topic.clone(), type_name: "", triggers_clock: clock_topics_all,
+        })
+    }
+    for topic in clock_topics {
+        if selected.lookup(topic) is .Some(index) {
+            endpoints[index].triggers_clock = true
+        }
     }
 
     let channels = Map.new<u16, u64>()
@@ -149,7 +167,7 @@ pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Op
     }
     let start_log_time_ns: u64 = 0
     let first_sample: u64 = 0
-    if options.start_offset_ns.is_some() || options.clock_topics_all {
+    if options.start_offset_ns.is_some() || publish_clock {
         // Lyrical's generated clock starts at the bag origin, even if the
         // allowlist omits the first stream.
         start_log_time_ns = bag_cutoff_ns
@@ -166,22 +184,26 @@ pub fn Plan.with_options(move bag: bros.bag.mcap.Bag, topics: [str], options: Op
         stop_log_time_ns = .Some(std.num.max(duration_cutoff, stop_log_time_ns ?? 0))
     }
     let stop = stop_log_time_ns ?? std.u64.MAX
+    let last_clock_time_ns: u64 = 0
     for index in first_sample..samples.len() {
-        if stop == 0 || samples[index].log_time_ns > stop {
+        let sample = samples[index]
+        if stop == 0 || sample.log_time_ns > stop {
             samples.truncate(index)
             break
         }
+        if endpoints[sample.topic_index].triggers_clock {
+            last_clock_time_ns = sample.log_time_ns
+        }
+    }
+    if last_clock_time_ns > MAX_CLOCK_NS {
+        fail .ClockTimestampOutOfRange { log_time_ns: last_clock_time_ns }
     }
     if first_sample < samples.len() {
         let last_log_time_ns = samples[samples.len() - 1].log_time_ns
-        if options.clock_topics_all && last_log_time_ns > MAX_CLOCK_NS {
-            fail .ClockTimestampOutOfRange { log_time_ns: last_log_time_ns }
-        }
         let _ = scale_delay(last_log_time_ns - start_log_time_ns, rate)?
     }
     Plan {
-        topics: move endpoints, samples: move samples, first_sample, start_log_time_ns, rate,
-        clock_topics_all: options.clock_topics_all,
+        topics: move endpoints, samples: move samples, first_sample, start_log_time_ns, rate, publish_clock,
     }
 }
 
@@ -292,7 +314,7 @@ priv fn open_publishers(move plan: Plan, qos: bros.QoS, recorded: bool) -> Curso
         }
         cursor.publishers.push(.Some(bros.Transport.advertise(config)?))
     }
-    if cursor.plan.clock_topics_all {
+    if cursor.plan.publish_clock {
         // Keep the generated clock in the same cleanup list, after all bag publishers.
         let config = bros.EndpointConfig {
             topic: "/clock",
@@ -458,7 +480,7 @@ priv fn Cursor.publish_next(mut cursor: Cursor) needs { bros.Transport } fails {
     }
     let sample = cursor.plan.samples[cursor.next]
     let .Some(publisher) = cursor.publishers[sample.topic_index] else { fail bros.TransportError.UnknownPublisher }
-    if cursor.plan.clock_topics_all {
+    if cursor.plan.topics[sample.topic_index].triggers_clock {
         let .Some(clock) = cursor.publishers[cursor.plan.topics.len()] else { fail bros.TransportError.UnknownPublisher }
         // Lyrical publishes the current player position, before PlayNext steps
         // the clock. Running playback can already be past the sample timestamp.
