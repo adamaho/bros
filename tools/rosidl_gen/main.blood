@@ -1,6 +1,6 @@
 namespace rosidl_gen
 
-priv const USAGE: str = "Usage: rosidl_gen PACKAGE FILE.msg|FILE.srv|FILE.action [FILE ...]\nGenerate Blood bindings for the listed interfaces and write one source file to stdout.\n"
+priv const USAGE: str = "Usage: rosidl_gen PACKAGE FILE.msg|FILE.srv|FILE.action [FILE ...]\n       rosidl_gen --type-hash PACKAGE FILE.msg [DEP_PACKAGE DEP.msg ...]\nGenerate Blood bindings for the listed interfaces and write one source file to stdout.\nWith --type-hash, write the RIHS01 hash of FILE.msg to stdout. List all transitive dependencies as package/file pairs.\n"
 
 pub fn main() -> u8 {
     provide { std.sys.Host } { run() }
@@ -11,17 +11,24 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         return write_output(USAGE)
     }
-    if args.len() < 2 {
+    let type_hash = args.len() > 0 && args[0] == "--type-hash"
+    if args.len() < 2 || (type_hash && args.len() % 2 == 0) {
         std.sys.Stdio.eprintln(USAGE.trim())
         return 2
     }
-    let source = generate(args[0], args.view_of()[1..args.len()]) catch {
+    let output = try {
+        if type_hash {
+            hash_message(args[1], args[2], args.view_of()[3..args.len()])?
+        } else {
+            generate(args[0], args.view_of()[1..args.len()])?
+        }
+    } catch {
         InputError { path, line, detail } => {
             std.sys.Stdio.eprintln("$path:$line: $detail")
             return 1
         },
     }
-    write_output(source)
+    write_output(output)
 }
 
 priv fn write_output(source: str) -> u8 needs { std.sys.Stdio } {
@@ -50,9 +57,7 @@ priv fn generate(package_name: str, paths: [str]) -> str needs { std.sys.Fs } fa
     let result = ""
     let seen: Set<str> = Set.new()
     for path in paths {
-        let filename = std.path.file_name_in(std.path.host_flavor(), path) catch {
-            std.NotFound { .. } => fail InputError { path: path.clone(), line: 1, detail: "expected an interface filename" },
-        }
+        let filename = interface_filename(path)?
         let extension = std.path.extension_in(std.path.host_flavor(), filename) ?? ""
         if extension != "msg" && extension != "srv" && extension != "action" {
             fail InputError { path: path.clone(), line: 1, detail: "expected a .msg, .srv, or .action file" }
@@ -76,6 +81,47 @@ priv fn generate(package_name: str, paths: [str]) -> str needs { std.sys.Fs } fa
     result
 }
 
+priv fn hash_message(package_name: str, path: str, pairs: [str]) -> str
+    needs { std.sys.Fs } fails { InputError } {
+    let message = read_message(package_name, path)?
+    let dependencies: Vec<bros.rosidl.Message> = []
+    for index in 0..pairs.len() / 2 {
+        dependencies.push(read_message(pairs[index * 2], pairs[index * 2 + 1])?)
+    }
+    let hash = bros.rosidl.message_type_hash(message, dependencies) catch {
+        bros.rosidl.TypeDescriptionError.UnsupportedType { type_name } =>
+            fail InputError { path: path.clone(), line: 1, detail: "unsupported type '$type_name'" },
+        bros.rosidl.TypeDescriptionError.DuplicateType { type_name } =>
+            fail InputError { path: path.clone(), line: 1, detail: "duplicate type '$type_name'" },
+        bros.rosidl.TypeDescriptionError.MissingDependency { type_name } =>
+            fail InputError { path: path.clone(), line: 1, detail: "missing dependency '$type_name'" },
+        bros.rosidl.TypeDescriptionError.CyclicDependency { type_name } =>
+            fail InputError { path: path.clone(), line: 1, detail: "cyclic dependency '$type_name'" },
+    }
+    "$hash\n"
+}
+
+priv fn read_message(package_name: str, path: str) -> bros.rosidl.Message
+    needs { std.sys.Fs } fails { InputError } {
+    let filename = interface_filename(path)?
+    let extension = std.path.extension_in(std.path.host_flavor(), filename) ?? ""
+    if extension != "msg" {
+        fail InputError { path: path.clone(), line: 1, detail: "expected a .msg file" }
+    }
+    let file = InterfaceFile {
+        path: path.clone(),
+        name: filename[0..filename.len() - extension.len() - 1].clone(),
+        source: read_source(path)?,
+    }
+    parse_msg(package_name, file)?
+}
+
+priv fn interface_filename(path: str) -> str fails { InputError } {
+    std.path.file_name_in(std.path.host_flavor(), path) catch {
+        std.NotFound { .. } => fail InputError { path: path.clone(), line: 1, detail: "expected an interface filename" },
+    }
+}
+
 priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { InputError } {
     let bytes = std.sys.Fs.read(path) catch {
         std.sys.IoError { kind, .. } =>
@@ -92,8 +138,8 @@ priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { InputError } 
     }
 }
 
-priv fn generate_msg(package_name: str, file: InterfaceFile) -> str fails { InputError } {
-    let message = bros.rosidl.parse_message(package_name, file.name, file.source) catch {
+priv fn parse_msg(package_name: str, file: InterfaceFile) -> bros.rosidl.Message fails { InputError } {
+    bros.rosidl.parse_message(package_name, file.name, file.source) catch {
         bros.rosidl.MsgError.InvalidPackageName { name } =>
             fail InputError { path: file.path.clone(), line: 1, detail: "invalid ROS package name '$name'" },
         bros.rosidl.MsgError.InvalidMessageName { name } =>
@@ -101,6 +147,10 @@ priv fn generate_msg(package_name: str, file: InterfaceFile) -> str fails { Inpu
         bros.rosidl.MsgError.InvalidField { line, detail } =>
             fail InputError { path: file.path.clone(), line, detail: move detail },
     }
+}
+
+priv fn generate_msg(package_name: str, file: InterfaceFile) -> str fails { InputError } {
+    let message = parse_msg(package_name, file)?
     bros.rosidl.generate_message(message) catch {
         bros.rosidl.GenerateError.UnsupportedField { field, detail } =>
             fail generation_error(file, 0, field, detail),
