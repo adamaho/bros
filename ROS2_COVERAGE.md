@@ -104,7 +104,7 @@ The distance depends on command arrival times.
 
 With `--map --points`, stock recorded 2,390 messages in 9,159,900,827 ns.
 Blood matched the duration and all ten counts, and the expanded telemetry
-test decoded all ten topic types. The simulator still targets a single
+test decoded all ten topics. The simulator still targets a single
 remote participant, so each observer ran in its own `--network none` test.
 
 In the reverse direction, `bros bag play` replayed the in-memory simulation's
