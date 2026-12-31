@@ -6,6 +6,9 @@ priv const SAMPLE_WRITER_ID: [u8; 4] = [0, 0, 1, 3]
 priv const SAMPLE_READER_ID: [u8; 4] = [0, 0, 1, 4]
 // IPv4 UDP payload limit minus the RTPS header, INFO_DST, and DATA headers.
 priv const MAX_SAMPLE_BYTES: u64 = 65_507 - (20 + 16 + 24)
+// Shared by all in-flight fragment payloads and their receipt bitmaps.
+priv const FRAGMENT_BUFFER_BYTES: u64 = 16 * 1024 * 1024
+priv const FRAGMENT_BUFFER_SAMPLES: u64 = 32
 
 pub fn data_packet(local: [u8; 12], reader: [u8; 16], sn: i64, payload: [u8])
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
@@ -33,11 +36,18 @@ priv struct SampleSequence {
     sn: i64
 }
 
+priv struct PendingSample {
+    sequence: SampleSequence
+    bytes: u64
+    assembly: bros.rtps.Reassembly
+}
+
 pub struct Inbox {
     priv depth: u64
     priv string_type: bool
     priv samples: std.VecDeque<Vec<u8>>
     priv sequences: Vec<SampleSequence>
+    priv pending: Vec<PendingSample>
 }
 
 /// A KeepLast queue for a positive reader depth and a ROS message type name.
@@ -47,49 +57,47 @@ pub fn Inbox.new(depth: u64, type_name: str) -> Inbox {
         string_type: type_name == "std_msgs/msg/String",
         samples: std.VecDeque.new(),
         sequences: [],
+        pending: [],
     }
 }
 
 pub fn Inbox.receive(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
+    // Only keep sequence state for the current match set (at most 32 writers).
+    inbox.sequences.retain { entry => sample_writer_matches(writers, remote, entry.guid) }
+    inbox.pending.retain { entry => sample_writer_matches(writers, remote, entry.sequence.guid) }
     let message = bros.rtps.parse_message(raw)?
     if message.header.guid_prefix != remote { return }
-    // Only keep sequence state for the current match set (at most 32 writers).
-    inbox.sequences.retain { entry => sample_writer_matches(writers, entry.guid) }
     let addressed_to_us = true
     while message.next()? is .Some(sub) {
-        // Only consume direct DATA from the source in the RTPS header.
+        // Only consume direct samples from the source in the RTPS header.
         if sub.id == SAMPLE_INFO_SRC { break }
         if sub.id == SAMPLE_INFO_DST {
             if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
             addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
             continue
         }
-        if !addressed_to_us || sub.id != bros.rtps.DATA || (sub.flags & 0x1c) != 4 { continue }
-        let .Some(data) = bros.rtps.parse_live_data(sub) catch {
-            std.Malformed { .. } => continue,
-        } else { continue }
-        if data.reader_id != SAMPLE_READER_ID && data.reader_id != [0; 4] { continue }
-        let guid: [u8; 16] = [0; 16]
-        for i in 0..12 { guid[i] = remote[i] }
-        for i in 0..4 { guid[12 + i] = data.writer_id[i] }
-        if !sample_writer_matches(writers, guid) { continue }
-
-        let index: u64 = 0
-        while index < inbox.sequences.len() && inbox.sequences[index].guid != guid { index += 1 }
-        if index < inbox.sequences.len() && data.writer_sn <= inbox.sequences[index].sn { continue }
-        let payload = if inbox.string_type {
-            string_sample(data.payload) catch { std.Malformed { .. } => continue }
-        } else {
-            data.payload
+        if !addressed_to_us { continue }
+        if sub.id == bros.rtps.DATA && (sub.flags & 0x1c) == 4 {
+            let .Some(data) = bros.rtps.parse_live_data(sub) catch {
+                std.Malformed { .. } => continue,
+            } else { continue }
+            let .Some(guid) = sample_route(writers, remote, data.reader_id, data.writer_id) else { continue }
+            let index = sample_sequence_index(inbox, guid)
+            if !sample_is_new(inbox, index, data.writer_sn) { continue }
+            let size = sample_length(inbox, data.payload) catch { std.Malformed { .. } => continue }
+            store_sample(mut inbox, index, SampleSequence { guid, sn: data.writer_sn }, data.payload[..size].to_vec())
+        } else if sub.id == bros.rtps.DATA_FRAG {
+            let frag = bros.rtps.parse_data_frag(sub) catch { std.Malformed { .. } => continue }
+            let .Some(guid) = sample_route(writers, remote, frag.reader_id, frag.writer_id) else { continue }
+            let index = sample_sequence_index(inbox, guid)
+            if !sample_is_new(inbox, index, frag.writer_sn) || !fragment_is_live(frag, sub.flags) { continue }
+            let sequence = SampleSequence { guid, sn: frag.writer_sn }
+            let .Some(payload) = assemble_sample(mut inbox, sequence, frag) else { continue }
+            let size = sample_length(inbox, payload) catch { std.Malformed { .. } => continue }
+            payload.truncate(size)
+            store_sample(mut inbox, index, sequence, move payload)
         }
-        if index == inbox.sequences.len() {
-            inbox.sequences.push(SampleSequence { guid, sn: data.writer_sn })
-        } else {
-            inbox.sequences[index].sn = data.writer_sn
-        }
-        if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
-        inbox.samples.push_back(payload.to_vec())
     }
 }
 
@@ -97,14 +105,92 @@ pub fn Inbox.take(mut inbox: Inbox) -> Option<Vec<u8>> {
     inbox.samples.pop_front()
 }
 
-priv fn sample_writer_matches(writers: [bros.rtps.SedpEndpoint], guid: [u8; 16]) -> bool {
+priv fn sample_writer_matches(writers: [bros.rtps.SedpEndpoint], remote: [u8; 12], guid: [u8; 16]) -> bool {
+    if !std.bytes.eq(guid[..12], remote) { return false }
     for writer in writers {
         if writer.endpoint_guid == guid { return true }
     }
     false
 }
 
-priv fn string_sample(payload: [u8]) -> [u8] fails { std.Malformed } {
+priv fn sample_route(writers: [bros.rtps.SedpEndpoint], remote: [u8; 12],
+    reader_id: [u8; 4], writer_id: [u8; 4]) -> Option<[u8; 16]> {
+    if reader_id != SAMPLE_READER_ID && reader_id != [0; 4] { return .None }
+    let guid: [u8; 16] = [0; 16]
+    for i in 0..12 { guid[i] = remote[i] }
+    for i in 0..4 { guid[12 + i] = writer_id[i] }
+    if sample_writer_matches(writers, remote, guid) { .Some(guid) } else { .None }
+}
+
+priv fn sample_sequence_index(inbox: Inbox, guid: [u8; 16]) -> u64 {
+    inbox.sequences.find_index { entry => entry.guid == guid } ?? inbox.sequences.len()
+}
+
+priv fn sample_is_new(inbox: Inbox, index: u64, sn: i64) -> bool {
+    index == inbox.sequences.len() || sn > inbox.sequences[index].sn
+}
+
+priv fn store_sample(mut inbox: Inbox, index: u64, sequence: SampleSequence, move payload: Vec<u8>) {
+    if index == inbox.sequences.len() {
+        inbox.sequences.push(sequence)
+    } else {
+        inbox.sequences[index].sn = sequence.sn
+    }
+    inbox.pending.retain { entry => entry.sequence.guid != sequence.guid || entry.sequence.sn > sequence.sn }
+    if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
+    inbox.samples.push_back(move payload)
+}
+
+priv fn assemble_sample(mut inbox: Inbox, sequence: SampleSequence, frag: bros.rtps.DataFrag) -> Option<Vec<u8>> {
+    let index = inbox.pending.find_index { entry =>
+        entry.sequence.guid == sequence.guid && entry.sequence.sn == sequence.sn
+    }
+    if index is .Some(at) {
+        let .Ok(result) = try inbox.pending[at].assembly.insert(sequence.guid, frag) else { return .None }
+        if result.is_some() { let _ = inbox.pending.try_remove(at) }
+        return result
+    }
+
+    // Match Reassembly's two exact-size buffers, including the rounded-up bitmap.
+    let size = frag.sample_size.to_u64()
+    let bits = (size + frag.fragment_size.to_u64() - 1) / frag.fragment_size.to_u64()
+    let bytes = size + (bits + 7) / 8
+    if bytes > FRAGMENT_BUFFER_BYTES { return .None }
+    let used: u64 = 0
+    for entry in inbox.pending { used += entry.bytes }
+    // Best effort: discard the oldest incomplete samples to admit new ones.
+    while used + bytes > FRAGMENT_BUFFER_BYTES || inbox.pending.len() == FRAGMENT_BUFFER_SAMPLES {
+        used -= inbox.pending[0].bytes
+        inbox.pending.drop_front(1)
+    }
+    let assembly = bros.rtps.Reassembly.new(frag.sample_size)
+    let .Ok(result) = try assembly.insert(sequence.guid, frag) else { return .None }
+    if result.is_none() { inbox.pending.push(PendingSample { sequence, bytes, assembly: move assembly }) }
+    result
+}
+
+priv fn fragment_is_live(frag: bros.rtps.DataFrag, flags: u8) -> bool {
+    let .Some(qos) = frag.inline_qos else { return true }
+    // The DATA_FRAG parser has already checked parameter lengths and the sentinel.
+    let at: u64 = 0
+    while at < qos.len() {
+        let little = (flags & 1) != 0
+        let pid = if little { std.bytes.load_u16_le(qos, at) } else { std.bytes.load_u16_be(qos, at) }
+        if pid == 1 { return true }
+        let size = if little { std.bytes.load_u16_le(qos, at + 2) } else { std.bytes.load_u16_be(qos, at + 2) }
+        if pid == 0x0071 {
+            // PID_STATUS_INFO stores the disposed/unregistered bits in its last octet.
+            if size != 4 || (qos[at + 7] & 3) != 0 { return false }
+        } else if (pid & 0x4000) != 0 {
+            return false
+        }
+        at += 4 + size.to_u64()
+    }
+    false
+}
+
+priv fn sample_length(inbox: Inbox, payload: [u8]) -> u64 fails { std.Malformed } {
+    if !inbox.string_type { return payload.len() }
     // Fast DDS can round DATA to four octets without setting the CDR padding option.
     let end = payload.len()
     if end >= 9 && end % 4 == 0 && std.bytes.load_u32_be(payload, 0) == 0x00010000 {
@@ -113,7 +199,6 @@ priv fn string_sample(payload: [u8]) -> [u8] fails { std.Malformed } {
             end = serialized_length
         }
     }
-    let sample = payload[..end]
-    let _ = bros.decode_string(sample)?
-    sample
+    let _ = bros.decode_string(payload[..end])?
+    end
 }

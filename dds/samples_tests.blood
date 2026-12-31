@@ -140,3 +140,172 @@ test "DDS inbox trims implicit Fast DDS String padding only for the ROS String t
     strings.receive(explicit_packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
     assert strings.take() == .Some(explicit)
 }
+
+priv fn sample_test_packet(source: [u8; 12], destination: [u8; 12]) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header {
+        minor: 3, vendor_id: [0; 2], guid_prefix: source,
+    }))
+    packet.push_bytes([0x0e, 1, 12, 0])
+    packet.push_bytes(destination)
+    packet
+}
+
+priv fn sample_test_fragment(mut packet: std.bytes.Bytes, frag: bros.rtps.DataFrag) {
+    let qos = frag.inline_qos ?? []
+    let length = 32 + qos.len() + frag.payload.len()
+    let padding = (4 - length % 4) % 4
+    packet.push_byte(bros.rtps.DATA_FRAG)
+    packet.push_byte(if frag.inline_qos.is_some() { 3 } else { 1 })
+    packet.push_u16_le((length + padding).to_u16())
+    packet.push_u16_le(0)
+    packet.push_u16_le(28)
+    packet.push_bytes(frag.reader_id)
+    packet.push_bytes(frag.writer_id)
+    packet.push_u32_le((frag.writer_sn.to_u64() >> 32).to_u32())
+    packet.push_u32_le((frag.writer_sn.to_u64() & 0xffffffff).to_u32())
+    packet.push_u32_le(frag.fragment_starting_num)
+    packet.push_u16_le(frag.fragments_in_submessage)
+    packet.push_u16_le(frag.fragment_size)
+    packet.push_u32_le(frag.sample_size)
+    packet.push_bytes(qos)
+    packet.push_bytes(frag.payload)
+    let zeros: [u8; 3] = [0; 3]
+    packet.push_bytes(zeros[..padding])
+}
+
+priv fn sample_test_piece(sn: i64, number: u32, payload: [u8]) -> bros.rtps.DataFrag {
+    bros.rtps.DataFrag {
+        reader_id: SAMPLE_READER_ID, writer_id: SAMPLE_WRITER_ID, writer_sn: sn,
+        fragment_starting_num: number, fragments_in_submessage: 1,
+        fragment_size: 4, sample_size: 8, inline_qos: .None, payload,
+    }
+}
+
+test "DDS inbox reassembles a typed Image over 64 KiB across datagrams and suppresses replays" {
+    let inbox = Inbox.new(2, "sensor_msgs/msg/Image")
+    let writers = [sample_test_writer(1)]
+    let pixels = Vec.filled<u8>(70_002, 0x37)
+    pixels[35_002] = 0x42
+    pixels[70_001] = 0xc1
+    let image = bros.sensor_msgs.msg.Image {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: -1, nanosec: 100 },
+            frame_id: "camera",
+        },
+        height: 2, width: 35_001, encoding: "mono8", is_bigendian: 0, step: 35_001, data: move pixels,
+    }
+    let encoded = bros.Message.encode(image)?
+    assert encoded.len() > 65_536
+    let first = bros.rtps.DataFrag {
+        reader_id: SAMPLE_READER_ID, writer_id: SAMPLE_WRITER_ID, writer_sn: 0x100000002,
+        fragment_starting_num: 1, fragments_in_submessage: 2,
+        fragment_size: 20_000, sample_size: encoded.len().to_u32(),
+        inline_qos: .None, payload: encoded[..40_000],
+    }
+    let middle = first
+    middle.fragment_starting_num = 3
+    middle.fragments_in_submessage = 1
+    middle.payload = encoded[40_000..60_000]
+    let last = middle
+    last.fragment_starting_num = 4
+    last.payload = encoded[60_000..]
+
+    let tail = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut tail, last)
+    sample_test_fragment(mut tail, middle)
+    inbox.receive(tail, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    inbox.receive(tail, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take().is_none()
+    let head = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut head, first)
+    inbox.receive(head, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    let .Some(payload) = inbox.take() else { fail std.Malformed { at: 0 } }
+    assert payload == encoded
+    let decoded: bros.sensor_msgs.msg.Image = bros.Message.decode(payload)?
+    assert decoded.header.frame_id == "camera" && decoded.step == 35_001 && decoded.height == 2
+    assert decoded.data == image.data
+    inbox.receive(head, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    inbox.receive(tail, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    let old = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, first.writer_sn - 1, SAMPLE_TEST_BYTES)?
+    inbox.receive(old, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take().is_none()
+}
+
+test "DDS inbox filters fragment routes and non-live status before allocating or delivering" {
+    let inbox = Inbox.new(4, "example/msg/Sample")
+    let writers = [sample_test_writer(1)]
+    let first = sample_test_piece(1, 1, SAMPLE_TEST_BYTES[..4])
+    let last = sample_test_piece(1, 2, SAMPLE_TEST_BYTES[4..])
+    let foreign_source = sample_test_packet([9; 12], SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut foreign_source, first)
+    inbox.receive(foreign_source, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    let ignored = sample_test_packet(SAMPLE_TEST_REMOTE, [9; 12])
+    sample_test_fragment(mut ignored, first)
+    ignored.push_bytes([0x0e, 1, 12, 0])
+    ignored.push_bytes([0; 12])
+    let invalid = first
+    invalid.reader_id = [0, 0, 9, 4]
+    sample_test_fragment(mut ignored, invalid)
+    invalid.reader_id = [0; 4]
+    invalid.writer_id = [0, 0, 9, 3]
+    sample_test_fragment(mut ignored, invalid)
+    invalid.writer_id = SAMPLE_WRITER_ID
+    invalid.inline_qos = .Some([0x71, 0, 4, 0, 0, 0, 0, 3, 1, 0, 0, 0])
+    sample_test_fragment(mut ignored, invalid)
+    invalid.inline_qos = .Some([0x71, 0, 0, 0, 1, 0, 0, 0])
+    sample_test_fragment(mut ignored, invalid)
+    ignored.push_bytes([0x0c, 1, 20, 0])
+    ignored.push_bytes([0; 20])
+    sample_test_fragment(mut ignored, first)
+    inbox.receive(ignored, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.pending.is_empty()
+    let packet = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut packet, last)
+    inbox.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take().is_none()
+    packet.clear()
+    packet.push_bytes(sample_test_packet(SAMPLE_TEST_REMOTE, [0; 12]))
+    invalid.inline_qos = .Some([0x71, 0, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0])
+    sample_test_fragment(mut packet, invalid)
+    inbox.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec())
+}
+
+test "DDS inbox discards partial samples for unmatched writers and obsolete sequences" {
+    let inbox = Inbox.new(4, "example/msg/Sample")
+    let writers = [sample_test_writer(1)]
+    let first = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut first, sample_test_piece(1, 1, SAMPLE_TEST_BYTES[..4]))
+    let tail = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut tail, sample_test_piece(1, 2, SAMPLE_TEST_BYTES[4..]))
+    inbox.receive(first, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    inbox.receive(tail, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, [])?
+    inbox.receive(tail, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.take().is_none()
+    let current = data_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_READER, 2, SAMPLE_TEST_BYTES)?
+    inbox.receive(current, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    inbox.receive(first, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.pending.is_empty()
+    assert inbox.take() == .Some(SAMPLE_TEST_BYTES.to_vec())
+    assert inbox.take().is_none()
+}
+
+test "DDS inbox caps aggregate fragment memory including receipt bitmaps" {
+    let inbox = Inbox.new(1, "example/msg/Sample")
+    let writers = [sample_test_writer(1), sample_test_writer(2)]
+    let packet = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    let large = sample_test_piece(1, 1, SAMPLE_TEST_BYTES[..4])
+    large.sample_size = (FRAGMENT_BUFFER_BYTES / 2).to_u32()
+    sample_test_fragment(mut packet, large)
+    large.writer_id = [0, 0, 2, 3]
+    sample_test_fragment(mut packet, large)
+    large.sample_size = FRAGMENT_BUFFER_BYTES.to_u32()
+    large.writer_sn = 2
+    sample_test_fragment(mut packet, large)
+    inbox.receive(packet, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert inbox.pending.len() == 1
+    assert inbox.pending[0].sequence.guid == writers[1].endpoint_guid
+    assert inbox.pending[0].sequence.sn == 1
+    assert inbox.pending[0].bytes == FRAGMENT_BUFFER_BYTES / 2 + FRAGMENT_BUFFER_BYTES / 64
+}
