@@ -42,15 +42,16 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" \
     rosidl/action_type_description_tests.blood --show-output
 ```
 
-### Installed message and LookupTransform action binding generation
+### Installed message, service and action binding generation
 
 The [generator test](rosidl/installed_generator_tests.blood) uses the same
 extracted share to generate all 172 installed `.msg` bindings across 21
-packages and the `tf2_msgs/action/LookupTransform` binding from its installed
+packages, all 46 service bindings and the `tf2_msgs/action/LookupTransform` binding from its installed
 `.action` file. It builds them together in a temporary Blood package with the
 production `bros.Message` trait and CDR runtime, then checks each generated
 message type name. The executable decodes and re-encodes one canonical
-little-endian CDR1 sample byte for byte per message, per action payload (goal,
+little-endian CDR1 sample byte for byte per message, per service request
+and response, per action payload (goal,
 result and empty feedback), and per generated action envelope (feedback message
 and both SendGoal and GetResult requests and responses). An independent Blood
 test helper builds the samples from stock JSON type descriptions.

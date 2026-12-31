@@ -2,11 +2,11 @@ namespace bros.rosidl
 
 @derive(Copy)
 priv enum InstalledGeneratorError {
-    DuplicateMessage,
+    DuplicateInterface,
     InventoryCount,
 }
 
-test "installed Lyrical message and LookupTransform action bindings compile and round-trip stock schemas" {
+test "installed Lyrical message, service and action bindings compile together and round-trip stock schemas" {
     provide { std.sys.Host } {
         let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
             std.r#test.skip("BROS_LYRICAL_SHARE is not set")
@@ -17,7 +17,7 @@ test "installed Lyrical message and LookupTransform action bindings compile and 
         let dir = temp.path()
         std.sys.write_text("$dir/package.blood", "Package { name: \"bros\", entry: \"verify.main\" }\n")?
         // Use the production runtime without importing the handwritten bindings
-        // that occupy the same namespaces as the generated messages.
+        // that occupy the same namespaces as the generated bindings.
         for path in ["message.blood", "cdr.blood", "rosidl/nested_cdr.blood"] {
             let filename = std.path.file_name_in(std.path.host_flavor(), path)?
             std.sys.Fs.write("$dir/$filename", std.sys.Fs.read(path)?)?
@@ -25,32 +25,53 @@ test "installed Lyrical message and LookupTransform action bindings compile and 
 
         let index = "$share/ament_index/resource_index/rosidl_interfaces"
         let names: Set<str> = Set.new()
-        let packages: u64 = 0
+        let messages: u64 = 0
+        let message_packages: u64 = 0
+        let services: u64 = 0
         let calls: Vec<str> = []
         for entry in std.sys.Fs.list(index)? {
             let package_name = entry.name
             let marker = std.sys.Fs.read_text("$index/$package_name")?
-            let before = names.len()
+            let before = messages
             for line in marker.lines() {
-                if !line.starts_with("msg/") || !line.ends_with(".idl") { continue }
+                let service = line.starts_with("srv/")
+                if (!line.starts_with("msg/") && !service) || !line.ends_with(".idl") { continue }
+                let kind = if service { "srv" } else { "msg" }
                 let name = line[4..line.len() - 4].clone()
-                let qualified = "$package_name/msg/$name"
+                let qualified = "$package_name/$kind/$name"
                 if !names.insert(qualified.clone()) {
-                    std.sys.Stdio.eprintln("Duplicate installed message: $qualified")
-                    fail InstalledGeneratorError.DuplicateMessage
+                    std.sys.Stdio.eprintln("Duplicate installed interface: $qualified")
+                    fail InstalledGeneratorError.DuplicateInterface
                 }
                 errdefer dbg(qualified)
-                let source = std.sys.Fs.read_text("$share/$qualified.msg")?
-                let message = parse_message(package_name, name, source)?
-                std.sys.write_text("$dir/${package_name}_$name.blood", generate_message(message)?)?
+                let source = std.sys.Fs.read_text("$share/$qualified.$kind")?
                 let json = std.sys.Fs.read("$share/$qualified.json")?
-                let payload = installed_cdr_sample(json, qualified)?
-                calls.push("    verify_codec<bros.$package_name.msg.$name>(\"${std.enc.hex_str(payload)}\", \"$qualified\")?\n")
+                let generated_path = "$dir/${package_name}_${kind}_$name.blood"
+                let blood_type = "bros.${blood_identifier(package_name)}.$kind.$name"
+                if service {
+                    let schema = parse_service(package_name, name, source)?
+                    std.sys.write_text(generated_path, generate_service(schema)?)?
+                    for part in ["Request", "Response"] {
+                        let payload_name = "${qualified}_$part"
+                        errdefer dbg(payload_name)
+                        let payload = installed_cdr_sample(json, qualified, .Some(payload_name.clone()))?
+                        let payload_type = "$blood_type$part"
+                        // Service payloads expose inherent codecs rather than bros.Message.
+                        calls.push("    verify_payload(\"${std.enc.hex_str(payload)}\", \"$payload_name\") { payload =>\n        $payload_type.encode($payload_type.decode(payload)?)?\n    }?\n")
+                    }
+                    services += 1
+                } else {
+                    let message = parse_message(package_name, name, source)?
+                    std.sys.write_text(generated_path, generate_message(message)?)?
+                    let payload = installed_cdr_sample(json, qualified)?
+                    calls.push("    verify_codec<$blood_type>(\"${std.enc.hex_str(payload)}\", \"$qualified\")?\n")
+                    messages += 1
+                }
             }
-            if names.len() > before { packages += 1 }
+            if messages > before { message_packages += 1 }
         }
-        if names.len() != 172 || packages != 21 {
-            std.sys.Stdio.eprintln("Expected 172 messages across 21 packages; found ${names.len()} messages across $packages packages.")
+        if messages != 172 || message_packages != 21 || services != 46 {
+            std.sys.Stdio.eprintln("Expected 172 messages across 21 packages and 46 services; found $messages messages across $message_packages packages and $services services.")
             fail InstalledGeneratorError.InventoryCount
         }
 
@@ -71,9 +92,9 @@ test "installed Lyrical message and LookupTransform action bindings compile and 
         ] {
             let qualified = "$lookup$stock"
             errdefer dbg(qualified)
-            let payload = installed_cdr_sample(action_json, qualified)?
+            let payload = installed_cdr_sample(action_json, lookup, .Some(qualified.clone()))?
             let kind = "bros.tf2_msgs.action.LookupTransform$binding"
-            calls.push("    verify_action_codec(\"${std.enc.hex_str(payload)}\", \"$qualified\") { payload =>\n        $kind.encode($kind.decode(payload)?)?\n    }?\n")
+            calls.push("    verify_payload(\"${std.enc.hex_str(payload)}\", \"$qualified\") { payload =>\n        $kind.encode($kind.decode(payload)?)?\n    }?\n")
         }
         calls.sort()
         let main = """
@@ -88,7 +109,7 @@ priv fn verify_codec<T: bros.Message>(hex: str, name: str) fails { std.Malformed
     assert_cdr_sample(payload, encoded)?
 }
 
-priv fn verify_action_codec(hex: str, name: str, round_trip: ([u8]) -> Vec<u8> fails E)
+priv fn verify_payload(hex: str, name: str, round_trip: ([u8]) -> Vec<u8> fails E)
     fails { std.Malformed, E } {
     errdefer dbg(name.clone())
     let payload = std.enc.hex_decode_vec(hex)?
