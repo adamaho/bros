@@ -1,0 +1,81 @@
+namespace bros.sim
+
+// Horizontal scan geometry from the TurtleBot3 Burger Gazebo model.
+priv const RAY_COUNT: u64 = 360
+priv const ANGLE_MAX: f64 = 6.28
+priv const RANGE_MIN: f64 = 0.12
+priv const RANGE_MAX: f64 = 3.5
+
+/// A finite wall segment in world XY coordinates, in meters.
+@derive(Copy)
+pub struct Segment {
+    pub start: [f64; 2]
+    pub end: [f64; 2]
+}
+
+/// Cast an instantaneous, noiseless Burger scan from the world pose of
+/// `base_scan`. The first ray points along the scanner's +X axis; subsequent
+/// rays rotate counterclockwise. No return, including an occluding hit
+/// outside the sensor's range, is represented by positive infinity.
+pub fn lidar_scan(x: f64, y: f64, yaw: f64, stamp: bros.builtin_interfaces.msg.Time, walls: [Segment]) -> bros.sensor_msgs.msg.LaserScan {
+    let angle_increment = ANGLE_MAX / (RAY_COUNT - 1).to_f64()
+    let ranges = Vec.with_capacity<f32>(RAY_COUNT)
+    for i in 0..RAY_COUNT {
+        let (dy, dx) = std.f64.sin_cos(yaw + i.to_f64() * angle_increment)
+        let nearest = std.f64.INFINITY
+        for wall in walls {
+            let distance = hit_distance(x, y, dx, dy, wall)
+            nearest = std.f64.min(nearest, distance)
+        }
+        let range = if nearest >= RANGE_MIN && nearest <= RANGE_MAX {
+            nearest.to_f32()
+        } else {
+            std.f32.INFINITY
+        }
+        ranges.push(range)
+    }
+    bros.sensor_msgs.msg.LaserScan {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: "base_scan" },
+        angle_min: 0.0,
+        angle_max: ANGLE_MAX.to_f32(),
+        angle_increment: angle_increment.to_f32(),
+        time_increment: 0.0,
+        scan_time: 0.2,
+        range_min: RANGE_MIN.to_f32(),
+        range_max: RANGE_MAX.to_f32(),
+        ranges,
+        intensities: [],
+    }
+}
+
+/// Scan the four walls of a square room spanning [-2, 2] meters on both axes.
+pub fn room_scan(x: f64, y: f64, yaw: f64, stamp: bros.builtin_interfaces.msg.Time) -> bros.sensor_msgs.msg.LaserScan {
+    let walls: [Segment; 4] = [
+        Segment { start: [-2.0, -2.0], end: [2.0, -2.0] },
+        Segment { start: [2.0, -2.0], end: [2.0, 2.0] },
+        Segment { start: [2.0, 2.0], end: [-2.0, 2.0] },
+        Segment { start: [-2.0, 2.0], end: [-2.0, -2.0] },
+    ]
+    lidar_scan(x, y, yaw, stamp, walls[..])
+}
+
+priv fn hit_distance(x: f64, y: f64, dx: f64, dy: f64, wall: Segment) -> f64 {
+    let offset_x = wall.start[0] - x
+    let offset_y = wall.start[1] - y
+    let segment_x = wall.end[0] - wall.start[0]
+    let segment_y = wall.end[1] - wall.start[1]
+    let determinant = dx * segment_y - dy * segment_x
+    let offset_cross_ray = offset_x * dy - offset_y * dx
+    if determinant == 0.0 {
+        if offset_cross_ray != 0.0 { return std.f64.INFINITY }
+        // Collinear: project both endpoints and take the start of the overlap.
+        let start = offset_x * dx + offset_y * dy
+        let end = (wall.end[0] - x) * dx + (wall.end[1] - y) * dy
+        if std.f64.max(start, end) < 0.0 { return std.f64.INFINITY }
+        return std.f64.max(0.0, std.f64.min(start, end))
+    }
+    let distance = (offset_x * segment_y - offset_y * segment_x) / determinant
+    let fraction = offset_cross_ray / determinant
+    if distance >= 0.0 && fraction >= 0.0 && fraction <= 1.0 { return distance }
+    std.f64.INFINITY
+}

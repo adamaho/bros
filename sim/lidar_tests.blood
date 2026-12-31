@@ -1,0 +1,81 @@
+namespace bros.sim
+
+test "room scan has Burger geometry, frame and timestamp" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: -1, nanosec: 123456789 }
+    let scan = room_scan(0.0, 0.0, 0.0, stamp)
+    assert scan.header.stamp.sec == -1 && scan.header.stamp.nanosec == 123456789
+    assert scan.header.frame_id == "base_scan"
+    assert scan.ranges.len() == 360 && scan.intensities.is_empty()
+    assert scan.angle_min == 0.0 && scan.angle_max == 6.28
+    assert (scan.angle_increment * 359.0 - scan.angle_max).abs() < 0.000_001
+    assert scan.range_min == 0.12 && scan.range_max == 3.5
+    assert scan.time_increment == 0.0 && scan.scan_time == 0.2
+    assert scan.ranges[0] == 2.0
+    for range in scan.ranges {
+        assert range >= 2.0 && range < 2.829
+    }
+}
+
+test "room scan rotates rays counterclockwise from the scanner pose" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let east = room_scan(1.0, 0.5, 0.0, stamp)
+    let north = room_scan(1.0, 0.5, std.f64.HALF_PI, stamp)
+    let west = room_scan(1.0, 0.5, std.f64.PI, stamp)
+    let south = room_scan(1.0, 0.5, -std.f64.HALF_PI, stamp)
+    assert east.ranges[0] == 1.0
+    assert north.ranges[0] == 1.5
+    assert west.ranges[0] == 3.0
+    assert south.ranges[0] == 2.5
+    assert (east.ranges[90] - 1.5).abs() < 0.001
+    assert (north.ranges[90] - 3.0).abs() < 0.001
+}
+
+test "lidar scan chooses the nearest finite segment and reports misses as infinity" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let walls: [Segment; 5] = [
+        Segment { start: [2.0, -0.1], end: [2.0, 0.1] },
+        Segment { start: [0.5, 0.1], end: [0.5, 0.5] },
+        Segment { start: [1.0, 0.0], end: [1.0, -0.1] },
+        Segment { start: [-1.0, -0.1], end: [-1.0, 0.1] },
+        Segment { start: [-1.0, 4.0], end: [1.0, 4.0] },
+    ]
+    let scan = lidar_scan(0.0, 0.0, 0.0, stamp, walls[..3])
+    assert scan.ranges[0] == 1.0
+    assert scan.ranges[180] == std.f32.INFINITY
+    let behind = lidar_scan(0.0, 0.0, 0.0, stamp, walls[3..4])
+    assert behind.ranges[0] == std.f32.INFINITY
+    let far = lidar_scan(0.0, 0.0, std.f64.HALF_PI, stamp, walls[4..])
+    assert far.ranges[0] == std.f32.INFINITY
+}
+
+test "lidar scan handles collinear walls, blind-zone occlusion and range endpoints" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+    let walls: [Segment; 4] = [
+        Segment { start: [3.5, -1.0], end: [3.5, 1.0] },
+        Segment { start: [0.12, 1.0], end: [0.12, -1.0] },
+        Segment { start: [0.1, -1.0], end: [0.1, 1.0] },
+        Segment { start: [0.5, 0.0], end: [0.25, 0.0] },
+    ]
+    let maximum = lidar_scan(0.0, 0.0, 0.0, stamp, walls[..1])
+    let minimum = lidar_scan(0.0, 0.0, 0.0, stamp, walls[..2])
+    let blocked = lidar_scan(0.0, 0.0, 0.0, stamp, walls[..3])
+    let collinear = lidar_scan(0.0, 0.0, 0.0, stamp, walls[3..])
+    assert maximum.ranges[0] == 3.5
+    assert minimum.ranges[0] == 0.12
+    assert blocked.ranges[0] == std.f32.INFINITY
+    assert collinear.ranges[0] == 0.25
+}
+
+test "lidar scan round-trips through ROS LaserScan CDR including infinity" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 123456789 }
+    let scan = room_scan(3.0, 0.0, std.f64.PI, stamp)
+    let wire = scan.encode()?
+    let decoded: bros.sensor_msgs.msg.LaserScan = bros.Message.decode(wire)?
+    assert decoded.header.frame_id == "base_scan"
+    assert decoded.header.stamp.sec == 42 && decoded.header.stamp.nanosec == 123456789
+    assert decoded.ranges.len() == 360 && decoded.intensities.is_empty()
+    assert decoded.ranges[0] == 1.0
+    assert decoded.ranges[180] == std.f32.INFINITY
+    assert decoded.encode()?.view_of() == wire.view_of()
+    assert room_scan(3.0, 0.0, std.f64.PI, stamp).encode()?.view_of() == wire.view_of()
+}
