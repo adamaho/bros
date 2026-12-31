@@ -31,6 +31,7 @@ pub fn Context.create_wait_set(context: Context) -> WaitSet fails { ContextError
 
 /// Register an existing guard and return its zero-based slot. This takes a
 /// shared handle, so the caller still owns its handle and can trigger it.
+/// Register a guard only once, including when using different shared handles.
 pub fn WaitSet.add_guard(mut set: WaitSet, guard: GuardCondition) -> u64
     fails { ContextError, WaitSetError } {
     if set.cancellation.is_cancelled() { fail ContextError.Shutdown }
@@ -60,7 +61,8 @@ pub fn WaitSet.close(move set: WaitSet) {
 /// Use a single consumer per guard, with each guard registered only once.
 ///
 /// Zero timeout polls once, a negative timeout waits indefinitely, and a
-/// positive timeout permits a final scan at the monotonic deadline. Context
+/// positive timeout gets one final scan after the first observation of expiry
+/// if the preceding scan found no readiness. Context
 /// cancellation observed before scanning guards takes precedence over
 /// readiness. With no members an active set fails with `Empty`. No guard is
 /// consumed on clock failure.
@@ -80,6 +82,7 @@ pub fn WaitSet.wait(
     if guards.is_empty() && timers.is_empty() { fail WaitSetError.Empty }
 
     let started_ns = if timeout.ns > 0 { std.sys.Clock.now() } else { 0u64 }
+    let final_scan = false
     loop {
         if set.cancellation.is_cancelled() { return .Cancelled }
         let ready_guards: Vec<u64> = []
@@ -112,11 +115,15 @@ pub fn WaitSet.wait(
         if !ready_guards.is_empty() || !ready_timers.is_empty() {
             return .Ready(WaitReady { guards: move ready_guards, timers: move ready_timers })
         }
-        if timeout.ns == 0 { return .TimedOut }
+        if timeout.ns == 0 || final_scan { return .TimedOut }
         if timeout.ns > 0 {
             let elapsed_ns = std.sys.Clock.now().saturating_sub(started_ns)
             let remaining_ns = timeout.ns.to_u64().saturating_sub(elapsed_ns)
-            if remaining_ns == 0 { return .TimedOut }
+            if remaining_ns == 0 {
+                // The timer sample may predate the clock read that observed expiry.
+                final_scan = true
+                continue
+            }
             pause_ns = std.num.min(pause_ns, remaining_ns)
         }
         std.sys.Clock.sleep(std.time.Duration { ns: pause_ns.to_i64() })
