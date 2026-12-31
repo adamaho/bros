@@ -65,52 +65,27 @@ priv fn parse_component_timeout(args: [str], mut at: u64) -> u64 fails { UsageEr
     if seconds < 0.0 { std.u64.MAX } else { nanos.to_u64() }
 }
 
-@derive(Copy)
-priv enum ComponentContainer {
-    Missing,
-    Found { request_reader: bool },
+priv fn is_component_container(cache: bros.graph.Cache, node: str, node_namespace: str) -> bool {
+    let listed: Option<Map<str, Vec<str>>> = try cache.service_names_and_types_by_node(node, node_namespace, .Request)
+    let .Some(services) = listed else { return false }
+    // Lyrical identifies a container by the typed server names owned by one ROS node.
+    has_container_service(services, "_container/load_node", "composition_interfaces/srv/LoadNode") &&
+        has_container_service(services, "_container/unload_node", "composition_interfaces/srv/UnloadNode") &&
+        has_container_service(services, "_container/list_nodes", COMPONENT_LIST_TYPE)
 }
 
-priv fn find_component_container(endpoints: [bros.rtps.SedpEndpoint], container: str) -> ComponentContainer {
-    // Require the three typed service response writers on the same participant.
-    // Seeing a request reader alone can be insufficient to recover a ROS service type.
-    let list = bros.dds.service_to_dds("$container$COMPONENT_LIST_SUFFIX", COMPONENT_LIST_TYPE) catch {
-        std.Malformed { .. } | std.Overflow { .. } => return .Missing,
-    }
-    let load = bros.dds.service_to_dds("$container/_container/load_node", "composition_interfaces/srv/LoadNode") catch {
-        std.Malformed { .. } | std.Overflow { .. } => return .Missing,
-    }
-    let unload = bros.dds.service_to_dds("$container/_container/unload_node", "composition_interfaces/srv/UnloadNode") catch {
-        std.Malformed { .. } | std.Overflow { .. } => return .Missing,
-    }
-    let found = false
-    for endpoint in endpoints {
-        if !component_service_writer(endpoint, list.response) { continue }
-        let prefix = endpoint.endpoint_guid[..12]
-        let has_load = false
-        let has_unload = false
-        let request_reader = false
-        for other in endpoints {
-            if other.endpoint_guid[..12] != prefix { continue }
-            if component_service_writer(other, load.response) { has_load = true }
-            if component_service_writer(other, unload.response) { has_unload = true }
-            let kind = other.endpoint_guid[15]
-            if (kind == 0x04 || kind == 0x07) &&
-                other.topic_name == list.request.topic_name && other.type_name == list.request.type_name {
-                request_reader = true
-            }
-        }
-        if has_load && has_unload {
-            if request_reader { return .Found { request_reader: true } }
-            found = true
-        }
-    }
-    if found { .Found { request_reader: false } } else { .Missing }
+priv fn has_container_service(services: Map<str, Vec<str>>, suffix: str, type_name: str) -> bool {
+    services.keys_view().any { name => name.ends_with(suffix) && (services.get(name) ?? []).contains(type_name) }
 }
 
-priv fn component_service_writer(endpoint: bros.rtps.SedpEndpoint, name: bros.dds.ServiceEndpointNames) -> bool {
-    let kind = endpoint.endpoint_guid[15]
-    (kind == 0x02 || kind == 0x03) && endpoint.topic_name == name.topic_name && endpoint.type_name == name.type_name
+priv fn discover_component_container(domain: u32, graph: GraphListOptions, node: str, node_namespace: str) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    if graph.peer_slots.is_empty() { return false }
+    let cache = bros.graph.Cache.new()
+    let reader = bros.dds.GraphReader.open_node_services(domain, graph.local_slot, graph.peer_slots)?
+    defer reader.close(mut cache)
+    poll_graph_list(mut reader, mut cache, graph.spin_ns)?
+    is_component_container(cache, node, node_namespace)
 }
 
 priv fn format_listed_components(response: bros.composition_interfaces.srv.ListNodesResponse) -> str {
@@ -129,32 +104,22 @@ priv fn list_components(command: ComponentList) -> u8
     let container = command.container
     let service = "$container$COMPONENT_LIST_SUFFIX"
     let not_found = "Unable to find container node '$container'"
-    let tokens = container.split("/")
-    let node = tokens.pop() ?? ""
-    if !container.starts_with("/") || node.is_empty() || node.starts_with("_") ||
+    let separator = container.rfind("/") catch { std.NotFound { .. } => 0 }
+    let node = if container.starts_with("/") { container[(separator + 1)..container.len()] } else { "" }
+    if node.is_empty() || node.starts_with("_") ||
         (try bros.validate_full_topic_name(service)).is_err() {
         std.sys.Stdio.eprintln(not_found)
         return 1
     }
     let graph = prepare_graph_list(domain, command.graph.clone())?
-    let .Found { request_reader } = find_component_container(discover_graph_endpoints(domain, graph, true)?, container) else {
+    let node_namespace = if separator == 0 { "/" } else { container[..separator] }
+    if !discover_component_container(domain, graph, node, node_namespace)? {
         std.sys.Stdio.eprintln(not_found)
         return 1
     }
     if command.containers_only { return 0 }
 
     let owner = bros.EndpointOwner { name: "bros_component_list", node_namespace: "/" }
-    let budget = command.timeout_ns
-    let missing_reply = "No 'list_nodes' service response when listing components in $container"
-    let missing_service = "No 'list_nodes' service found when listing components in $container"
-    // The observer may already have seen both service endpoints even when the
-    // new RPC participant has too little time to complete its own handshake.
-    let unmatched = if request_reader { missing_reply.clone() } else { missing_service }
-    if budget == 0 {
-        std.sys.Stdio.eprintln(unmatched)
-        return 1
-    }
-    let timer = std.time.Timer.start()
     let client = if graph.peer_slots.len() == 1 {
         let peer = graph.peer_slots[0]
         bros.services.SerializedClient.open_owned(domain, graph.local_slot, peer, peer, service, COMPONENT_LIST_TYPE, 1, owner)?
@@ -163,15 +128,22 @@ priv fn list_components(command: ComponentList) -> u8
     }
     defer client.close()
     let call_error = ServiceCallError { message: "service call failed ($service)" }
-    let ready = wait_service_discovery(timer, budget) { client.poll()? } catch { _ => fail call_error.clone() }
+    // The graph observer and RPC client are separate participants. Give the
+    // RPC client its own bounded discovery window before spending the reply timeout.
+    let ready = wait_service_discovery(std.time.Timer.start(), command.graph.spin_ns) {
+        client.poll()?
+    } catch { _ => fail call_error.clone() }
     if !ready {
-        std.sys.Stdio.eprintln(unmatched)
+        std.sys.Stdio.eprintln("No 'list_nodes' service found when listing components in $container")
         return 1
     }
     let request = bros.composition_interfaces.srv.ListNodesRequest {}.encode()
-    let reply = dispatch_cli_service(mut client, timer, request, budget) catch { _ => fail call_error }
+    let id = client.send_request(request) catch { _ => fail call_error.clone() }
+    let reply = wait_service_reply(std.time.Timer.start(), command.timeout_ns) {
+        client.take_response(id)?
+    } catch { _ => fail call_error }
     let .Some(payload) = reply else {
-        std.sys.Stdio.eprintln(missing_reply)
+        std.sys.Stdio.eprintln("No 'list_nodes' service response when listing components in $container")
         return 1
     }
     let response = bros.composition_interfaces.srv.ListNodesResponse.decode(payload) catch {

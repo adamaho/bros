@@ -12,32 +12,49 @@ test "component list parses an explicit container and a separate RPC timeout" {
     assert (try parse_component_list(["/manager", "--timeout"])).is_err()
 }
 
-test "component list recognizes only matching service writers on one participant" {
-    let load = component_test_writer("/robots/manager/_container/load_node", "composition_interfaces/srv/LoadNode", 1)?
-    let unload = component_test_writer("/robots/manager/_container/unload_node", "composition_interfaces/srv/UnloadNode", 1)?
-    let list = component_test_writer("/robots/manager/_container/list_nodes", COMPONENT_LIST_TYPE, 1)?
-    let unrelated = component_test_writer("/robots/manager/_container/list_nodes", COMPONENT_LIST_TYPE, 2)?
-    let request_names = bros.dds.service_to_dds("/robots/manager/_container/list_nodes", COMPONENT_LIST_TYPE)?
-    let reader = bros.rtps.SedpEndpoint {
-        endpoint_guid: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x04],
-        topic_name: request_names.request.topic_name.clone(), type_name: request_names.request.type_name.clone(),
-        reliability: .Reliable, durability: .Volatile, unicast: [],
+test "component list requires all three management services on the same ROS node" {
+    let cache = bros.graph.Cache.new()
+    let participant = bros.rmw_dds_common.msg.Gid { data: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xc1] }
+    let services = [
+        ("load_node", "composition_interfaces/srv/LoadNode"),
+        ("unload_node", "composition_interfaces/srv/UnloadNode"),
+        ("list_nodes", COMPONENT_LIST_TYPE),
+    ]
+    let nodes: Vec<bros.rmw_dds_common.msg.NodeEntitiesInfo> = []
+    let readers: Vec<bros.rmw_dds_common.msg.Gid> = []
+    let writers: Vec<bros.rmw_dds_common.msg.Gid> = []
+    for index in 0..services.len() {
+        let (suffix, type_name) = services[index]
+        let names = bros.dds.service_to_dds("/robots/manager/_container/$suffix", type_name)?
+        let entity = (index + 2).to_u8()
+        let reader = bros.rmw_dds_common.msg.Gid { data: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, entity, 4] }
+        let writer = bros.rmw_dds_common.msg.Gid { data: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, entity, 3] }
+        cache.update_endpoint(.Subscription, bros.rtps.SedpEndpoint {
+            endpoint_guid: reader.data, topic_name: names.request.topic_name.clone(), type_name: names.request.type_name.clone(),
+            reliability: .Reliable, durability: .Volatile, unicast: [],
+        })?
+        cache.update_endpoint(.Publication, bros.rtps.SedpEndpoint {
+            endpoint_guid: writer.data, topic_name: names.response.topic_name.clone(), type_name: names.response.type_name.clone(),
+            reliability: .Reliable, durability: .Volatile, unicast: [],
+        })?
+        readers.push(reader)
+        writers.push(writer)
+        nodes.push(bros.rmw_dds_common.msg.NodeEntitiesInfo {
+            node_name: if index == 0 { "manager" } else { suffix.clone() },
+            node_namespace: "/robots", reader_gid_seq: [reader], writer_gid_seq: [writer],
+        })
     }
-    assert find_component_container([load.clone(), unload.clone(), list.clone()], "/robots/manager")
-        is .Found { request_reader: false }
-    assert find_component_container([load.clone(), unload.clone(), list, reader], "/robots/manager")
-        is .Found { request_reader: true }
-    assert find_component_container([load, unload, unrelated], "/robots/manager") is .Missing
-}
+    cache.update_participant(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: participant, node_entities_info_seq: move nodes,
+    })?
+    assert !is_component_container(cache, "manager", "/robots")
 
-priv fn component_test_writer(service: str, type_name: str, participant: u8)
-    -> bros.rtps.SedpEndpoint fails { std.Malformed, std.Overflow } {
-    let names = bros.dds.service_to_dds(service, type_name)?
-    bros.rtps.SedpEndpoint {
-        endpoint_guid: [participant, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03],
-        topic_name: names.response.topic_name.clone(), type_name: names.response.type_name.clone(),
-        reliability: .Reliable, durability: .Volatile, unicast: [],
-    }
+    cache.update_participant(bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: participant, node_entities_info_seq: [bros.rmw_dds_common.msg.NodeEntitiesInfo {
+            node_name: "manager", node_namespace: "/robots", reader_gid_seq: move readers, writer_gid_seq: move writers,
+        }],
+    })?
+    assert is_component_container(cache, "manager", "/robots")
 }
 
 test "component list prints Lyrical's explicit-container rows without a heading" {
