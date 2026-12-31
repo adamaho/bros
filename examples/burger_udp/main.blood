@@ -26,6 +26,20 @@ priv fn DriveCommand.velocity(command: DriveCommand, elapsed_ns: u64) -> (f64, f
     if elapsed_ns < command.expires_ns { (command.linear, command.angular) } else { (0.0, 0.0) }
 }
 
+priv fn publish_motion_marker(path: str, stamp_ns: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pending = "$path.pending"
+    let fd = std.sys.Fs.open(pending, .CreateNew)?
+    errdefer std.sys.Fs.remove(pending) ?? ()
+    {
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str("$stamp_ns"))?
+    }
+    // Linking publishes the complete contents atomically, without replacing an existing marker.
+    std.sys.Fs.link_os(std.path.OsPath.from_str(pending), std.path.OsPath.from_str(path))?
+    std.sys.Fs.remove(pending)?
+}
+
 priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool, ready_file: Option<str>,
     poll_discovery: () -> Result<(), bros.TransportError>) -> str needs { bros.Transport, std.sys.Clock, std.sys.Fs } fails {
     bros.NameError, bros.TransportError, std.Malformed, std.Overflow, bros.sim.RoomDriveError, bros.sim.RoomObstacleError,
@@ -114,10 +128,7 @@ priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool, ready_
             }
         }
         if !publish_map && !motion_announced && velocity != (0.0, 0.0) && ready_file is .Some(path) {
-            // Publish the marker atomically so a late observer can read the first moving tick.
-            let pending = "$path.pending"
-            std.sys.write_text(pending, "${steps * STEP_NS}")?
-            std.sys.Fs.rename(pending, path)?
+            publish_motion_marker(path, steps * STEP_NS)?
             motion_announced = true
         }
 
