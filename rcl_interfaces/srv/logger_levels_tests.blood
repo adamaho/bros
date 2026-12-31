@@ -1,0 +1,80 @@
+namespace bros.rcl_interfaces.srv
+
+test "logger level services preserve order, unknown loggers, and uint32 levels" {
+    let names = GetLoggerLevelsRequest { names: ["", "camera", "camera"] }
+    let decoded = GetLoggerLevelsRequest.decode(names.encode()?)?
+    assert decoded.names == names.names
+
+    let levels: Vec<bros.rcl_interfaces.msg.LoggerLevel> = [
+        bros.rcl_interfaces.msg.LoggerLevel { name: "", level: 0 },
+        bros.rcl_interfaces.msg.LoggerLevel { name: "camera", level: 30 },
+        bros.rcl_interfaces.msg.LoggerLevel { name: "camera", level: 0x12345678 },
+    ]
+    let request = SetLoggerLevelsRequest { levels: levels.clone() }
+    let payload = request.encode()?
+    let response = GetLoggerLevelsResponse { levels: move levels }
+    assert response.encode()? == payload
+    let get = GetLoggerLevelsResponse.decode(payload)?
+    let set = SetLoggerLevelsRequest.decode(payload)?
+    assert get.levels.len() == 3 && set.levels.len() == 3
+    for i in 0..3 {
+        assert get.levels[i].name == names.names[i]
+        assert set.levels[i].name == names.names[i]
+        assert get.levels[i].level == response.levels[i].level
+        assert set.levels[i].level == response.levels[i].level
+    }
+}
+
+test "SetLoggerLevels preserves per-logger result values and RTPS padding" {
+    let response = SetLoggerLevelsResponse { results: [
+        bros.rcl_interfaces.msg.SetLoggerLevelsResult { successful: true, reason: "" },
+        bros.rcl_interfaces.msg.SetLoggerLevelsResult { successful: false, reason: "bad" },
+    ] }
+    let bytes: Vec<u8> = [
+        0, 1, 0, 0, 2, 0, 0, 0,
+        1, 0, 0, 0, 1, 0, 0, 0, 0,
+        0, 0, 0, 4, 0, 0, 0, 98, 97, 100, 0,
+    ]
+    assert response.encode()? == bytes
+    let decoded = SetLoggerLevelsResponse.decode(bytes)?
+    assert decoded.results.len() == 2
+    assert decoded.results[0].successful && decoded.results[0].reason == ""
+    assert !decoded.results[1].successful && decoded.results[1].reason == "bad"
+
+    let payload = SetLoggerLevelsResponse { results: [
+        bros.rcl_interfaces.msg.SetLoggerLevelsResult { successful: false, reason: "" },
+    ] }.encode()?
+    for _ in 0..3 { payload.push(0) }
+    let padded = SetLoggerLevelsResponse.decode(payload)?
+    assert padded.results.len() == 1 && !padded.results[0].successful
+    payload[19] = 1
+    assert (try SetLoggerLevelsResponse.decode(payload)).is_err()
+}
+
+test "logger level services accept empty sequences and reject malformed payloads" {
+    let empty: Vec<u8> = [0, 1, 0, 0, 0, 0, 0, 0]
+    assert GetLoggerLevelsRequest.decode(empty)?.names.is_empty()
+    assert GetLoggerLevelsResponse.decode(empty)?.levels.is_empty()
+    assert SetLoggerLevelsRequest.decode(empty)?.levels.is_empty()
+    assert SetLoggerLevelsResponse.decode(empty)?.results.is_empty()
+
+    let excessive: Vec<u8> = [0, 1, 0, 0, 255, 255, 255, 255]
+    assert (try GetLoggerLevelsRequest.decode(excessive)).is_err()
+    assert (try GetLoggerLevelsResponse.decode(excessive)).is_err()
+    assert (try SetLoggerLevelsRequest.decode(excessive)).is_err()
+    assert (try SetLoggerLevelsResponse.decode(excessive)).is_err()
+
+    let names = GetLoggerLevelsRequest { names: ["log"] }.encode()?
+    let levels = SetLoggerLevelsRequest { levels: [
+        bros.rcl_interfaces.msg.LoggerLevel { name: "log", level: 50 },
+    ] }.encode()?
+    let results = SetLoggerLevelsResponse { results: [
+        bros.rcl_interfaces.msg.SetLoggerLevelsResult { successful: true, reason: "ok" },
+    ] }.encode()?
+    assert (try GetLoggerLevelsRequest.decode(names[..names.len() - 1])).is_err()
+    assert (try GetLoggerLevelsResponse.decode(levels[..levels.len() - 1])).is_err()
+    assert (try SetLoggerLevelsRequest.decode(levels[..levels.len() - 1])).is_err()
+    assert (try SetLoggerLevelsResponse.decode(results[..results.len() - 1])).is_err()
+    results[8] = 2
+    assert (try SetLoggerLevelsResponse.decode(results)).is_err()
+}
