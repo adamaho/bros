@@ -133,6 +133,14 @@ pub service PublicationMatches {
     fn subscription_count(id: PublisherId) -> u64 fails { TransportError }
 }
 
+/// Optional subscription capability for the Transport in the same provider scope.
+pub service SubscriptionMatches {
+    /// Count currently matched publishers, including those whose liveliness expired
+    /// but whose endpoints are still matched. This neither polls nor consumes events.
+    /// Unknown or removed IDs fail with UnknownSubscription.
+    fn publisher_count(id: SubscriptionId) -> u64 fails { TransportError }
+}
+
 /// ROS publisher liveliness losses. Taking the event clears only the change.
 @derive(Copy, std.Eq)
 pub struct LivelinessLostStatus {
@@ -245,6 +253,8 @@ pub struct MatchedCounter {
 }
 
 pub fn MatchedCounter.new() -> MatchedCounter { MatchedCounter {} }
+
+pub fn MatchedCounter.current_count(counter: MatchedCounter) -> u64 { counter.current_count }
 
 pub fn MatchedCounter.connect(mut counter: MatchedCounter) {
     counter.total_count = std.u64.saturating_add(counter.total_count, 1)
@@ -643,21 +653,22 @@ priv fn MemoryTransport.advertise(mut memory: MemoryTransport, config: EndpointC
     let deadline = DeadlineCounter.new(if now.is_some() { writer_config.qos.deadline_ns } else { .None })
     let publisher = MemoryPublisher { config: move writer_config, deadline }
     // Registration sees each pair once and retains its event across peer removal.
-    if now is .Some(time) {
-        if publisher.config.qos.liveliness is .Automatic && publisher.config.qos.liveliness_lease_duration_ns.is_some() {
-            publisher.liveliness = .Automatic
-        }
-        let subscriptions = memory.subscriptions.values_view_mut()
-        for sub in mut subscriptions {
-            if !memory_same_topic_type(publisher.config, sub.config) { continue }
-            if qos_incompatible_policy(publisher.config.qos, sub.config.qos) is .Some(policy) {
+    if now.is_some() && publisher.config.qos.liveliness is .Automatic
+        && publisher.config.qos.liveliness_lease_duration_ns.is_some() {
+        publisher.liveliness = .Automatic
+    }
+    let subscriptions = memory.subscriptions.values_view_mut()
+    for sub in mut subscriptions {
+        if !memory_same_topic_type(publisher.config, sub.config) { continue }
+        if qos_incompatible_policy(publisher.config.qos, sub.config.qos) is .Some(policy) {
+            if now.is_some() {
                 publisher.incompatible_qos.record(policy)
                 sub.incompatible_qos.record(policy)
-            } else {
-                publisher.matched.connect()
-                sub.matched.connect()
-                sub.track_liveliness(id, publisher, time)
             }
+        } else {
+            publisher.matched.connect()
+            sub.matched.connect()
+            if now is .Some(time) { sub.track_liveliness(id, publisher, time) }
         }
     }
     memory.publishers.insert(id, move publisher)
@@ -697,17 +708,17 @@ priv fn MemoryTransport.subscribe(mut memory: MemoryTransport, config: EndpointC
         memory_replay(memory, mut sub)
         if now is .Some(time) && !sub.queue.is_empty() { sub.deadline.record_activity(time) }
     }
-    if now is .Some(time) {
-        memory.publishers.for_each_mut { writer_id, mut publisher =>
-            if memory_same_topic_type(publisher.config, sub.config) {
-                if qos_incompatible_policy(publisher.config.qos, sub.config.qos) is .Some(policy) {
+    memory.publishers.for_each_mut { writer_id, mut publisher =>
+        if memory_same_topic_type(publisher.config, sub.config) {
+            if qos_incompatible_policy(publisher.config.qos, sub.config.qos) is .Some(policy) {
+                if now.is_some() {
                     publisher.incompatible_qos.record(policy)
                     sub.incompatible_qos.record(policy)
-                } else {
-                    publisher.matched.connect()
-                    sub.matched.connect()
-                    sub.track_liveliness(writer_id, publisher, time)
                 }
+            } else {
+                publisher.matched.connect()
+                sub.matched.connect()
+                if now is .Some(time) { sub.track_liveliness(writer_id, publisher, time) }
             }
         }
     }
@@ -757,12 +768,17 @@ priv fn MemoryTransport.ready(memory: MemoryTransport, id: SubscriptionId, now: 
     false
 }
 
+priv fn MemoryTransport.publisher_count(memory: MemoryTransport, id: SubscriptionId) -> u64 fails { TransportError } {
+    let .Some(sub) = memory.subscriptions.get_view(id.value) else { fail .UnknownSubscription }
+    sub.matched.current_count
+}
+
 /// Fresh in-process state for each provide scope. Transient-local publishers
 /// retain KeepLast history while alive and replay it to matching late
 /// transient-local readers. Volatile readers only receive live samples.
 /// A KeepLast depth of zero uses the default depth for both writer and reader.
 /// Reliability affects matching only; publishing never waits for a reader.
-pub layer Transport.Memory(): Transport, SubscriptionReadiness {
+pub layer Transport.Memory(): Transport, SubscriptionReadiness, SubscriptionMatches {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
 
     fn advertise(config: EndpointConfig, _owner: Option<EndpointOwner>) -> PublisherId {
@@ -801,11 +817,15 @@ pub layer Transport.Memory(): Transport, SubscriptionReadiness {
     fn ready(id: SubscriptionId) -> bool fails { TransportError } {
         std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| { try memory.ready(id, .None) })?
     }
+
+    fn publisher_count(id: SubscriptionId) -> u64 fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| { try memory.publisher_count(id) })?
+    }
 }
 
 /// Like Memory, with clock-based lifespan, deadline and liveliness, and QoS and match events.
 pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEvents, IncompatibleQoSEvents, MatchedEvents,
-    PublicationMatches, LivelinessEvents
+    PublicationMatches, SubscriptionMatches, LivelinessEvents
     needs { std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = memory_state()
 
@@ -931,6 +951,10 @@ pub layer Transport.TimedMemory(): Transport, SubscriptionReadiness, DeadlineEve
                 subscriptions[index].matched.take()
             }
         })?
+    }
+
+    fn publisher_count(id: SubscriptionId) -> u64 fails { TransportError } {
+        std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| { try memory.publisher_count(id) })?
     }
 
     fn assert_liveliness(id: PublisherId) fails { TransportError } {

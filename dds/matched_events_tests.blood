@@ -7,7 +7,7 @@ priv fn matched_status(total: u64, added: u64, current: u64, delta: i32) -> Opti
 }
 
 priv fn check_dds_matched_events(domain: u32, local_slots: [u64])
-    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.MatchedEvents }
+    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.MatchedEvents, bros.SubscriptionMatches }
     fails { bros.TransportError, std.sys.IoError, std.Malformed, std.Overflow } {
     let socket = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move socket)
@@ -32,11 +32,14 @@ priv fn check_dds_matched_events(domain: u32, local_slots: [u64])
     unrelated.type_name = "std_msgs/msg/UInt8"
     initial.push_bytes(sedp.announce([0, 0, 3, 3], unrelated)?.wire)
     send_qos_meta(socket, domain, local_slots, initial)?
+    assert bros.SubscriptionMatches.publisher_count(subscriber)? == 0
     assert bros.MatchedEvents.take_publication_matched(publisher)?.is_none()
     assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
     bros.Transport.poll()?
+    assert bros.SubscriptionMatches.publisher_count(subscriber)? == 1
     assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(1, 1, 1, 1)
     assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(1, 1, 1, 1)
+    assert bros.SubscriptionMatches.publisher_count(subscriber)? == 1
 
     let compatible_update = reliable.clone()
     compatible_update.qos.durability = .TransientLocal
@@ -54,6 +57,7 @@ priv fn check_dds_matched_events(domain: u32, local_slots: [u64])
     changed.push_bytes(sedp.announce(reader, reliable)?.wire)
     send_qos_meta(socket, domain, local_slots, changed)?
     bros.Transport.poll()?
+    assert bros.SubscriptionMatches.publisher_count(subscriber)? == 0
     assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(1, 0, 0, -1)
     assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(1, 0, 0, -1)
 
@@ -83,8 +87,10 @@ priv fn check_dds_matched_events(domain: u32, local_slots: [u64])
     assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
 
     std.sys.Clock.Test.advance(std.time.Duration { ns: PEER_IDLE_NS.to_i64() })
+    assert bros.SubscriptionMatches.publisher_count(subscriber)? == 1
     assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
     bros.Transport.poll()?
+    assert bros.SubscriptionMatches.publisher_count(subscriber)? == 0
     assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(3, 0, 0, -1)
     assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(4, 0, 0, -1)
     send_qos_meta(socket, domain, local_slots, next)?
@@ -94,6 +100,7 @@ priv fn check_dds_matched_events(domain: u32, local_slots: [u64])
 
     bros.Transport.unadvertise(publisher)?
     bros.Transport.unsubscribe(subscriber)?
+    assert (try bros.SubscriptionMatches.publisher_count(subscriber)) is .Err(bros.TransportError.UnknownSubscription)
     assert (try bros.MatchedEvents.take_publication_matched(publisher)) is .Err(bros.TransportError.UnknownPublisher)
     assert (try bros.MatchedEvents.take_subscription_matched(subscriber)) is .Err(bros.TransportError.UnknownSubscription)
 }
@@ -120,7 +127,7 @@ test "DDS MultiLoopback matched events follow remote endpoint discovery" {
 }
 
 priv fn check_late_dds_matches(domain: u32, peers: [([u8; 12], u64)])
-    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.MatchedEvents }
+    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.MatchedEvents, bros.SubscriptionMatches }
     fails { bros.TransportError, std.sys.IoError, std.Malformed, std.Overflow } {
     let socket = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
     defer std.sys.Net.close_quiet(move socket)
@@ -141,6 +148,7 @@ priv fn check_late_dds_matches(domain: u32, peers: [([u8; 12], u64)])
     let subscriber = bros.Transport.subscribe(config)?
     let publisher = bros.Transport.advertise(config)?
     let count = peers.len()
+    assert bros.SubscriptionMatches.publisher_count(subscriber)? == count
     assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(count, count, count, count.to_i32())
     assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(count, count, count, count.to_i32())
     std.sys.Clock.Test.advance(std.time.Duration { ns: PEER_IDLE_NS.to_i64() / 2 })
@@ -156,6 +164,7 @@ priv fn check_late_dds_matches(domain: u32, peers: [([u8; 12], u64)])
     assert bros.MatchedEvents.take_publication_matched(publisher)?.is_none()
     std.sys.Clock.Test.advance(std.time.Duration { ns: PEER_IDLE_NS.to_i64() / 2 })
     bros.Transport.poll()?
+    assert bros.SubscriptionMatches.publisher_count(subscriber)? == 1
     let expected: Option<bros.MatchedStatus> = if count == 1 { .None } else { matched_status(count, 0, 1, -1) }
     assert bros.MatchedEvents.take_subscription_matched(subscriber)? == expected
     assert bros.MatchedEvents.take_publication_matched(publisher)? == expected

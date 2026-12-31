@@ -127,6 +127,7 @@ test "TimedMemory tracks independent liveliness leases and keeps expired publish
         assert reader.take_liveliness_changed()?.is_none()
         std.sys.Clock.Test.advance(std.time.nanos(5))
         Transport.poll()?
+        assert reader.publisher_count()? == 2
         assert reader.take_liveliness_changed()? == .Some(LivelinessChangedStatus {
             alive_count: 0, not_alive_count: 2, alive_count_change: -2, not_alive_count_change: 2,
         })
@@ -251,18 +252,23 @@ test "typed matched events accumulate connections and disconnects until taken" {
         let two_matches = MatchedStatus {
             total_count: 2, total_count_change: 2, current_count: 2, current_count_change: 2,
         }
+        assert reader.publisher_count()? == 2
+        assert reader.publisher_count()? == 2
         assert writer.take_publication_matched()? == .Some(two_matches)
         assert reader.take_subscription_matched()? == .Some(two_matches)
+        assert reader.publisher_count()? == 2
 
         temporary_reader.destroy()?
         temporary_writer.destroy()?
         let disconnect = MatchedStatus {
             total_count: 2, total_count_change: 0, current_count: 1, current_count_change: -1,
         }
+        assert reader.publisher_count()? == 1
         assert writer.take_publication_matched()? == .Some(disconnect)
         assert reader.take_subscription_matched()? == .Some(disconnect)
         assert (try temporary_writer.take_publication_matched()) is .Err(.UnknownPublisher)
         assert (try temporary_reader.take_subscription_matched()) is .Err(.UnknownSubscription)
+        assert (try temporary_reader.publisher_count()) is .Err(.UnknownSubscription)
 
         let replacement_reader = node.create_subscription<bros.std_msgs.msg.String>("data", qos)?
         let replacement_writer = node.create_publisher<bros.std_msgs.msg.String>("data", qos)?
@@ -273,6 +279,7 @@ test "typed matched events accumulate connections and disconnects until taken" {
         let net_zero = MatchedStatus {
             total_count: 3, total_count_change: 1, current_count: 1, current_count_change: 0,
         }
+        assert reader.publisher_count()? == 1
         assert writer.take_publication_matched()? == .Some(net_zero)
         assert reader.take_subscription_matched()? == .Some(net_zero)
         assert writer.take_publication_matched()?.is_none()
@@ -298,12 +305,17 @@ test "typed matched events only count peers compatible for delivery" {
             durability: .Volatile, ..offered
         })?
         let reader = node.create_subscription<bros.std_msgs.msg.String>("data", strict)?
+        assert reader.publisher_count()? == 0
         assert reader.take_subscription_matched()?.is_none()
 
         let writer = node.create_publisher<bros.std_msgs.msg.String>("data", offered)?
         let one_match = MatchedStatus {
             total_count: 1, total_count_change: 1, current_count: 1, current_count_change: 1,
         }
+        assert reader.publisher_count()? == 1
+        assert wrong_topic.publisher_count()? == 0
+        assert wrong_type.publisher_count()? == 0
+        assert short_deadline.publisher_count()? == 0
         assert writer.take_publication_matched()? == .Some(one_match)
         assert reader.take_subscription_matched()? == .Some(one_match)
         assert wrong_topic.take_subscription_matched()?.is_none()
@@ -320,6 +332,7 @@ test "typed matched events only count peers compatible for delivery" {
         assert reader.take_subscription_matched()?.is_none()
 
         writer.destroy()?
+        assert reader.publisher_count()? == 0
         assert reader.take_subscription_matched()? == .Some(MatchedStatus {
             total_count: 1, total_count_change: 0, current_count: 0, current_count_change: -1,
         })
@@ -328,6 +341,31 @@ test "typed matched events only count peers compatible for delivery" {
         assert reader.take_subscription_matched()? == .Some(MatchedStatus {
             total_count: 2, total_count_change: 1, current_count: 1, current_count_change: 1,
         })
+    }
+}
+
+test "Memory counts compatible publishers from both registration orders and removes them on teardown" {
+    provide { Transport.Memory } {
+        let node = Node.new("matches", "/")?
+        let qos = QoS.default()
+        let early = node.create_publisher<bros.std_msgs.msg.String>("data", qos)?
+        let reader = node.create_subscription<bros.std_msgs.msg.String>("data", qos)?
+        assert reader.publisher_count()? == 1
+        let incompatible = node.create_publisher<bros.std_msgs.msg.String>("data", QoS {
+            reliability: .BestEffort, ..qos
+        })?
+        let late = node.create_publisher<bros.std_msgs.msg.String>("data", qos)?
+        assert reader.publisher_count()? == 2
+        early.destroy()?
+        assert reader.publisher_count()? == 1
+        late.destroy()?
+        assert reader.publisher_count()? == 0
+        reader.destroy()?
+        let replacement = node.create_subscription<bros.std_msgs.msg.String>("data", qos)?
+        assert (try reader.publisher_count()) is .Err(.UnknownSubscription)
+        assert replacement.publisher_count()? == 0
+        incompatible.destroy()?
+        replacement.destroy()?
     }
 }
 
