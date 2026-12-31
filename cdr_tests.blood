@@ -1,0 +1,121 @@
+namespace bros.cdr
+
+test "CDR1 alignment excludes the encapsulation and zero-fills skipped bytes" {
+    let writer = Writer.new()
+    writer.write_u8(0x11)
+    writer.write_u16(0x2233)
+    writer.write_bool(true)
+    writer.write_u32(0x4455_6677)
+    writer.write_i8(-2)
+    writer.write_u64(0x8899_aabb_ccdd_eeff)
+    let payload = writer.finish()
+    let expected: Vec<u8> = [
+        0, 1, 0, 0,
+        0x11, 0, 0x33, 0x22,
+        1, 0, 0, 0,
+        0x77, 0x66, 0x55, 0x44,
+        0xfe, 0, 0, 0,
+        0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88,
+    ]
+    assert payload == expected
+
+    // CDR does not assign values to bytes skipped for field alignment.
+    payload[5] = 0x99
+    payload[11] = 0x99
+    payload[18] = 0x99
+    let reader = Reader.new(payload)?
+    assert reader.read_u8()? == 0x11
+    assert reader.read_u16()? == 0x2233
+    assert reader.read_bool()?
+    assert reader.read_u32()? == 0x4455_6677
+    assert reader.read_i8()? == -2
+    assert reader.read_u64()? == 0x8899_aabb_ccdd_eeff
+    reader.finish()?
+}
+
+test "CDR1 signed integers and floating point preserve their wire bits" {
+    let writer = Writer.new()
+    writer.write_i16(-32768)
+    writer.write_i32(-2147483648)
+    writer.write_i64(-9223372036854775808)
+    writer.write_f32(std.f32.from_bits(0x7fc0_0055))
+    writer.write_f64(std.f64.from_bits(0x8000_0000_0000_0000))
+    let payload = writer.finish()
+    let reader = Reader.new(payload)?
+    assert reader.read_i16()? == -32768
+    assert reader.read_i32()? == -2147483648
+    assert reader.read_i64()? == -9223372036854775808
+    assert reader.read_f32()?.to_bits() == 0x7fc0_0055
+    assert reader.read_f64()?.to_bits() == 0x8000_0000_0000_0000
+    reader.finish()?
+}
+
+test "CDR1 strings can follow and precede other fields" {
+    let writer = Writer.new()
+    writer.write_bool(false)
+    let with_nul = std.text.from_utf8_slice([97, 0, 98])?
+    let rejected = try {
+        writer.write_string(with_nul)?
+        false
+    } catch {
+        std.Malformed { at } => at == 1,
+        std.Overflow { .. } => false,
+    }
+    assert rejected
+    writer.write_string("é")?
+    writer.write_bytes([8, 9])
+    let bytes = writer.finish()
+    assert bytes.view_of() == [0, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 195, 169, 0, 8, 9]
+    let reader = Reader.new(bytes)?
+    assert !reader.read_bool()?
+    assert reader.read_string()? == "é"
+    assert reader.read_bytes(2)? == [8, 9]
+    reader.finish()?
+}
+
+test "CDR1 supports declared transport padding and rejects unsupported or inconsistent headers" {
+    let reader = Reader.new([0, 1, 0, 3, 1, 0, 0, 0])?
+    assert reader.remaining() == 1
+    assert reader.read_bool()?
+    reader.finish()?
+
+    assert (try Reader.new([0, 1, 0])).is_err()
+    assert (try Reader.new([0, 0, 0, 0])).is_err()
+    assert (try Reader.new([0, 7, 0, 0])).is_err()
+    assert (try Reader.new([0, 1, 1, 0])).is_err()
+    assert (try Reader.new([0, 1, 0, 4, 0, 0, 0, 0])).is_err()
+    assert (try Reader.new([0, 1, 0, 1])).is_err()
+    assert (try Reader.new([0, 1, 0, 1, 0, 0, 0])).is_err()
+    assert (try Reader.new([0, 1, 0, 1, 0, 0, 0, 1])).is_err()
+}
+
+test "CDR1 returns errors for truncated primitives, oversized reads, and malformed booleans" {
+    let payload: Vec<u8> = [0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for length in 5..payload.len() {
+        let reader = Reader.new(payload[..length])?
+        assert (try reader.read_bool()).is_err()
+        assert reader.read_u8()? == 2
+        assert (try reader.read_u64()).is_err()
+        assert reader.remaining() == length - 5
+        assert (try reader.read_bytes(std.u64.MAX)).is_err()
+    }
+    let empty = Reader.new([0, 1, 0, 0])?
+    assert (try empty.read_u8()).is_err()
+    assert (try empty.read_u16()).is_err()
+    assert (try empty.read_u32()).is_err()
+    assert empty.read_bytes(0)?.len() == 0
+    empty.finish()?
+}
+
+test "CDR1 rejects invalid string lengths, terminators, and UTF-8" {
+    let zero = Reader.new([0, 1, 0, 0, 0, 0, 0, 0])?
+    assert (try zero.read_string()).is_err()
+    let too_long = Reader.new([0, 1, 0, 0, 255, 255, 255, 255, 0])?
+    assert (try too_long.read_string()).is_err()
+    let unterminated = Reader.new([0, 1, 0, 0, 1, 0, 0, 0, 65])?
+    assert (try unterminated.read_string()).is_err()
+    let embedded_nul = Reader.new([0, 1, 0, 0, 2, 0, 0, 0, 0, 0])?
+    assert (try embedded_nul.read_string()).is_err()
+    let invalid_utf8 = Reader.new([0, 1, 0, 0, 2, 0, 0, 0, 255, 0])?
+    assert (try invalid_utf8.read_string()).is_err()
+}

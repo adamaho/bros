@@ -1,0 +1,99 @@
+namespace bros.geometry_msgs.msg
+
+priv fn sample_twist() -> Twist {
+    Twist {
+        linear: Vector3 { x: 1.5, y: -2.25, z: 3.125 },
+        angular: Vector3 { x: -4.5, y: 5.25, z: -6.125 },
+    }
+}
+
+// Stock ros:lyrical-ros-base, rclpy.serialization.serialize_message.
+priv fn lyrical_twist() -> [u8; 52] {
+    [
+        0, 1, 0, 0,
+        0, 0, 0, 0, 0, 0, 0xf8, 0x3f,
+        0, 0, 0, 0, 0, 0, 0x02, 0xc0,
+        0, 0, 0, 0, 0, 0, 0x09, 0x40,
+        0, 0, 0, 0, 0, 0, 0x12, 0xc0,
+        0, 0, 0, 0, 0, 0, 0x15, 0x40,
+        0, 0, 0, 0, 0, 0x80, 0x18, 0xc0,
+    ]
+}
+
+priv fn same_vector(actual: Vector3, expected: Vector3) -> bool {
+    actual.x == expected.x && actual.y == expected.y && actual.z == expected.z
+}
+
+test "Vector3 and Twist match stock ROS Lyrical CDR1 in both directions" {
+    let fixture = lyrical_twist()
+    let expected = sample_twist()
+    let vector_bytes = expected.linear.encode()?
+    let twist_bytes = expected.encode()?
+    assert vector_bytes.view_of() == fixture[..28]
+    assert twist_bytes.view_of() == fixture[..]
+
+    let vector: Vector3 = bros.Message.decode(fixture[..28])?
+    let twist: Twist = bros.Message.decode(fixture)?
+    assert same_vector(vector, expected.linear)
+    assert same_vector(twist.linear, expected.linear)
+    assert same_vector(twist.angular, expected.angular)
+}
+
+test "Twist rejects every truncated prefix and unannounced trailing bytes" {
+    let fixture = lyrical_twist()
+    for length in 0..fixture.len() {
+        let result: Result<Twist, std.Malformed> = try bros.Message.decode(fixture[..length])
+        assert result.is_err()
+    }
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes(fixture)
+    extra.push_byte(0)
+    let result: Result<Twist, std.Malformed> = try bros.Message.decode(extra)
+    assert result is .Err(std.Malformed { at: 52 })
+}
+
+test "nested Vector3 uses the enclosing CDR alignment origin" {
+    let sample = sample_twist()
+    let writer = bros.cdr.Writer.new()
+    writer.write_u8(1)
+    sample.linear.write_cdr(mut writer)
+    writer.write_u8(2)
+    sample.angular.write_cdr(mut writer)
+    let payload = writer.finish()
+    let fixture = lyrical_twist()
+    assert payload.view_of()[4..12] == [1, 0, 0, 0, 0, 0, 0, 0]
+    assert payload.view_of()[12..36] == fixture[4..28]
+    assert payload.view_of()[36..44] == [2, 0, 0, 0, 0, 0, 0, 0]
+    assert payload.view_of()[44..] == fixture[28..]
+    let reader = bros.cdr.Reader.new(payload)?
+    assert reader.read_u8()? == 1
+    assert same_vector(Vector3.read_cdr(mut reader)?, sample.linear)
+    assert reader.read_u8()? == 2
+    assert same_vector(Vector3.read_cdr(mut reader)?, sample.angular)
+    reader.finish()?
+}
+
+test "typed Nodes publish and subscribe to Vector3 and Twist in memory" {
+    provide { bros.Transport.Memory } {
+        let talker = bros.Node.new("talker", "/")?
+        let listener = bros.Node.new("listener", "/")?
+        let qos = bros.QoS.default()
+        let twist_pub = talker.create_publisher<Twist>("/cmd_vel", qos)?
+        defer twist_pub.destroy()?
+        let twist_sub = listener.create_subscription<Twist>("/cmd_vel", qos)?
+        defer twist_sub.destroy()?
+        let vector_pub = talker.create_publisher<Vector3>("/cmd_vel", qos)?
+        defer vector_pub.destroy()?
+        let vector_sub = listener.create_subscription<Vector3>("/cmd_vel", qos)?
+        defer vector_sub.destroy()?
+
+        let sample = sample_twist()
+        twist_pub.publish(sample)?
+        vector_pub.publish(sample.angular)?
+        assert twist_sub.take()? is .Some(twist) &&
+            same_vector(twist.linear, sample.linear) && same_vector(twist.angular, sample.angular)
+        assert vector_sub.take()? is .Some(vector) && same_vector(vector, sample.angular)
+        assert twist_sub.take()?.is_none()
+        assert vector_sub.take()?.is_none()
+    }
+}
