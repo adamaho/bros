@@ -1,0 +1,211 @@
+namespace udp_latency
+
+priv const WARMUP_SAMPLES: u64 = 8
+priv const WARMUP_NS: u64 = 5_000_000_000
+priv const DRAIN_NS: u64 = 500_000_000
+priv const SEND_US: u64 = 2_000
+priv const POLL_US: u64 = 100
+priv const SEQUENCE_BASE: u64 = 1_000_000
+
+priv struct Measurements {
+    latency_ns: Vec<u64>
+    poll_gap_ns: Vec<u64>
+    empty_polls: u64
+    polls: u64
+}
+
+priv fn sample(sequence: u64, padding: str) -> bros.std_msgs.msg.String {
+    let data = "${SEQUENCE_BASE + sequence}$padding"
+    bros.std_msgs.msg.String { data }
+}
+
+priv fn drain_expired(finished_at: u64, now: u64) -> bool {
+    finished_at != 0 && now.saturating_sub(finished_at) >= DRAIN_NS
+}
+
+priv fn send(
+    domain: u32, writer: u64, reader: u64, count: u64, padding: str,
+    warmed: std.sync.Atomic<bool>, finished: std.sync.Atomic<u64>, sent: std.sync.Mutex<Vec<u64>>,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow, std.tasks.Cancelled } {
+    provide { bros.dds.Loopback(domain, writer, reader) } {
+        let node = bros.Node.new("writer", "/udp_latency")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("sample", bros.QoS.sensor_data())?
+        defer publisher.destroy()?
+
+        let start = std.sys.Clock.now()
+        let warmup = sample(0, padding)
+        while !warmed.load(.Acquire) {
+            if std.sys.Clock.now() - start >= WARMUP_NS {
+                fail .Backend { message: "UDP discovery and warmup timed out" }
+            }
+            publisher.publish(warmup)?
+            std.tasks.sleep(std.time.millis(5))?
+        }
+
+        for index in 0..count {
+            let message = sample(index + 1, padding)
+            sent.with { mut times => times[index] = std.sys.Clock.now() }
+            publisher.publish(message)?
+            if index + 1 < count { std.tasks.sleep(std.time.nanos(SEND_US * 1000))? }
+        }
+        finished.store(std.sys.Clock.now(), .Release)
+    }
+}
+
+priv fn receive(
+    domain: u32, writer: u64, reader: u64, count: u64, bytes: u64,
+    warmed: std.sync.Atomic<bool>, finished: std.sync.Atomic<u64>, sent: std.sync.Mutex<Vec<u64>>,
+) -> Measurements needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow, std.tasks.Cancelled } {
+    provide { bros.dds.Loopback(domain, reader, writer) } {
+        let node = bros.Node.new("reader", "/udp_latency")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("sample", bros.QoS.sensor_data())?
+        defer subscription.destroy()?
+
+        let measurements = Measurements {
+            latency_ns: Vec.with_capacity(count), poll_gap_ns: [], empty_polls: 0, polls: 0,
+        }
+        let seen = Vec.filled(count, false)
+        let warmup_count: u64 = 0
+        let previous_poll: u64 = 0
+        while measurements.latency_ns.len() < count {
+            let before = std.sys.Clock.now()
+            let done = finished.load(.Acquire)
+            if drain_expired(done, before) { break }
+            let measure_poll = warmup_count == WARMUP_SAMPLES && done == 0
+            if measure_poll {
+                measurements.polls += 1
+                if previous_poll != 0 { measurements.poll_gap_ns.push(before - previous_poll) }
+                previous_poll = before
+            }
+            let received = subscription.take()?
+            if received is .Some(message) {
+                let after = std.sys.Clock.now()
+                if drain_expired(finished.load(.Acquire), after) { break }
+                if message.data.len() != bytes - 9 {
+                    fail .Backend { message: "received unexpected String size" }
+                }
+                let sequence = std.num.parse_u64(message.data[0..7])?
+                if sequence == SEQUENCE_BASE {
+                    if warmup_count < WARMUP_SAMPLES {
+                        warmup_count += 1
+                        if warmup_count == WARMUP_SAMPLES { warmed.store(true, .Release) }
+                    }
+                    continue
+                }
+                if sequence <= SEQUENCE_BASE || sequence > SEQUENCE_BASE + count {
+                    fail .Backend { message: "received unexpected sequence $sequence" }
+                }
+                let index = sequence - SEQUENCE_BASE - 1
+                if !seen[index] {
+                    let timestamp = sent.with { times => times[index] }
+                    if timestamp == 0 || after < timestamp {
+                        fail .Backend { message: "received sample without a valid send timestamp" }
+                    }
+                    measurements.latency_ns.push(after - timestamp)
+                    seen[index] = true
+                }
+            } else {
+                if measure_poll { measurements.empty_polls += 1 }
+                std.tasks.sleep(std.time.nanos(POLL_US * 1000))?
+            }
+        }
+        measurements
+    }
+}
+
+priv fn measure(bytes: u64, count: u64) -> Measurements
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.TransportError, bros.NameError, std.Malformed, std.Overflow,
+        std.os.Errno, std.tasks.Cancelled, std.tasks.Timeout } {
+    // CDR String: 4-byte encapsulation, 4-byte length, 7 sequence digits,
+    // optional ASCII padding, and the terminating NUL.
+    let raw = std.bytes.Bytes.with_capacity(bytes - 16)
+    for _ in 0..(bytes - 16) { raw.push_byte('x') }
+    let padding = raw.to_str()?
+    let fixture = sample(0, padding).encode()?
+    if fixture.len() != bytes {
+        fail .Backend { message: "expected $bytes serialized bytes, got ${fixture.len()}" }
+    }
+    for attempt in 0..4 {
+        let pair = std.rand.below(960)?
+        let domain = (216 + pair / 60).to_u32()
+        let writer = (pair % 60) * 2
+        let reader = writer + 1
+        let warmed = std.sync.Atomic.new(false)
+        let finished = std.sync.Atomic.new(0u64)
+        // Index timestamps by payload sequence so both sizes use the stock String codec.
+        let sent = std.sync.Mutex.new(Vec.filled(count, 0u64))
+        defer { let _ = std.sync.Mutex.into_inner(move sent) }
+        try {
+            return with_timeout(std.time.millis(15_000)) {
+                let (result, _) = all {
+                    receive(domain, writer, reader, count, bytes, warmed, finished, sent)?,
+                    send(domain, writer, reader, count, padding, warmed, finished, sent)?,
+                }
+                result
+            }
+        } catch {
+            bros.TransportError.Backend { message } if attempt < 3 && message.starts_with("loopback bind on port ") => continue,
+            err => fail err,
+        }
+    }
+    fail .Backend { message: "could not bind UDP loopback peers" }
+}
+
+priv fn percentiles(mut ns: Vec<u64>) -> str {
+    if ns.is_empty() { return "n/a" }
+    ns.sort()
+    let n = ns.len()
+    let p50 = ns[(n * 50 + 99) / 100 - 1].to_f64() / 1000.0
+    let p95 = ns[(n * 95 + 99) / 100 - 1].to_f64() / 1000.0
+    let p99 = ns[(n * 99 + 99) / 100 - 1].to_f64() / 1000.0
+    "p50=$p50 p95=$p95 p99=$p99"
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks,
+    } {
+        let extra = std.sys.Env.arg(1).is_some()
+        let count: u64 = match std.sys.Env.arg(0) {
+            .None => 1_000,
+            .Some(arg) if arg == "--smoke" && !extra => 8,
+            _ => {
+                std.sys.Stdio.eprintln("Usage: udp_latency [--smoke]")
+                return 2
+            },
+        }
+        try {
+            std.sys.Stdio.write_out("Two typed String nodes, IPv4 UDP loopback, same process, best-effort.\n")?
+            std.sys.Stdio.write_out("Publish-to-take includes codec, DDS, polling and scheduling.\n")?
+            std.sys.Stdio.write_out("$count sends per size, $SEND_US us sleep between sends, $POLL_US us requested sleep after empty take.\n")?
+            let completely_lost = false
+            for bytes in [16u64, 4096] {
+                let result = measure(bytes, count)?
+                let received = result.latency_ns.len()
+                let latency = percentiles(mut result.latency_ns)
+                let gap = percentiles(mut result.poll_gap_ns)
+                std.sys.Stdio.write_out("$bytes serialized bytes: received=$received/$count loss=${count - received}; latency us: $latency\n")?
+                std.sys.Stdio.write_out("  Polls before sender finished: ${result.empty_polls}/${result.polls} empty; inter-poll gap us: $gap\n")?
+                if received == 0 { completely_lost = true }
+            }
+            if completely_lost { 1 } else { 0 }
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("udp_latency: $message")
+                1
+            },
+            std.tasks.Timeout { .. } => {
+                std.sys.Stdio.eprintln("udp_latency: 15 s deadline exceeded")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("udp_latency: endpoint, message, or system error")
+                1
+            },
+        }
+    }
+}
