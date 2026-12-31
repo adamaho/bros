@@ -1,0 +1,119 @@
+namespace bros.lifecycle
+
+priv layer TransitionCallbacks.TimedSuccess: TransitionCallbacks needs { std.sys.Clock.TestControl } {
+    fn run(state: State, _previous: State) -> CallbackOutcome {
+        assert state == .Configuring || state == .Activating
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        .Success
+    }
+}
+
+priv layer TransitionCallbacks.RecoverFromConfigureError: TransitionCallbacks {
+    fn run(state: State, previous: State) -> CallbackOutcome {
+        assert previous == .Unconfigured
+        if state == .ErrorProcessing { return .Success }
+        assert state == .Configuring
+        .Error
+    }
+}
+
+test "TransitionObserver publishes configure and activate edges in order with fresh timestamps" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let node = bros.Node.new("source", "/robot")?
+        let publisher = node.create_transition_event_publisher()?
+        defer publisher.destroy()?
+        let reader = node.create_subscription<bros.lifecycle_msgs.msg.TransitionEvent>(
+            "~/transition_event", bros.QoS.transition_events())?
+        defer reader.destroy()?
+
+        let machine = StateMachine.new()
+        let configure = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 1 },
+        }
+        let activate = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 3 },
+        }
+        let clock = bros.time.Clock.new(.Steady)
+        std.sys.Clock.Test.advance(std.time.millis(2000))
+        provide { TransitionObserver.Publishing(publisher, clock), TransitionCallbacks.TimedSuccess } {
+            assert machine.handle_change_state_observed(configure).success
+            assert machine.handle_change_state_observed(activate).success
+        }
+        assert machine.state() == .Active
+
+        let expected: [(u8, State, State, u32); 4] = [
+            (1, .Unconfigured, .Configuring, 0),
+            (10, .Configuring, .Inactive, 10_000_000),
+            (3, .Inactive, .Activating, 10_000_000),
+            (30, .Activating, .Active, 20_000_000),
+        ]
+        for (id, start, goal, nanosec) in expected {
+            let .Some(event) = reader.take()? else { assert false; return }
+            assert event.transition.id == id
+            assert event.start_state.id == start.to_u8() && event.goal_state.id == goal.to_u8()
+            assert event.stamp.sec == 2 && event.stamp.nanosec == nanosec
+        }
+        assert reader.take()?.is_none()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "TransitionObserver publishes configure error and recovery edges using ROS simulated time" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let node = bros.Node.new("source", "/robot")?
+        let publisher = node.create_transition_event_publisher()?
+        defer publisher.destroy()?
+        let reader = node.create_subscription<bros.lifecycle_msgs.msg.TransitionEvent>(
+            "~/transition_event", bros.QoS.transition_events())?
+        defer reader.destroy()?
+
+        let clock = bros.time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        clock.set_ros_time_override(42_000_000_123)?
+        let machine = StateMachine.new()
+        let configure = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 1 },
+        }
+        provide { TransitionObserver.Publishing(publisher, clock), TransitionCallbacks.RecoverFromConfigureError } {
+            assert !machine.handle_change_state_observed(configure).success
+        }
+        assert machine.state() == .Unconfigured
+
+        let expected: [(u8, State, State); 3] = [
+            (1, .Unconfigured, .Configuring),
+            (12, .Configuring, .ErrorProcessing),
+            (60, .ErrorProcessing, .Unconfigured),
+        ]
+        for (id, start, goal) in expected {
+            let .Some(event) = reader.take()? else { assert false; return }
+            assert event.transition.id == id
+            assert event.start_state.id == start.to_u8() && event.goal_state.id == goal.to_u8()
+            assert event.stamp.sec == 42 && event.stamp.nanosec == 123
+        }
+        assert reader.take()?.is_none()
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "TransitionObserver reports publication failures without interrupting error recovery" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let node = bros.Node.new("source", "/robot")?
+        let publisher = node.create_transition_event_publisher()?
+        publisher.destroy()?
+
+        let machine = StateMachine.new()
+        let configure = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 1 },
+        }
+        let clock = bros.time.Clock.new(.Steady)
+        provide { TransitionObserver.Publishing(publisher, clock), TransitionCallbacks.RecoverFromConfigureError } {
+            assert !machine.handle_change_state_observed(configure).success
+        }
+        assert machine.state() == .Unconfigured
+        assert std.sys.Stdio.Capture.stderr_text()?.trim() == """
+            lifecycle: could not publish transition 1 (configure)
+            lifecycle: could not publish transition 12 (transition_error)
+            lifecycle: could not publish transition 60 (transition_success)
+            """
+    }
+}
