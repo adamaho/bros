@@ -1,0 +1,176 @@
+namespace bros.bag.playback
+
+priv fn sample(channel_id: u16, log_time_ns: u64, data: [u8]) -> bros.bag.mcap.Message {
+    bros.bag.mcap.Message { channel_id, log_time_ns, sequence: 0, publish_time_ns: 0, data: data.to_vec() }
+}
+
+priv fn subscribe<M: bros.Message>(topic: str, qos: bros.QoS) -> bros.SubscriptionId
+    needs { bros.Transport } fails { bros.TransportError } {
+    bros.Transport.subscribe(bros.EndpointConfig { topic: topic.clone(), type_name: M.type_name(), qos })?
+}
+
+test "MCAP playback delivers clock odometry and scan bytes in stable log order" {
+    let clock = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 7, nanosec: 42 },
+    })?
+    let later_clock = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 8, nanosec: 0 },
+    })?
+    let odom = bros.nav_msgs.msg.Odometry.encode(bros.nav_msgs.msg.Odometry {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 7, nanosec: 42 }, frame_id: "odom",
+        },
+        child_frame_id: "base_link",
+        pose: bros.geometry_msgs.msg.PoseWithCovariance {
+            pose: bros.geometry_msgs.msg.Pose {
+                position: bros.geometry_msgs.msg.Point { x: 1.25, y: 0.0, z: 0.0 },
+                orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+            covariance: [0.0; 36],
+        },
+        twist: bros.geometry_msgs.msg.TwistWithCovariance {
+            twist: bros.geometry_msgs.msg.Twist {
+                linear: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+                angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+            },
+            covariance: [0.0; 36],
+        },
+    })?
+    let scan = bros.sensor_msgs.msg.LaserScan.encode(bros.sensor_msgs.msg.LaserScan {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: 7, nanosec: 42 }, frame_id: "laser",
+        },
+        angle_min: 0.0, angle_max: 0.2, angle_increment: 0.2, time_increment: 0.0, scan_time: 0.1,
+        range_min: 0.1, range_max: 20.0, ranges: [1.5, 2.5], intensities: [],
+    })?
+    let bytes = bros.bag.writer.write([
+        bros.bag.writer.Schema { id: 1, name: "rosgraph_msgs/msg/Clock", definition: "builtin_interfaces/Time clock\n" },
+        bros.bag.writer.Schema { id: 2, name: "nav_msgs/msg/Odometry", definition: "" },
+        bros.bag.writer.Schema { id: 3, name: "sensor_msgs/msg/LaserScan", definition: "" },
+    ], [
+        bros.bag.writer.Channel { id: 1, schema_id: 1, topic: "/clock" },
+        bros.bag.writer.Channel { id: 2, schema_id: 2, topic: "/odom" },
+        bros.bag.writer.Channel { id: 3, schema_id: 3, topic: "/scan" },
+        bros.bag.writer.Channel { id: 4, schema_id: 1, topic: "/other_clock" },
+        bros.bag.writer.Channel { id: 5, schema_id: 1, topic: "/clock" },
+    ], [
+        sample(3, 3_000_100, scan),
+        sample(4, 0, clock),
+        sample(1, 100, clock),
+        sample(2, 100, odom),
+        sample(5, 100, later_clock),
+    ])?
+    let plan = Plan.new(bros.bag.mcap.read(bytes)?, ["/scan", "/clock", "/odom", "/clock"])?
+    let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(3) }
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let cursor = plan.open(qos)?
+        let clock_sub = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?
+        let odom_sub = subscribe<bros.nav_msgs.msg.Odometry>("/odom", qos)?
+        let scan_sub = subscribe<bros.sensor_msgs.msg.LaserScan>("/scan", qos)?
+        let unselected = subscribe<bros.rosgraph_msgs.msg.Clock>("/other_clock", qos)?
+        cursor.poll()?
+        std.sys.Clock.Test.advance(std.time.millis(10))
+
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(clock_sub)? == .Some(clock.clone())
+        assert bros.Transport.take(odom_sub)?.is_none()
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(odom_sub)? == .Some(odom)
+        assert bros.Transport.take(clock_sub)?.is_none()
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(clock_sub)? == .Some(later_clock)
+        assert bros.Transport.take(unselected)?.is_none()
+        assert bros.Transport.take(scan_sub)?.is_none()
+
+        assert cursor.step()? is .Pending { wait_ns: 3_000_000 }
+        assert cursor.wait_step(std.time.millis(100))? is .Pending { wait_ns: 2_000_000 }
+        assert std.sys.Clock.Test.reading() == 11_000_000
+        assert cursor.wait_step(std.time.Duration { ns: 500_000 })? is .Pending { wait_ns: 1_500_000 }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_500_000 })
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(scan_sub)? == .Some(scan)
+        assert cursor.step()? is .Finished
+
+        let replay = cursor.close()?
+        let late = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?
+        assert bros.Transport.take(late)?.is_none()
+        let restarted = replay.open(qos)?
+        assert restarted.step()? is .Published
+        assert bros.Transport.take(late)? == .Some(clock)
+        let _ = restarted.close()?
+    }
+}
+
+priv fn clock_bag() -> bros.bag.mcap.Bag {
+    let schemas = Map.new<u16, bros.bag.mcap.Schema>()
+    schemas.insert(1, bros.bag.mcap.Schema { name: "rosgraph_msgs/msg/Clock", encoding: "ros2msg" })
+    let channels = Map.new<u16, bros.bag.mcap.Channel>()
+    channels.insert(1, bros.bag.mcap.Channel { schema_id: 1, topic: "/clock", message_encoding: "cdr" })
+    bros.bag.mcap.Bag {
+        header: bros.bag.mcap.Header { profile: "ros2", library: "test" },
+        schemas: move schemas,
+        channels: move channels,
+        messages: [],
+    }
+}
+
+test "MCAP playback rejects invalid selections and selected streams during planning" {
+    assert (try Plan.new(clock_bag(), [])).is_err()
+    assert (try Plan.new(clock_bag(), ["clock"])).is_err()
+    assert (try Plan.new(clock_bag(), ["/scan"])).is_err()
+
+    let profile = clock_bag()
+    profile.header.profile = "ros1"
+    assert (try Plan.new(move profile, ["/clock"])) is .Err(Error.UnsupportedProfile { .. })
+
+    let channel = clock_bag()
+    channel.channels.insert(1, bros.bag.mcap.Channel { schema_id: 1, topic: "/clock", message_encoding: "json" })
+    assert (try Plan.new(move channel, ["/clock"])) is .Err(Error.UnsupportedMessageEncoding { .. })
+
+    let schema = clock_bag()
+    let _ = schema.schemas.remove(1)
+    assert (try Plan.new(move schema, ["/clock"])) is .Err(Error.UnknownSchema { .. })
+
+    let encoding = clock_bag()
+    encoding.schemas.insert(1, bros.bag.mcap.Schema { name: "rosgraph_msgs/msg/Clock", encoding: "unknown" })
+    assert (try Plan.new(move encoding, ["/clock"])) is .Err(Error.UnsupportedSchema { .. })
+
+    let conflicting = clock_bag()
+    conflicting.schemas.insert(2, bros.bag.mcap.Schema { name: "std_msgs/msg/String", encoding: "ros2msg" })
+    conflicting.channels.insert(2, bros.bag.mcap.Channel { schema_id: 2, topic: "/clock", message_encoding: "cdr" })
+    assert (try Plan.new(move conflicting, ["/clock"])) is .Err(Error.ConflictingTypes { .. })
+
+    let malformed = clock_bag()
+    malformed.messages.push(sample(1, 100, b"\0\x01\0"))
+    assert (try Plan.new(move malformed, ["/clock"])) is .Err(Error.InvalidCdr { .. })
+}
+
+test "MCAP playback bounds fixed-clock waits and cleans endpoints on publish failure" {
+    let bag = clock_bag()
+    bag.channels.insert(2, bros.bag.mcap.Channel { schema_id: 1, topic: "/other_clock", message_encoding: "cdr" })
+    let data = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+        clock: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+    })?
+    bag.messages.push(sample(1, 0, data))
+    bag.messages.push(sample(2, 0, data))
+    bag.messages.push(sample(1, std.u64.MAX, data))
+    let plan = Plan.new(move bag, ["/clock", "/other_clock"])?
+    let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
+        let cursor = plan.open(qos)?
+        assert cursor.step()? is .Published
+        assert cursor.step()? is .Published
+        assert cursor.wait_step(std.time.millis(10))? is .Pending { wait_ns: std.u64.MAX }
+        let replay = cursor.close()?
+
+        let cursor = replay.open(qos)?
+        assert cursor.step()? is .Published
+        let .Some(other) = cursor.publishers[1] else { fail bros.TransportError.UnknownPublisher }
+        bros.Transport.unadvertise(other)?
+        assert (try cursor.step()) is .Err(bros.TransportError.UnknownPublisher)
+        assert cursor.step()? is .Finished
+        let late = subscribe<bros.rosgraph_msgs.msg.Clock>("/clock", qos)?
+        assert bros.Transport.take(late)?.is_none()
+        let _ = cursor.close()?
+    }
+}

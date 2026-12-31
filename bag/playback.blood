@@ -1,0 +1,203 @@
+namespace bros.bag.playback
+
+priv const MAX_SLEEP_NS: u64 = 1_000_000
+
+pub enum Error {
+    EmptySelection,
+    InvalidTopic { topic: str },
+    MissingTopic { topic: str },
+    UnsupportedProfile { profile: str },
+    UnsupportedMessageEncoding { channel_id: u16, encoding: str },
+    UnknownSchema { channel_id: u16, schema_id: u16 },
+    UnsupportedSchema { schema_id: u16, name: str, encoding: str },
+    ConflictingTypes { topic: str, first: str, second: str },
+    UnknownChannel { message_index: u64, channel_id: u16 },
+    InvalidCdr { message_index: u64, at: u64 },
+}
+
+priv struct Sample {
+    topic_index: u64,
+    log_time_ns: u64,
+    data: Vec<u8>,
+}
+
+priv struct Topic {
+    name: str,
+    type_name: str,
+}
+
+pub struct Plan {
+    priv topics: Vec<Topic>,
+    priv samples: Vec<Sample>,
+}
+
+/// Validate an explicit set of fully qualified topic names before any transport
+/// calls. Duplicate names select a topic once. All channels for a selected
+/// topic must reference a ROS 2 schema and agree on its type name. Custom
+/// message types need no local codec; only the CDR1 LE encapsulation is checked.
+/// Unselected topics have no effect on scheduling or endpoint creation.
+pub fn Plan.new(move bag: bros.bag.mcap.Bag, topics: [str]) -> Plan fails { Error } {
+    if topics.is_empty() { fail .EmptySelection }
+    if bag.header.profile != "ros2" { fail .UnsupportedProfile { profile: bag.header.profile.clone() } }
+
+    let selected = Map.new<str, u64>()
+    let endpoints: Vec<Topic> = []
+    for topic in topics {
+        bros.validate_full_topic_name(topic) catch { _ => fail .InvalidTopic { topic: topic.clone() } }
+        if selected.contains(topic) { continue }
+        selected.insert(topic.clone(), endpoints.len())
+        endpoints.push(Topic { name: topic.clone(), type_name: "" })
+    }
+
+    let channels = Map.new<u16, u64>()
+    let channel_ids = bag.channels.keys_view()
+    let channel_records = bag.channels.values_view()
+    for index in 0..channel_ids.len() {
+        let channel_id = channel_ids[index]
+        let channel = channel_records[index]
+        let .Some(topic_index) = selected.lookup(channel.topic) else { continue }
+        if channel.message_encoding != "cdr" {
+            fail .UnsupportedMessageEncoding { channel_id, encoding: channel.message_encoding.clone() }
+        }
+        let schema_id = channel.schema_id
+        if schema_id == 0 { fail .UnknownSchema { channel_id, schema_id } }
+        let .Some(schema) = bag.schemas.get_view(schema_id) else { fail .UnknownSchema { channel_id, schema_id } }
+        let type_name: Option<str> = try bros.dds.type_to_dds(schema.name)
+        if (schema.encoding != "ros2msg" && schema.encoding != "ros2idl") || type_name.is_none() {
+            fail .UnsupportedSchema { schema_id, name: schema.name.clone(), encoding: schema.encoding.clone() }
+        }
+        let first = endpoints[topic_index].type_name
+        if !first.is_empty() && first != schema.name {
+            fail .ConflictingTypes { topic: channel.topic.clone(), first: first.clone(), second: schema.name.clone() }
+        }
+        endpoints[topic_index].type_name = schema.name.clone()
+        channels.insert(channel_id, topic_index)
+    }
+    for topic in endpoints {
+        if topic.type_name.is_empty() { fail .MissingTopic { topic: topic.name.clone() } }
+    }
+
+    let samples: Vec<Sample> = []
+    for index in 0..bag.messages.len() {
+        let channel_id = bag.messages[index].channel_id
+        if !bag.channels.contains(channel_id) { fail .UnknownChannel { message_index: index, channel_id } }
+        let .Some(topic_index) = channels.lookup(channel_id) else { continue }
+        let data = std.mem.take(mut bag.messages[index].data)
+        let _ = bros.cdr.Reader.new(data) catch {
+            std.Malformed { at } => fail .InvalidCdr { message_index: index, at },
+        }
+        samples.push(Sample { topic_index, log_time_ns: bag.messages[index].log_time_ns, data: move data })
+    }
+    // Stable sort preserves file order for equal log timestamps.
+    samples.sort_by_key { sample => sample.log_time_ns }
+    Plan { topics: move endpoints, samples: move samples }
+}
+
+@derive(Copy)
+pub enum Progress {
+    Published,
+    Pending { wait_ns: u64 },
+    Finished,
+}
+
+/// Owns playback's publishers in the active transport scope. Use `close` to
+/// release them and recover the plan for replay or reuse.
+pub struct Cursor {
+    priv plan: Plan,
+    priv publishers: Vec<Option<bros.PublisherId>>,
+    priv closed: bool,
+    priv next: u64,
+    priv start_ns: Option<u64>,
+}
+
+/// Advertise once per selected topic using the caller's QoS. No polling, clock
+/// reads or publishing occur here, so discovery can progress before playback.
+pub fn Plan.open(move plan: Plan, qos: bros.QoS) -> Cursor needs { bros.Transport } fails { bros.TransportError } {
+    let cursor = Cursor { plan: move plan, publishers: [], closed: false, next: 0, start_ns: .None }
+    errdefer {
+        let _ = try cursor.release()
+    }
+    for topic in cursor.plan.topics {
+        let config = bros.EndpointConfig {
+            topic: topic.name.clone(),
+            type_name: topic.type_name.clone(),
+            qos,
+        }
+        cursor.publishers.push(.Some(bros.Transport.advertise(config)?))
+    }
+    cursor
+}
+
+/// Advance the transport without advancing playback. A transport failure
+/// stops playback and attempts to remove all playback publishers.
+pub fn Cursor.poll(mut cursor: Cursor) needs { bros.Transport } fails { bros.TransportError } {
+    if cursor.closed { return }
+    errdefer {
+        let _ = try cursor.release()
+    }
+    bros.Transport.poll()?
+}
+
+/// Publish at most one due sample, without sleeping or polling. The first
+/// call starts the monotonic timeline at the first selected log timestamp.
+/// `Finished` means no samples remain (or the cursor stopped after an error);
+/// publishers stay open on normal completion until `close`.
+pub fn Cursor.step(mut cursor: Cursor) -> Progress needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
+    if cursor.closed || cursor.next == cursor.plan.samples.len() { return .Finished }
+    let now = std.sys.Clock.now()
+    let start = cursor.start_ns ?? now
+    cursor.start_ns = .Some(start)
+    let sample = cursor.plan.samples[cursor.next]
+    let due = sample.log_time_ns - cursor.plan.samples[0].log_time_ns
+    let elapsed = now.saturating_sub(start)
+    if elapsed < due { return .Pending { wait_ns: due - elapsed } }
+    errdefer {
+        let _ = try cursor.release()
+    }
+    let .Some(publisher) = cursor.publishers[sample.topic_index] else { fail bros.TransportError.UnknownPublisher }
+    bros.Transport.publish(publisher, sample.data)?
+    cursor.next += 1
+    .Published
+}
+
+/// Like `step`, but when pending, sleep once for at most the caller's budget,
+/// the remaining wait, or 1 ms, whichever is shortest, then try once more.
+/// Nonpositive budgets do not sleep. The caller can poll between calls, even
+/// when the injected clock is fixed or the recording has a very large gap.
+pub fn Cursor.wait_step(mut cursor: Cursor, budget: std.time.Duration) -> Progress
+    needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
+    let progress = cursor.step()?
+    if budget.ns > 0 && progress is .Pending { wait_ns } {
+        let sleep_ns = std.num.min(MAX_SLEEP_NS, std.num.min(wait_ns, budget.ns.to_u64()))
+        std.sys.Clock.sleep(std.time.Duration { ns: sleep_ns.to_i64() })
+        return cursor.step()?
+    }
+    progress
+}
+
+/// Attempt to remove every publisher, returning the first cleanup failure.
+/// After a poll or publish failure, retry cleanup of any remaining publishers.
+pub fn Cursor.close(move cursor: Cursor) -> Plan needs { bros.Transport } fails { bros.TransportError } {
+    cursor.release()?
+    cursor.plan
+}
+
+priv fn Cursor.release(mut cursor: Cursor) needs { bros.Transport } fails { bros.TransportError } {
+    cursor.closed = true
+    let first_error: Option<bros.TransportError> = .None
+    for index in 0..cursor.publishers.len() {
+        let .Some(publisher) = cursor.publishers[index] else { continue }
+        bros.Transport.unadvertise(publisher) catch {
+            bros.TransportError.UnknownPublisher => {
+                cursor.publishers[index] = .None
+                continue
+            },
+            err => {
+                if first_error.is_none() { first_error = .Some(move err) }
+                continue
+            },
+        }
+        cursor.publishers[index] = .None
+    }
+    if move first_error is .Some(err) { fail err }
+}
