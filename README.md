@@ -1008,6 +1008,19 @@ The [standard services example](examples/standard_services/README.md) serves
 `Empty`, `SetBool`, and `Trigger` under `/blood_standard_services`, with
 stock ROS 2 and paired Blood clients.
 
+### Stamped TF2 point and pose transforms
+
+`bros.tf.Buffer.transform_point` and `transform_pose` treat a zero input
+stamp as a request for the latest common time, like other stamped TF2
+geometry transforms. The output header names the target frame and carries
+the resolved stamp (zero for a static-only path queried at zero).
+
+To keep the previous exact-time lookup and error signature, use
+`transform_point_exact` or `transform_pose_exact`. These methods preserve
+the input stamp and interpret zero as an exact timestamp. Callers using
+the default methods may need to handle `std.Overflow` if a resolved
+timestamp cannot be represented as a ROS `Time`.
+
 ### Live TF2 buffer server
 
 For two Blood processes without ROS installed, follow the

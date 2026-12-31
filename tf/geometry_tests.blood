@@ -58,7 +58,9 @@ test "Stamped TF geometry uses exact zero and propagates lookup and timestamp er
         },
         point: bros.geometry_msgs.msg.Point { x: 0.0, y: 0.0, z: 0.0 },
     }
-    assert buffer.transform_point("map", point)?.point.x == 1.0
+    let exact_point = buffer.transform_point_exact("map", point)?
+    assert exact_point.point.x == 1.0
+    assert_geometry_header(exact_point.header, "map", 0)?
     let pose = bros.geometry_msgs.msg.PoseStamped {
         header: point.header.clone(),
         pose: bros.geometry_msgs.msg.Pose {
@@ -66,7 +68,7 @@ test "Stamped TF geometry uses exact zero and propagates lookup and timestamp er
             orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
         },
     }
-    let exact_pose = buffer.transform_pose("map", pose)?
+    let exact_pose = buffer.transform_pose_exact("map", pose)?
     assert exact_pose.pose.position.x == 1.0
     assert_geometry_header(exact_pose.header, "map", 0)?
     pose.pose.orientation.w = 2.0
@@ -98,7 +100,7 @@ test "Stamped TF geometry uses exact zero and propagates lookup and timestamp er
     assert invalid_stamp
 }
 
-test "Stamped TF vector, quaternion and polygon resolve zero at the latest common time" {
+test "Stamped TF point, pose, vector, quaternion and polygon resolve zero at the latest common time" {
     let buffer = Buffer.new()
     let h = (0.5f64).sqrt()
     let identity: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
@@ -109,6 +111,27 @@ test "Stamped TF vector, quaternion and polygon resolve zero at the latest commo
     let header = bros.std_msgs.msg.Header {
         frame_id: "sensor", stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
     }
+    let position = bros.geometry_msgs.msg.Point { x: 1.5, y: -2.25, z: 3.125 }
+    let point = buffer.transform_point("map", bros.geometry_msgs.msg.PointStamped {
+        header: header.clone(), point: position,
+    })?
+    assert_geometry_header(point.header, "map", 10)?
+    assert_transform_point([point.point.x, point.point.y, point.point.z], [12.25, 21.5, 33.125])
+
+    let pose = buffer.transform_pose("map", bros.geometry_msgs.msg.PoseStamped {
+        header: header.clone(),
+        pose: bros.geometry_msgs.msg.Pose {
+            position,
+            orientation: bros.geometry_msgs.msg.Quaternion { x: h, y: 0.0, z: 0.0, w: h },
+        },
+    })?
+    assert_geometry_header(pose.header, "map", 10)?
+    let p = pose.pose.position
+    assert_transform_point([p.x, p.y, p.z], [12.25, 21.5, 33.125])
+    let q = pose.pose.orientation
+    assert_transform_point([q.x, q.y, q.z], [0.5, 0.5, 0.5])
+    assert (q.w - 0.5).abs() < 1e-12
+
     let vector = buffer.transform_vector("map", bros.geometry_msgs.msg.Vector3Stamped {
         header: header.clone(), vector: bros.geometry_msgs.msg.Vector3 { x: 1.5, y: -2.25, z: 3.125 },
     })?
@@ -151,6 +174,57 @@ test "Stamped TF vector, quaternion and polygon resolve zero at the latest commo
     })?
     assert_geometry_header(empty.header, "map", 10)?
     assert empty.polygon.points.is_empty()
+}
+
+test "Stamped TF point and pose use zero on static paths and report disjoint dynamic times" {
+    let buffer = Buffer.new()
+    let identity: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    buffer.set_transform_static("sensor", "camera", Transform.new([1.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("map", "odom", 5, Transform.new([0.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("map", "odom", 10, Transform.new([0.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("odom", "sensor", 20, Transform.new([0.0, 0.0, 0.0], identity)?)?
+    buffer.set_transform_dynamic("odom", "sensor", 30, Transform.new([0.0, 0.0, 0.0], identity)?)?
+    let point = bros.geometry_msgs.msg.PointStamped {
+        header: bros.std_msgs.msg.Header {
+            frame_id: "sensor", stamp: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+        },
+        point: bros.geometry_msgs.msg.Point { x: 4.0, y: 2.0, z: 3.0 },
+    }
+    let pose = bros.geometry_msgs.msg.PoseStamped {
+        header: point.header.clone(),
+        pose: bros.geometry_msgs.msg.Pose {
+            position: point.point,
+            orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+    let static_point = buffer.transform_point("camera", point)?
+    assert_geometry_header(static_point.header, "camera", 0)?
+    let p = static_point.point
+    assert_transform_point([p.x, p.y, p.z], [3.0, 2.0, 3.0])
+    let static_pose = buffer.transform_pose("camera", pose)?
+    assert_geometry_header(static_pose.header, "camera", 0)?
+    let p = static_pose.pose.position
+    assert_transform_point([p.x, p.y, p.z], [3.0, 2.0, 3.0])
+    assert static_pose.pose.orientation.w == 1.0
+
+    // Lyrical selects the latest time of the older edge, then extrapolates
+    // into the past on the newer edge.
+    let point_extrapolated = try {
+        let _ = buffer.transform_point("map", point)?
+        false
+    } catch {
+        BufferError.CacheError { cause: .PastExtrapolation { stamp_ns: 10, oldest_ns: 20 } } => true,
+        _ => ?,
+    }
+    assert point_extrapolated
+    let pose_extrapolated = try {
+        let _ = buffer.transform_pose("map", pose)?
+        false
+    } catch {
+        BufferError.CacheError { cause: .PastExtrapolation { stamp_ns: 10, oldest_ns: 20 } } => true,
+        _ => ?,
+    }
+    assert pose_extrapolated
 }
 
 test "Stamped TF wrench shifts torque to the target origin and inverts the shift" {
