@@ -284,6 +284,12 @@ name. Use those names only for the corresponding Lyrical definitions.
 
 ### Burger simulation and MCAP capture
 
+The [supervised Burger example](examples/burger_launch/README.md) runs
+the simulator and odometry controller as separate Blood processes in
+an isolated Ubuntu container. It defaults to a stationary check.
+Use `--simulate` for a 0.30 m drive or `--simulate --turn-left` for
+a quarter turn. Both modes stop using odometry feedback.
+
 The `burger_sim` example runs entirely in memory. With no arguments it prints
 the smoke-test report. `--mcap` runs the same checks and writes a standalone
 MCAP to stdout containing 200 `/clock`, 200 `/odom` and 20 `/scan` samples,
