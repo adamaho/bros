@@ -1,5 +1,45 @@
 namespace bros.dds
 
+@derive(Copy)
+priv struct SessionWriterLiveliness {
+    lease: Option<u64>
+    asserted_at: Option<u64> = .None
+    lost: bros.LivelinessLostStatus = bros.LivelinessLostStatus { total_count: 0, total_count_change: 0 }
+}
+
+priv fn SessionWriterLiveliness.expire(mut liveliness: SessionWriterLiveliness, lease: u64, now: u64) {
+    let .Some(asserted_at) = liveliness.asserted_at else { return }
+    if now < asserted_at || now - asserted_at < lease { return }
+    // An expired lease counts once until another assertion arms it.
+    liveliness.asserted_at = .None
+    liveliness.lost.total_count = std.i32.saturating_add(liveliness.lost.total_count, 1)
+    liveliness.lost.total_count_change = std.i32.saturating_add(liveliness.lost.total_count_change, 1)
+}
+
+priv fn SessionWriterLiveliness.record_assertion(mut liveliness: SessionWriterLiveliness, now: u64) {
+    let .Some(lease) = liveliness.lease else { return }
+    liveliness.expire(lease, now)
+    liveliness.asserted_at = .Some(now)
+}
+
+priv fn record_session_write(mut session: Session) needs { std.sys.Clock } {
+    if !session.deadline.is_periodic() && session.writer_liveliness.lease.is_none() { return }
+    let now = std.sys.Clock.now()
+    session.deadline.record_activity(now)
+    session.writer_liveliness.record_assertion(now)
+}
+
+priv fn take_session_liveliness_lost(mut session: Session) -> Option<bros.LivelinessLostStatus>
+    needs { std.sys.Clock } fails { bros.TransportError } {
+    if !session.publisher { fail .UnknownPublisher }
+    let .Some(lease) = session.writer_liveliness.lease else { return .None }
+    session.writer_liveliness.expire(lease, std.sys.Clock.now())
+    let status = session.writer_liveliness.lost
+    if status.total_count_change == 0 { return .None }
+    session.writer_liveliness.lost.total_count_change = 0
+    .Some(status)
+}
+
 priv struct LivelinessPacket {
     port: u16
     bytes: Vec<u8>
@@ -7,7 +47,7 @@ priv struct LivelinessPacket {
 
 /// Assert this topic writer's liveliness over its established user routes.
 priv fn assert_session_liveliness(mut session: Session, user: std.os.Fd, peers: Option<[Peer]> = .None)
-    needs { std.sys.Net } fails { bros.TransportError } {
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     try {
         let packets = session_liveliness_packets(mut session, peers)?
         let first_error: Option<std.sys.IoError> = .None
@@ -23,6 +63,9 @@ priv fn assert_session_liveliness(mut session: Session, user: std.os.Fd, peers: 
         std.sys.IoError { kind, path } => fail .Backend { message: "DDS loopback assert liveliness: ${kind.message()} ($path)" },
         std.Malformed { at } => fail .Backend { message: "DDS loopback assert liveliness: invalid packet at byte $at" },
         err => fail err,
+    }
+    if session.writer_liveliness.lease.is_some() {
+        session.writer_liveliness.record_assertion(std.sys.Clock.now())
     }
 }
 

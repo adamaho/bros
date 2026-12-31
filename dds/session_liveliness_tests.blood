@@ -114,7 +114,7 @@ priv layer BlockLivelinessRoute(port: u16): std.sys.Net needs { std.sys.Net } {
 }
 
 test "DDS manual topic liveliness reports a blocked send after trying the remaining routes" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimNet } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move user)
         let receiver = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
@@ -147,5 +147,75 @@ test "DDS manual topic liveliness reports a blocked send after trying the remain
         let bytes = session_test_datagram(receiver)?
         check_liveliness_packet(LivelinessPacket { port, bytes: move bytes }, port,
             local, SAMPLE_WRITER_ID, reader, 1, 0, 2)?
+    }
+}
+
+test "DDS writer liveliness starts on successful activity and tracks unmatched endpoints independently" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let config = session_config()
+        config.qos.liveliness = .ManualByTopic
+        config.qos.liveliness_lease_duration_ns = .Some(10)
+        let sockets = bind_loopback_primary(loopback_ports(100, 0, 1)?)?
+        defer close_loopback_sockets(move sockets)
+        let writer = Session.new([1; 12], 100, 0, 1, config, true)?
+        let sibling = new_shared_session([1; 12], 100, 0, 1, config, [0, 0, 2, USER_WRITER_KIND])?
+        let sample: [u8; 5] = [0, 1, 0, 0, 42]
+
+        writer.user_sn = std.i64.MAX
+        assert (try writer.publish(sockets.meta, sockets.user, sample)).is_err()
+        std.sim.ClockCtrl.advance(100)
+        assert take_session_liveliness_lost(mut writer)?.is_none()
+        writer.user_sn = 0
+        writer.publish(sockets.meta, sockets.user, sample)?
+        std.sim.ClockCtrl.advance(5)
+        assert_session_liveliness(mut sibling, sockets.user, .Some([]))?
+        std.sim.ClockCtrl.advance(4)
+        assert take_session_liveliness_lost(mut writer)?.is_none()
+        std.sim.ClockCtrl.advance(1)
+        assert take_session_liveliness_lost(mut writer)? ==
+            .Some(bros.LivelinessLostStatus { total_count: 1, total_count_change: 1 })
+        assert take_session_liveliness_lost(mut sibling)?.is_none()
+
+        publish_session_user(mut writer, sockets.user, sample, .Some([]))?
+        std.sim.ClockCtrl.advance(10)
+        // Renewing at expiration must retain the loss even if it has not yet been taken.
+        assert_session_liveliness(mut writer, sockets.user)?
+        std.sim.ClockCtrl.advance(50)
+        assert take_session_liveliness_lost(mut writer)? ==
+            .Some(bros.LivelinessLostStatus { total_count: 3, total_count_change: 2 })
+        assert take_session_liveliness_lost(mut sibling)? ==
+            .Some(bros.LivelinessLostStatus { total_count: 1, total_count_change: 1 })
+        assert take_session_liveliness_lost(mut writer)?.is_none()
+        assert !writer.matched() && !sibling.matched()
+    }
+}
+
+test "DDS writer liveliness handles zero and infinite leases" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let config = session_config()
+        config.qos.liveliness = .ManualByTopic
+        config.qos.liveliness_lease_duration_ns = .Some(0)
+        let writer = Session.new([1; 12], 100, 0, 1, config, true)?
+        let reader = Session.new([2; 12], 100, 1, 0, config, false)?
+        let user = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move user)
+        assert (try take_session_liveliness_lost(mut reader)) is .Err(bros.TransportError.UnknownPublisher)
+        assert take_session_liveliness_lost(mut writer)?.is_none()
+        assert_session_liveliness(mut writer, user)?
+        assert_session_liveliness(mut writer, user)?
+        assert take_session_liveliness_lost(mut writer)? ==
+            .Some(bros.LivelinessLostStatus { total_count: 2, total_count_change: 2 })
+        assert take_session_liveliness_lost(mut writer)?.is_none()
+
+        config.qos.liveliness_lease_duration_ns = .None
+        let infinite = Session.new([3; 12], 100, 0, 1, config, true)?
+        assert_session_liveliness(mut infinite, user)?
+        config.qos.liveliness = .Automatic
+        config.qos.liveliness_lease_duration_ns = .Some(0)
+        let automatic = Session.new([4; 12], 100, 0, 1, config, true)?
+        assert_session_liveliness(mut automatic, user)?
+        std.sim.ClockCtrl.advance(100)
+        assert take_session_liveliness_lost(mut infinite)?.is_none()
+        assert take_session_liveliness_lost(mut automatic)?.is_none()
     }
 }
