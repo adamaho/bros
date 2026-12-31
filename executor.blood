@@ -1,5 +1,7 @@
 namespace bros
 
+priv const SPIN_POLL_NS: u64 = 1_000_000
+
 @derive(Copy)
 pub enum SpinResult {
     Dispatched
@@ -7,6 +9,17 @@ pub enum SpinResult {
     TimedOut
     Cancelled
     Destroyed
+}
+
+/// Keep one order per subscription/timer pair across calls. The subscription
+/// goes first initially; after each dispatch the other source gets first choice.
+@derive(Copy)
+pub struct SpinOrder {
+    priv timer_first: bool,
+}
+
+pub fn SpinOrder.new() -> SpinOrder {
+    SpinOrder { timer_first: false }
 }
 
 /// Poll one subscription and invoke its callback synchronously for at most one sample.
@@ -23,8 +36,7 @@ pub fn spin_once<M: Message>(
     callback: (M) -> () fails E,
 ) -> SpinResult needs { Transport, std.sys.Clock } fails { TransportError, std.Malformed, E } {
     if cancellation.is_cancelled() { return .Cancelled }
-    let budget = std.num.max(timeout.ns, 0).to_u64()
-    let deadline = std.sys.Clock.now().saturating_add(budget)
+    let deadline = spin_deadline(timeout)
     loop {
         let sample = subscription.take() catch {
             TransportError.UnknownSubscription => return .Destroyed,
@@ -34,13 +46,88 @@ pub fn spin_once<M: Message>(
             callback(message)?
             return .Dispatched
         }
-        if budget == 0 { return .Idle }
-
-        let remaining = deadline.saturating_sub(std.sys.Clock.now())
-        if remaining == 0 { return .TimedOut }
-        let pause = std.num.min(remaining, 1_000_000)
-        std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
-        if cancellation.is_cancelled() { return .Cancelled }
-        if std.sys.Clock.now() >= deadline { return .TimedOut }
+        if pause_before_poll(deadline, SPIN_POLL_NS, cancellation) is .Some(result) {
+            return result
+        }
     }
+}
+
+/// Dispatch at most one subscription sample or timer call. Like `spin_once`,
+/// a nonpositive timeout only polls, and a positive timeout uses the injected
+/// monotonic clock to bound waiting. Idle sleeps are capped at 1 ms and must
+/// advance the monotonic clock. After sleep, cancellation wins over timeout,
+/// and reaching the deadline ends the call before polling again.
+///
+/// The timer uses `clock`, which must be its scheduling clock. The caller
+/// delivers ROS time jumps to the timer. A canceled timer is ignored; enabled
+/// ROS override time does not advance during this call. An unknown subscription
+/// returns `Destroyed` when polled. Other failures propagate. A dispatched
+/// sample or timer call stays consumed even if its callback fails.
+pub fn spin_once_with_timer<M: Message>(
+    subscription: Subscription<M>,
+    mut timer: bros.time.Timer,
+    clock: bros.time.Clock,
+    mut order: SpinOrder,
+    timeout: std.time.Duration,
+    cancellation: std.tasks.CancelSource,
+    on_message: (M) -> () fails E,
+    on_timer: (bros.time.TimerCall) -> () fails E,
+) -> SpinResult needs { Transport, std.sys.Clock }
+    fails { TransportError, std.Malformed, bros.time.TimerError, std.Overflow, E } {
+    if cancellation.is_cancelled() { return .Cancelled }
+    let deadline = spin_deadline(timeout)
+    loop {
+        let pause_ns = SPIN_POLL_NS
+        for timer_turn in [order.timer_first, !order.timer_first] {
+            if timer_turn {
+                if timer.next_call_ns() is .Some(next_ns) {
+                    let now_ns = clock.now_ns()?
+                    if next_ns <= now_ns {
+                        let call = timer.call(now_ns)?
+                        order.timer_first = false
+                        on_timer(call)?
+                        return .Dispatched
+                    }
+                    if !clock.ros_time_override_enabled() {
+                        // The positive difference can span more than i64 across the epoch.
+                        let until_timer = next_ns.wrapping_sub(now_ns).cast_unsigned()
+                        pause_ns = std.num.min(pause_ns, until_timer)
+                    }
+                }
+            } else {
+                let sample = subscription.take() catch {
+                    TransportError.UnknownSubscription => return .Destroyed,
+                    _ => ?,
+                }
+                if sample is .Some(message) {
+                    order.timer_first = true
+                    on_message(message)?
+                    return .Dispatched
+                }
+            }
+        }
+        if pause_before_poll(deadline, pause_ns, cancellation) is .Some(result) {
+            return result
+        }
+    }
+}
+
+priv fn spin_deadline(timeout: std.time.Duration) -> Option<u64> needs { std.sys.Clock } {
+    if timeout.ns <= 0 { return .None }
+    .Some(std.sys.Clock.now().saturating_add(timeout.ns.to_u64()))
+}
+
+priv fn pause_before_poll(
+    deadline: Option<u64>,
+    pause_ns: u64,
+    cancellation: std.tasks.CancelSource,
+) -> Option<SpinResult> needs { std.sys.Clock } {
+    let .Some(limit) = deadline else { return .Some(.Idle) }
+    let remaining = limit.saturating_sub(std.sys.Clock.now())
+    if remaining == 0 { return .Some(.TimedOut) }
+    let pause = std.num.min(remaining, pause_ns)
+    std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
+    if cancellation.is_cancelled() { return .Some(.Cancelled) }
+    if std.sys.Clock.now() >= limit { return .Some(.TimedOut) }
+    .None
 }

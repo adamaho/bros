@@ -103,3 +103,192 @@ test "executor checks for cancellation after sleeping on an empty subscription" 
         assert std.sys.Clock.Test.reading() == 1_000_000
     }
 }
+
+test "executor alternates a queued subscription with an always-ready timer and publishes Twist" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let client = Node.new("client", "/")?
+        let server = Node.new("server", "/")?
+        let request = client.create_publisher<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer request.destroy()?
+        let incoming = server.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer incoming.destroy()?
+        let command = server.create_publisher<bros.geometry_msgs.msg.Twist>("cmd_vel", QoS.default())?
+        defer command.destroy()?
+        let outgoing = client.create_subscription<bros.geometry_msgs.msg.Twist>("cmd_vel", QoS.default())?
+        defer outgoing.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 0, true)?
+        let order = SpinOrder.new()
+        let timer_calls: u64 = 0
+
+        request.publish(bros.std_msgs.msg.String { data: "first" })?
+        request.publish(bros.std_msgs.msg.String { data: "second" })?
+        request.publish(bros.std_msgs.msg.String { data: "still queued" })?
+        for step in 0..4 {
+            let result = spin_once_with_timer(
+                incoming, mut timer, clock, mut order, std.time.millis(10), cancellation,
+                { message =>
+                    assert (step == 0 && message.data == "first") || (step == 2 && message.data == "second")
+                    command.publish(bros.geometry_msgs.msg.Twist {
+                        linear: bros.geometry_msgs.msg.Vector3 { x: 1.5, y: 0.0, z: 0.0 },
+                        angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: -2.25 },
+                    })?
+                },
+                { call =>
+                    assert call.actual_call_ns == 0
+                    timer_calls += 1
+                },
+            )?
+            assert result is .Dispatched
+            assert timer_calls == (step + 1) / 2
+            if step % 2 == 0 {
+                assert outgoing.take()? is .Some(twist) && twist.linear.x == 1.5 && twist.angular.z == -2.25
+            }
+            assert outgoing.take()?.is_none()
+        }
+        assert std.sys.Clock.Test.reading() == 0
+        assert incoming.take()? is .Some(queued) && queued.data == "still queued"
+    }
+}
+
+test "executor wakes at a steady timer deadline and defers work at the spin deadline" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer incoming.destroy()?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 1_250_000, true)?
+        let order = SpinOrder.new()
+        let calls: u64 = 0
+
+        let idle = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(0), cancellation,
+            { _ => assert false }, { _ => calls += 1 },
+        )?
+        assert idle is .Idle
+        assert std.sys.Clock.Test.reading() == 0
+
+        let due = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(2), cancellation,
+            { _ => assert false },
+            { call =>
+                assert call.expected_call_ns == 1_250_000
+                assert call.actual_call_ns == 1_250_000
+                assert call.since_last_call_ns == 1_250_000
+                calls += 1
+            },
+        )?
+        assert due is .Dispatched
+        assert calls == 1
+        assert std.sys.Clock.Test.reading() == 1_250_000
+
+        let expired = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.Duration { ns: 1_250_000 }, cancellation,
+            { _ => assert false }, { _ => calls += 1 },
+        )?
+        assert expired is .TimedOut
+        assert calls == 1
+        assert std.sys.Clock.Test.reading() == 2_500_000
+        assert timer.next_call_ns() is .Some(next) && next == 2_500_000
+
+        let pending = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(-1), cancellation,
+            { _ => assert false },
+            { call =>
+                assert call.actual_call_ns == 2_500_000
+                calls += 1
+            },
+        )?
+        assert pending is .Dispatched
+        assert calls == 2
+        assert std.sys.Clock.Test.reading() == 2_500_000
+    }
+}
+
+test "executor cancellation leaves ready work pending and wins at the sleep deadline" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer publisher.destroy()?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        defer incoming.destroy()?
+        let cancelled = std.tasks.CancelSource.new()
+        defer cancelled.close()
+        let active = std.tasks.CancelSource.new()
+        defer active.close()
+        let clock = bros.time.Clock.new(.Steady)
+        let timer = bros.time.Timer.new(clock.now_ns()?, 500_000, true)?
+        let order = SpinOrder.new()
+        let timeout = std.time.Duration { ns: 500_000 }
+
+        let stopped = provide { CancelOnSleep(active) } {
+            spin_once_with_timer(
+                incoming, mut timer, clock, mut order, timeout, active,
+                { _ => assert false }, { _ => assert false },
+            )?
+        }
+        assert stopped is .Cancelled
+        assert std.sys.Clock.Test.reading() == 500_000
+
+        publisher.publish(bros.std_msgs.msg.String { data: "queued" })?
+        cancelled.cancel()
+        let pre_cancelled = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, timeout, cancelled,
+            { _ => assert false }, { _ => assert false },
+        )?
+        assert pre_cancelled is .Cancelled
+        assert incoming.take()? is .Some(queued) && queued.data == "queued"
+        assert timer.next_call_ns() is .Some(next) && next == 500_000
+    }
+}
+
+test "executor waits on monotonic time with a frozen ROS clock and skips a canceled timer" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let node = Node.new("node", "/")?
+        let incoming = node.create_subscription<bros.std_msgs.msg.String>("request", QoS.default())?
+        let cancellation = std.tasks.CancelSource.new()
+        defer cancellation.close()
+        let clock = bros.time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        clock.set_ros_time_override(42)?
+        let timer = bros.time.Timer.new(clock.now_ns()?, 1, true)?
+        let order = SpinOrder.new()
+
+        let expired = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(2), cancellation,
+            { _ => assert false }, { _ => assert false },
+        )?
+        assert expired is .TimedOut
+        assert std.sys.Clock.Test.reading() == 2_000_000
+        assert timer.next_call_ns() is .Some(next) && next == 43
+
+        clock.set_ros_time_override(43)?
+        let due = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(0), cancellation,
+            { _ => assert false },
+            { call => assert call.expected_call_ns == 43 && call.actual_call_ns == 43 },
+        )?
+        assert due is .Dispatched
+
+        timer.cancel()
+        clock.set_ros_time_override(100)?
+        let idle = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(0), cancellation,
+            { _ => assert false }, { _ => assert false },
+        )?
+        assert idle is .Idle
+        assert timer.is_canceled()
+
+        incoming.destroy()?
+        let destroyed = spin_once_with_timer(
+            incoming, mut timer, clock, mut order, std.time.millis(10), cancellation,
+            { _ => assert false }, { _ => assert false },
+        )?
+        assert destroyed is .Destroyed
+        assert std.sys.Clock.Test.reading() == 2_000_000
+    }
+}
