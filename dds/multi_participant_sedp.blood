@@ -1,0 +1,91 @@
+namespace bros.dds
+
+priv fn multi_sedp_history(state: MultiParticipant, index: u64, kind: bros.rtps.SedpKind) -> Vec<SedpSample> {
+    let mask: u8 = 1 << index.to_u8()
+    let publication = kind is .Publication
+    let history: Vec<SedpSample> = []
+    if publication { history.push(state.graph_announcement.clone()) }
+    for endpoint in state.endpoints {
+        if endpoint.session.publisher == publication { history.push(endpoint.announcement.clone()) }
+    }
+    for disposal in state.disposals {
+        if (disposal.pending & mask) != 0 && (disposal.sample.kind() is .Publication) == publication {
+            history.push(disposal.sample.clone())
+        }
+    }
+    history.sort_by_key { sample => sample.sequence_number() }
+    move history
+}
+
+priv fn announce_multi_sedp(mut state: MultiParticipant, meta: std.os.Fd, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    for index in 0..state.peers.len() {
+        if now < state.peers[index].next_sedp { continue }
+        let .Some(prefix) = shared_remote_prefix(state.peers[index].remote) else { continue }
+        let target = SedpTarget { addr: state.peers[index].meta, prefix }
+        let replay = state.peers[index].replay
+        let publish = state.peers[index].remote.subscriptions.remote().is_some()
+        let subscribe = state.peers[index].remote.publications.remote().is_some()
+        let pub_count = next_sedp_count(state.peers[index].publication_count)
+        let sub_count = next_sedp_count(state.peers[index].subscription_count)
+        state.peers[index].publication_count = pub_count
+        state.peers[index].subscription_count = sub_count
+        let mask: u8 = 1 << index.to_u8()
+        if replay {
+            // Writes may partially succeed, so record the disposal obligation
+            // before the burst and retry incomplete replays on the next poll.
+            for endpoint in mut state.endpoints {
+                if (endpoint.session.publisher && publish) || (!endpoint.session.publisher && subscribe) {
+                    endpoint.advertised |= mask
+                }
+            }
+        }
+        let pub_sent = !publish || send_shared_sedp(state.sedp, meta, target, .Publication, pub_count, replay,
+            multi_sedp_history(state, index, .Publication))?
+        let sub_sent = !subscribe || send_shared_sedp(state.sedp, meta, target, .Subscription, sub_count, replay,
+            multi_sedp_history(state, index, .Subscription))?
+        for endpoint in mut state.endpoints {
+            let sn = endpoint.announcement.sequence_number()
+            if endpoint.session.publisher && publish && pub_sent {
+                peer_announced_through(mut endpoint.matches[index], sn, state.sedp.last_publication)
+            } else if !endpoint.session.publisher && subscribe && sub_sent {
+                peer_announced_through(mut endpoint.matches[index], sn, state.sedp.last_subscription)
+            }
+        }
+        if publish && pub_sent {
+            peer_announced_through(mut state.peers[index].graph, state.graph_announcement.sequence_number(),
+                state.sedp.last_publication)
+        }
+        if pub_sent && sub_sent {
+            state.peers[index].replay = false
+            state.peers[index].next_sedp = now.saturating_add(ANNOUNCE_NS)
+        }
+    }
+}
+
+priv fn repair_multi_sedp(mut state: MultiParticipant, meta: std.os.Fd, index: u64, prefix: [u8; 12],
+    ack: bros.rtps.AckNack) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let publication = ack.writer_id == PEER_PUBLICATIONS_WRITER
+    let last = if publication { state.sedp.last_publication } else { state.sedp.last_subscription }
+    let requested = ack.reader_sn_state
+    let base = requested.base()
+    if base - 1 > last { return }
+    let mask: u8 = 1 << index.to_u8()
+    for disposal in mut state.disposals {
+        if (disposal.sample.kind() is .Publication) == publication && disposal.sample.sequence_number() < base {
+            disposal.pending &= ~mask
+        }
+    }
+    state.disposals.retain { disposal => disposal.pending != 0 }
+    if state.peers[index].replay || base > last || requested.num_bits() == 0 { return }
+    let kind: bros.rtps.SedpKind = if publication { .Publication } else { .Subscription }
+    let target = SedpTarget { addr: state.peers[index].meta, prefix }
+    repair_shared_sedp(state.sedp, meta, target, ack, multi_sedp_history(state, index, kind))?
+}
+
+priv fn clear_multi_disposals(mut state: MultiParticipant, index: u64) {
+    let mask: u8 = 1 << index.to_u8()
+    for endpoint in mut state.endpoints { endpoint.advertised &= ~mask }
+    for disposal in mut state.disposals { disposal.pending &= ~mask }
+    state.disposals.retain { disposal => disposal.pending != 0 }
+}

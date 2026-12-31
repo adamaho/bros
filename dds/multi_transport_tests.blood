@@ -1,0 +1,92 @@
+namespace bros.dds
+
+test "multi loopback fans out one history and expires only the idle slot" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let domain: u32 = 178
+        let slots = new_peer_slots(domain, 0, [1, 2])?
+        let sockets = bind_loopback_primary(slots.local)?
+        let meta = std.sys.SocketAddr.localhost(slots.local.discovery)
+        defer close_loopback_sockets(move sockets)
+        let first_ports = loopback_ports(domain, 1, 0)?
+        let first_sockets = bind_loopback_primary(first_ports)?
+        defer close_loopback_sockets(move first_sockets)
+        let second_ports = loopback_ports(domain, 2, 0)?
+        let second_sockets = bind_loopback_primary(second_ports)?
+        defer close_loopback_sockets(move second_sockets)
+        let state = new_multi_participant([71; 12], domain, 0, move slots)?
+        let first = new_shared_participant([72; 12], domain, 1, 0, first_ports.user)?
+        let second = new_shared_participant([73; 12], domain, 2, 0, second_ports.user)?
+        let config = shared_string_config("/multiplex", bros.QoS { depth: 3, reliability: .Reliable, durability: .TransientLocal })
+        let publisher = add_multi_endpoint(mut state, config, true, .None)?
+        let _ = add_shared_participant_endpoint(mut first, config, false, .None)?
+        let later = bros.std_msgs.msg.String { data: "live on both" }.encode()?
+        let retained = bros.std_msgs.msg.String { data: "before the late peer" }.encode()?
+
+        for _ in 0..80 {
+            poll_multi_sockets(mut state, sockets)?
+            poll_shared_sockets(mut first, first_sockets)?
+            std.sys.Clock.Test.advance(std.time.millis(25))
+            if state.endpoints[0].matches[0].acked() { break }
+        }
+        assert shared_remote_prefix(state.peers[0].remote) == .Some([72; 12])
+        assert state.endpoints[0].matches[0].acked()
+        assert shared_remote_prefix(state.peers[1].remote).is_none()
+        publish_multi_writer(mut state.endpoints[0].session, sockets.user, retained, state.endpoints[0].matches)?
+        poll_shared_sockets(mut first, first_sockets)?
+        assert first.endpoints[0].session.reliable_inbox.take() == .Some(retained.clone())
+
+        let _ = add_shared_participant_endpoint(mut second, config, false, .None)?
+        for _ in 0..60 {
+            poll_multi_sockets(mut state, sockets)?
+            poll_shared_sockets(mut first, first_sockets)?
+            poll_shared_sockets(mut second, second_sockets)?
+            std.sys.Clock.Test.advance(std.time.millis(25))
+        }
+        assert second.endpoints[0].session.reliable_inbox.take() == .Some(retained)
+        assert first.endpoints[0].session.reliable_inbox.take().is_none()
+        publish_multi_writer(mut state.endpoints[0].session, sockets.user, later, state.endpoints[0].matches)?
+        poll_shared_sockets(mut first, first_sockets)?
+        poll_shared_sockets(mut second, second_sockets)?
+        let first_sample = first.endpoints[0].session.reliable_inbox.take_sample()
+        let second_sample = second.endpoints[0].session.reliable_inbox.take_sample()
+        assert first_sample.is_some() && second_sample.is_some()
+        let .Some(a) = first_sample else { return }
+        let .Some(b) = second_sample else { return }
+        assert a.payload == later && b.payload == later
+        assert a.identity.sequence_number == 2 && b.identity.sequence_number == 2
+        assert a.identity.writer_guid == state.endpoints[0].session.endpoint_guid() && a.identity.writer_guid == b.identity.writer_guid
+
+        // Keep peer 2 alive while peer 1 misses a full lease.
+        for _ in 0..24 {
+            poll_multi_sockets(mut state, sockets)?
+            poll_shared_sockets(mut second, second_sockets)?
+            std.sys.Clock.Test.advance(std.time.millis(250))
+        }
+        assert shared_remote_prefix(state.peers[0].remote).is_none()
+        assert shared_remote_prefix(state.peers[1].remote) == .Some([73; 12])
+        assert state.endpoints[0].matches[0].endpoints().is_empty()
+        assert state.endpoints[0].matches[1].acked()
+        publish_multi_writer(mut state.endpoints[0].session, sockets.user, later, state.endpoints[0].matches)?
+        poll_shared_sockets(mut second, second_sockets)?
+        let third_sample = second.endpoints[0].session.reliable_inbox.take_sample()
+        assert third_sample.is_some()
+        let .Some(c) = third_sample else { return }
+        assert c.identity.sequence_number == 3
+
+        // Only the observer that ACKs the disposal loses its obligation.
+        remove_multi_endpoint(mut state, publisher, true)?
+        assert state.disposals[0].pending == 3
+        for _ in 0..12 {
+            poll_multi_sockets(mut state, sockets)?
+            poll_shared_sockets(mut second, second_sockets)?
+            std.sys.Clock.Test.advance(std.time.millis(25))
+        }
+        assert second.endpoints[0].session.peer.endpoints().is_empty()
+        assert state.disposals.len() == 1 && state.disposals[0].pending == 1
+        let replacement = participant_packet([74; 12], domain, 1, false, 1)?
+        bros.udp.send(first_sockets.meta, meta, replacement)?
+        poll_multi_sockets(mut state, sockets)?
+        assert shared_remote_prefix(state.peers[0].remote) == .Some([74; 12])
+        assert state.disposals.is_empty()
+    }
+}

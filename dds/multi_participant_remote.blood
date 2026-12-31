@@ -1,0 +1,101 @@
+namespace bros.dds
+
+priv fn reset_multi_peer(mut state: MultiParticipant, index: u64) {
+    let remote = shared_remote_prefix(state.peers[index].remote)
+    let port = state.peers[index].meta.port()
+    state.peers[index].remote = new_shared_remote(state.local, port)
+    state.peers[index].graph = graph_discovery(state.local, port)
+    state.peers[index].last_spdp = .None
+    state.peers[index].next_spdp = 0
+    state.peers[index].next_sedp = 0
+    state.peers[index].replay = true
+    if remote is .Some(prefix) {
+        reconcile_graph_readers(mut state.graph, prefix, [], [])
+    }
+    for endpoint in mut state.endpoints {
+        let fresh = new_multi_matcher(endpoint.session.peer, port)
+        endpoint.matches[index] = move fresh
+        if remote is .Some(prefix) {
+            reconcile_multi_endpoint(mut endpoint.session, prefix, [], [])
+        }
+    }
+}
+
+priv fn new_multi_matcher(template: Peer, port: u16) -> Peer {
+    peer_with_names(template.local, port, template.qos, template.publisher, template.topic.clone(), template.type_name.clone())
+}
+
+priv fn observe_multi_meta(mut state: MultiParticipant, meta: std.os.Fd, index: u64, prefix: [u8; 12], raw: [u8], now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let previous = shared_remote_prefix(state.peers[index].remote)
+    let last_sn = shared_remote_spdp_sn(state.peers[index].remote)
+    let publish = state.peers[index].remote.subscriptions.remote().is_some()
+    let subscribe = state.peers[index].remote.publications.remote().is_some()
+    let port = state.peers[index].meta.port()
+    let refresh = false
+    let observation = if previous != .Some(prefix) {
+        if state.peers[index].retired_prefixes.contains(prefix)
+            || state.peers[index].retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT { return }
+        let candidate = new_shared_remote(state.local, port)
+        let observed = observe_shared_remote(mut candidate, raw)?
+        if observed.is_none() || shared_remote_prefix(candidate) != .Some(prefix) { return }
+        if state.peers[index].last_peer_prefix is .Some(retired) && retired != prefix {
+            if previous.is_some() { reset_multi_peer(mut state, index) }
+            state.peers[index].retired_prefixes.push(retired)
+            clear_multi_disposals(mut state, index)
+        }
+        state.peers[index].remote = move candidate
+        state.peers[index].last_peer_prefix = .Some(prefix)
+        state.peers[index].next_spdp = 0
+        refresh = true
+        observed
+    } else {
+        if contains_spdp(raw)? {
+            let candidate = new_shared_remote(state.local, port)
+            let _ = candidate.publications.observe(raw)?
+            let _ = candidate.subscriptions.observe(raw)?
+            refresh = shared_remote_prefix(candidate).is_some() && shared_remote_spdp_sn(candidate) >= last_sn
+        }
+        observe_shared_remote(mut state.peers[index].remote, raw)?
+    }
+    let .Some((pub_ack, sub_ack, repairs)) = observation else { return }
+    if refresh || shared_remote_spdp_sn(state.peers[index].remote) > last_sn {
+        state.peers[index].last_spdp = .Some(now)
+    }
+    if publish != state.peers[index].remote.subscriptions.remote().is_some()
+        || subscribe != state.peers[index].remote.publications.remote().is_some() {
+        state.peers[index].replay = true
+        state.peers[index].next_sedp = 0
+    }
+    for endpoint in mut state.endpoints {
+        let matches = std.mem.take(mut endpoint.matches)
+        defer { endpoint.matches = move matches }
+        let (_, retired) = matches[index].observe_with_retirements(raw)?
+        if !endpoint.session.publisher || matches[index].acked() {
+            reconcile_multi_endpoint(mut endpoint.session, prefix, matches[index].endpoints(), retired)
+        }
+    }
+    let (_, retired) = state.peers[index].graph.observe_with_retirements(raw)?
+    reconcile_graph_readers(mut state.graph, prefix, state.peers[index].graph.endpoints(), retired)
+    let replies = [pub_ack, sub_ack]
+    for i in 0..replies.len() {
+        if replies[i] is .Some(ack) {
+            state.peers[index].ack_counts[i] = next_sedp_count(state.peers[index].ack_counts[i])
+            let reply = ack
+            reply.count = state.peers[index].ack_counts[i].to_i32()
+            let _ = send_session_packet(meta, state.peers[index].meta, ack_packet(state.local, prefix, reply))?
+        }
+    }
+    for repair in repairs {
+        if repair is .Some(ack) { repair_multi_sedp(mut state, meta, index, prefix, ack)? }
+    }
+}
+
+priv fn progress_multi_graph(mut state: MultiParticipant, user: std.os.Fd, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let eligible: Vec<[u8; 12]> = []
+    for peer in state.peers {
+        if peer.graph.acked() && peer.graph.remote() is .Some(prefix) { eligible.push(prefix) }
+    }
+    progress_graph_writer(mut state.graph, user, now, eligible)?
+}

@@ -32,8 +32,11 @@ priv fn announce_shared_sedp(mut state: SharedParticipant, meta: std.os.Fd, now:
     }
     let pub_count = next_sedp_count(state.publication_count)
     let sub_count = next_sedp_count(state.subscription_count)
-    let publication = !publish_supported || send_shared_sedp(state, meta, remote, .Publication, pub_count)?
-    let subscription = !subscribe_supported || send_shared_sedp(state, meta, remote, .Subscription, sub_count)?
+    let target = SedpTarget { addr: state.peer_meta, prefix: remote }
+    let publication = !publish_supported || send_shared_sedp(state.sedp, meta, target, .Publication, pub_count,
+        state.replay, shared_sedp_history(state, .Publication))?
+    let subscription = !subscribe_supported || send_shared_sedp(state.sedp, meta, target, .Subscription, sub_count,
+        state.replay, shared_sedp_history(state, .Subscription))?
     state.publication_count = pub_count
     state.subscription_count = sub_count
     if !publication || !subscription { return }
@@ -47,11 +50,16 @@ priv fn announce_shared_sedp(mut state: SharedParticipant, meta: std.os.Fd, now:
     state.next_sedp = now.saturating_add(ANNOUNCE_NS)
 }
 
-priv fn send_shared_sedp(state: SharedParticipant, meta: std.os.Fd, remote: [u8; 12],
-    kind: bros.rtps.SedpKind, count: u32) -> bool
+@derive(Copy)
+priv struct SedpTarget {
+    addr: std.sys.SocketAddr
+    prefix: [u8; 12]
+}
+
+priv fn send_shared_sedp(sedp: SharedSedp, meta: std.os.Fd, target: SedpTarget,
+    kind: bros.rtps.SedpKind, count: u32, replay: bool, history: [SedpSample]) -> bool
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    let history = shared_sedp_history(state, kind)
-    let last = if kind is .Publication { state.sedp.last_publication } else { state.sedp.last_subscription }
+    let last = if kind is .Publication { sedp.last_publication } else { sedp.last_subscription }
     if last == std.i64.MAX { fail std.Overflow {} }
     if last == 0 { return true }
     let first = if history.is_empty() { last + 1 } else { history[0].sequence_number() }
@@ -60,45 +68,45 @@ priv fn send_shared_sedp(state: SharedParticipant, meta: std.os.Fd, remote: [u8;
     let subscription: Option<SedpHeartbeat> = if kind is .Subscription { .Some(beat) } else { .None }
     // Establish the window before replaying; widely separated retained
     // changes can then be delivered by filling the holes with GAPs.
-    for packet in state.sedp.packets(remote, [], publication, subscription, SESSION_MAX_DATAGRAM)? {
-        if !send_session_packet(meta, state.peer_meta, packet)? { return false }
+    for packet in sedp.packets(target.prefix, [], publication, subscription, SESSION_MAX_DATAGRAM)? {
+        if !send_session_packet(meta, target.addr, packet)? { return false }
     }
-    if !state.replay { return true }
+    if !replay { return true }
     let next = first
     let start: u64 = 0
     while start < history.len() {
         let sn = history[start].sequence_number()
-        if next < sn && !send_shared_gap(state, meta, remote, kind, next, sn, [])? { return false }
+        if next < sn && !send_shared_gap(sedp, meta, target, kind, next, sn, [])? { return false }
         let end = start + 1
         next = sn + 1
         while end < history.len() && history[end].sequence_number() == next {
             end += 1
             next += 1
         }
-        if !send_shared_samples(state, meta, remote, history.view_of()[start..end])? { return false }
+        if !send_shared_samples(sedp, meta, target, history[start..end])? { return false }
         start = end
     }
-    next > last || send_shared_gap(state, meta, remote, kind, next, last + 1, [])?
+    next > last || send_shared_gap(sedp, meta, target, kind, next, last + 1, [])?
 }
 
-priv fn send_shared_samples(state: SharedParticipant, meta: std.os.Fd, remote: [u8; 12], samples: [SedpSample])
+priv fn send_shared_samples(sedp: SharedSedp, meta: std.os.Fd, target: SedpTarget, samples: [SedpSample])
     -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
-    for packet in state.sedp.packets(remote, samples, .None, .None, SESSION_MAX_DATAGRAM)? {
-        if !send_session_packet(meta, state.peer_meta, packet)? { return false }
+    for packet in sedp.packets(target.prefix, samples, .None, .None, SESSION_MAX_DATAGRAM)? {
+        if !send_session_packet(meta, target.addr, packet)? { return false }
     }
     true
 }
 
-priv fn send_shared_gap(state: SharedParticipant, meta: std.os.Fd, remote: [u8; 12],
+priv fn send_shared_gap(sedp: SharedSedp, meta: std.os.Fd, target: SedpTarget,
     kind: bros.rtps.SedpKind, start: i64, base: i64, missing: [i64]) -> bool
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let reader = if kind is .Publication { PEER_PUBLICATIONS_READER } else { PEER_SUBSCRIPTIONS_READER }
     let writer = if kind is .Publication { PEER_PUBLICATIONS_WRITER } else { PEER_SUBSCRIPTIONS_WRITER }
     let list = bros.rtps.SequenceNumberSet.new(base, missing)?
     let gap = bros.rtps.Gap.new(reader, writer, start, list)?
-    let packet = directed_discovery_packet(state.local, remote)
+    let packet = directed_discovery_packet(sedp.local, target.prefix)
     packet.push_bytes(bros.rtps.encode_gap(gap, true))
-    send_session_packet(meta, state.peer_meta, packet)?
+    send_session_packet(meta, target.addr, packet)?
 }
 
 priv fn acknowledge_shared_disposals(mut state: SharedParticipant, ack: bros.rtps.AckNack) {
@@ -111,14 +119,14 @@ priv fn acknowledge_shared_disposals(mut state: SharedParticipant, ack: bros.rtp
     }
 }
 
-priv fn repair_shared_sedp(state: SharedParticipant, meta: std.os.Fd, remote: [u8; 12], ack: bros.rtps.AckNack)
+priv fn repair_shared_sedp(sedp: SharedSedp, meta: std.os.Fd, target: SedpTarget, ack: bros.rtps.AckNack,
+    history: [SedpSample])
     needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let kind: bros.rtps.SedpKind = if ack.writer_id == PEER_PUBLICATIONS_WRITER { .Publication } else { .Subscription }
-    let last = if kind is .Publication { state.sedp.last_publication } else { state.sedp.last_subscription }
+    let last = if kind is .Publication { sedp.last_publication } else { sedp.last_subscription }
     let requested = ack.reader_sn_state
     let base = requested.base()
     if base > last || requested.num_bits() == 0 { return }
-    let history = shared_sedp_history(state, kind)
     let samples: Vec<SedpSample> = []
     for sample in history {
         if requested.requests(sample.sequence_number()) { samples.push(sample.clone()) }
@@ -131,6 +139,6 @@ priv fn repair_shared_sedp(state: SharedParticipant, meta: std.os.Fd, remote: [u
             missing.push(sn)
         }
     }
-    let _ = send_shared_samples(state, meta, remote, samples)?
-    if !missing.is_empty() { let _ = send_shared_gap(state, meta, remote, kind, base, base, missing)? }
+    let _ = send_shared_samples(sedp, meta, target, samples)?
+    if !missing.is_empty() { let _ = send_shared_gap(sedp, meta, target, kind, base, base, missing)? }
 }

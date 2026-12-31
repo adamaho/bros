@@ -1,0 +1,117 @@
+namespace bros.dds
+
+priv fn bind_multi_sockets(slots: PeerSlots) -> LoopbackSockets from {}
+    needs { std.sys.Net } fails { bros.TransportError } {
+    bind_loopback_primary(slots.local)?
+}
+
+priv fn open_multi_participant(domain: u32, slot: u64, slots: PeerSlots)
+    -> std.sync.Shared<std.sync.Mutex<MultiParticipant>> from {} needs { std.sys.Random } fails { bros.TransportError } {
+    let local = loopback_prefix(std.sync.next_unique_id())?
+    let state = new_multi_participant(local, domain, slot, slots.clone()) catch {
+        std.Malformed { at } => fail .Backend { message: "multi loopback participant is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "multi loopback participant is out of range" },
+    }
+    std.sync.Shared.new_mutex(move state)
+}
+
+priv fn register_multi_endpoint(mut state: MultiParticipant, config: bros.EndpointConfig, publisher: bool,
+    owner: Option<bros.EndpointOwner>) -> u64 fails { bros.TransportError } {
+    add_multi_endpoint(mut state, config, publisher, owner) catch {
+        std.Malformed { at } => fail .Backend { message: "multi loopback endpoint is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "multi loopback endpoint is out of range" },
+        err => fail err,
+    }
+}
+
+priv fn unregister_multi_endpoint(mut state: MultiParticipant, sockets: LoopbackSockets, id: u64, publisher: bool)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    remove_multi_endpoint(mut state, id, publisher) catch {
+        std.Malformed { at } => fail .Backend { message: "multi loopback removal is invalid at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "multi loopback removal is out of range" },
+        err => fail err,
+    }
+    let now = std.sys.Clock.now()
+    announce_multi_sedp(mut state, sockets.meta, now) ?? ()
+    progress_multi_graph(mut state, sockets.user, now) ?? ()
+}
+
+priv fn poll_multi_participant(mut state: MultiParticipant, sockets: LoopbackSockets)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
+    poll_multi_sockets(mut state, sockets) catch {
+        std.sys.IoError { kind, path } => fail .Backend { message: "multi loopback poll: ${kind.message()} ($path)" },
+        std.Malformed { at } => fail .Backend { message: "multi loopback poll: invalid packet at byte $at" },
+        std.Overflow { .. } => fail .Backend { message: "multi loopback poll: packet or sequence out of range" },
+    }
+}
+
+priv fn close_multi_participant(move state: std.sync.Shared<std.sync.Mutex<MultiParticipant>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Direct UDPv4 loopback with one local participant and up to sixteen topic
+/// endpoints. Discovery and graph updates target one to eight configured slots.
+pub layer MultiLoopback(domain: u32, slot: u64, peer_slots: [u64]): bros.Transport
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    let slots: PeerSlots = new_peer_slots(domain, slot, peer_slots)?
+    let sockets: LoopbackSockets = bind_multi_sockets(slots)?
+    defer close_loopback_sockets(move sockets)
+    let state: std.sync.Shared<std.sync.Mutex<MultiParticipant>> = open_multi_participant(domain, slot, slots)?
+    defer close_multi_participant(move state)
+
+    fn advertise(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.PublisherId fails { bros.TransportError } {
+        let value = std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try register_multi_endpoint(mut active, config, true, owner)
+        })?
+        bros.PublisherId { value }
+    }
+
+    fn unadvertise(id: bros.PublisherId) fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try unregister_multi_endpoint(mut active, sockets, id.value, true)
+        })?
+    }
+
+    fn subscribe(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.SubscriptionId fails { bros.TransportError } {
+        let value = std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try register_multi_endpoint(mut active, config, false, owner)
+        })?
+        bros.SubscriptionId { value }
+    }
+
+    fn unsubscribe(id: bros.SubscriptionId) fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try unregister_multi_endpoint(mut active, sockets, id.value, false)
+        })?
+    }
+
+    fn publish(id: bros.PublisherId, payload: [u8]) fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try {
+                let index = find_multi_endpoint(active, id.value, true)?
+                poll_multi_participant(mut active, sockets)?
+                publish_multi_writer(mut active.endpoints[index].session, sockets.user, payload, active.endpoints[index].matches)?
+            }
+        })?
+    }
+
+    fn poll() fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try poll_multi_participant(mut active, sockets)
+        })?
+    }
+
+    fn take(id: bros.SubscriptionId) -> Option<Vec<u8>> fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: MultiParticipant| {
+            try {
+                let index = find_multi_endpoint(active, id.value, false)?
+                poll_multi_participant(mut active, sockets)?
+                if active.endpoints[index].session.config.qos.reliability is .Reliable {
+                    active.endpoints[index].session.reliable_inbox.take()
+                } else {
+                    active.endpoints[index].session.inbox.take()
+                }
+            }
+        })?
+    }
+}

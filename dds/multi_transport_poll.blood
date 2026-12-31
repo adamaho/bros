@@ -1,0 +1,63 @@
+namespace bros.dds
+
+priv fn announce_multi_spdp(mut state: MultiParticipant, meta: std.os.Fd, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if !(state.peers.any { peer => now >= peer.next_spdp }) { return }
+    if state.spdp_sn == std.i64.MAX { fail std.Overflow {} }
+    let sn = state.spdp_sn + 1
+    let packet = state.sedp.participant_packet(state.domain, state.slot, sn)?
+    state.spdp_sn = sn
+    for peer in mut state.peers {
+        if now >= peer.next_spdp && send_session_packet(meta, peer.meta, packet)? {
+            peer.next_spdp = now.saturating_add(ANNOUNCE_NS)
+        }
+    }
+}
+
+priv fn poll_multi_sockets(mut state: MultiParticipant, sockets: LoopbackSockets)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let now = std.sys.Clock.now()
+    let count = state.peers.len()
+    let prefixes: [Option<[u8; 12]>; 8] = [.None; 8]
+    for index in 0..count {
+        if state.peers[index].last_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
+            reset_multi_peer(mut state, index)
+            state.peers[index].retired_prefixes.clear()
+        }
+        prefixes[index] = shared_remote_prefix(state.peers[index].remote)
+    }
+    let bytes = std.mem.take(mut state.bytes)
+    defer { state.bytes = move bytes }
+    for _ in 0..SESSION_POLL_BUDGET {
+        bytes.clear()
+        let .Some(datagram) = bros.udp.receive(sockets.meta, mut bytes, SESSION_MAX_DATAGRAM)? else { break }
+        if datagram.addr.ip() != std.sys.SocketAddr.localhost(0).ip() { continue }
+        let routing = route_peer_meta(state.slots, state.local, prefixes[..count], bytes) catch {
+            std.Malformed { .. } => continue,
+        }
+        let .Some((index, prefix)) = routing else { continue }
+        defer { prefixes[index] = shared_remote_prefix(state.peers[index].remote) }
+        observe_multi_meta(mut state, sockets.meta, index, prefix, bytes, now) catch {
+            std.Malformed { .. } => continue,
+            err => fail err,
+        }
+    }
+    announce_multi_spdp(mut state, sockets.meta, now)?
+    announce_multi_sedp(mut state, sockets.meta, now)?
+    for _ in 0..SESSION_POLL_BUDGET {
+        bytes.clear()
+        let .Some(datagram) = bros.udp.receive(sockets.user, mut bytes, SESSION_MAX_DATAGRAM)? else { break }
+        if datagram.addr.ip() != std.sys.SocketAddr.localhost(0).ip() { continue }
+        let message = bros.rtps.parse_message(bytes) catch {
+            std.Malformed { .. } => continue,
+        }
+        let prefix = message.header.guid_prefix
+        for index in 0..count {
+            if prefixes[index] != .Some(prefix) { continue }
+            observe_multi_user(mut state, sockets.user, index, prefix, bytes)?
+            break
+        }
+    }
+    progress_multi_graph(mut state, sockets.user, now)?
+    for endpoint in mut state.endpoints { progress_session_user(mut endpoint.session, sockets.user, now)? }
+}

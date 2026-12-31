@@ -1,0 +1,47 @@
+namespace bros.dds
+
+priv fn reconcile_multi_endpoint(mut session: Session, prefix: [u8; 12], endpoints: [bros.rtps.SedpEndpoint],
+    retired: Vec<[u8; 16]>) {
+    if session.publisher {
+        reconcile_multi_writer_peer(mut session, prefix, endpoints, retired)
+        return
+    }
+    if session.config.qos.reliability is .Reliable {
+        for guid in retired { session.reliable_inbox.forget_writer(guid) }
+        session.reliable_inbox.reconcile_peer(prefix, endpoints)
+    } else {
+        retire_sample_writers(mut session.inbox, retired)
+        session.inbox.reconcile_peer(prefix, endpoints)
+    }
+}
+
+priv fn observe_multi_user(mut state: MultiParticipant, user: std.os.Fd, index: u64, prefix: [u8; 12], raw: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError, std.Overflow } {
+    state.graph.observe_user(raw) ?? ()
+    for endpoint in mut state.endpoints {
+        let matches = std.mem.take(mut endpoint.matches)
+        defer { endpoint.matches = move matches }
+        observe_multi_endpoint(mut endpoint.session, matches[index], user, prefix, raw) catch {
+            std.Malformed { .. } => continue,
+            err => fail err,
+        }
+    }
+}
+
+priv fn observe_multi_endpoint(mut session: Session, peer: Peer, user: std.os.Fd, prefix: [u8; 12], raw: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if session.publisher {
+        observe_session_user(mut session, user, raw)?
+        return
+    }
+    if peer.remote() != .Some(prefix) { return }
+    let local = session.local
+    if session.config.qos.reliability is .Reliable {
+        let replies = session.reliable_inbox.receive_peer(raw, local, prefix, peer.endpoints())?
+        for reply in replies {
+            let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reply.port), reply.packet)?
+        }
+    } else {
+        session.inbox.receive_peer(raw, local, prefix, peer.endpoints())?
+    }
+}
