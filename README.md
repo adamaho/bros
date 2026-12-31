@@ -1113,6 +1113,31 @@ stock `tf2_ros` 0.45.12 aborts on the `EXECUTING` to `CANCELED` transition.
 
 ### Live discovery probe
 
+On Linux, `discover_once --slots` passively listens for domain 0 participant
+announcements on `239.255.0.1:7400` through the loopback interface. It does
+not send an announcement. Start a publisher during the five-second window
+to catch its startup announcements:
+
+```sh
+mkdir -p .blood
+blood build discover_once.main -o .blood/discover-once
+docker run --rm --init --network none \
+  -v "$PWD/.blood/discover-once:/discover:ro" ros:lyrical-ros-base bash -ec '
+    /discover --slots & listener=$!
+    ros2 topic pub /chatter std_msgs/msg/String "{data: probe}" -w 0 >/tmp/pub &
+    wait "$listener"'
+```
+
+The probe prints `peer slot: N` for each distinct eligible participant slot.
+It excludes slot 9, reserved for a local observer in this example. A quiet
+window can produce no output even if a participant is running. Discovery
+stops at eight slots or 256 datagrams and accepts only loopback sources
+advertising default loopback discovery ports and compatible SEDP endpoints.
+The [socket layer](local_discovery.blood) uses Blood's standard library
+to enable address reuse before binding and restrict reception to its own
+multicast membership. Two concurrent listeners each observed slots 0 and 1
+with two stock Lyrical publishers in an isolated container.
+
 The [one-shot probe](examples/discover_once/main.blood) listens on
 `127.0.0.1:7412` (DDS domain 0, participant slot 1). It is passive by default.
 With `--active`, it creates a fresh GUID and sends PL_CDR_LE SPDP announcements
