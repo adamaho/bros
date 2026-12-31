@@ -1,0 +1,167 @@
+namespace bros.dds
+
+priv const GRAPH_TEST_LOCAL: [u8; 12] = [1; 12]
+priv const GRAPH_TEST_REMOTE: [u8; 12] = [2; 12]
+priv const GRAPH_TEST_READER: [u8; 4] = [0, 0, 12, 4]
+priv const GRAPH_TEST_PORT: u16 = 7410
+
+priv fn graph_test_ack(base: i64, missing: [i64]) -> Vec<u8> fails { std.Malformed } {
+    let packet = directed_discovery_packet(GRAPH_TEST_REMOTE, GRAPH_TEST_LOCAL)
+    packet.push_bytes(match_ack(PEER_PUBLICATIONS_READER, PEER_PUBLICATIONS_WRITER, base, missing)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn graph_test_spdp() -> std.bytes.Bytes fails { std.Malformed, std.Overflow } {
+    match_spdp(GRAPH_TEST_REMOTE, 0x3c, PACKET_LOOPBACK, GRAPH_TEST_PORT)?
+}
+
+test "graph writer shares PUBLICATIONS history without delaying the ordinary publisher ACK" {
+    let config = match_config()
+    for publisher in [false, true] {
+        let graph = GraphWriter.new(GRAPH_TEST_LOCAL, GRAPH_TEST_PORT, publisher)?
+        let participants = bros.rtps.decode_spdp_packet(graph.participant_packet(0, 0, 1)?)?
+        assert participants.len() == 1
+        assert participants[0].participant_guid == packet_guid(GRAPH_TEST_LOCAL, [0, 0, 1, 0xc1])
+        let expected_mask: u32 = if publisher { 0x27 } else { 0x3f }
+        assert participants[0].builtin_endpoint_set == expected_mask
+        let packet = graph.announcement(GRAPH_TEST_REMOTE, GRAPH_TEST_PORT + 1, config, 7)?
+        let message = bros.rtps.parse_message(packet)?
+        assert message.header.guid_prefix == GRAPH_TEST_LOCAL
+        let _ = message.next()?
+        let last: i64 = if publisher { 2 } else { 1 }
+        for sn in 1..=last {
+            let .Some(sub) = message.next()? else { fail std.Malformed { at: 0 } }
+            let .Some(sedp) = bros.rtps.decode_sedp_data(sub, GRAPH_TEST_LOCAL)? else { fail std.Malformed { at: 0 } }
+            assert sedp.writer_sn == sn && sedp.kind is .Publication
+            if sn == last {
+                assert sedp.endpoint.endpoint_guid == packet_guid(GRAPH_TEST_LOCAL, GRAPH_WRITER_ID)
+                assert sedp.endpoint.topic_name == GRAPH_TOPIC && sedp.endpoint.type_name == GRAPH_TYPE
+                assert sedp.endpoint.reliability is .Reliable && sedp.endpoint.durability is .TransientLocal
+                assert sedp.endpoint.unicast[0].port == GRAPH_TEST_PORT + 1
+            } else {
+                assert sedp.endpoint.endpoint_guid == packet_guid(GRAPH_TEST_LOCAL, SAMPLE_WRITER_ID)
+                assert sedp.endpoint.topic_name == "rt/robot/angle"
+            }
+        }
+        let .Some(sub) = message.next()? else { fail std.Malformed { at: 0 } }
+        let heartbeat = bros.rtps.parse_heartbeat(sub)?
+        assert heartbeat.writer_id == PEER_PUBLICATIONS_WRITER
+        assert heartbeat.first_sn == 1 && heartbeat.last_sn == last && heartbeat.count == 7
+        assert message.next()?.is_none()
+
+        let spdp = graph_test_spdp()?
+        let ordinary = Peer.new(GRAPH_TEST_LOCAL, GRAPH_TEST_PORT, config, publisher)?
+        ordinary.observe(spdp)?
+        graph.observe_meta(spdp, GRAPH_TEST_REMOTE)?
+        let complete = graph_test_ack(last + 1, [])?
+        graph.observe_meta(complete, GRAPH_TEST_REMOTE)?
+        assert !graph.acked()
+        graph.announced()
+        if publisher {
+            ordinary.announced_with_graph()
+            let first = graph_test_ack(2, [2])?
+            ordinary.observe(first)?
+            graph.observe_meta(first, GRAPH_TEST_REMOTE)?
+            assert ordinary.acked() && !graph.acked()
+            let cumulative = Peer.new(GRAPH_TEST_LOCAL, GRAPH_TEST_PORT, config, true)?
+            cumulative.observe(spdp)?
+            cumulative.announced_with_graph()
+            cumulative.observe(complete)?
+            assert cumulative.acked()
+        } else {
+            ordinary.announced()
+            ordinary.observe(complete)?
+            assert !ordinary.acked()
+        }
+        graph.observe_meta(complete, GRAPH_TEST_REMOTE)?
+        assert graph.acked()
+    }
+}
+
+priv fn graph_test_snapshot(name: str) -> bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+    bros.rmw_dds_common.msg.ParticipantEntitiesInfo {
+        gid: bros.rmw_dds_common.msg.Gid { data: packet_guid(GRAPH_TEST_LOCAL, [0, 0, 1, 0xc1]) },
+        node_entities_info_seq: [bros.rmw_dds_common.msg.NodeEntitiesInfo {
+            node_namespace: "/robot", node_name: name.clone(), reader_gid_seq: [],
+            writer_gid_seq: [bros.rmw_dds_common.msg.Gid { data: packet_guid(GRAPH_TEST_LOCAL, SAMPLE_WRITER_ID) }],
+        }],
+    }
+}
+
+test "graph writer discovers a late reader through interleaved SUBSCRIPTIONS and repairs only graph DATA" {
+    provide { std.sys.Net.Live } {
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move user)
+        let receiver = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move receiver)
+        let graph = GraphWriter.new(GRAPH_TEST_LOCAL, GRAPH_TEST_PORT, false)?
+        graph.record(graph_test_snapshot("before"))?
+        let snapshot = graph_test_snapshot("live")
+        graph.record(snapshot)?
+        graph.record(snapshot)?
+        let reader = match_endpoint(GRAPH_TEST_READER)
+        reader.topic_name = GRAPH_TOPIC
+        reader.type_name = GRAPH_TYPE
+        reader.reliability = .Reliable
+        reader.durability = .TransientLocal
+        reader.unicast = [bros.rtps.Udpv4Locator { address: PACKET_LOOPBACK, port: std.sys.Net.local_port(receiver)? }]
+
+        let spdp = graph_test_spdp()?
+        graph.observe_meta(spdp, GRAPH_TEST_REMOTE)?
+        graph.announced()
+        graph.observe_meta(graph_test_ack(2, [])?, GRAPH_TEST_REMOTE)?
+        let later = directed_discovery_packet(GRAPH_TEST_REMOTE, GRAPH_TEST_LOCAL)
+        later.push_bytes(match_sedp(reader, false, PEER_SUBSCRIPTIONS_READER, 2)?)
+        let beat = bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+            reader_id: PEER_SUBSCRIPTIONS_READER, writer_id: PEER_SUBSCRIPTIONS_WRITER,
+            first_sn: 1, last_sn: 3, count: 1, final_flag: false, liveliness: false,
+        }, true)?
+        later.push_bytes(beat)
+        let .Some(initial) = graph.observe_meta(later, GRAPH_TEST_REMOTE)? else { fail std.Malformed { at: 0 } }
+        assert initial.writer_id == PEER_SUBSCRIPTIONS_WRITER
+        assert initial.reader_sn_state.requests(1) && initial.reader_sn_state.requests(3)
+        assert !initial.reader_sn_state.requests(2)
+        let earlier = directed_discovery_packet(GRAPH_TEST_REMOTE, GRAPH_TEST_LOCAL)
+        earlier.push_bytes(match_sedp(match_endpoint([0, 0, 1, 4]), false, PEER_SUBSCRIPTIONS_READER, 1)?)
+        earlier.push_bytes(match_sedp(match_endpoint([0, 0, 4, 4]), false, PEER_SUBSCRIPTIONS_READER, 3)?)
+        earlier.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+            reader_id: PEER_SUBSCRIPTIONS_READER, writer_id: PEER_SUBSCRIPTIONS_WRITER,
+            first_sn: 1, last_sn: 3, count: 2, final_flag: false, liveliness: false,
+        }, true)?)
+        let .Some(reply) = graph.observe_meta(earlier, GRAPH_TEST_REMOTE)? else { fail std.Malformed { at: 0 } }
+        assert reply.reader_sn_state.base() == 4 && reply.reader_sn_state.num_bits() == 0
+        let parallel = GraphWriter.new(GRAPH_TEST_LOCAL, GRAPH_TEST_PORT, true)?
+        parallel.observe_meta(spdp, GRAPH_TEST_REMOTE)?
+        assert parallel.observe_meta(later, GRAPH_TEST_REMOTE)?.is_none()
+        assert parallel.writer.readers.len() == 1
+
+        graph.progress(user, 0)?
+        let dropped = session_test_datagram(receiver)?
+        let guid = reader.endpoint_guid
+        let heartbeat = session_test_datagram(receiver)?
+        let control = bros.rtps.parse_heartbeat(writer_test_sub(heartbeat, guid)?)?
+        assert control.first_sn == 2 && control.last_sn == 2 && control.writer_id == GRAPH_WRITER_ID
+        let normal = Writer.new(GRAPH_TEST_LOCAL, 2)?
+        assert normal.match_reader(guid)
+        let _ = normal.record([0, 1, 0, 0])?
+        let _ = normal.record([0, 1, 0, 0])?
+        let acks = directed_discovery_packet(GRAPH_TEST_REMOTE, GRAPH_TEST_LOCAL)
+        acks.push_bytes(match_ack(GRAPH_TEST_READER, SAMPLE_WRITER_ID, 3, [])?)
+        acks.push_bytes(match_ack(GRAPH_TEST_READER, GRAPH_WRITER_ID, 2, [2])?)
+        normal.receive(acks)?
+        graph.observe_user(acks)?
+        let .Some(final) = normal.heartbeat(guid)? else { fail std.Malformed { at: 0 } }
+        assert bros.rtps.parse_heartbeat(writer_test_sub(final, guid)?)?.final_flag
+        graph.progress(user, 1)?
+        let repaired = session_test_datagram(receiver)?
+        assert std.bytes.eq(repaired, dropped)
+        let data = bros.rtps.parse_data(writer_test_sub(repaired, guid)?)?
+        assert data.writer_id == GRAPH_WRITER_ID && data.writer_sn == 2
+        let decoded = bros.rmw_dds_common.msg.ParticipantEntitiesInfo.decode(data.payload)?
+        assert decoded.gid.data == snapshot.gid.data
+        assert decoded.node_entities_info_seq[0].node_name == "live"
+        assert decoded.node_entities_info_seq[0].writer_gid_seq[0].data == packet_guid(GRAPH_TEST_LOCAL, SAMPLE_WRITER_ID)
+        graph.reset_peer()
+        assert !graph.acked() && graph.writer.readers.is_empty() && graph.writer.history.last_sn == 2
+    }
+}

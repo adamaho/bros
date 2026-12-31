@@ -1,0 +1,158 @@
+namespace bros.dds
+
+priv const GRAPH_TOPIC: str = "ros_discovery_info"
+priv const GRAPH_TYPE: str = "rmw_dds_common::msg::dds_::ParticipantEntitiesInfo_"
+pub const GRAPH_WRITER_ID: [u8; 4] = [0, 0, 2, 3]
+priv const GRAPH_QOS: bros.QoS = bros.QoS { depth: 1, reliability: .Reliable, durability: .TransientLocal }
+
+/// A reliable, transient-local graph writer sharing the session's participant
+/// GUID prefix and user-data locator. Only the latest graph snapshot is retained.
+pub struct GraphWriter {
+    priv discovery: Peer
+    priv writer: SessionWriter
+    priv publisher: bool
+}
+
+pub fn GraphWriter.new(local: [u8; 12], peer_port: u16, publisher: bool)
+    -> GraphWriter fails { std.Malformed, std.Overflow } {
+    GraphWriter {
+        discovery: graph_discovery(local, peer_port),
+        writer: SessionWriter {
+            history: writer_with_entity(local, GRAPH_WRITER_ID, 1)?, readers: [], next_repair: 0,
+        },
+        publisher,
+    }
+}
+
+priv fn graph_discovery(local: [u8; 12], peer_port: u16) -> Peer {
+    peer_with_names(local, peer_port, GRAPH_QOS, true, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())
+}
+
+pub fn GraphWriter.record(mut graph: GraphWriter, snapshot: bros.rmw_dds_common.msg.ParticipantEntitiesInfo)
+    fails { std.Malformed, std.Overflow } {
+    if snapshot.gid.data != packet_guid(graph.discovery.local, [0, 0, 1, 0xc1]) {
+        fail std.Malformed { at: 0 }
+    }
+    let payload = snapshot.encode()?
+    if graph.writer.history.history.get(0) is .Some(previous) && std.bytes.eq(previous.payload, payload) { return }
+    let _ = graph.writer.history.record(payload)?
+    for reader in mut graph.writer.readers { reader.next_heartbeat = 0 }
+}
+
+pub fn GraphWriter.participant_packet(graph: GraphWriter, domain: u32, slot: u64, sn: i64)
+    -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    if graph.publisher { return participant_packet(graph.discovery.local, domain, slot, true, sn)? }
+    participant_packet_with_endpoints(graph.discovery.local, domain, slot,
+        SEDP_PUBLICATIONS_ANNOUNCER | SEDP_PUBLICATIONS_DETECTOR |
+        SEDP_SUBSCRIPTIONS_ANNOUNCER | SEDP_SUBSCRIPTIONS_DETECTOR, sn)?
+}
+
+priv fn graph_publication_sn(graph: GraphWriter) -> i64 { if graph.publisher { 2 } else { 1 } }
+
+/// With a co-located user publisher this replaces its normal announcement:
+/// both changes belong to one SEDP PUBLICATIONS writer and use one HEARTBEAT.
+/// With a co-located user subscriber, also send the normal SUBSCRIPTIONS packet.
+pub fn GraphWriter.announcement(graph: GraphWriter, remote: [u8; 12], user_port: u16, config: bros.EndpointConfig,
+    count: i32) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let local = graph.discovery.local
+    if remote == [0; 12] { fail std.Malformed { at: 0 } }
+    let packet = directed_discovery_packet(local, remote)
+    if graph.publisher {
+        validate_endpoint_announcement(local, remote, config.qos)?
+        let endpoint = loopback_sedp_endpoint(local, user_port, config.qos, true,
+            topic_to_dds(config.topic)?, type_to_dds(config.type_name)?)
+        append_sedp_data(mut packet, endpoint, true, 1)?
+    }
+    let endpoint = bros.rtps.SedpEndpoint {
+        endpoint_guid: packet_guid(local, GRAPH_WRITER_ID), topic_name: GRAPH_TOPIC, type_name: GRAPH_TYPE,
+        reliability: GRAPH_QOS.reliability, durability: GRAPH_QOS.durability,
+        unicast: [bros.rtps.Udpv4Locator { address: PACKET_LOOPBACK, port: user_port }],
+    }
+    let sn = graph_publication_sn(graph)
+    append_sedp_data(mut packet, endpoint, true, sn)?
+    append_sedp_heartbeat(mut packet, true, sn, count)?
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+/// Mark the graph publication sent once the announcement datagram is queued.
+/// For a co-located publisher also call Peer.announced_with_graph on its Peer.
+pub fn GraphWriter.announced(mut graph: GraphWriter) {
+    let sn = graph_publication_sn(graph)
+    peer_announced_through(mut graph.discovery, sn, sn)
+}
+
+pub fn GraphWriter.acked(graph: GraphWriter) -> bool { graph.discovery.acked() }
+
+/// Reset graph discovery and matched readers when the direct peer expires or
+/// changes. Keep the latest snapshot for the next participant.
+pub fn GraphWriter.reset_peer(mut graph: GraphWriter) {
+    graph.discovery = graph_discovery(graph.discovery.local, graph.discovery.peer_port)
+    for reader in graph.writer.readers { graph.writer.history.unmatch_reader(reader.guid) }
+    graph.writer.readers.clear()
+    graph.writer.next_repair = 0
+}
+
+/// Pass every accepted metatraffic datagram after selecting the ordinary peer.
+/// Its discovery reader owns the SUBSCRIPTIONS ACKs in publisher sessions.
+pub fn GraphWriter.observe_meta(mut graph: GraphWriter, raw: [u8], remote: [u8; 12])
+    -> Option<bros.rtps.AckNack> fails { std.Malformed } {
+    if bros.rtps.parse_message(raw)?.header.guid_prefix != remote { return .None }
+    if graph.discovery.remote() is .Some(previous) && previous != remote { graph.reset_peer() }
+    let (reply, retired) = graph.discovery.observe_with_retirements(raw)?
+    reconcile_graph_readers(mut graph, retired)
+    if graph.publisher { .None } else { reply }
+}
+
+priv fn graph_reader_port(endpoints: [bros.rtps.SedpEndpoint], guid: [u8; 16]) -> Option<u16> {
+    for endpoint in endpoints {
+        if endpoint.endpoint_guid != guid || !(endpoint.reliability is .Reliable)
+            || !(endpoint.durability is .TransientLocal) { continue }
+        for locator in endpoint.unicast {
+            if locator.address == PACKET_LOOPBACK && locator.port != 0 { return .Some(locator.port) }
+        }
+    }
+    .None
+}
+
+priv fn reconcile_graph_readers(mut graph: GraphWriter, retired: Vec<[u8; 16]>) {
+    let endpoints = graph.discovery.endpoints()
+    for reader in graph.writer.readers {
+        if retired.contains(reader.guid) || graph_reader_port(endpoints, reader.guid).is_none() {
+            graph.writer.history.unmatch_reader(reader.guid)
+        }
+    }
+    graph.writer.readers.retain { reader => !retired.contains(reader.guid) && graph_reader_port(endpoints, reader.guid).is_some() }
+    for endpoint in endpoints {
+        let guid = endpoint.endpoint_guid
+        let .Some(port) = graph_reader_port(endpoints, guid) else { continue }
+        if (graph.writer.readers.find_index { reader => reader.guid == guid }) is .Some(i) {
+            if graph.writer.readers[i].port != port {
+                graph.writer.readers[i].port = port
+                graph.writer.readers[i].next_heartbeat = 0
+            }
+        } else if graph.writer.history.match_durable_reader(guid) {
+            graph.writer.readers.push(SessionReaderRoute { guid, port, next_heartbeat: 0 })
+        }
+    }
+}
+
+/// Observe the same user datagram independently of the ordinary endpoint.
+pub fn GraphWriter.observe_user(mut graph: GraphWriter, raw: [u8]) fails { std.Malformed } {
+    graph.writer.history.receive(raw)?
+}
+
+/// Advance DATA repair and HEARTBEATs after user datagrams have been drained.
+pub fn GraphWriter.progress(mut graph: GraphWriter, user: std.os.Fd, now: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let sn = graph.writer.history.last_sn
+    if !graph.acked() || sn == 0 { return }
+    // Send the retained change immediately for a new route or snapshot. The
+    // periodic heartbeat also recovers a lost or blocked first send.
+    for reader in graph.writer.readers {
+        if reader.next_heartbeat != 0 { continue }
+        if graph.writer.history.data(reader.guid, sn)? is .Some(packet) {
+            let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reader.port), packet)?
+        }
+    }
+    progress_session_writer(mut graph.writer, user, now)?
+}

@@ -28,6 +28,7 @@ priv struct WriterSample {
 /// lifecycle, and the caller owns transport, retransmission scheduling and pacing.
 pub struct Writer {
     priv local: [u8; 12]
+    priv entity: [u8; 4]
     priv depth: u64
     priv last_sn: i64
     priv heartbeat_count: u32
@@ -50,10 +51,15 @@ pub struct WriterRepair {
 }
 
 pub fn Writer.new(local: [u8; 12], depth: u64) -> Writer fails { std.Malformed, std.Overflow } {
-    if local == [0; 12] { fail std.Malformed { at: 0 } }
+    writer_with_entity(local, SAMPLE_WRITER_ID, depth)?
+}
+
+priv fn writer_with_entity(local: [u8; 12], entity: [u8; 4], depth: u64)
+    -> Writer fails { std.Malformed, std.Overflow } {
+    if local == [0; 12] || entity == [0; 4] { fail std.Malformed { at: 0 } }
     if depth == 0 || depth > WRITER_MAX_DEPTH { fail std.Overflow {} }
     Writer {
-        local, depth, last_sn: 0, heartbeat_count: 0, repair_revision: 0,
+        local, entity, depth, last_sn: 0, heartbeat_count: 0, repair_revision: 0,
         history: std.VecDeque.new(), readers: [
             .None, .None, .None, .None, .None, .None, .None, .None,
             .None, .None, .None, .None, .None, .None, .None, .None,
@@ -130,9 +136,9 @@ pub fn Writer.data(writer: Writer, guid: [u8; 16], sn: i64) -> Option<Vec<u8>>
     if sn < first || sn > writer.last_sn { return .None }
     let .Some(sample) = writer.history.get((sn - writer_history_first(writer)).to_u64()) else { return .None }
     if sample.related is .Some(related) {
-        return .Some(service_data_packet(writer.local, guid, SAMPLE_WRITER_ID, sn, related, sample.payload.view_of())?)
+        return .Some(service_data_packet(writer.local, guid, writer.entity, sn, related, sample.payload.view_of())?)
     }
-    .Some(data_packet(writer.local, guid, sn, sample.payload.view_of())?)
+    .Some(writer_data_packet(writer.local, guid, writer.entity, sn, sample.payload.view_of())?)
 }
 
 /// Build a directed HEARTBEAT. The caller decides when to send (including
@@ -143,7 +149,7 @@ pub fn Writer.heartbeat(mut writer: Writer, guid: [u8; 16]) -> Option<Vec<u8>> f
     let first_sn = writer_first_sn(writer, reader)
     let count = if writer.heartbeat_count == std.u32.MAX { 0 } else { writer.heartbeat_count + 1 }
     let beat = bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
-        reader_id: writer_entity(guid), writer_id: SAMPLE_WRITER_ID, first_sn, last_sn: writer.last_sn,
+        reader_id: writer_entity(guid), writer_id: writer.entity, first_sn, last_sn: writer.last_sn,
         count: count.to_i32(), final_flag: first_sn > writer.last_sn || reader.ack_base > writer.last_sn,
         liveliness: false,
     }, true)?
@@ -170,7 +176,7 @@ pub fn Writer.receive(mut writer: Writer, raw: [u8]) fails { std.Malformed } {
             addressed_to_us = std.bytes.eq(sub.body, writer.local) || std.bytes.eq(sub.body, [0; 12])
         } else if sub.id == bros.rtps.ACKNACK && from_source && addressed_to_us {
             let ack = bros.rtps.parse_acknack(sub)?
-            if ack.writer_id != SAMPLE_WRITER_ID { continue }
+            if ack.writer_id != writer.entity { continue }
             let guid = packet_guid(source, ack.reader_id)
             let .Some(index) = writer_reader_index(readers, guid) else { continue }
             let .Some(reader) = readers[index].clone() else { continue }
@@ -223,10 +229,10 @@ pub fn Writer.repair(writer: Writer, guid: [u8; 16]) -> Option<WriterRepair> fai
     let gap: Option<bros.rtps.Gap> = .None
     if gaps > 0 {
         let list = bros.rtps.SequenceNumberSet.new(missing[0], missing[..gaps])?
-        gap = .Some(bros.rtps.Gap.new(writer_entity(guid), SAMPLE_WRITER_ID, missing[0], list)?)
+        gap = .Some(bros.rtps.Gap.new(writer_entity(guid), writer.entity, missing[0], list)?)
     }
     .Some(WriterRepair {
-        count, heartbeat: request.heartbeat, writer: packet_guid(writer.local, SAMPLE_WRITER_ID),
+        count, heartbeat: request.heartbeat, writer: packet_guid(writer.local, writer.entity),
         reader: guid, revision: request.revision, sequence_numbers, len, gap,
     })
 }
@@ -235,14 +241,14 @@ pub fn WriterRepair.samples(repair: WriterRepair) -> [i64] { repair.sequence_num
 
 /// Build the directed GAP for unavailable changes, if any.
 pub fn Writer.gap_packet(writer: Writer, repair: WriterRepair) -> Option<Vec<u8>> {
-    if repair.writer != packet_guid(writer.local, SAMPLE_WRITER_ID) { return .None }
+    if repair.writer != packet_guid(writer.local, writer.entity) { return .None }
     let .Some(gap) = repair.gap else { return .None }
     .Some(writer_control_packet(writer, repair.reader, bros.rtps.encode_gap(gap, true)))
 }
 
 /// Clear the repair only after its packets were sent; never clear a newer request.
 pub fn Writer.complete_repair(mut writer: Writer, repair: WriterRepair) {
-    if repair.writer != packet_guid(writer.local, SAMPLE_WRITER_ID) { return }
+    if repair.writer != packet_guid(writer.local, writer.entity) { return }
     let .Some(index) = writer_reader_index(writer.readers, repair.reader) else { return }
     let .Some(reader) = writer.readers[index].clone() else { return }
     let .Some(request) = reader.pending else { return }

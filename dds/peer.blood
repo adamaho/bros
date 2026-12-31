@@ -40,6 +40,8 @@ pub struct Peer {
     priv default_unicast: Vec<bros.rtps.Udpv4Locator>
     priv reader: bros.rtps.ReaderState
     priv announcement: PeerAnnouncement
+    priv announcement_sn: i64
+    priv announced_last_sn: i64
     priv matches: PeerMatches
     priv routable_endpoints: Vec<bros.rtps.SedpEndpoint>
 }
@@ -74,6 +76,8 @@ priv fn peer_with_names(local: [u8; 12], peer_port: u16, qos: bros.QoS, publishe
         default_unicast: [],
         reader: bros.rtps.ReaderState.new(),
         announcement: .Pending,
+        announcement_sn: 1,
+        announced_last_sn: 1,
         matches: PeerMatches { endpoints: [], out_of_order: [] },
         routable_endpoints: [],
     }
@@ -82,9 +86,21 @@ priv fn peer_with_names(local: [u8; 12], peer_port: u16, qos: bros.QoS, publishe
 pub fn Peer.remote(peer: Peer) -> Option<[u8; 12]> { peer.remote_prefix }
 
 pub fn Peer.announced(mut peer: Peer) {
+    peer_announced_through(mut peer, 1, 1)
+}
+
+/// Announce the ordinary publication at SN 1 on a writer that also carries
+/// the co-located ROS graph publication at SN 2.
+pub fn Peer.announced_with_graph(mut peer: Peer) {
+    peer_announced_through(mut peer, 1, 2)
+}
+
+priv fn peer_announced_through(mut peer: Peer, sn: i64, last_sn: i64) {
     if peer.remote_prefix.is_some() && peer.announcement is .Pending {
         peer.announcement = .Sent
     }
+    peer.announcement_sn = sn
+    peer.announced_last_sn = last_sn
 }
 
 pub fn Peer.acked(peer: Peer) -> bool { peer.announcement is .Acked }
@@ -181,9 +197,12 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
         if sub.id == bros.rtps.ACKNACK {
             if destination != peer.local { continue }
             let ack = bros.rtps.parse_acknack(sub)?
-            // Our SEDP writer retains just SN 1; base 2 with no bits acknowledges it.
+            // The cumulative base acknowledges SNs before it even when the
+            // bitmap requests a later announcement on the same writer.
+            let base = ack.reader_sn_state.base()
             if announcement is .Sent && ack.reader_id == local_reader_id && ack.writer_id == local_writer_id
-                && ack.reader_sn_state.base() == 2 && ack.reader_sn_state.num_bits() == 0 {
+                && base > peer.announcement_sn && base <= peer.announced_last_sn + 1
+                && (base <= peer.announced_last_sn || ack.reader_sn_state.num_bits() == 0) {
                 announcement = .Acked
             }
         } else if sub.id == bros.rtps.GAP {
