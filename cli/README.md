@@ -47,11 +47,27 @@ names are printed once per advertised node and produce a warning on stderr.
 If no visible nodes are discovered, the command exits 0 with no output.
 Invalid arguments exit 2; transport and output errors exit 1.
 
-This is direct UDPv4 loopback discovery in `ROS_DOMAIN_ID`, using slot 1
-for `bros` and slot 0 for a single peer that publishes the ROS DDS graph.
-Run the peer first, and run only one `bros` CLI per domain. There is no
-daemon, multi-participant aggregation, or discovery across hosts. A short
-window or an incompatible peer can yield an empty list.
+This is direct UDPv4 loopback discovery in `ROS_DOMAIN_ID` for a single peer
+that publishes the ROS DDS graph. `--peer-slot` accepts a nonnegative decimal
+participant slot (default `0`) whose DDS discovery and data ports fit in
+`ROS_DOMAIN_ID`. `bros` uses local slot `1` unless the peer is at slot `1`,
+in which case it uses local slot `0`. Run the peer first, and run only one
+`bros` CLI per domain. There is no daemon, multi-participant aggregation, or
+discovery across hosts. A short window or an incompatible peer can yield an
+empty list.
+
+The Blood Burger simulator uses domain `0` and slot `1`. To discover it
+with the Blood CLI, run both binaries in the same loopback environment:
+
+```sh
+blood build burger_udp.main -o .blood/burger_udp
+.blood/burger_udp &
+sim=$!
+ROS_DOMAIN_ID=0 .blood/bros node list --peer-slot 1
+wait "$sim"
+```
+
+Expect `/burger`.
 
 ## Read node parameters
 

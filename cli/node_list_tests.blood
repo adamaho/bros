@@ -2,9 +2,10 @@ namespace bros_cli
 
 test "node list accepts bounded fractional discovery times and the stock all flags" {
     let defaults = parse_node_list(["node", "list"])?
-    assert defaults.spin_ns == 5_000_000_000 && !defaults.include_hidden
-    let custom = parse_node_list(["node", "list", "--all", "--spin-time", "1.25"])?
-    assert custom.spin_ns == 1_250_000_000 && custom.include_hidden
+    assert defaults.spin_ns == 5_000_000_000 && !defaults.include_hidden && defaults.peer_slot == 0
+    let custom = parse_node_list(["node", "list", "--all", "--peer-slot", "1", "--spin-time", "1.25"])?
+    assert custom.spin_ns == 1_250_000_000 && custom.include_hidden && custom.peer_slot == 1
+    assert parse_node_list(["node", "list", "--peer-slot", "0"])?.peer_slot == 0
     assert parse_node_list(["node", "list", "--spin-time", "10", "-a"])?.include_hidden
     assert parse_node_list(["node", "list", "--spin-time", "0"])?.spin_ns == 0
 }
@@ -16,9 +17,22 @@ test "node list rejects unknown, repeated, missing and out-of-range arguments" {
     assert (try parse_node_list(["node", "list", "-a", "--all"])).is_err()
     assert (try parse_node_list(["node", "list", "--spin-time"])).is_err()
     assert (try parse_node_list(["node", "list", "--spin-time", "0", "--spin-time", "1"])).is_err()
+    assert (try parse_node_list(["node", "list", "--peer-slot"])).is_err()
+    assert (try parse_node_list(["node", "list", "--peer-slot", "0", "--peer-slot", "1"])).is_err()
     for seconds in ["", "-0.01", "10.01", "NaN", "inf", "1e999", "1s"] {
         assert (try parse_node_list(["node", "list", "--spin-time", seconds.clone()])).is_err()
     }
+    for slot in ["", "-1", "+1", " 1", "1.5", "0x01", "18446744073709551616"] {
+        assert (try parse_node_list(["node", "list", "--peer-slot", slot.clone()])).is_err()
+    }
+}
+
+test "node list rejects domains and peer slots outside the UDP port mapping" {
+    assert node_list_domain(.None, 1)? == 0
+    assert node_list_domain(.Some("232"), 62)? == 232
+    assert (try node_list_domain(.Some("232"), 63)).is_err()
+    assert (try node_list_domain(.Some("233"), 0)).is_err()
+    assert (try node_list_domain(.None, std.u64.MAX)).is_err()
 }
 
 test "node list sorts full names and hides only private basenames without dropping duplicates" {
@@ -42,11 +56,11 @@ test "node list sorts full names and hides only private basenames without droppi
 
 test "node list waits only its discovery window and succeeds with an empty graph" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
-        let options = NodeListOptions { spin_ns: 25_000_000, include_hidden: false }
+        let options = NodeListOptions { spin_ns: 25_000_000, include_hidden: false, peer_slot: 0 }
         assert discover_node_names(219, options)?.is_empty()
         assert std.sys.Clock.Test.reading() == 25_000_000
 
-        let immediate = NodeListOptions { spin_ns: 0, include_hidden: false }
+        let immediate = NodeListOptions { spin_ns: 0, include_hidden: false, peer_slot: 0 }
         assert discover_node_names(219, immediate)?.is_empty()
         assert std.sys.Clock.Test.reading() == 25_000_000
     }
@@ -69,16 +83,16 @@ priv layer AnnouncePeerOnSleep(packet: Vec<u8>, destination: std.sys.SocketAddr)
     }
 }
 
-test "node list polls an announcement received during a 10 ms discovery window" {
+test "node list uses local slot zero to poll a slot one peer during discovery" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let domain: u32 = 220
-        let peer_port = bros.addressing.unicast_ports(domain.to_u64(), 0)?.discovery
-        let reader_port = bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery
+        let peer_port = bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery
+        let reader_port = bros.addressing.unicast_ports(domain.to_u64(), 0)?.discovery
         let peer = bros.udp.bind(std.sys.SocketAddr.localhost(peer_port))?
         defer std.sys.Net.close_quiet(move peer)
         let writer = bros.dds.GraphWriter.new([1; 12], reader_port, false)?
-        let announcement = writer.participant_packet(domain, 0, 1)?
-        let options = parse_node_list(["node", "list", "--spin-time", "0.01"])?
+        let announcement = writer.participant_packet(domain, 1, 1)?
+        let options = parse_node_list(["node", "list", "--peer-slot", "1", "--spin-time", "0.01"])?
         provide { AnnouncePeerOnSleep(announcement, std.sys.SocketAddr.localhost(reader_port)) } {
             assert discover_node_names(domain, options)?.is_empty()
         }

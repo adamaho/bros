@@ -8,6 +8,7 @@ priv const NODE_POLL_NS: u64 = 10_000_000
 priv struct NodeListOptions {
     spin_ns: u64,
     include_hidden: bool,
+    peer_slot: u64,
 }
 
 priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
@@ -15,6 +16,7 @@ priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
         fail UsageError { message: "expected node list" }
     }
     let spin_ns: Option<u64> = .None
+    let peer_slot: Option<u64> = .None
     let include_hidden = false
     let at: u64 = 2
     while at < args.len() {
@@ -30,10 +32,24 @@ priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
                 spin_ns = .Some((seconds * 1_000_000_000.0).to_u64())
                 at += 1
             },
+            "--peer-slot" if peer_slot.is_none() => {
+                let error = UsageError { message: "--peer-slot requires a nonnegative decimal integer" }
+                if at == args.len() { fail error }
+                peer_slot = .Some(decimal(args[at]) catch { _ => fail error })
+                at += 1
+            },
             _ => fail UsageError { message: "unexpected or repeated option: $flag" },
         }
     }
-    NodeListOptions { spin_ns: spin_ns ?? DEFAULT_NODE_SPIN_NS, include_hidden }
+    NodeListOptions { spin_ns: spin_ns ?? DEFAULT_NODE_SPIN_NS, include_hidden, peer_slot: peer_slot ?? 0 }
+}
+
+priv fn node_list_domain(value: Option<str>, peer_slot: u64) -> u32 fails { UsageError } {
+    let domain = parse_domain(value)?
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
+        std.Overflow { .. } => fail UsageError { message: "--peer-slot $peer_slot is out of range for ROS_DOMAIN_ID $domain" },
+    }
+    domain
 }
 
 priv fn visible_node_names(nodes: [bros.graph.NodeInfo], include_hidden: bool) -> Vec<str> {
@@ -50,7 +66,8 @@ priv fn visible_node_names(nodes: [bros.graph.NodeInfo], include_hidden: bool) -
 priv fn discover_node_names(domain: u32, options: NodeListOptions) -> Vec<str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let cache = bros.graph.Cache.new()
-    let reader = bros.dds.GraphReader.open(domain, 1, 0)?
+    let local_slot: u64 = if options.peer_slot == 1 { 0 } else { 1 }
+    let reader = bros.dds.GraphReader.open(domain, local_slot, options.peer_slot)?
     defer reader.close(mut cache)
 
     let timer = std.time.Timer.start()
@@ -67,7 +84,7 @@ priv fn node_command(args: [str])
     needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { UsageError, bros.TransportError, std.sys.IoError } {
     let options = parse_node_list(args)?
-    let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
+    let domain = node_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), options.peer_slot)?
     let names = discover_node_names(domain, options)?
     if names.is_empty() { return }
     for at in 1..names.len() {
