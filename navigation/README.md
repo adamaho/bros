@@ -18,10 +18,17 @@ wall clearance. A radius of zero uses point occupancy.
   and rotate about Z, using a unit yaw quaternion (tolerance `1e-6` on
   unit squared norm and on roll/pitch quaternion components). Endpoints
   must be finite planar poses at the origin's elevation within `1e-6` m.
-  The map bounds are half-open. The planner floors grid coordinates to find
-  the containing cells, and the Path includes both cell centers (one pose
-  if both endpoints occupy the same cell). Output poses have identity
-  orientation; input headings are not planning constraints.
+  After the inverse transform, a grid coordinate within the floating-point
+  tolerance of an integer is treated as exactly that integer for bounds,
+  occupancy, and clearance. The tolerance in cells is `8 × f64 epsilon ×
+  max(1, largest absolute XY coordinate of the endpoint or grid origin /
+  resolution)`, capped at `1/8` cell. This accounts for error from translation
+  and rotation, including cancellation. The map bounds are half-open:
+  lower edges are included, upper edges are excluded, and a point on an
+  internal boundary belongs to the higher-index cell. Coordinates beyond
+  the tolerance are used as computed. The Path includes both cell centers
+  (one pose if both endpoints occupy the same cell). Output poses have
+  identity orientation; input headings are not planning constraints.
 - A positive-radius disk may not touch blocked cell squares or the grid
   exterior. This is checked at the input positions and the grid centers.
   The planner finds the fewest steps through those centers, resolving ties

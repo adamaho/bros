@@ -74,6 +74,31 @@ test "grid plan uses the grid's translated yaw rotation, elevation and resolutio
     }
 }
 
+test "grid plan applies half-open integer boundaries through noncardinal rotation" {
+    let grid = test_grid(1, 8, Vec.filled(8, 0i8))
+    let sine = std.f64.sqrt(0.2)
+    grid.info.origin.orientation.z = sine
+    grid.info.origin.orientation.w = 2.0 * sine
+    let start = test_endpoint("map", -0.1, 0.7, 0.0)
+    // Local (1, 7) can round just below the excluded upper X edge.
+    let upper_edge = test_endpoint("map", -5.0, 5.0, 0.0)
+    assert (try plan(grid, start, upper_edge, 0.0)) is .Err(.GoalOutOfBounds)
+    assert (try plan(grid, upper_edge, start, 0.0)) is .Err(.StartOutOfBounds)
+
+    // Local (0, 7) is on the included lower X edge and in row 7.
+    let lower_edge = test_endpoint("map", -5.6, 4.2, 0.0)
+    let path = plan(grid, start, lower_edge, 0.0)?
+    assert path.poses.len() == 8
+    let last = path.poses[7].pose.position
+    assert (last.x + 5.7).abs() < 1e-12 && (last.y - 4.9).abs() < 1e-12
+
+    // Points far enough from an integer must still be classified as given.
+    let inside = test_endpoint("map", -5.0 - 6e-9, 5.0 - 8e-9, 0.0)
+    assert plan(grid, start, inside, 0.0)?.poses.len() == 8
+    let outside = test_endpoint("map", -5.6 - 6e-9, 4.2 - 8e-9, 0.0)
+    assert (try plan(grid, start, outside, 0.0)) is .Err(.GoalOutOfBounds)
+}
+
 test "grid plan rejects malformed geometry, frames and endpoints" {
     let grid = test_grid(2, 2, [0, 0, 0, 0])
     let start = test_endpoint("map", 0.5, 0.5, 0.0)
@@ -128,6 +153,20 @@ test "grid plan checks the disk against obstacle faces, corners and exterior" {
     assert (try plan(grid, start, goal, 0.71)) is .Err(.StartBlocked)
     assert (try plan(grid, test_endpoint("map", 0.05, 1.5, 0.0), goal, 0.1)) is .Err(.StartBlocked)
     assert (try plan(grid, test_endpoint("map", 1.99, 1.01, 0.0), goal, 0.1)) is .Err(.StartBlocked)
+}
+
+test "grid plan rejects clear endpoints whose snapped centers are blocked" {
+    let grid = test_grid(5, 5, Vec.filled(25, 0i8))
+    grid.data[11] = 100
+    // These endpoints are 0.8 m and 0.9 m from the occupied square at (1, 2).
+    // Their shared cell center is only 0.5 m away.
+    let first = test_endpoint("map", 2.8, 2.5, 0.0)
+    let second = test_endpoint("map", 2.9, 2.5, 0.0)
+    let safe_cell = test_endpoint("map", 3.5, 2.5, 0.0)
+    assert plan(grid, first, second, 0.49)?.poses.len() == 1
+    assert (try plan(grid, first, safe_cell, 0.6)) is .Err(.StartBlocked)
+    assert (try plan(grid, safe_cell, first, 0.6)) is .Err(.GoalBlocked)
+    assert (try plan(grid, first, second, 0.6)) is .Err(.StartBlocked)
 }
 
 test "grid plan bounds map size and footprint work" {
