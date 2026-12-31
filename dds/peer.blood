@@ -14,6 +14,18 @@ priv const PEER_SUBSCRIPTIONS_READER: [u8; 4] = [0, 0, 4, 0xc7]
 @derive(Copy)
 priv enum PeerAnnouncement { Pending, Sent, Acked }
 
+@derive(Copy)
+priv struct PeerEndpointSequence {
+    guid: [u8; 16]
+    sn: i64
+}
+
+priv struct PeerMatches {
+    endpoints: Vec<bros.rtps.SedpEndpoint>
+    // Changes ahead of the contiguous reader base, including disposals.
+    out_of_order: Vec<PeerEndpointSequence>
+}
+
 /// Discovery state for one local endpoint and one direct loopback participant.
 pub struct Peer {
     priv local: [u8; 12]
@@ -24,7 +36,7 @@ pub struct Peer {
     priv remote_prefix: Option<[u8; 12]>
     priv reader: bros.rtps.ReaderState
     priv announcement: PeerAnnouncement
-    priv matches: Vec<bros.rtps.SedpEndpoint>
+    priv matches: PeerMatches
 }
 
 pub fn Peer.new(local: [u8; 12], peer_port: u16, config: bros.EndpointConfig, publisher: bool)
@@ -41,7 +53,7 @@ pub fn Peer.new(local: [u8; 12], peer_port: u16, config: bros.EndpointConfig, pu
         remote_prefix: .None,
         reader: bros.rtps.ReaderState.new(),
         announcement: .Pending,
-        matches: [],
+        matches: PeerMatches { endpoints: [], out_of_order: [] },
     }
 }
 
@@ -55,7 +67,7 @@ pub fn Peer.announced(mut peer: Peer) {
 
 pub fn Peer.acked(peer: Peer) -> bool { peer.announcement is .Acked }
 
-pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] { peer.matches.view_of() }
+pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] { peer.matches.endpoints.view_of() }
 
 /// Accept metadata from the selected participant and emit at most one ACKNACK.
 /// Changes are staged until the entire datagram has been parsed successfully.
@@ -74,7 +86,7 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
     let remote = peer.remote_prefix
     let reader = peer.reader
     let announcement = peer.announcement
-    let matches: Vec<bros.rtps.SedpEndpoint> = []
+    let matches: Option<PeerMatches> = .None
     let from_peer = true
     let destination: [u8; 12] = [0; 12]
     let reply_allowed = false
@@ -93,23 +105,30 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
         }
         if !from_peer || (destination != peer.local && destination != [0; 12]) { continue }
 
-        if sub.id == bros.rtps.DATA && (sub.flags & 4) != 0 {
+        if sub.id == bros.rtps.DATA && (sub.flags & 0x0e) != 0 {
             if sub.body.len() < 12 { fail std.Malformed { at: sub.body.len() } }
             let data_reader = sub.body[4..8]
             let data_writer = sub.body[8..12]
-            if std.bytes.eq(data_writer, PEER_SPDP_WRITER)
+            if (sub.flags & 4) != 0 && std.bytes.eq(data_writer, PEER_SPDP_WRITER)
                 && (std.bytes.eq(data_reader, PEER_SPDP_READER) || std.bytes.eq(data_reader, [0; 4])) {
                 if matches_participant(sub, source, peer.peer_port, required_endpoints)? { remote = .Some(source) }
             } else if remote.is_some() && std.bytes.eq(data_writer, writer_id)
                 && (std.bytes.eq(data_reader, reader_id) || std.bytes.eq(data_reader, [0; 4])) {
-                let .Some(sample) = bros.rtps.decode_sedp_data(sub, source)? else { continue }
-                if !reader.deliver(sample.writer_sn) || peer.matches.len() + matches.len() >= PEER_MAX_ENDPOINTS {
-                    continue
+                let .Some(sample) = bros.rtps.decode_sedp_change(sub, source)? else { continue }
+                if !reader.deliver(sample.writer_sn) { continue }
+                let (guid, endpoint) = match move sample.endpoint {
+                    .Alive { endpoint } => (endpoint.endpoint_guid, matching_endpoint(peer, move endpoint)),
+                    .Retired { guid } => {
+                        let missing: Option<bros.rtps.SedpEndpoint> = .None
+                        (guid, move missing)
+                    },
                 }
-                let .Some(endpoint) = matching_endpoint(peer, move sample.endpoint) else { continue }
-                if !has_endpoint(peer.matches, endpoint.endpoint_guid) && !has_endpoint(matches, endpoint.endpoint_guid) {
-                    matches.push(move endpoint)
+                let updated = match move std.mem.take(mut matches) {
+                    .Some(staged) => move staged,
+                    .None => peer.matches.clone(),
                 }
+                apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn, reader.next_expected())
+                matches = .Some(move updated)
             }
             continue
         }
@@ -141,7 +160,7 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
     peer.remote_prefix = remote
     peer.reader = reader
     peer.announcement = announcement
-    for endpoint in move matches { peer.matches.push(move endpoint) }
+    if matches is .Some(updated) { peer.matches = move updated }
     reply
 }
 
@@ -158,10 +177,17 @@ priv fn matches_participant(sub: bros.rtps.Submessage, source: [u8; 12], peer_po
 }
 
 priv fn matching_endpoint(peer: Peer, move endpoint: bros.rtps.SedpEndpoint) -> Option<bros.rtps.SedpEndpoint> {
-    if endpoint.topic_name != peer.topic || endpoint.type_name != peer.type_name
-        || !(endpoint.reliability is .BestEffort) || !(endpoint.durability is .Volatile) {
-        return .None
+    if endpoint.topic_name != peer.topic || endpoint.type_name != peer.type_name { return .None }
+    // Loopback endpoints offer or request best-effort, volatile QoS.
+    // KeepLast depth does not participate in DDS matching.
+    let local_qos = bros.QoS { depth: 0, reliability: .BestEffort, durability: .Volatile }
+    let remote_qos = bros.QoS { depth: 0, reliability: endpoint.reliability, durability: endpoint.durability }
+    let compatible = if peer.publisher {
+        bros.qos_check_compatible(local_qos, remote_qos)
+    } else {
+        bros.qos_check_compatible(remote_qos, local_qos)
     }
+    if !compatible { return .None }
     if peer.publisher {
         let loopback: Vec<bros.rtps.Udpv4Locator> = []
         for locator in endpoint.unicast {
@@ -173,9 +199,30 @@ priv fn matching_endpoint(peer: Peer, move endpoint: bros.rtps.SedpEndpoint) -> 
     .Some(move endpoint)
 }
 
-priv fn has_endpoint(endpoints: [bros.rtps.SedpEndpoint], guid: [u8; 16]) -> bool {
-    for endpoint in endpoints {
-        if endpoint.endpoint_guid == guid { return true }
+priv fn apply_endpoint_change(
+    mut matches: PeerMatches,
+    guid: [u8; 16],
+    move endpoint: Option<bros.rtps.SedpEndpoint>,
+    sn: i64,
+    base: u64,
+) {
+    // A newly filled sequence hole can move the base past a newer change.
+    // Check ordering before dropping records no longer needed by the window.
+    for observed in matches.out_of_order {
+        if observed.guid == guid && observed.sn > sn { return }
     }
-    false
+    matches.out_of_order.retain { observed => observed.guid != guid && observed.sn.to_u64() >= base }
+    if sn.to_u64() >= base { matches.out_of_order.push(PeerEndpointSequence { guid, sn }) }
+
+    let .Some(alive) = move endpoint else {
+        matches.endpoints.retain { matched => matched.endpoint_guid != guid }
+        return
+    }
+    for i in 0..matches.endpoints.len() {
+        if matches.endpoints[i].endpoint_guid == guid {
+            matches.endpoints[i] = move alive
+            return
+        }
+    }
+    if matches.endpoints.len() < PEER_MAX_ENDPOINTS { matches.endpoints.push(move alive) }
 }

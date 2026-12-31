@@ -13,6 +13,16 @@ pub struct SedpAnnouncement {
     pub endpoint: SedpEndpoint
 }
 
+pub enum SedpEndpointChange {
+    Alive { endpoint: SedpEndpoint }
+    Retired { guid: [u8; 16] }
+}
+
+pub struct SedpChange {
+    pub writer_sn: i64
+    pub endpoint: SedpEndpointChange
+}
+
 /// Decode live SEDP DATA from a direct peer, using the RTPS source GUID prefix.
 /// Non-DATA, DATA without a data payload, other endpoint pairs, and disposals
 /// or unregisters are ignored. Errors follow DATA body or payload offsets;
@@ -20,23 +30,138 @@ pub struct SedpAnnouncement {
 pub fn decode_sedp_data(sub: Submessage, source_guid_prefix: [u8; 12])
     -> Option<SedpAnnouncement> fails { std.Malformed } {
     if sub.id != DATA || (sub.flags & 0x04) == 0 { return .None }
+    let .Some(kind) = sedp_data_kind(sub)? else { return .None }
+    let .Some(data) = parse_live_data(sub)? else { return .None }
+    let endpoint = decode_sedp(data.payload, kind)?
+    check_sedp_source(endpoint.endpoint_guid, source_guid_prefix)?
+    .Some(SedpAnnouncement { kind, writer_sn: data.writer_sn, endpoint: move endpoint })
+}
+
+/// Decode an alive sample or a keyed disposal/unregister on a builtin SEDP pair.
+/// Key-only and inline-only DATA without a disposal/unregister status are ignored.
+pub fn decode_sedp_change(sub: Submessage, source_guid_prefix: [u8; 12])
+    -> Option<SedpChange> fails { std.Malformed } {
+    if sub.id != DATA || (sub.flags & 0x0e) == 0 { return .None }
+    let .Some(kind) = sedp_data_kind(sub)? else { return .None }
+    let data_flag = (sub.flags & 4) != 0
+    let key_flag = (sub.flags & 8) != 0
+    if (sub.flags & 16) != 0 || (data_flag && key_flag) { fail std.Malformed { at: 0 } }
+    let data = parse_data_fields(sub, data_flag || key_flag)?
+    let identity = sedp_inline_identity(data, sub)?
+    let endpoint = if identity.retired {
+        let guid = if key_flag {
+            let serialized = sedp_serialized_guid(data.payload)?
+            if identity.guid is .Some(hash) && hash != serialized { fail std.Malformed { at: 0 } }
+            serialized
+        } else if identity.guid is .Some(hash) {
+            hash
+        } else {
+            sedp_serialized_guid(data.payload)?
+        }
+        check_sedp_source(guid, source_guid_prefix)?
+        let correct_kind = match kind {
+            .Publication => guid[15] == 0x02 || guid[15] == 0x03,
+            .Subscription => guid[15] == 0x04 || guid[15] == 0x07,
+        }
+        if !correct_kind { fail std.Malformed { at: 0 } }
+        SedpEndpointChange.Retired { guid }
+    } else {
+        if !data_flag { return .None }
+        let alive = decode_sedp(data.payload, kind)?
+        check_sedp_source(alive.endpoint_guid, source_guid_prefix)?
+        SedpEndpointChange.Alive { endpoint: move alive }
+    }
+    .Some(SedpChange { writer_sn: data.writer_sn, endpoint: move endpoint })
+}
+
+/// The first sequence number not yet resolved contiguously, possibly i64.MAX + 1.
+pub fn ReaderState.next_expected(state: ReaderState) -> u64 { state.base }
+
+priv fn sedp_data_kind(sub: Submessage) -> Option<SedpKind> fails { std.Malformed } {
     if sub.body.len() < 12 { fail std.Malformed { at: sub.body.len() } }
     let reader_id = std.bytes.load_u32_be(sub.body, 4)
     let writer_id = std.bytes.load_u32_be(sub.body, 8)
-    let kind = if writer_id == SEDP_PUBLICATIONS_WRITER
+    if writer_id == SEDP_PUBLICATIONS_WRITER
         && (reader_id == SEDP_UNKNOWN_READER || reader_id == SEDP_PUBLICATIONS_READER) {
-        SedpKind.Publication
+        .Some(.Publication)
     } else if writer_id == SEDP_SUBSCRIPTIONS_WRITER
         && (reader_id == SEDP_UNKNOWN_READER || reader_id == SEDP_SUBSCRIPTIONS_READER) {
-        SedpKind.Subscription
+        .Some(.Subscription)
     } else {
-        return .None
+        .None
     }
+}
 
-    let .Some(data) = parse_live_data(sub)? else { return .None }
-    let endpoint = decode_sedp(data.payload, kind)?
-    for i in 0..12 {
-        if endpoint.endpoint_guid[i] != source_guid_prefix[i] { fail std.Malformed { at: 0 } }
+priv fn check_sedp_source(guid: [u8; 16], source: [u8; 12]) fails { std.Malformed } {
+    if !std.bytes.eq(guid[..12], source) { fail std.Malformed { at: 0 } }
+}
+
+@derive(Copy)
+priv struct SedpInlineIdentity {
+    retired: bool,
+    guid: Option<[u8; 16]>,
+}
+
+priv fn sedp_inline_identity(data: Data, sub: Submessage) -> SedpInlineIdentity fails { std.Malformed } {
+    let parsed = SedpInlineIdentity { retired: false, guid: .None }
+    let .Some(qos) = data.inline_qos else { return parsed }
+    let start = sub.body.len() - data.payload.len() - qos.len()
+    let little = (sub.flags & 1) != 0
+    let at: u64 = 0
+    // parse_data_fields has checked the bounds and sentinel.
+    while at < qos.len() {
+        let pid = read_u16(qos, at, little)
+        if pid == 1 { break }
+        let size = read_u16(qos, at + 2, little).to_u64()
+        let value = at + 4
+        if pid == 0x0071 { // PID_STATUS_INFO, as four independent octets
+            if size != 4 { fail std.Malformed { at: start + at + 2 } }
+            parsed.retired = parsed.retired || (qos[value + 3] & 3) != 0
+        } else if pid == 0x0070 { // PID_KEY_HASH, the builtin endpoint's 16-byte GUID
+            if size != 16 || parsed.guid.is_some() { fail std.Malformed { at: start + at } }
+            parsed.guid = .Some(sedp_guid_bytes(qos, value))
+        } else if (pid & 0x4000) != 0 {
+            fail std.Malformed { at: start + at }
+        }
+        at = value + size
     }
-    .Some(SedpAnnouncement { kind, writer_sn: data.writer_sn, endpoint: move endpoint })
+    parsed
+}
+
+priv fn sedp_serialized_guid(payload: [u8]) -> [u8; 16] fails { std.Malformed } {
+    if payload.len() < 4 { fail std.Malformed { at: payload.len() } }
+    let representation = std.bytes.load_u16_be(payload, 0)
+    if representation <= 1 { // Plain CDR: the key is exactly the GUID's wire octets.
+        if payload.len() != 20 { fail std.Malformed { at: payload.len() } }
+        return sedp_guid_bytes(payload, 4)
+    }
+    if representation != 2 && representation != 3 { fail std.Malformed { at: 0 } }
+    let little = representation == 3
+    let guid: Option<[u8; 16]> = .None
+    let at: u64 = 4
+    while payload.len() - at >= 4 {
+        let pid = read_u16(payload, at, little)
+        let value = at + 4
+        if pid == 1 {
+            if value != payload.len() { fail std.Malformed { at: value } }
+            let .Some(key) = guid else { fail std.Malformed { at } }
+            return key
+        }
+        let size = read_u16(payload, at + 2, little).to_u64()
+        if size % 4 != 0 || size > payload.len() - value { fail std.Malformed { at: at + 2 } }
+        if pid == 0x005a { // PID_ENDPOINT_GUID
+            if size != 16 || guid.is_some() { fail std.Malformed { at } }
+            guid = .Some(sedp_guid_bytes(payload, value))
+        } else if (pid & 0x4000) != 0 {
+            fail std.Malformed { at }
+        }
+        at = value + size
+    }
+    fail std.Malformed { at }
+}
+
+priv fn sedp_guid_bytes(bytes: [u8], at: u64) -> [u8; 16] {
+    let guid: [u8; 16] = [0; 16]
+    for i in 0..16 { guid[i] = bytes[at + i] }
+    guid
 }
