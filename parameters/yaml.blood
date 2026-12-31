@@ -22,6 +22,16 @@ priv struct Document {
     cursor: u64 = 0
 }
 
+priv struct ParameterSection {
+    scope: str,
+    line: u64,
+    depth: u64,
+    root: str,
+    parameters: Vec<bros.parameters.Parameter>,
+    // Each top-level ROS parameter key owns this range of flattened entries.
+    entries: Vec<(str, u64)>,
+}
+
 /// Read one ROS 2 parameter document for a concrete node path (with or
 /// without a leading slash). Return parameters from all matching exact and
 /// wildcard selectors in file order.
@@ -85,13 +95,27 @@ pub fn matches_node(scope: str, node_path: str) -> bool {
 /// Read and validate the file once, retaining selectors in document order.
 /// Relative and absolute spellings are separate override groups in Lyrical.
 pub fn parse_document(text: str) -> Map<str, Vec<bros.parameters.Parameter>> fails { Error } {
-    let doc = Document { lines: read_lines(text)? }
     let nodes = Map.new<str, Vec<bros.parameters.Parameter>>()
+    let sections = read_document(text)?
+    for section in mut sections {
+        if nodes.contains(section.scope) {
+            fail .InvalidFile { line: section.line, reason: "expected a unique node path before ros__parameters" }
+        }
+        let scope = std.mem.take(mut section.scope)
+        let parameters = std.mem.take(mut section.parameters)
+        nodes.insert(move scope, move parameters)
+    }
+    nodes
+}
+
+priv fn read_document(text: str) -> Vec<ParameterSection> fails { Error } {
+    let doc = Document { lines: read_lines(text)? }
+    let nodes: Vec<ParameterSection> = []
     if doc.lines.is_empty() { return nodes }
     if doc.lines[0].indent != 0 {
         fail .InvalidFile { line: doc.lines[0].number, reason: "expected a top-level node mapping" }
     }
-    read_nodes(mut doc, "", mut nodes, 0)?
+    read_nodes(mut doc, "", "", mut nodes, 0)?
     nodes
 }
 
@@ -207,7 +231,7 @@ priv fn has_child(doc: Document, row: Line) -> bool {
     doc.cursor < doc.lines.len() && doc.lines[doc.cursor].indent > row.indent
 }
 
-priv fn read_nodes(mut doc: Document, prefix: str, mut nodes: Map<str, Vec<bros.parameters.Parameter>>,
+priv fn read_nodes(mut doc: Document, prefix: str, root: str, mut nodes: Vec<ParameterSection>,
     depth: u64) fails { Error } {
     let indent = doc.lines[doc.cursor].indent
     let keys = Set.new<str>()
@@ -220,18 +244,20 @@ priv fn read_nodes(mut doc: Document, prefix: str, mut nodes: Map<str, Vec<bros.
             fail .InvalidFile { line: row.number, reason: "duplicate mapping key" }
         }
         if entry.key == "ros__parameters" {
-            if prefix.is_empty() || prefix == "/" || nodes.contains(prefix) {
-                fail .InvalidFile { line: row.number, reason: "expected a unique node path before ros__parameters" }
+            if prefix.is_empty() || prefix == "/" {
+                fail .InvalidFile { line: row.number, reason: "expected a node path before ros__parameters" }
             }
-            let result: Vec<bros.parameters.Parameter> = []
+            let section = ParameterSection {
+                scope: prefix.clone(), line: row.number, depth, root: root.clone(), parameters: [], entries: [],
+            }
             if entry.value != "{}" {
                 if !entry.value.is_empty() || !has_child(doc, row) {
                     fail .InvalidFile { line: row.number, reason: "expected a ros__parameters mapping" }
                 }
                 let names = Set.new<str>()
-                read_parameters(mut doc, "", mut names, mut result, depth + 1)?
+                read_parameters(mut doc, "", mut names, mut section, depth + 1)?
             }
-            nodes.insert(prefix.clone(), move result)
+            nodes.push(move section)
         } else {
             let path = if depth == 0 {
                 entry.key.clone()
@@ -247,7 +273,7 @@ priv fn read_nodes(mut doc: Document, prefix: str, mut nodes: Map<str, Vec<bros.
             if !entry.value.is_empty() || !has_child(doc, row) {
                 fail .InvalidFile { line: row.number, reason: "expected a nested node or ros__parameters mapping" }
             }
-            read_nodes(mut doc, path, mut nodes, depth + 1)?
+            read_nodes(mut doc, path, if depth == 0 { entry.key } else { root }, mut nodes, depth + 1)?
         }
     }
 }
@@ -262,7 +288,7 @@ priv fn check_mapping_row(row: Line, indent: u64, depth: u64) fails { Error } {
 }
 
 priv fn read_parameters(mut doc: Document, prefix: str, mut names: Set<str>,
-    mut result: Vec<bros.parameters.Parameter>, depth: u64) fails { Error } {
+    mut section: ParameterSection, depth: u64) fails { Error } {
     let indent = doc.lines[doc.cursor].indent
     let keys = Set.new<str>()
     while doc.cursor < doc.lines.len() && doc.lines[doc.cursor].indent >= indent {
@@ -273,11 +299,12 @@ priv fn read_parameters(mut doc: Document, prefix: str, mut names: Set<str>,
         if !keys.insert(entry.key.clone()) {
             fail .InvalidFile { line: row.number, reason: "duplicate mapping key" }
         }
+        if prefix.is_empty() { section.entries.push((entry.key.clone(), section.parameters.len())) }
         let name = if prefix.is_empty() { entry.key.clone() } else { "$prefix.${entry.key}" }
         let block_array = entry.value.is_empty() && doc.cursor < doc.lines.len() &&
             doc.lines[doc.cursor].indent >= indent && is_array_item(doc.lines[doc.cursor].text)
         if entry.value.is_empty() && !block_array && has_child(doc, row) {
-            read_parameters(mut doc, name, mut names, mut result, depth + 1)?
+            read_parameters(mut doc, name, mut names, mut section, depth + 1)?
             continue
         }
         let value = if block_array {
@@ -290,7 +317,7 @@ priv fn read_parameters(mut doc: Document, prefix: str, mut names: Set<str>,
         if !names.insert(name.clone()) {
             fail .InvalidFile { line: row.number, reason: "duplicate flattened parameter name" }
         }
-        result.push(bros.parameters.Parameter { name: move name, value: move value })
+        section.parameters.push(bros.parameters.Parameter { name: move name, value: move value })
     }
 }
 

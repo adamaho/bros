@@ -1,0 +1,54 @@
+namespace bros.parameters.yaml
+
+/// Select parameters as `ros2 param load` does in Lyrical. Unlike startup
+/// overrides, this recognizes specific YAML shapes in a fixed order and
+/// replaces whole top-level parameter entries before flattening their names.
+pub fn parse_load(text: str, node: str, use_wildcard: bool) -> Vec<bros.parameters.Parameter> fails { Error } {
+    if !is_node_path(node) { fail .InvalidSelector }
+    let slash = std.text.rfind(node, "/") ?? 0
+    let basename = node[(slash + 1)..]
+    let namespace_path = node[..slash]
+    let single_namespace = slash > 0 && !namespace_path[1..].contains("/")
+    let named_wildcard = "/**/$basename"
+    let nested_wildcard = "/*/$basename"
+    let sections = read_document(text)?
+    let ordered: Vec<Option<u64>> = Vec.filled(5, .None)
+    for index in 0..sections.len() {
+        let section = sections[index]
+        let slot: Option<u64> = match section.depth {
+            1 if use_wildcard && section.scope == "/**" => .Some(0),
+            2 if use_wildcard && single_namespace && section.root == "/*" &&
+                section.scope == nested_wildcard => .Some(1),
+            1 if use_wildcard && slash > 0 && section.scope == named_wildcard => .Some(2),
+            2 if slash > 0 && section.root == namespace_path && section.scope == node => .Some(3),
+            1 if section.scope == node => .Some(if slash == 0 { 3 } else { 4 }),
+            1 if slash == 0 && section.scope == basename => .Some(4),
+            _ => .None,
+        }
+        if slot is .Some(position) { ordered[position] = .Some(index) }
+    }
+    let entries = Map.new<str, (u64, u64, u64)>()
+    for selected in ordered {
+        let .Some(index) = selected else { continue }
+        let section = sections[index]
+        for i in 0..section.entries.len() {
+            let (key, start) = section.entries[i]
+            let end = if i + 1 < section.entries.len() {
+                let (_, next) = section.entries[i + 1]
+                next
+            } else { section.parameters.len() }
+            entries.insert(key.clone(), (index, start, end))
+        }
+    }
+    let flattened = Map.new<str, bros.parameters.Parameter>()
+    entries.for_each { _, range =>
+        let (index, start, end) = range
+        for i in start..end {
+            let parameter = sections[index].parameters[i]
+            flattened.insert(parameter.name.clone(), parameter.clone())
+        }
+    }
+    let result: Vec<bros.parameters.Parameter> = []
+    flattened.for_each { _, parameter => result.push(parameter.clone()) }
+    result
+}

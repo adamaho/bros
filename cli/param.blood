@@ -7,7 +7,9 @@ priv const DESCRIBE_PARAMETERS_TYPE: str = "rcl_interfaces/srv/DescribeParameter
 
 priv struct ParamError { message: str }
 
-priv enum ParamAction { Get(str), List, Dump, Set(bros.parameters.Parameter), Describe(str), Delete(str) }
+priv enum ParamAction {
+    Get(str), List, Dump, Load(ParamLoad), Set(bros.parameters.Parameter), Describe(str), Delete(str)
+}
 
 priv struct ParamCommand {
     service: str,
@@ -16,6 +18,7 @@ priv struct ParamCommand {
 }
 
 priv fn parse_param_command(args: [str]) -> ParamCommand fails { UsageError } {
+    if args.len() > 1 && args[1] == "load" { return parse_param_load(args[2..])? }
     let blood_peer = args.len() > 2 && args[args.len() - 1] == "--blood-peer"
     let operands = args.len() - if blood_peer { 1 } else { 0 }
     let (action, suffix) = match operands {
@@ -29,15 +32,19 @@ priv fn parse_param_command(args: [str]) -> ParamCommand fails { UsageError } {
             (ParamAction.Describe(args[3].clone()), "describe_parameters"),
         4 if args[1] == "delete" && valid_parameter_operand(args[3]) =>
             (ParamAction.Delete(args[3].clone()), "set_parameters"),
-        _ => fail UsageError { message: "expected param get, list, dump, set, describe, or delete" },
+        _ => fail UsageError { message: "expected param get, list, dump, load, set, describe, or delete" },
     }
-    let node = args[2]
+    make_param_command(args[2], suffix, move action, blood_peer)?
+}
+
+priv fn make_param_command(node: str, suffix: str, move action: ParamAction, blood_peer: bool)
+    -> ParamCommand fails { UsageError } {
     let absolute = if node.starts_with("/") { node.clone() } else { "/$node" }
     let service = "$absolute/$suffix"
     bros.validate_full_topic_name(service) catch {
         _ => fail UsageError { message: "invalid node name for parameter service: ${std.json.encode(node)}" },
     }
-    ParamCommand { service, action, blood_peer }
+    ParamCommand { service, action: move action, blood_peer }
 }
 
 priv fn valid_parameter_operand(name: str) -> bool {
@@ -116,6 +123,7 @@ priv fn query_parameter(domain: u32, command: ParamCommand) -> str
             .Set(parameter) => format_parameter_set(request_parameter_set(domain, command, parameter, timer)?)?,
             .Delete(name) => delete_parameter(domain, command, name, timer)?,
             .Describe(name) => describe_parameter(domain, command, name, timer)?,
+            .Load(_) => fail ParamError { message: "param load requires a parameter file" },
         }
     } catch {
         std.Malformed { .. } => fail ParamError { message: "invalid parameter service data (${command.service})" },
@@ -129,12 +137,17 @@ priv fn request_parameter_set(domain: u32, command: ParamCommand, parameter: bro
     needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { bros.TransportError, ParamError, std.Malformed, std.Overflow } {
     if parameter.name.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
-    let request = bros.rcl_interfaces.srv.SetParametersRequest {
-        parameters: [bros.rcl_interfaces.msg.Parameter.from_parameter(parameter)],
-    }.encode()?
-    if request.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    let request = encode_parameter_set([parameter.clone()])?
     let payload = call_parameter_service(domain, command.blood_peer, command.service, SET_PARAMETERS_TYPE, timer, request)?
     bros.rcl_interfaces.srv.SetParametersResponse.decode(payload)?
+}
+
+priv fn encode_parameter_set(parameters: [bros.parameters.Parameter]) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let updates = Vec.with_capacity<bros.rcl_interfaces.msg.Parameter>(parameters.len())
+    for parameter in parameters { updates.push(bros.rcl_interfaces.msg.Parameter.from_parameter(parameter)) }
+    let request = bros.rcl_interfaces.srv.SetParametersRequest { parameters: move updates }.encode()?
+    if request.len() > bros.dds.SERVICE_MAX_PAYLOAD_BYTES { fail std.Overflow {} }
+    request
 }
 
 priv fn format_parameter_set(response: bros.rcl_interfaces.srv.SetParametersResponse) -> str

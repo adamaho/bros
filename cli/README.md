@@ -701,6 +701,7 @@ feedback topic and goal, result, and cancel services. Both topic searches find
 .blood/bros param get /robot/state_publisher use_sim_time
 .blood/bros param list /robot/state_publisher
 .blood/bros param dump /robot/state_publisher
+.blood/bros param load /robot/state_publisher params.yaml
 .blood/bros param describe /robot/state_publisher use_sim_time
 .blood/bros param set /robot/state_publisher use_sim_time true
 ```
@@ -731,6 +732,19 @@ requests: names and values must fit unfragmented DDS service payloads
 mapping, paths deeper than 64 components, and emitted keys over 1,024 bytes
 are rejected.
 
+`load NODE FILE` applies the selected `ros__parameters` in one
+`SetParameters` request. It uses Lyrical's load order: `/**`, the nested
+`/*` selector for a single-level namespace, top-level `/**/NODE` for
+namespaced nodes, then the exact node mappings. `--no-use-wildcard` skips
+the wildcard selectors. Later mappings replace earlier top-level parameter
+entries before dotted names are expanded. A load with no selected values
+is an error. The file and encoded request must each fit within 65,415
+bytes; invalid files and unsupported values fail before discovery.
+
+`load` prints one line per result, with successes on stdout and rejections
+on stderr. As in stock Lyrical, a complete reply exits 0 even when individual
+updates were rejected. Accepted updates remain applied.
+
 `set` updates one parameter and prints `Set parameter successful` when the
 node accepts it. Pass `VALUE` as one argument in the same single-line YAML
 subset as ROS parameter overrides: booleans, integers, doubles, plain or
@@ -748,7 +762,7 @@ server declares `camera.rate` as a static integer.
 
 For all parameter commands except `dump`, discovery and the reply share a
 five-second timeout. Usage errors exit 2;
-an unavailable parameter, rejected update, timeout, or invalid reply exits 1.
+an unavailable parameter, rejected `set` or `delete`, timeout, or invalid reply exits 1.
 
 These commands use UDPv4 loopback and `ROS_DOMAIN_ID` as above, with
 DDS slots 1 and 2 for `bros` and slot 0 for the stock ROS peer. Append

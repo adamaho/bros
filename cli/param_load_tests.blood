@@ -1,0 +1,143 @@
+namespace bros_cli
+
+test "param load accepts a filename and independent wildcard and peer switches" {
+    let command = parse_param_command(["param", "load", "--no-use-wildcard", "robot/camera", "config file.yaml", "--blood-peer"])?
+    let .Load(load) = command.action else { assert false; return }
+    assert command.blood_peer
+    assert command.service == "/robot/camera/set_parameters"
+    assert load.path == "config file.yaml"
+    assert !load.use_wildcard
+    let invalid: Vec<Vec<str>> = [
+        ["param", "load", "node"],
+        ["param", "load", "node", "--blood-peer"],
+        ["param", "load", "node", "file", "--blood-peer", "--blood-peer"],
+        ["param", "load", "node", "file", "--no-use-wildcard", "--no-use-wildcard"],
+        ["param", "load", "node", "file", "extra"],
+    ]
+    for args in invalid {
+        assert (try parse_param_command(args)).is_err()
+    }
+}
+
+test "param load merges Lyrical selector shapes before flattening and encodes the whole request" {
+    let text = """
+/robot/camera:
+  ros__parameters:
+    camera:
+      rate: 50
+    flat: exact
+/robot:
+  camera:
+    ros__parameters:
+      camera:
+        rate: 40
+        gain: 1.25
+      namespace: true
+/**/camera:
+  ros__parameters:
+    camera:
+      rate: 30
+    named: true
+/*:
+  camera:
+    ros__parameters:
+      camera:
+        rate: 20
+      single: true
+/**:
+  ros__parameters:
+    camera:
+      rate: 10
+      enabled: true
+    all: [1, 2]
+/*/camera:
+  ros__parameters:
+    ignored: true
+robot/camera:
+  ros__parameters:
+    ignored: true
+"""
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/params.yaml", text)?
+        let (params, encoded) = prepare_parameter_load("/robot/camera", ParamLoad {
+            path: "/params.yaml", use_wildcard: true,
+        })?
+        assert params.map { parameter => parameter.name.clone() } ==
+            ["camera.rate", "all", "single", "named", "namespace", "flat"]
+        assert params[0].value is .Integer(50)
+        let .IntegerArray(items) = params[1].value else { assert false; return }
+        assert items == [1, 2]
+        let wire = bros.rcl_interfaces.srv.SetParametersRequest.decode(encoded)?
+        assert wire.parameters.map { parameter => parameter.name.clone() } ==
+            ["camera.rate", "all", "single", "named", "namespace", "flat"]
+        assert wire.parameters[0].value.integer_value == 50
+        let (exact, _) = prepare_parameter_load("/robot/camera", ParamLoad {
+            path: "/params.yaml", use_wildcard: false,
+        })?
+        assert exact.map { parameter => parameter.name.clone() } == ["camera.rate", "namespace", "flat"]
+    }
+}
+
+test "param load only uses Lyrical wildcards at the matching namespace depth" {
+    let text = """
+camera:
+  ros__parameters:
+    name: relative
+/camera:
+  ros__parameters:
+    name: absolute
+/**/camera:
+  ros__parameters:
+    name: named
+/*:
+  camera:
+    ros__parameters:
+      single: true
+/**:
+  ros__parameters:
+    global: true
+/robot:
+  upper:
+    camera:
+      ros__parameters:
+        ignored: true
+"""
+    let root = bros.parameters.yaml.parse_load(text, "/camera", true)?
+    assert root.map { parameter => parameter.name.clone() } == ["global", "name"]
+    assert root[1].value is .String("relative")
+    let deeper = bros.parameters.yaml.parse_load(text, "/robot/upper/camera", true)?
+    assert deeper.map { parameter => parameter.name.clone() } == ["global", "name"]
+    assert deeper[1].value is .String("named")
+}
+
+test "param load rejects malformed files unsupported values and over-limit input before preparing a request" {
+    provide { std.sys.MemFs } {
+        let load = ParamLoad { path: "/params.yaml", use_wildcard: true }
+        assert (try prepare_parameter_load("/node", load)).is_err()
+        for text in [
+            "/node:\n  ros__parameters: {}\n",
+            "/other:\n  ros__parameters:\n    value: 42\n",
+            "/node:\n  ros__parameters:\n    value: [1, true]\n",
+            "/node:\n  ros__parameters:\n    value: []\n",
+            "/node:\n  ros__parameters:\n    value: null\n",
+            "/node:\n  ros__parameters:\n    value: .inf\n",
+            "/node:\n  ros__parameters:\n    value: !!binary AQ==\n",
+            "/node:\n  ros__parameters:\n    value: 42\n/other:\n   broken\n",
+        ] {
+            std.sys.write_text(load.path, text)?
+            assert (try prepare_parameter_load("/node", load)).is_err()
+        }
+        std.sys.Fs.write(load.path, [255])?
+        assert (try prepare_parameter_load("/node", load)).is_err()
+        std.sys.write_text(load.path, std.text.repeat(" ", PARAM_LOAD_MAX_FILE_BYTES + 1))?
+        let size = try prepare_parameter_load("/node", load)
+        let .Err(ParamError { message }) = size else { assert false; return }
+        assert message.contains("expected a regular file")
+        let entries = ""
+        for i in 0..1200 { entries.push("    key_$i: 1\n") }
+        std.sys.write_text(load.path, "/node:\n  ros__parameters:\n$entries")?
+        let payload = try prepare_parameter_load("/node", load)
+        let .Err(ParamError { message }) = payload else { assert false; return }
+        assert message == "parameter service request is too large (/node/set_parameters)"
+    }
+}

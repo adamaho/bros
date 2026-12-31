@@ -1,0 +1,83 @@
+namespace bros_cli
+
+priv const PARAM_LOAD_MAX_FILE_BYTES: u64 = bros.dds.SERVICE_MAX_PAYLOAD_BYTES
+
+priv struct ParamLoad {
+    path: str,
+    use_wildcard: bool,
+}
+
+priv fn parse_param_load(args: [str]) -> ParamCommand fails { UsageError } {
+    let usage = UsageError { message: "expected param load NODE FILE [--no-use-wildcard] [--blood-peer]" }
+    let operands: Vec<str> = []
+    let blood_peer = false
+    let use_wildcard = true
+    for arg in args {
+        match arg {
+            "--blood-peer" if !blood_peer => blood_peer = true,
+            "--no-use-wildcard" if use_wildcard => use_wildcard = false,
+            _ if operands.len() < 2 && valid_parameter_operand(arg) => operands.push(arg.clone()),
+            _ => fail usage,
+        }
+    }
+    if operands.len() != 2 { fail usage }
+    make_param_command(operands[0], "set_parameters",
+        .Load(ParamLoad { path: operands[1].clone(), use_wildcard }), blood_peer)?
+}
+
+priv fn prepare_parameter_load(node: str, load: ParamLoad) -> (Vec<bros.parameters.Parameter>, Vec<u8>)
+    needs { std.sys.Fs } fails { ParamError } {
+    let path = std.json.encode(load.path)
+    let bytes = std.sys.Fs.read_regular_bounded(load.path, PARAM_LOAD_MAX_FILE_BYTES) catch {
+        _ => fail ParamError { message: "cannot read parameter file $path (expected a regular file of at most $PARAM_LOAD_MAX_FILE_BYTES bytes)" },
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { at } => fail ParamError { message: "invalid UTF-8 in parameter file $path at byte $at" },
+    }
+    let parameters = bros.parameters.yaml.parse_load(text, node, load.use_wildcard) catch {
+        bros.parameters.yaml.Error.InvalidFile { line, reason } =>
+            fail ParamError { message: "invalid parameter file $path at line $line: $reason" },
+        bros.parameters.yaml.Error.InvalidSelector =>
+            fail ParamError { message: "invalid parameter selector: $node" },
+    }
+    if parameters.is_empty() {
+        fail ParamError { message: "parameter file $path does not contain any valid parameters for $node" }
+    }
+    let request = encode_parameter_set(parameters) catch {
+        std.Malformed { .. } => fail ParamError { message: "invalid parameter service data ($node/set_parameters)" },
+        std.Overflow { .. } => fail ParamError { message: "parameter service request is too large ($node/set_parameters)" },
+    }
+    (move parameters, move request)
+}
+
+priv fn load_parameters(domain: u32, command: ParamCommand, load: ParamLoad)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.TransportError, ParamError, std.sys.IoError } {
+    let service = command.service
+    let node = service[..(service.len() - "/set_parameters".len())]
+    let (parameters, request) = prepare_parameter_load(node, load)?
+    let timer = std.time.Timer.start()
+    let payload = call_parameter_service(domain, command.blood_peer, service, SET_PARAMETERS_TYPE, timer, request)?
+    let response = bros.rcl_interfaces.srv.SetParametersResponse.decode(payload) catch {
+        std.Malformed { .. } => fail ParamError { message: "invalid parameter service data ($service)" },
+    }
+    render_parameter_load(parameters, response)?
+}
+
+priv fn render_parameter_load(parameters: [bros.parameters.Parameter], response: bros.rcl_interfaces.srv.SetParametersResponse)
+    needs { std.sys.Stdio } fails { ParamError, std.sys.IoError } {
+    if parameters.len() != response.results.len() {
+        fail ParamError { message: "expected ${parameters.len()} parameter set results, got ${response.results.len()}" }
+    }
+    // In Lyrical a completed call exits 0, including partially rejected loads.
+    for i in 0..parameters.len() {
+        let name = parameters[i].name
+        let result = response.results[i]
+        let reason = if result.reason.is_empty() { "" } else { ": ${result.reason}" }
+        if result.successful {
+            std.sys.Stdio.write_out("Set parameter $name successful$reason\n")?
+        } else {
+            std.sys.Stdio.eprintln("Set parameter $name failed$reason")
+        }
+    }
+}
