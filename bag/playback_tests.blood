@@ -114,6 +114,125 @@ priv fn clock_bag() -> bros.bag.mcap.Bag {
     }
 }
 
+priv const DURABLE_PROFILE: str = "{history: unknown, depth: 0, reliability: reliable, durability: transient_local, deadline: {sec: 9223372036, nsec: 854775807}, lifespan: {sec: 0, nsec: 0}, liveliness: unknown, liveliness_lease_duration: {sec: 0, nsec: 0}, avoid_ros_namespace_conventions: false}"
+
+priv const SENSOR_PROFILE: str = """
+- history: keep_last
+  depth: 5
+  reliability: best_effort
+  durability: volatile
+  deadline:
+    sec: 0
+    nsec: 0
+  lifespan:
+    sec: 0
+    nsec: 0
+  liveliness: automatic
+  liveliness_lease_duration:
+    sec: 0
+    nsec: 0
+  avoid_ros_namespace_conventions: false
+"""
+
+test "MCAP playback restores agreed publisher offers and ignores unselected QoS" {
+    let bytes = bros.bag.writer.write([bros.bag.ros2msg.clock(1)], [
+        bros.bag.writer.Channel { id: 1, schema_id: 1, topic: "/durable", offered_qos_profiles: "[$DURABLE_PROFILE]" },
+        bros.bag.writer.Channel { id: 2, schema_id: 1, topic: "/sensor", offered_qos_profiles: SENSOR_PROFILE },
+        bros.bag.writer.Channel { id: 3, schema_id: 1, topic: "/default" },
+        bros.bag.writer.Channel { id: 4, schema_id: 1, topic: "/unselected", offered_qos_profiles: "[" },
+    ], [
+        sample(1, 1, b"\0\x01\0\0\0\0\0\0\0\0\0\0"),
+        sample(2, 2, b"\0\x01\0\0\0\0\0\0\0\0\0\0"),
+        sample(3, 2, b"\0\x01\0\0\0\0\0\0\0\0\0\0"),
+    ])?
+    let plan = Plan.new(bros.bag.mcap.read(bytes)?, ["/durable", "/sensor", "/default"])?
+    let durable = bros.QoS { durability: .TransientLocal, ..bros.QoS.default() }
+    provide { bros.Transport.Memory, std.sys.Clock.Test } {
+        let cursor = plan.open_recorded(bros.QoS.default())?
+        assert cursor.step()? is .Published
+        let late = subscribe<bros.rosgraph_msgs.msg.Clock>("/durable", durable)?
+        let sensor = subscribe<bros.rosgraph_msgs.msg.Clock>("/sensor", bros.QoS.sensor_data())?
+        let reliable = subscribe<bros.rosgraph_msgs.msg.Clock>("/sensor", bros.QoS.default())?
+        let fallback = subscribe<bros.rosgraph_msgs.msg.Clock>("/default", bros.QoS.default())?
+        assert bros.Transport.take(late)?.is_some()
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(sensor)?.is_some()
+        assert bros.Transport.take(reliable)?.is_none()
+        assert cursor.step()? is .Published
+        assert bros.Transport.take(fallback)?.is_some()
+        let _ = cursor.close()?
+    }
+}
+
+test "MCAP playback uses Lyrical defaults for mixed offers across channels" {
+    let bag = clock_bag()
+    set_clock_offers(mut bag, 1, "[$DURABLE_PROFILE]")
+    let changed = DURABLE_PROFILE.replace("depth: 0", "depth: 900")
+        .replace("lifespan: {sec: 0", "lifespan: {sec: 1")
+    set_clock_offers(mut bag, 2, "[$changed]")
+    let uniform = Plan.new(bag.clone(), ["/clock"])?
+    let qos = recorded_qos(uniform.topics[0].offers, bros.QoS.default())
+    assert qos.durability is .TransientLocal
+    assert qos.depth == 10
+    assert qos.lifespan_ns.is_none()
+    set_clock_offers(mut bag, 2, SENSOR_PROFILE)
+    let mixed = Plan.new(move bag, ["/clock"])?
+    let qos = recorded_qos(mixed.topics[0].offers, bros.QoS.default())
+    assert qos.reliability is .Reliable
+    assert qos.durability is .Volatile
+    assert qos.depth == 10
+}
+
+test "MCAP playback reads legacy RMW policy IDs and finite recorded durations" {
+    let bag = clock_bag()
+    let legacy = DURABLE_PROFILE.replace("history: unknown", "history: 1")
+        .replace("reliability: reliable", "reliability: 1")
+        .replace("durability: transient_local", "durability: 1")
+        .replace("liveliness: unknown", "liveliness: 1")
+        .replace("deadline: {sec: 9223372036, nsec: 854775807}", "deadline: {sec: 1, nsec: 5}")
+        .replace("lifespan: {sec: 0, nsec: 0}", "lifespan: {sec: 2, nsec: 6}")
+    set_clock_offers(mut bag, 1, "[$legacy]")
+    let plan = Plan.new(move bag, ["/clock"])?
+    let qos = recorded_qos(plan.topics[0].offers, bros.QoS.default())
+    assert qos.reliability is .Reliable
+    assert qos.durability is .TransientLocal
+    assert qos.deadline_ns == .Some(1_000_000_005)
+    assert qos.lifespan_ns == .Some(2_000_000_006)
+}
+
+priv fn set_clock_offers(mut bag: bros.bag.mcap.Bag, id: u16, offers: str) {
+    bag.channels.insert(id, bros.bag.mcap.Channel {
+        schema_id: 1, topic: "/clock", message_encoding: "cdr", offered_qos_profiles: .Some(offers.clone()),
+    })
+}
+
+test "MCAP playback validates selected QoS shape, bounds, and all profiles before opening" {
+    let oversized = std.text.join(Vec.filled(65, DURABLE_PROFILE.clone()), ",")
+    for invalid in [
+        "{history: keep_last}", "[{history: keep_last}]", "[[]]",
+        "[&profile $DURABLE_PROFILE, *profile]",
+        "[${DURABLE_PROFILE.replace("depth: 0", "depth: 4294967296")}]",
+        "[${DURABLE_PROFILE.replace("depth: 0", "depth: 0, depth: 1")}]",
+        "[${DURABLE_PROFILE.replace("reliable", "typo")}]",
+        "[${DURABLE_PROFILE.replace("nsec: 854775807", "nsec: 1000000000")}]",
+        "[$DURABLE_PROFILE, null]", "[$oversized]",
+        std.text.join(Vec.filled(130, DURABLE_PROFILE.clone()), ""),
+    ] {
+        let bag = clock_bag()
+        set_clock_offers(mut bag, 1, invalid)
+        assert (try Plan.new(move bag, ["/clock"])) is .Err(Error.InvalidOfferedQoS { channel_id: 1 })
+    }
+    let bag = clock_bag()
+    for empty in ["", "[]"] {
+        set_clock_offers(mut bag, 1, empty)
+        let plan = Plan.new(bag.clone(), ["/clock"])?
+        assert recorded_qos(plan.topics[0].offers, bros.QoS.keep_last(4)).depth == 4
+    }
+    let plan = Plan.new(clock_bag(), ["/clock"])?
+    assert recorded_qos(plan.topics[0].offers, bros.QoS.keep_last(3)).depth == 3
+}
+
 test "MCAP playback rejects invalid selections and selected streams during planning" {
     assert (try Plan.new(clock_bag(), [])).is_err()
     assert (try Plan.new(clock_bag(), ["clock"])).is_err()

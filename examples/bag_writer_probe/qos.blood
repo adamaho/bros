@@ -1,0 +1,66 @@
+namespace bag_writer_probe
+
+priv const MAP_OFFER: str = "[{history: keep_last, depth: 1, reliability: reliable, durability: transient_local, deadline: {sec: 0, nsec: 0}, lifespan: {sec: 0, nsec: 0}, liveliness: automatic, liveliness_lease_duration: {sec: 0, nsec: 0}, avoid_ros_namespace_conventions: false}]"
+
+priv const TF_OFFER: str = """
+- history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+  deadline:
+    sec: 9223372036
+    nsec: 854775807
+  lifespan:
+    sec: 9223372036
+    nsec: 854775807
+  liveliness: automatic
+  liveliness_lease_duration:
+    sec: 9223372036
+    nsec: 854775807
+  avoid_ros_namespace_conventions: false
+"""
+
+priv fn write_playback_qos_bag()
+    needs { bros.bag.writer.Sink }
+    fails { bros.bag.writer.Error, std.Malformed, std.Overflow } {
+    let writer = bros.bag.writer.Writer.open_indexed([
+        bros.bag.ros2msg.occupancy_grid(1),
+        bros.bag.ros2msg.tf_message(2),
+        bros.bag.ros2msg.laser_scan(3),
+    ], [
+        bros.bag.writer.Channel { id: 1, schema_id: 1, topic: "/map", offered_qos_profiles: MAP_OFFER },
+        bros.bag.writer.Channel { id: 2, schema_id: 2, topic: "/tf_static", offered_qos_profiles: TF_OFFER },
+        bros.bag.writer.Channel {
+            id: 3, schema_id: 3, topic: "/scan",
+            offered_qos_profiles: MAP_OFFER.replace("reliable", "best_effort")
+                .replace("transient_local", "volatile").replace("depth: 1", "depth: 5"),
+        },
+    ], bros.bag.writer.Limits.default(), 4096)?
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 }
+    let header = bros.std_msgs.msg.Header { stamp, frame_id: "probe_map" }
+    let map = bros.nav_msgs.msg.OccupancyGrid.encode(bros.nav_msgs.msg.OccupancyGrid {
+        header: header.clone(),
+        info: bros.nav_msgs.msg.MapMetaData {
+            map_load_time: stamp, resolution: 0.25, width: 1, height: 1, origin: bros.geometry_msgs.msg.Pose.default(),
+        },
+        data: [42],
+    })?
+    let tf = bros.tf2_msgs.msg.TFMessage.encode(bros.tf2_msgs.msg.TFMessage {
+        transforms: [bros.geometry_msgs.msg.TransformStamped {
+            header, child_frame_id: "probe_laser", transform: bros.geometry_msgs.msg.Transform.default(),
+        }],
+    })?
+    let scan = bros.sensor_msgs.msg.LaserScan.encode(bros.sensor_msgs.msg.LaserScan {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: "probe_laser" },
+        angle_min: 0.0, angle_max: 0.0, angle_increment: 0.0, time_increment: 0.0,
+        scan_time: 0.1, range_min: 0.1, range_max: 10.0, ranges: [2.5], intensities: [],
+    })?
+    writer.append(bros.bag.mcap.Message { channel_id: 1, sequence: 1, log_time_ns: 1, publish_time_ns: 1, data: map })?
+    writer.append(bros.bag.mcap.Message { channel_id: 2, sequence: 1, log_time_ns: 1, publish_time_ns: 1, data: tf })?
+    writer.append(bros.bag.mcap.Message { channel_id: 3, sequence: 1, log_time_ns: 1, publish_time_ns: 1, data: scan.clone() })?
+    // Keep playback active long after the only map and transform were sent.
+    writer.append(bros.bag.mcap.Message {
+        channel_id: 3, sequence: 2, log_time_ns: 14_000_000_001, publish_time_ns: 14_000_000_001, data: scan,
+    })?
+    let _ = bros.bag.writer.Writer.finish(move writer)?
+}

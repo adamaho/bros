@@ -11,6 +11,7 @@ pub enum Error {
     UnknownSchema { channel_id: u16, schema_id: u16 },
     UnsupportedSchema { schema_id: u16, name: str, encoding: str },
     ConflictingTypes { topic: str, first: str, second: str },
+    InvalidOfferedQoS { channel_id: u16 },
     UnknownChannel { message_index: u64, channel_id: u16 },
     InvalidCdr { message_index: u64, at: u64 },
     StartOffsetOutOfRange,
@@ -25,6 +26,7 @@ priv struct Sample {
 priv struct Topic {
     name: str,
     type_name: str,
+    offers: Offers = Offers {},
 }
 
 pub struct Plan {
@@ -83,6 +85,11 @@ pub fn Plan.with_start_offset(move bag: bros.bag.mcap.Bag, topics: [str], offset
             fail .ConflictingTypes { topic: channel.topic.clone(), first: first.clone(), second: schema.name.clone() }
         }
         endpoints[topic_index].type_name = schema.name.clone()
+        if channel.offered_qos_profiles is .Some(input) {
+            add_offers(mut endpoints[topic_index].offers, input) catch {
+                InvalidOffer.Invalid => fail .InvalidOfferedQoS { channel_id },
+            }
+        }
         channels.insert(channel_id, topic_index)
     }
     for topic in endpoints {
@@ -140,6 +147,18 @@ pub struct Cursor {
 /// Advertise once per selected topic using the caller's QoS. No polling, clock
 /// reads or publishing occur here, so discovery can progress before playback.
 pub fn Plan.open(move plan: Plan, qos: bros.QoS) -> Cursor needs { bros.Transport } fails { bros.TransportError } {
+    open_publishers(move plan, qos, false)?
+}
+
+/// Advertise with the recorded publisher offer for each topic. A topic with
+/// no recorded offers uses `fallback`; mixed offers use the ROS 2 default.
+pub fn Plan.open_recorded(move plan: Plan, fallback: bros.QoS) -> Cursor
+    needs { bros.Transport } fails { bros.TransportError } {
+    open_publishers(move plan, fallback, true)?
+}
+
+priv fn open_publishers(move plan: Plan, qos: bros.QoS, recorded: bool) -> Cursor
+    needs { bros.Transport } fails { bros.TransportError } {
     let next = plan.first_sample
     let cursor = Cursor { plan: move plan, publishers: [], closed: false, next, start_ns: .None }
     errdefer {
@@ -149,7 +168,7 @@ pub fn Plan.open(move plan: Plan, qos: bros.QoS) -> Cursor needs { bros.Transpor
         let config = bros.EndpointConfig {
             topic: topic.name.clone(),
             type_name: topic.type_name.clone(),
-            qos,
+            qos: if recorded { recorded_qos(topic.offers, qos) } else { qos },
         }
         cursor.publishers.push(.Some(bros.Transport.advertise(config)?))
     }

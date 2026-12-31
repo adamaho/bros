@@ -21,6 +21,8 @@ pub struct Channel {
     pub schema_id: u16,
     pub topic: str,
     pub message_encoding: str,
+    /// Raw ROS 2 channel metadata, if present.
+    pub offered_qos_profiles: Option<str> = .None,
 }
 
 pub struct Message {
@@ -47,7 +49,7 @@ pub enum Error {
 
 /// Read a complete MCAP file with uncompressed, Zstandard, or LZ4 frame chunks.
 /// Decompressed output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
-/// message bytes. Schema definitions, channel metadata, and attachments are
+/// message bytes. Schema definitions, other channel metadata, and attachments are
 /// checked while reading and are not returned. Nonzero chunk, attachment, data
 /// section, and summary CRCs are checked. Message indexes, chunk indexes, and
 /// summary offsets are validated. Malformed offsets are relative to the start of the file.
@@ -557,7 +559,8 @@ priv fn read_data_record(mut state: ReadState, record: Record, location: RecordL
                 fail .Malformed { at: body.offset + 2 }
             }
             let channel = Channel { schema_id, topic: body.string()?, message_encoding: body.string()? }
-            let metadata = body.metadata()?
+            let (offers, metadata) = body.channel_metadata()?
+            channel.offered_qos_profiles = move offers
             if state.bag.channels.get_view(id) is .Some(previous) {
                 let .Some(previous_metadata) = state.channel_metadata.get_view(id) else {
                     fail .Malformed { at: body.offset }
@@ -592,20 +595,28 @@ priv struct MetadataEntry {
     value: str,
 }
 
-priv fn Cursor.metadata(mut cursor: Cursor) -> Vec<MetadataEntry> fails { Error } {
+priv fn Cursor.channel_metadata(mut cursor: Cursor) -> (Option<str>, Vec<MetadataEntry>) fails { Error } {
     let size = cursor.u32_le()?.to_u64()
     let start = cursor.pos()
     let body = Cursor.new(cursor.take(size)?, start)
     let entries: Vec<MetadataEntry> = []
+    let offers: Option<str> = .None
     while !body.bytes.is_empty() {
-        entries.push(MetadataEntry { key: body.string()?, value: body.string()? })
+        let key = body.string()?
+        let value = body.string()?
+        if key == "offered_qos_profiles" {
+            if offers.is_some() { fail .Malformed { at: start } }
+            offers = .Some(move value)
+        } else {
+            entries.push(MetadataEntry { key: move key, value: move value })
+        }
     }
     // Sorting makes map equality independent of entry order.
     entries.sort_by { lhs, rhs => std.text.cmp(lhs.key, rhs.key) }
     for index in 1..entries.len() {
         if entries[index - 1].key == entries[index].key { fail .Malformed { at: start } }
     }
-    entries
+    (move offers, move entries)
 }
 
 @derive(Copy)

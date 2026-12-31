@@ -1,0 +1,141 @@
+namespace bros.bag.playback
+
+priv const MAX_OFFERS: u64 = 64
+priv const OFFER_YAML_OPTIONS: yaml.Options = yaml.Options {
+    max_input_bytes: 32 * 1024,
+    max_decoded_bytes: 32 * 1024,
+    max_depth: 8,
+    max_nodes: 2304,
+    max_alias_expansions: 0,
+    allow_duplicate_keys: false,
+    validate_aliases: true,
+}
+
+priv const INFINITE_NS: u64 = 9_223_372_036_854_775_807
+
+@derive(Copy)
+priv enum InvalidOffer {
+    Invalid,
+}
+
+// RMW policy IDs keep system-default and unknown values distinct from explicit
+// offers when deciding if the original publishers agreed.
+@derive(Copy, Eq)
+priv struct Compatibility {
+    reliability: u64,
+    durability: u64,
+    deadline_ns: u64,
+    liveliness: u64,
+    lease_ns: u64,
+}
+
+@derive(Copy)
+priv struct Offer {
+    compatibility: Compatibility,
+    lifespan_ns: u64,
+}
+
+@derive(Copy)
+priv struct Offers {
+    first: Option<Offer> = .None,
+    mixed: bool = false,
+}
+
+priv fn add_offers(mut offers: Offers, input: str) fails { InvalidOffer } {
+    // Stock accepts an empty metadata string as an empty offer list.
+    if input.is_empty() { return }
+    let doc = yaml.Doc.parse_with(input, OFFER_YAML_OPTIONS) catch { _ => fail .Invalid }
+    let root = doc.root_id() ?? fail .Invalid
+    if doc.kind(root) != .Seq || doc.child_count(root) > MAX_OFFERS { fail .Invalid }
+    for index in 0..doc.node_count() {
+        let id = yaml.NodeId { idx: index.to_u32() }
+        if doc.kind(id) is .Alias || doc.tag(id).is_some() || doc.anchor(id).is_some() { fail .Invalid }
+    }
+    let next = doc.first_child(root)
+    while next is .Some(node) {
+        let offer = read_offer(doc, node)?
+        if offers.first is .Some(first) {
+            if first.compatibility != offer.compatibility { offers.mixed = true }
+        } else {
+            offers.first = .Some(offer)
+        }
+        next = doc.next_child(root, node)
+    }
+}
+
+priv fn recorded_qos(offers: Offers, fallback: bros.QoS) -> bros.QoS {
+    // Rosbag2's playback adapter always resets history to KeepLast(10).
+    if offers.mixed { return bros.QoS.default() }
+    let .Some(first) = offers.first else { return fallback }
+    let qos = bros.QoS.default()
+    let compatibility = first.compatibility
+    if compatibility.reliability == 2 { qos.reliability = .BestEffort }
+    if compatibility.durability == 1 { qos.durability = .TransientLocal }
+    qos.deadline_ns = finite_duration(compatibility.deadline_ns)
+    qos.lifespan_ns = finite_duration(first.lifespan_ns)
+    qos
+}
+
+priv fn read_offer(doc: yaml.Doc, node: yaml.NodeId) -> Offer fails { InvalidOffer } {
+    if doc.pair_count(node) != 9 { fail .Invalid }
+    let history = offer_scalar(doc, node, "history")?
+    let history_id: Option<u64> = try std.num.parse_u64(history)
+    let legacy = history_id.is_some()
+    let _ = offer_policy(history, legacy, ["system_default", "keep_last", "keep_all", "unknown"])?
+    let depth = offer_unsigned(doc, node, "depth")?
+    if depth > std.u32.MAX.to_u64() { fail .Invalid }
+    let reliability = offer_policy(offer_scalar(doc, node, "reliability")?, legacy,
+        ["system_default", "reliable", "best_effort", "unknown", "best_available"])?
+    let durability = offer_policy(offer_scalar(doc, node, "durability")?, legacy,
+        ["system_default", "transient_local", "volatile", "unknown", "best_available"])?
+    let liveliness = offer_policy(offer_scalar(doc, node, "liveliness")?, legacy,
+        ["system_default", "automatic", "", "manual_by_topic", "unknown", "best_available"])?
+    let conventions = doc.get(node, "avoid_ros_namespace_conventions") ?? fail .Invalid
+    let _ = doc.as_bool(conventions) ?? fail .Invalid
+    Offer {
+        compatibility: Compatibility {
+            reliability, durability, liveliness,
+            deadline_ns: offer_duration(doc, node, "deadline")?,
+            lease_ns: offer_duration(doc, node, "liveliness_lease_duration")?,
+        },
+        lifespan_ns: offer_duration(doc, node, "lifespan")?,
+    }
+}
+
+priv fn offer_policy(value: str, legacy: bool, names: [str]) -> u64 fails { InvalidOffer } {
+    if legacy {
+        let number = std.num.parse_u64(value) catch { _ => fail .Invalid }
+        if number < names.len() && !names[number].is_empty() { return number }
+    } else {
+        for index in 0..names.len() {
+            if !value.is_empty() && names[index] == value { return index }
+        }
+    }
+    fail .Invalid
+}
+
+priv fn offer_scalar(doc: yaml.Doc, node: yaml.NodeId, field: str) -> str fails { InvalidOffer } {
+    let value = doc.get(node, field) ?? fail .Invalid
+    doc.as_str(value) ?? fail .Invalid
+}
+
+priv fn offer_unsigned(doc: yaml.Doc, node: yaml.NodeId, field: str) -> u64 fails { InvalidOffer } {
+    std.num.parse_u64(offer_scalar(doc, node, field)?) catch { _ => fail .Invalid }
+}
+
+priv fn offer_duration(doc: yaml.Doc, node: yaml.NodeId, field: str) -> u64 fails { InvalidOffer } {
+    let value = doc.get(node, field) ?? fail .Invalid
+    if doc.pair_count(value) != 2 { fail .Invalid }
+    let sec = offer_unsigned(doc, value, "sec")?
+    let nsec = offer_unsigned(doc, value, "nsec")?
+    if sec == INFINITE_NS / 1_000_000_000 && nsec == INFINITE_NS % 1_000_000_000 { return INFINITE_NS }
+    // Old Fast DDS and Connext infinity encodings that rosbag2 normalizes.
+    if sec == 0x7fff_ffff && (nsec == 0xffff_ffff || nsec == 0x7fff_ffff) { return INFINITE_NS }
+    if sec > std.i32.MAX.to_u64() || nsec >= 1_000_000_000 { fail .Invalid }
+    sec * 1_000_000_000 + nsec
+}
+
+priv fn finite_duration(ns: u64) -> Option<u64> {
+    if ns == 0 || ns == INFINITE_NS { return .None }
+    .Some(ns)
+}

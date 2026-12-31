@@ -24,9 +24,10 @@ trailer up front. An append rejected for an unknown channel or size limit
 leaves the writer usable. For callers who already have all messages in memory,
 `bros.bag.writer.write` returns the whole file as a byte vector.
 
-The ROS 2 profile uses `ros2msg` schemas, `cdr` channels, and an empty offered
-QoS sequence. The file includes a summary with schema and channel definitions
-and per-channel counts. Playback scans uncompressed records in file order.
+The ROS 2 profile uses `ros2msg` schemas and `cdr` channels. The offered QoS
+sequence defaults to empty; `Channel.offered_qos_profiles` can supply recorded
+offers. The file includes a summary with schema and channel definitions and
+per-channel counts.
 
 ## Indexed playback
 
@@ -100,3 +101,8 @@ docker run --rm --init --pull never --network none \
     diff -u <(printf "early\nmiddle\nlate\n") /tmp/received
   '
 ```
+
+The probe's `--playback-qos` mode writes one reliable, transient-local sample
+each on `/map` and `/tf_static` at the start, with best-effort `/scan` samples
+at the start and 14 seconds later. Play all three topics to leave time for
+late subscribers to receive the durable samples during playback.

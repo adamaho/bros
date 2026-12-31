@@ -914,12 +914,20 @@ used by their messages. Files without these optional indexes are supported.
 It requires at least one fully qualified topic name after `--topics` and
 publishes only those topics. Before creating publishers it checks topic presence,
 schema names and CDR encapsulation. It forwards serialized message bodies
-without decoding them. Playback preserves the selected messages'
-log-time spacing and uses reliable, volatile KeepLast QoS (depth 10).
-It uses the same loopback and `ROS_DOMAIN_ID` settings as `topic pub`,
-polling for discovery for two seconds before playback and for repairs
-for half a second afterward. Start the subscriber before playback;
-success does not confirm delivery.
+without decoding them. Playback preserves the selected messages' log-time
+spacing. Each publisher uses the agreed reliability, durability and deadline
+from its MCAP channel offers, plus the first offer's lifespan. Like ROS 2
+Lyrical, playback uses KeepLast depth 10 and falls back to reliable, volatile
+QoS when offers are missing, empty or disagree on compatibility policies.
+Offer metadata on selected channels must be valid YAML with at most 32 KiB
+and 64 profiles per channel. Invalid offers are rejected before advertising.
+Playback retains already-played samples for reliable,
+transient-local readers while the respective publisher is open.
+
+Playback uses the same loopback and `ROS_DOMAIN_ID` settings as `topic pub`,
+polling for discovery for two seconds before playback and for repairs for half
+a second afterward. Start volatile subscribers before playback; success does
+not confirm delivery.
 
 `--start-offset` takes nonnegative decimal seconds, with one to nine digits
 after the decimal point if present. The value is converted exactly to
