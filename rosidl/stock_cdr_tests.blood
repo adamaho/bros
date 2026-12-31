@@ -177,15 +177,15 @@ test "generated wstring scalars and collections match stock and check both bound
     assert decoded.words == ["plain words", ""] && decoded.bounded_words == ["ab", ""]
     assert decoded.capped == ["yes"] && decoded.capped_elements == ["no", "y"]
 
-    // rclpy.serialization.serialize_message on this fixture in the pinned Lyrical
-    // image, with rmw_fastrtps_cpp. Take the CDR through the final narrow string:
-    // stock reports a larger buffer because its wstring size estimate adds a terminator.
+    // Initialized CDR from the pinned Lyrical rmw_fastrtps_cpp capture, through
+    // the final narrow string. The standalone capture's tail is modeled below.
     let stock = std.enc.hex_decode_vec(std.text.join([
         "000100000700000003000000e90000003dd8000042de0000020000003dd8000042de0000",
         "010000002d4e00000000000001000000e90000000000000002000000020000003dd80000",
         "42de0000000000000200000002000000e90000002d4e0000000000000100000001000000",
         "2d4e000002000000020000003dd8000042de000001000000e900000003000000c3a900",
     ], ""))?
+    assert stock.len() == 143
     let value = bros.test_msgs.msg.WideStrings.decode(stock)?
     assert value.marker == 7 && value.label == "é🙂" && value.bounded == "🙂"
     assert value.fixed == ["中", ""] && value.bounded_fixed == ["é", ""]
@@ -193,6 +193,27 @@ test "generated wstring scalars and collections match stock and check both bound
     assert value.capped == ["中"] && value.capped_elements == ["🙂", "é"]
     assert value.narrow == "é"
     assert bros.test_msgs.msg.WideStrings.encode(value)? == stock
+
+    // Standalone rclpy serialization returns 195 bytes for this sample,
+    // including 52 unwritten bytes after the CDR. Replace those bytes with zeros.
+    let standalone = stock.clone()
+    for _ in 0..52 { standalone.push(0) }
+    assert standalone.len() == 195
+    assert (try bros.test_msgs.msg.WideStrings.decode(standalone)) is .Err(std.Malformed { at: 143 })
+    assert (try bros.test_msgs.msg.WideStrings.decode_rtps_data(standalone)) is .Err(std.Malformed { at: 143 })
+    standalone.push(0)
+    assert (try bros.test_msgs.msg.WideStrings.decode_rtps_data(standalone)) is .Err(std.Malformed { at: 143 })
+
+    // The captured Fast DDS RTPS DATA payload was exactly this CDR plus one
+    // zero byte, with no padding count in the encapsulation.
+    let aligned = stock.clone()
+    aligned.push(0)
+    assert aligned.len() == 144
+    assert (try bros.test_msgs.msg.WideStrings.decode(aligned)) is .Err(std.Malformed { at: 143 })
+    let from_rtps = bros.test_msgs.msg.WideStrings.decode_rtps_data(aligned)?
+    assert bros.test_msgs.msg.WideStrings.encode(from_rtps)? == stock
+    aligned[143] = 1
+    assert (try bros.test_msgs.msg.WideStrings.decode_rtps_data(aligned)) is .Err(std.Malformed { at: 143 })
 
     value.bounded = "é🙂"
     let too_long: Option<Vec<u8>> = try bros.test_msgs.msg.WideStrings.encode(value)

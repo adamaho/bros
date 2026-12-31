@@ -184,10 +184,30 @@ units, consistent with the stock fixed-width sizing and `u16string` storage.
 Blood validates the bound and available bytes before allocating on read,
 rejects values above `0xffff` as stock does, and also rejects unpaired
 surrogates because the decoded value is a Blood `str`. The
-[Blood tests](cdr_tests.blood) use source-derived byte fixtures. The base image
-does not include `test_msgs`; no live stock `wstring` exchange or other RMW
-was tested. This is evidence for the pinned Fast RTPS plain CDR1 field, with
-ROSIDL generation still pending.
+[codec tests](cdr_tests.blood) use source-derived byte fixtures. The
+[generated binding test](rosidl/stock_cdr_tests.blood) also checks scalar and
+collection fields against stock Lyrical using
+[WideStrings.msg](rosidl/fixtures/lyrical/WideStrings.msg).
+
+To reproduce the standalone capture, build that fixture as
+`test_msgs/msg/WideStrings` with stock `rosidl_generate_interfaces` in the
+pinned image under Docker `--network none`. With
+`RMW_IMPLEMENTATION=rmw_fastrtps_cpp`, pass the values asserted by the generated
+binding test to `rclpy.serialization.serialize_message`. It returns 195 bytes,
+of which 143 are CDR through the final narrow-string terminator. The other 52
+bytes varied between three fresh processes and match the size overestimate of
+four bytes per wide string for its unwritten terminator. The fixture retains
+the CDR and uses 52 synthetic zero bytes to reproduce the original length.
+Stock deserialization accepts the full or shortened buffer; Blood's strict
+decoder rejects the excess even when it is zero-filled.
+
+In the same isolated image, `ros2 topic pub --once` sent the sample on `/wide`
+to `ros2 bag record -s mcap --topics /wide` using a Fast DDS participant
+profile with UDPv4 as its only transport. A loopback packet capture of RTPS
+DATA matched the 143 CDR bytes and one final zero byte. The 144-byte DATA
+payload had CDR encapsulation `00010000` (no declared padding). The fixture
+checks that Blood accepts that exact packet payload through `decode_rtps_data`,
+rejects it through strict `decode`, and rejects a nonzero alignment byte.
 
 ### Sensor data, mapping and recording
 
