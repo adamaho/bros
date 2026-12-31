@@ -1,0 +1,73 @@
+namespace bros
+
+/// The zero-based rule index is relative to the list passed to Node.with_topic_remaps.
+@derive(Copy)
+pub enum RemapError {
+    InvalidRule { index: u64 },
+    UnsupportedRule { index: u64 },
+}
+
+priv struct TopicRemap {
+    priv source: str
+    priv target: str
+}
+
+priv const TOPIC_SCHEME: str = "rostopic://"
+priv const SERVICE_SCHEME: str = "rosservice://"
+
+priv fn resolve_endpoint_topic(topic: str, node_name: str, node_namespace: str) -> str fails { NameError } {
+    let expanded = expand_topic_name(topic, node_name, node_namespace)?
+    validate_full_topic_name(expanded)?
+    expanded
+}
+
+priv fn resolve_remap_side(topic: str, node_name: str, node_namespace: str, index: u64)
+    -> str fails { RemapError } {
+    if topic.contains("*") || topic.contains("\\") || topic.contains("{") || topic.contains("}") {
+        fail .UnsupportedRule { index }
+    }
+    // The rule lexer requires "~/", and reserves double-underscore token starts.
+    if (topic.starts_with("~") && !topic.starts_with("~/")) ||
+        topic.starts_with("__") || topic.contains("/__") {
+        fail .InvalidRule { index }
+    }
+    resolve_endpoint_topic(topic, node_name, node_namespace) catch {
+        _ => fail .InvalidRule { index }
+    }
+}
+
+priv fn compile_topic_remap(rule: str, node_name: str, node_namespace: str, index: u64)
+    -> Option<TopicRemap> fails { RemapError } {
+    let separator = rule.find(":=") catch {
+        std.NotFound { .. } => fail .InvalidRule { index }
+    }
+    let source = rule[..separator]
+    let target = rule[(separator + 2)..rule.len()]
+    let source_start: u64 = 0
+    let scope = node_name
+    if !source.starts_with(TOPIC_SCHEME) && !source.starts_with(SERVICE_SCHEME) {
+        if (try source.find(":")) is .Ok(colon) {
+            scope = source[..colon]
+            if scope.starts_with("__") { fail .InvalidRule { index } }
+            validate_node_name(scope) catch {
+                _ => fail .InvalidRule { index }
+            }
+            source_start = colon + 1
+        }
+    }
+    let match_name = source[source_start..source.len()]
+    if match_name.starts_with(SERVICE_SCHEME) || match_name == "__node" ||
+        match_name == "__name" || match_name == "__ns" {
+        fail .UnsupportedRule { index }
+    }
+    if match_name.starts_with(TOPIC_SCHEME) { source_start += TOPIC_SCHEME.len() }
+
+    // Inactive rules still have to be valid, but this node's namespace cannot
+    // determine whether a name will fit on a differently named node.
+    let active = scope == node_name
+    let rule_namespace = if active { node_namespace } else { "/" }
+    let expanded_source = resolve_remap_side(source[source_start..source.len()], scope, rule_namespace, index)?
+    let expanded_target = resolve_remap_side(target, scope, rule_namespace, index)?
+    if !active { return .None }
+    .Some(TopicRemap { source: expanded_source, target: expanded_target })
+}

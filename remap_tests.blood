@@ -1,0 +1,94 @@
+namespace bros
+
+test "node topic remaps expand before exact matching and use the first eligible rule once" {
+    provide { Transport.Memory } {
+        let rules = [
+            "other:chatter:=/elsewhere",
+            "talker:rostopic:///robot/chatter:=first",
+            "chatter:=/second",
+            "first:=/chained",
+        ]
+        let talker = Node.with_topic_remaps("talker", "/robot", rules)?
+        let listener = Node.new("listener", "/robot")?
+        let qos = QoS.default()
+        let publisher = talker.create_publisher<bros.std_msgs.msg.String>("chatter", qos)?
+        defer publisher.destroy()?
+        let first = listener.create_subscription<bros.std_msgs.msg.String>("/robot/first", qos)?
+        defer first.destroy()?
+        let original = listener.create_subscription<bros.std_msgs.msg.String>("chatter", qos)?
+        defer original.destroy()?
+
+        publisher.publish(bros.std_msgs.msg.String { data: "first match" })?
+        assert first.take()? is .Some(message) && message.data == "first match"
+        assert original.take()?.is_none()
+
+        let nested = talker.create_publisher<bros.std_msgs.msg.String>("chatter/raw", qos)?
+        defer nested.destroy()?
+        let nested_listener = listener.create_subscription<bros.std_msgs.msg.String>("chatter/raw", qos)?
+        defer nested_listener.destroy()?
+        nested.publish(bros.std_msgs.msg.String { data: "exact match only" })?
+        assert nested_listener.take()? is .Some(message) && message.data == "exact match only"
+    }
+}
+
+test "node subscription remaps isolate node scope and expand private names on both sides" {
+    provide { Transport.Memory } {
+        let rules = [
+            "listener:~/incoming:=~/selected",
+            "~/incoming:=/fallback",
+            "other:~/incoming:=/late",
+        ]
+        let listener = Node.with_topic_remaps("listener", "/robot", rules)?
+        let other = Node.with_topic_remaps("other", "/robot", rules)?
+        let talker = Node.new("talker", "/")?
+        let qos = QoS.default()
+        let private_subscription = listener.create_subscription<bros.std_msgs.msg.String>("/robot/listener/incoming", qos)?
+        defer private_subscription.destroy()?
+        let fallback_subscription = other.create_subscription<bros.std_msgs.msg.String>("~/incoming", qos)?
+        defer fallback_subscription.destroy()?
+        let private_publisher = talker.create_publisher<bros.std_msgs.msg.String>("/robot/listener/selected", qos)?
+        defer private_publisher.destroy()?
+        let fallback_publisher = talker.create_publisher<bros.std_msgs.msg.String>("fallback", qos)?
+        defer fallback_publisher.destroy()?
+
+        private_publisher.publish(bros.std_msgs.msg.String { data: "private" })?
+        fallback_publisher.publish(bros.std_msgs.msg.String { data: "fallback" })?
+        assert private_subscription.take()? is .Some(message) && message.data == "private"
+        assert fallback_subscription.take()? is .Some(message) && message.data == "fallback"
+        assert private_subscription.take()?.is_none()
+        assert fallback_subscription.take()?.is_none()
+    }
+}
+
+priv fn remap_error(node_namespace: str, rules: [str]) -> Option<RemapError> fails { NameError } {
+    try {
+        let _ = Node.with_topic_remaps("node", node_namespace, rules)?
+        .None
+    } catch {
+        RemapError.InvalidRule { index } => .Some(RemapError.InvalidRule { index })
+        RemapError.UnsupportedRule { index } => .Some(RemapError.UnsupportedRule { index })
+        _ => ?
+    }
+}
+
+test "node topic remaps reject invalid and unsupported rules at construction" {
+    for rule in ["plain", ":=target", "source:=", "a:=b:=c", ":source:=target", "2node:source:=target",
+        "other:a:=/double//slash", "rostopic://:=target", "source:=rostopic://target", "~x:=target",
+        "source:=/ends/", "/2source:=target", "__node:source:=target"] {
+        assert remap_error("/robot", ["valid:=target", rule.clone()])? is .Some(.InvalidRule { index: 1 })
+    }
+    for rule in ["*:=target", "other:**:=target", "source:=a/*", "source:=\\1", "{node}:=target",
+        "source:={ns}", "rosservice://source:=target", "node:__ns:=/elsewhere", "__node:=other", "__name:=other"] {
+        assert remap_error("/robot", [rule.clone()])? is .Some(.UnsupportedRule { index: 0 })
+    }
+}
+
+test "node topic remap validation checks expanded ROS topic length boundaries" {
+    let token = ""
+    for _ in 0..244 { token.push("a") }
+    let node_namespace = "/$token"
+    let _ = Node.with_topic_remaps("node", node_namespace, ["a:=b"])?
+    assert remap_error(node_namespace, ["aa:=b"])? is .Some(.InvalidRule { index: 0 })
+    assert remap_error(node_namespace, ["a:=bb"])? is .Some(.InvalidRule { index: 0 })
+    let _ = Node.with_topic_remaps("node", node_namespace, ["other:aa:=bb"])?
+}
