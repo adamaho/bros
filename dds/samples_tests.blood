@@ -182,6 +182,58 @@ priv fn sample_test_piece(sn: i64, number: u32, payload: [u8]) -> bros.rtps.Data
     }
 }
 
+test "DDS inbox routes DATA and fragments to readers sharing a participant prefix" {
+    let first_id: [u8; 4] = [0, 0, 2, 4]
+    let second_id: [u8; 4] = [0, 0, 3, 4]
+    let first = Inbox.new_with_reader_id(4, "example/msg/Sample", first_id)
+    let second = Inbox.new_with_reader_id(4, "example/msg/Sample", second_id)
+    let writers = [sample_test_writer(1)]
+    let one: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+    let two: [u8; 8] = [0, 1, 0, 0, 2, 0, 0, 0]
+
+    let data = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    data.push_bytes(sample_test_data(first_id, 1, 1, .None, one)?)
+    data.push_bytes(sample_test_data(second_id, 1, 1, .None, two)?)
+    data.push_bytes(sample_test_data([0; 4], 1, 2, .None, SAMPLE_TEST_BYTES)?)
+    first.receive(data, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    second.receive(data, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert first.take() == .Some(one.to_vec())
+    assert second.take() == .Some(two.to_vec())
+    assert first.take() == .Some(SAMPLE_TEST_BYTES.to_vec()) && first.take().is_none()
+    assert second.take() == .Some(SAMPLE_TEST_BYTES.to_vec()) && second.take().is_none()
+
+    let head = sample_test_piece(3, 1, one[..4])
+    head.reader_id = first_id
+    let tail = sample_test_piece(3, 2, two[4..])
+    tail.reader_id = second_id
+    let split = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    sample_test_fragment(mut split, head)
+    sample_test_fragment(mut split, tail)
+    first.receive(split, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    second.receive(split, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert first.take().is_none() && second.take().is_none()
+
+    let rest = sample_test_packet(SAMPLE_TEST_REMOTE, SAMPLE_TEST_LOCAL)
+    head.reader_id = second_id
+    tail.reader_id = first_id
+    tail.payload = one[4..]
+    sample_test_fragment(mut rest, head)
+    sample_test_fragment(mut rest, tail)
+    head.reader_id = [0; 4]
+    head.writer_sn = 4
+    tail.reader_id = [0; 4]
+    tail.writer_sn = 4
+    tail.payload = SAMPLE_TEST_BYTES[4..]
+    sample_test_fragment(mut rest, head)
+    sample_test_fragment(mut rest, tail)
+    first.receive(rest, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    second.receive(rest, SAMPLE_TEST_LOCAL, SAMPLE_TEST_REMOTE, writers)?
+    assert first.take() == .Some(one.to_vec())
+    assert second.take() == .Some(two.to_vec())
+    assert first.take() == .Some(SAMPLE_TEST_BYTES.to_vec()) && first.take().is_none()
+    assert second.take() == .Some(SAMPLE_TEST_BYTES.to_vec()) && second.take().is_none()
+}
+
 test "DDS inbox reassembles a typed Image over 64 KiB across datagrams and suppresses replays" {
     let inbox = Inbox.new(2, "sensor_msgs/msg/Image")
     let writers = [sample_test_writer(1)]

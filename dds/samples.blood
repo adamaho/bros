@@ -50,6 +50,7 @@ priv struct PendingSample {
 pub struct Inbox {
     priv depth: u64
     priv string_type: bool
+    priv reader_id: [u8; 4]
     priv samples: std.VecDeque<Vec<u8>>
     priv sequences: Vec<SampleSequence>
     priv pending: Vec<PendingSample>
@@ -57,9 +58,15 @@ pub struct Inbox {
 
 /// A KeepLast queue for a positive reader depth and a ROS message type name.
 pub fn Inbox.new(depth: u64, type_name: str) -> Inbox {
+    Inbox.new_with_reader_id(depth, type_name, SAMPLE_READER_ID)
+}
+
+/// A KeepLast queue for the specified local RTPS reader entity.
+pub fn Inbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) -> Inbox {
     Inbox {
         depth,
         string_type: type_name == "std_msgs/msg/String",
+        reader_id,
         samples: std.VecDeque.new(),
         sequences: [],
         pending: [],
@@ -85,14 +92,14 @@ pub fn Inbox.receive(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 
             let .Some(data) = bros.rtps.parse_live_data(sub) catch {
                 std.Malformed { .. } => continue,
             } else { continue }
-            let .Some(guid) = sample_route(writers, remote, data.reader_id, data.writer_id) else { continue }
+            let .Some(guid) = sample_route(writers, remote, inbox.reader_id, data.reader_id, data.writer_id) else { continue }
             let index = sample_sequence_index(inbox, guid)
             if !sample_is_new(inbox, index, data.writer_sn) { continue }
             let size = sample_length(inbox, data.payload) catch { std.Malformed { .. } => continue }
             store_sample(mut inbox, index, SampleSequence { guid, sn: data.writer_sn }, data.payload[..size].to_vec())
         } else if sub.id == bros.rtps.DATA_FRAG {
             let frag = bros.rtps.parse_data_frag(sub) catch { std.Malformed { .. } => continue }
-            let .Some(guid) = sample_route(writers, remote, frag.reader_id, frag.writer_id) else { continue }
+            let .Some(guid) = sample_route(writers, remote, inbox.reader_id, frag.reader_id, frag.writer_id) else { continue }
             let index = sample_sequence_index(inbox, guid)
             if !sample_is_new(inbox, index, frag.writer_sn) || !fragment_is_live(frag, sub.flags) { continue }
             let sequence = SampleSequence { guid, sn: frag.writer_sn }
@@ -133,11 +140,9 @@ priv fn sample_writer_matches(writers: [bros.rtps.SedpEndpoint], remote: [u8; 12
 }
 
 priv fn sample_route(writers: [bros.rtps.SedpEndpoint], remote: [u8; 12],
-    reader_id: [u8; 4], writer_id: [u8; 4]) -> Option<[u8; 16]> {
-    if reader_id != SAMPLE_READER_ID && reader_id != [0; 4] { return .None }
-    let guid: [u8; 16] = [0; 16]
-    for i in 0..12 { guid[i] = remote[i] }
-    for i in 0..4 { guid[12 + i] = writer_id[i] }
+    local_reader_id: [u8; 4], reader_id: [u8; 4], writer_id: [u8; 4]) -> Option<[u8; 16]> {
+    if reader_id != local_reader_id && reader_id != [0; 4] { return .None }
+    let guid = packet_guid(remote, writer_id)
     if sample_writer_matches(writers, remote, guid) { .Some(guid) } else { .None }
 }
 

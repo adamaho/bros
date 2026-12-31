@@ -41,7 +41,6 @@ priv fn rx_ack(replies: [ReaderReply], port: u16) -> bros.rtps.AckNack fails { s
     let .Some(sub) = message.next()? else { fail std.Malformed { at: 0 } }
     let ack = bros.rtps.parse_acknack(sub)?
     assert message.next()?.is_none()
-    assert ack.reader_id == SAMPLE_READER_ID
     ack
 }
 
@@ -59,7 +58,8 @@ test "reliable DDS inbox requests only the lost sequence and releases the repair
     packet.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 3, 1)?)
     packet.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 3, three, .None)?)
     let ack = rx_ack(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
-    assert ack.writer_id == SAMPLE_WRITER_ID && ack.count == 1 && !ack.final_flag
+    assert ack.reader_id == SAMPLE_READER_ID && ack.writer_id == SAMPLE_WRITER_ID
+    assert ack.count == 1 && !ack.final_flag
     assert ack.reader_sn_state.base() == 2 && ack.reader_sn_state.num_bits() == 1
     assert ack.reader_sn_state.requests(2) && !ack.reader_sn_state.requests(3)
     assert inbox.take() == .Some(one.to_vec())
@@ -158,6 +158,50 @@ test "reliable DDS inbox applies GAP before replying and rejects malformed packe
     assert ack.final_flag && ack.reader_sn_state.base() == 3 && ack.count == 1
     assert inbox.take() == .Some(payload.to_vec())
     assert inbox.take().is_none()
+}
+
+test "reliable DDS inbox routes DATA and controls to readers sharing a participant prefix" {
+    let first_id: [u8; 4] = [0, 0, 2, 4]
+    let second_id: [u8; 4] = [0, 0, 3, 4]
+    let first = ReliableInbox.new_with_reader_id(4, "example/msg/Sample", first_id)
+    let second = ReliableInbox.new_with_reader_id(4, "example/msg/Sample", second_id)
+    let writers = [rx_writer(1)]
+    let one: [u8; 8] = [0, 1, 0, 0, 1, 0, 0, 0]
+    let two: [u8; 8] = [0, 1, 0, 0, 2, 0, 0, 0]
+    let shared: [u8; 8] = [0, 1, 0, 0, 3, 0, 0, 0]
+    let data = sample_test_packet(RX_REMOTE, RX_LOCAL)
+    data.push_bytes(rx_data(first_id, SAMPLE_WRITER_ID, 1, one, .None)?)
+    data.push_bytes(rx_data(second_id, SAMPLE_WRITER_ID, 1, two, .None)?)
+    data.push_bytes(rx_data([0; 4], SAMPLE_WRITER_ID, 3, shared, .None)?)
+    assert first.receive(data, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert second.receive(data, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert first.take() == .Some(one.to_vec()) && first.take().is_none()
+    assert second.take() == .Some(two.to_vec()) && second.take().is_none()
+
+    let list = bros.rtps.SequenceNumberSet.new(3, [])?
+    let beat = bros.rtps.Heartbeat {
+        reader_id: first_id, writer_id: SAMPLE_WRITER_ID,
+        first_sn: 1, last_sn: 3, count: 1, final_flag: false, liveliness: false,
+    }
+    let directed = sample_test_packet(RX_REMOTE, RX_LOCAL)
+    directed.push_bytes(bros.rtps.encode_gap(bros.rtps.Gap.new(first_id, SAMPLE_WRITER_ID, 2, list)?, true))
+    directed.push_bytes(bros.rtps.encode_heartbeat(beat, true)?)
+    let first_ack = rx_ack(first.receive(directed, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert first_ack.reader_id == first_id && first_ack.writer_id == SAMPLE_WRITER_ID
+    assert first_ack.final_flag && first_ack.reader_sn_state.base() == 4
+    assert second.receive(directed, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert first.take() == .Some(shared.to_vec()) && first.take().is_none()
+    assert second.take().is_none()
+
+    let wildcard = sample_test_packet(RX_REMOTE, RX_LOCAL)
+    wildcard.push_bytes(bros.rtps.encode_gap(bros.rtps.Gap.new([0; 4], SAMPLE_WRITER_ID, 2, list)?, true))
+    wildcard.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 3, 2)?)
+    let shared_ack = rx_ack(first.receive(wildcard, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    let second_ack = rx_ack(second.receive(wildcard, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert shared_ack.reader_id == first_id && shared_ack.final_flag && shared_ack.reader_sn_state.base() == 4
+    assert second_ack.reader_id == second_id && second_ack.final_flag && second_ack.reader_sn_state.base() == 4
+    assert first.take().is_none()
+    assert second.take() == .Some(shared.to_vec()) && second.take().is_none()
 }
 
 priv fn assert_rx_sample(sample: Option<ReceivedSample>, writer: [u8; 16], sn: i64, payload: [u8],
