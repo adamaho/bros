@@ -44,6 +44,108 @@ priv fn rx_ack(replies: [ReaderReply], port: u16) -> bros.rtps.AckNack fails { s
     ack
 }
 
+priv fn rx_nack_frag(replies: [ReaderReply]) -> bros.rtps.NackFrag fails { std.Malformed } {
+    assert replies.len() == 1 && replies[0].port == RX_PORT
+    let message = bros.rtps.parse_message(replies[0].packet)?
+    assert message.header.guid_prefix == RX_LOCAL
+    let .Some(destination) = message.next()? else { fail std.Malformed { at: 0 } }
+    assert destination.id == SAMPLE_INFO_DST && std.bytes.eq(destination.body, RX_REMOTE)
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 0 } }
+    let nack = bros.rtps.parse_nack_frag(sub)?
+    assert message.next()?.is_none()
+    nack
+}
+
+priv fn rx_fragment_heartbeat(reader_id: [u8; 4], count: i32, last: u32) -> Vec<u8> fails { std.Malformed } {
+    bros.rtps.encode_heartbeat_frag(bros.rtps.HeartbeatFrag {
+        reader_id, writer_id: SAMPLE_WRITER_ID, writer_sn: 1, last_fragment_num: last, count,
+    }, false)?
+}
+
+test "reliable DDS inbox requests only the lost fragment after applying later DATA_FRAG in the datagram" {
+    let inbox = ReliableInbox.new(4, "example/msg/Sample")
+    let writers = [rx_writer(1)]
+    let reader = packet_guid(RX_LOCAL, SAMPLE_READER_ID)
+    let sample: Vec<u8> = Vec.filled(2 * USER_FRAGMENT_BYTES + 8, 5)
+    sample[0] = 0
+    sample[1] = 1
+    sample[2] = 0
+    sample[3] = 0
+    let first = data_frag_packet(RX_REMOTE, reader, 1, sample, 0)?
+    let third = data_frag_packet(RX_REMOTE, reader, 1, sample, 2 * USER_FRAGMENT_BYTES)?
+    assert inbox.receive(first, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+
+    let packet = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    let envelope_size = packet.len()
+    packet.push_bytes(rx_fragment_heartbeat(SAMPLE_READER_ID, -1, 3)?)
+    packet.push_bytes(third[envelope_size..])
+    let nack = rx_nack_frag(inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?)?
+    assert nack.reader_id == SAMPLE_READER_ID && nack.writer_id == SAMPLE_WRITER_ID && nack.writer_sn == 1
+    assert nack.count == 1 && nack.fragment_number_state.base() == 2 && nack.fragment_number_state.num_bits() == 1
+    assert nack.fragment_number_state.requests(2) && inbox.take().is_none()
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+
+    let fallback = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    fallback.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 1, 1)?)
+    let ack = rx_ack(inbox.receive(fallback, RX_LOCAL, RX_REMOTE, writers)?, RX_PORT)?
+    assert ack.count == 1 && ack.reader_sn_state.requests(1)
+
+    let retry = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    retry.push_bytes(rx_fragment_heartbeat(SAMPLE_READER_ID, 0, 3)?)
+    assert rx_nack_frag(inbox.receive(retry, RX_LOCAL, RX_REMOTE, writers)?)?.count == 2
+    assert inbox.receive(packet, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+
+    let repair = data_frag_packet(RX_REMOTE, reader, 1, sample, USER_FRAGMENT_BYTES)?
+    let completed = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    completed.push_bytes(rx_fragment_heartbeat(SAMPLE_READER_ID, 1, 3)?)
+    completed.push_bytes(repair[envelope_size..])
+    assert inbox.receive(completed, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert_rx_sample(inbox.take_sample(), writers[0].endpoint_guid, 1, sample, .None)
+    assert inbox.receive(repair, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert inbox.take().is_none()
+}
+
+test "reliable DDS inbox filters fragment heartbeats by participant and reader and keeps fragment receipts private" {
+    let first_id: [u8; 4] = [0, 0, 2, 4]
+    let second_id: [u8; 4] = [0, 0, 3, 4]
+    let first = ReliableInbox.new_with_reader_id(4, "example/msg/Sample", first_id)
+    let second = ReliableInbox.new_with_reader_id(4, "example/msg/Sample", second_id)
+    let writers = [rx_writer(1)]
+
+    let data = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    data.push_bytes(bros.rtps.encode_data_frag(bros.rtps.DataFrag {
+        reader_id: first_id, writer_id: SAMPLE_WRITER_ID, writer_sn: 1,
+        fragment_starting_num: 1, fragments_in_submessage: 1, fragment_size: 4, sample_size: 12,
+        inline_qos: .None, payload: [0, 1, 0, 0],
+    }, true)?)
+    assert first.receive(data, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    assert second.receive(data, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+
+    let foreign_dst = directed_discovery_packet(RX_REMOTE, [9; 12])
+    foreign_dst.push_bytes(rx_fragment_heartbeat(first_id, 2, 3)?)
+    assert first.receive(foreign_dst, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    let foreign_source = directed_discovery_packet([9; 12], RX_LOCAL)
+    foreign_source.push_bytes(rx_fragment_heartbeat(first_id, 2, 3)?)
+    assert first.receive(foreign_source, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+
+    let directed = directed_discovery_packet(RX_REMOTE, RX_LOCAL)
+    directed.push_bytes(rx_fragment_heartbeat(first_id, 2, 3)?)
+    assert second.receive(directed, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    let one = rx_nack_frag(first.receive(directed, RX_LOCAL, RX_REMOTE, writers)?)?
+    assert one.reader_id == first_id && one.count == 1
+    assert !one.fragment_number_state.requests(1) && one.fragment_number_state.requests(2)
+    assert one.fragment_number_state.requests(3)
+
+    let shared = directed_discovery_packet(RX_REMOTE, [0; 12])
+    shared.push_bytes(rx_fragment_heartbeat([0; 4], 2, std.u32.MAX)?)
+    assert first.receive(shared, RX_LOCAL, RX_REMOTE, writers)?.is_empty()
+    let two = rx_nack_frag(second.receive(shared, RX_LOCAL, RX_REMOTE, writers)?)?
+    assert two.reader_id == second_id && two.count == 1
+    assert two.fragment_number_state.base() == 1 && two.fragment_number_state.num_bits() == 256
+    assert two.fragment_number_state.requests(1) && two.fragment_number_state.requests(256)
+    assert !two.fragment_number_state.requests(257)
+}
+
 test "reliable DDS inbox requests only the lost sequence and releases the repair once in order" {
     let inbox = ReliableInbox.new(10, "example/msg/Sample")
     let writers = [rx_writer(1)]

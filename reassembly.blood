@@ -22,6 +22,7 @@ pub struct Reassembly {
     priv max_sample_bytes: u32,
     priv sample: Option<ReassemblySample>,
     priv remaining: u64,
+    priv first_missing: u64,
     priv payload: Vec<u8>,
     priv received: Vec<u8>,
 }
@@ -29,7 +30,7 @@ pub struct Reassembly {
 /// Allocates nothing until the first valid fragment. A sample uses its declared
 /// byte length and one bitmap byte per eight fragments (rounded up).
 pub fn Reassembly.new(max_sample_bytes: u32) -> Reassembly {
-    Reassembly { max_sample_bytes, sample: .None, remaining: 0, payload: [], received: [] }
+    Reassembly { max_sample_bytes, sample: .None, remaining: 0, first_missing: 0, payload: [], received: [] }
 }
 
 /// Inserts sample bytes from a DATA_FRAG. The caller supplies the full source
@@ -96,8 +97,21 @@ pub fn Reassembly.insert(mut assembly: Reassembly, writer_guid: [u8; 16], frag: 
         assembly.received[byte] = assembly.received[byte] | mask
     }
     assembly.remaining -= added
-    if assembly.remaining != 0 { return .None }
+    if assembly.remaining != 0 {
+        // Advance only when this run filled the first hole. Selective repair
+        // can then begin there without rescanning the received prefix.
+        if first <= assembly.first_missing && assembly.first_missing < end {
+            while fragment_received(assembly.received, assembly.first_missing) {
+                assembly.first_missing += 1
+            }
+        }
+        return .None
+    }
 
     assembly.received = []
     .Some(std.mem.take(mut assembly.payload))
+}
+
+priv fn fragment_received(received: [u8], index: u64) -> bool {
+    index / 8 < received.len() && (received[index / 8] & (1 << (index % 8).to_u8())) != 0
 }

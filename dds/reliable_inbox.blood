@@ -27,9 +27,14 @@ priv struct ReliableRoute {
 priv struct ReliableWriter {
     guid: [u8; 16],
     reader: bros.rtps.ReliableReader,
+    fragment_heartbeat_count: Option<u32>,
+    nack_frag_count: u32,
+    fragment_heartbeats: Vec<bros.rtps.HeartbeatFrag>,
 }
 
 priv const FRAGMENT_STALL_ATTEMPTS: u64 = 64
+// At most one pending fragment heartbeat per sequence, up to the reader window.
+priv const FRAGMENT_HEARTBEATS_PER_WRITER: u64 = 256
 
 priv struct ReliableAssembly {
     sequence: SampleSequence,
@@ -55,7 +60,7 @@ pub fn ReliableInbox.new(depth: u64, type_name: str) -> ReliableInbox {
     ReliableInbox.new_with_reader_id(depth, type_name, SAMPLE_READER_ID)
 }
 
-/// An unfragmented reliable inbox for the specified local RTPS reader entity.
+/// A reliable inbox for the specified local RTPS reader entity.
 pub fn ReliableInbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) -> ReliableInbox {
     ReliableInbox {
         depth,
@@ -125,9 +130,15 @@ pub fn ReliableInbox.receive(mut inbox: ReliableInbox, raw: [u8], local: [u8; 12
         if !std.bytes.eq(guid[..12], remote) { continue }
         let .Some(route) = reliable_route(routes, guid) else { continue }
         let writer_id: [u8; 4] = [guid[12], guid[13], guid[14], guid[15]]
-        if writer.reader.heartbeat_reply(inbox.reader_id, writer_id)? is .Some(ack) {
-            replies.push(ReaderReply { port: route.port, packet: ack_packet(local, remote, ack) })
-        }
+        let ack = writer.reader.heartbeat_reply(inbox.reader_id, writer_id)?
+        if ack.is_none() && writer.fragment_heartbeats.is_empty() { continue }
+        let packet = directed_discovery_packet(local, remote)
+        let header_size = packet.len()
+        // Ordinary HEARTBEAT continues to drive whole-sequence fallback.
+        if ack is .Some(value) { packet.push_bytes(bros.rtps.encode_acknack(value, true)) }
+        append_fragment_requests(mut writer, inbox.fragments, inbox.reader_id, mut packet)?
+        if packet.len() == header_size { continue }
+        replies.push(ReaderReply { port: route.port, packet: std.bytes.Bytes.into_vec(move packet) })
     }
     replies
 }
@@ -146,6 +157,7 @@ priv enum ReliableChange {
     Fragment(bros.rtps.DataFrag),
     Gap(bros.rtps.Gap),
     Heartbeat(bros.rtps.Heartbeat),
+    HeartbeatFrag(bros.rtps.HeartbeatFrag),
 }
 
 priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange> fails { std.Malformed } {
@@ -157,6 +169,7 @@ priv fn read_reliable_change(sub: bros.rtps.Submessage) -> Option<ReliableChange
         bros.rtps.DATA_FRAG => .Some(.Fragment(bros.rtps.parse_data_frag(sub)?)),
         bros.rtps.GAP => .Some(.Gap(bros.rtps.parse_gap(sub)?)),
         bros.rtps.HEARTBEAT => .Some(.Heartbeat(bros.rtps.parse_heartbeat(sub)?)),
+        bros.rtps.HEARTBEAT_FRAG => .Some(.HeartbeatFrag(bros.rtps.parse_heartbeat_frag(sub)?)),
         _ => .None,
     }
 }
@@ -169,6 +182,7 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
         .Fragment(frag) => (frag.reader_id, frag.writer_id),
         .Gap(gap) => (gap.reader_id, gap.writer_id),
         .Heartbeat(beat) => (beat.reader_id, beat.writer_id),
+        .HeartbeatFrag(beat) => (beat.reader_id, beat.writer_id),
     }
     if reader_id != inbox.reader_id && reader_id != [0; 4] { return }
     let guid = packet_guid(source.guid_prefix, writer_id)
@@ -216,6 +230,12 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
             prune_reliable_fragments(mut inbox, i)
             released
         },
+        .HeartbeatFrag(beat) => {
+            if !route.topic_fragments || inbox.request_backpressure || inbox.expected_replies.is_some() { return }
+            let i = reliable_writer_slot(mut inbox, guid)
+            observe_fragment_heartbeat(mut inbox.writers[i], beat)
+            return
+        },
     }
     if inbox.depth == 0 { return }
     // Each batch is already in writer order; transfer the owned payloads.
@@ -226,6 +246,45 @@ priv fn receive_reliable_change(mut inbox: ReliableInbox, sub: bros.rtps.Submess
             related: sample.related,
             payload: std.mem.take(mut sample.payload),
         })
+    }
+}
+
+priv fn observe_fragment_heartbeat(mut writer: ReliableWriter, beat: bros.rtps.HeartbeatFrag) {
+    let count = beat.count.to_u32()
+    if writer.fragment_heartbeat_count is .Some(previous) {
+        let distance = count.wrapping_sub(previous)
+        if distance == 0 || distance >= 0x8000_0000 { return }
+    }
+    writer.fragment_heartbeat_count = .Some(count)
+    let pending = writer.fragment_heartbeats.find_index { value => value.writer_sn == beat.writer_sn }
+    if pending is .Some(i) {
+        writer.fragment_heartbeats[i] = beat
+    } else if writer.fragment_heartbeats.len() < FRAGMENT_HEARTBEATS_PER_WRITER {
+        writer.fragment_heartbeats.push(beat)
+    }
+}
+
+priv fn append_fragment_requests(mut writer: ReliableWriter, fragments: [ReliableAssembly], reader_id: [u8; 4],
+    mut packet: std.bytes.Bytes) fails { std.Malformed } {
+    // Use the receipt state after all submessages have been applied, including
+    // DATA_FRAG, GAP and history changes following HEARTBEAT_FRAG in the packet.
+    let beats = std.mem.take(mut writer.fragment_heartbeats)
+    for beat in beats {
+        if !writer.reader.awaits_fragment(beat.writer_sn) { continue }
+        let index = fragments.find_index { entry =>
+            entry.sequence.guid == writer.guid && entry.sequence.sn == beat.writer_sn
+        }
+        let requested = if index is .Some(i) {
+            fragments[i].assembly.fragment_request(beat.last_fragment_num)?
+        } else {
+            bros.rtps.missing_fragment_request(beat.last_fragment_num)?
+        }
+        let .Some(fragment_number_state) = requested else { continue }
+        writer.nack_frag_count = writer.nack_frag_count.wrapping_add(1)
+        packet.push_bytes(bros.rtps.encode_nack_frag(bros.rtps.NackFrag {
+            reader_id, writer_id: beat.writer_id, writer_sn: beat.writer_sn, fragment_number_state,
+            count: writer.nack_frag_count.to_i32(),
+        }, true)?)
     }
 }
 
@@ -393,6 +452,9 @@ priv fn reliable_writer_slot(mut inbox: ReliableInbox, guid: [u8; 16]) -> u64 {
         if inbox.writers[i].guid == guid { return i }
     }
     let i = inbox.writers.len()
-    inbox.writers.push(ReliableWriter { guid, reader: bros.rtps.ReliableReader.new() })
+    inbox.writers.push(ReliableWriter {
+        guid, reader: bros.rtps.ReliableReader.new(), fragment_heartbeat_count: .None,
+        nack_frag_count: 0, fragment_heartbeats: [],
+    })
     i
 }
