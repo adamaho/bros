@@ -508,11 +508,10 @@ Blood callers can use `bros.rosidl.service_type_hashes` to get the service,
 request, response and event hashes, and `bros.rosidl.action_type_hashes` to get
 the action, goal, result, feedback, send-goal and get-result service hashes
 (including their request, response and event hashes), and the feedback message
-hash. In `--type-hash` mode, root and dependency `.msg` files may use finite
-decimal defaults on scalar `float32` and `float64` fields. The command validates
-the defaults but omits them from the hash as required by REP-2011. Other field
-defaults, non-finite values, and defaults in `.srv` or `.action` payloads are
-unsupported. Binding generation still rejects field defaults. DDS discovery
+hash. The generator preserves scalar boolean, integer and finite floating-point
+defaults in `.msg`, `.srv` and `.action` files. REP-2011 excludes defaults
+from hashes. Other field defaults are unsupported. For `string<=N`, the
+bound counts UTF-8 bytes, excluding the CDR terminator. DDS discovery
 separately advertises [pinned standard hashes](type_hash.blood) by wire
 name. Use those names only for the corresponding Lyrical definitions.
 
