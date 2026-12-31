@@ -237,8 +237,8 @@ Each latency cell shows the run's nearest-rank p50 / p95 / p99 in µs.
 Both revisions received all 16,000 measured samples. The p50 ordering
 changed between rounds for each configuration. At 16 bytes, best-effort
 p99 was higher after the change in rounds 1 and 2 and lower in rounds 3
-and 4. At 4,096 bytes, best-effort p99 was lower after the change in all
-four rounds.
+and 4. In all four rounds, reliable 16-byte p95 rose and best-effort
+4,096-byte p99 fell.
 
 Other Blood validation jobs were present at trial starts, and other Blood
 builds were observed at the start of both executions in the last reliable
