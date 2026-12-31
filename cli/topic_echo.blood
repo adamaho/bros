@@ -7,8 +7,9 @@ priv const ECHO_TIMEOUT_NS: u64 = 10_000_000_000
 priv const ECHO_POLL_NS: u64 = 10_000_000
 
 priv struct EchoOutput {
-    field: Option<str>,
-    no_arr: bool,
+    field: Option<str> = .None,
+    no_arr: bool = false,
+    raw: bool = false,
 }
 
 priv fn typed_topic_action(type_name: str) -> Option<Action> {
@@ -27,15 +28,8 @@ priv fn typed_topic_action(type_name: str) -> Option<Action> {
     }
 }
 
-priv fn echo_with_field(action: Action, type_name: str, field: Option<str>) -> Action
+priv fn echo_with_field(action: Action, type_name: str, path: str) -> Action
     fails { UsageError, TopicFieldError } {
-    if !(action is .EchoOdometry(.None) || action is .EchoTwist(.None) || action is .EchoTwistStamped(.None) ||
-        action is .EchoLaserScan(LaserScanEcho { field: .None, .. }) || action is .EchoClock(.None) ||
-        action is .EchoJointState(JointStateEcho { field: .None, .. }) || action is .EchoScalar(_, false) ||
-        action is .DiscoverEcho { output: EchoOutput { field: .None, .. }, .. }) {
-        fail UsageError { message: "unexpected or repeated option: --field" }
-    }
-    let .Some(path) = field else { fail UsageError { message: "--field requires a field path" } }
     match action {
         .EchoScalar(kind, _) => {
             validate_scalar_echo_field(kind, type_name, path)?
@@ -47,9 +41,6 @@ priv fn echo_with_field(action: Action, type_name: str, field: Option<str>) -> A
         .EchoLaserScan(scan) => .EchoLaserScan(LaserScanEcho { field: .Some(parse_laser_scan_field(path)?), ..scan }),
         .EchoClock(_) => .EchoClock(.Some(parse_clock_field(path)?)),
         .EchoJointState(joints) => .EchoJointState(JointStateEcho { field: .Some(parse_joint_state_field(path)?), ..joints }),
-        .DiscoverEcho { output, adapt_qos } => {
-            .DiscoverEcho { output: EchoOutput { field: .Some(path.clone()), ..output }, adapt_qos }
-        },
         _ => fail UsageError { message: "unexpected or repeated option: --field" },
     }
 }
@@ -58,16 +49,20 @@ priv fn echo_without_arrays(action: Action) -> Action fails { UsageError } {
     match action {
         .EchoLaserScan(LaserScanEcho { field, no_arr: false }) => .EchoLaserScan(LaserScanEcho { field, no_arr: true }),
         .EchoJointState(JointStateEcho { field, no_arr: false }) => .EchoJointState(JointStateEcho { field, no_arr: true }),
-        .DiscoverEcho { output: EchoOutput { field, no_arr: false }, adapt_qos } =>
-            .DiscoverEcho { output: EchoOutput { field: field.clone(), no_arr: true }, adapt_qos },
         _ => fail UsageError { message: "unexpected or repeated option: --no-arr" },
     }
 }
 
 priv fn parse_echo_action(type_name: str, output: EchoOutput) -> Option<Action>
     fails { UsageError, TopicFieldError } {
+    if output.raw {
+        let _ = bros.dds.type_to_dds(type_name) catch {
+            _ => fail UsageError { message: "invalid ROS message type '$type_name'" },
+        }
+        return .Some(.EchoRaw(type_name.clone()))
+    }
     let .Some(action) = typed_topic_action(type_name) else { return .None }
-    if output.field.is_some() { action = echo_with_field(action, type_name, output.field)? }
+    if output.field is .Some(path) { action = echo_with_field(action, type_name, path)? }
     if output.no_arr { action = echo_without_arrays(action)? }
     .Some(action)
 }
@@ -99,19 +94,58 @@ priv fn discover_topic_echo(command: TopicCommand, domain: u32, timer: std.time.
 priv fn echo<M: bros.Message>(topic: str, qos: bros.QoS, timer: std.time.Timer, format: (M) -> str fails E)
     needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, E } {
-    let node = bros.Node.new(ECHO_NODE, "/")?
-    let subscription = node.create_subscription<M>(topic, qos)?
-    defer subscription.destroy()?
+    let expanded = bros.expand_topic_name(topic, ECHO_NODE, "/")?
+    bros.validate_full_topic_name(expanded)?
+    let config = bros.EndpointConfig { topic: move expanded, type_name: M.type_name(), qos }
+    echo_sample(config, timer) { payload => format(M.decode(payload)?)? }?
+}
+
+priv fn echo_sample(config: bros.EndpointConfig, timer: std.time.Timer, format: ([u8]) -> str fails E)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.TransportError, std.sys.IoError, E } {
+    let owner = bros.EndpointOwner { name: ECHO_NODE, node_namespace: "/" }
+    let id = bros.Transport.subscribe(config, .Some(owner))?
+    defer bros.Transport.unsubscribe(id)?
 
     while timer.elapsed_ns() < ECHO_TIMEOUT_NS {
-        let sample = subscription.take()?
+        let sample = bros.Transport.take(id)?
         let remaining = ECHO_TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
         if remaining == 0 { break }
-        if sample is .Some(message) {
-            std.sys.Stdio.write_out(format(message)?)?
+        if sample is .Some(payload) {
+            std.sys.Stdio.write_out(format(payload)?)?
             return
         }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(ECHO_POLL_NS, remaining)))
     }
-    fail std.sys.IoError { kind: .TimedOut, path: "waiting for a sample on $topic" }
+    fail std.sys.IoError { kind: .TimedOut, path: "waiting for a sample on ${config.topic}" }
+}
+
+// Lyrical prints the bytes representation directly, bypassing YAML truncation.
+priv fn raw_echo_text(payload: [u8]) -> str fails { std.Malformed } {
+    let has_single_quote = std.bytes.find_byte_opt(payload, '\'').is_some()
+    let has_double_quote = std.bytes.find_byte_opt(payload, '"').is_some()
+    let quote: u8 = if has_single_quote && !has_double_quote { '"' } else { '\'' }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('b')
+    out.push_byte(quote)
+    for byte in payload {
+        match byte {
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ if byte == quote || byte == '\\' => {
+                out.push_byte('\\')
+                out.push_byte(byte)
+            },
+            _ if byte >= ' ' && byte <= '~' => out.push_byte(byte),
+            _ => {
+                out.push_str("\\x")
+                out.push_byte(std.enc.hex_digit_lower(byte.to_u64() / 16))
+                out.push_byte(std.enc.hex_digit_lower(byte.to_u64() % 16))
+            },
+        }
+    }
+    out.push_byte(quote)
+    out.push_str("\n---\n")
+    out.to_str()?
 }

@@ -9,6 +9,7 @@ blood build bros_cli.main -o .blood/bros
 
 ```sh
 .blood/bros topic echo /chatter --once
+.blood/bros topic echo /chatter std_msgs/msg/String --raw --once
 .blood/bros topic echo /odom --once --field pose.pose.position.x
 .blood/bros topic echo /cmd_vel geometry_msgs/msg/TwistStamped --once --field twist.angular.z
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --no-arr --peer-slot 1
@@ -32,6 +33,14 @@ also accepts relative names and allows two seconds for discovery. It exits 1
 if no type is discovered, the type is unsupported, or endpoints advertise
 multiple types. Pass an explicit type with a fully qualified name to skip type
 discovery or select a type on an ambiguous topic.
+
+`echo --raw --once` accepts explicit or discovered ROS message types without
+requiring Blood message bindings. It prints the received serialized bytes,
+including the CDR encapsulation and any received padding, using Lyrical's
+`b'...'` representation followed by `---` on its own line. Like stock
+Lyrical, raw echo prints the entire sample even with `--truncate-length` (`-l`)
+or `--full-length` (`-f`). `--raw` cannot be combined with `--field` or
+`--no-arr`.
 
 By default, `pub` uses reliable, volatile KeepLast QoS with depth 10,
 matching Lyrical. To request the earlier publisher behavior, pass

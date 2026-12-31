@@ -92,3 +92,70 @@ test "topic echo only waits for a sample within the remaining overall budget" {
         assert timer.elapsed_ns() == ECHO_TIMEOUT_NS
     }
 }
+
+test "raw topic echo accepts explicit and discovered types with existing QoS and slots" {
+    let explicit = parse_topic_command(["topic", "echo", "/probe", "example_msgs/msg/Reading",
+        "--raw", "--once", "-l", "0", "-f", "--qos-depth", "3", "--peer-slot", "1"])?
+    assert explicit.action is .EchoRaw("example_msgs/msg/Reading")
+    assert explicit.qos.reliability is .BestEffort && explicit.qos.depth == 3
+    assert explicit.local_slot == 0 && explicit.peer_slot == 1
+
+    let writer = query_endpoint("rt/probe", "example_msgs::msg::dds_::Reading_", 1, 0x03)
+    writer.reliability = .Reliable
+    writer.durability = .TransientLocal
+    let inferred = parse_topic_command(["topic", "echo", "probe", "--once", "--raw"])?
+    let resolved = resolve_topic_echo(inferred, [writer.clone()])?
+    assert resolved.topic == "/probe" && resolved.action is .EchoRaw("example_msgs/msg/Reading")
+    assert resolved.qos.reliability is .Reliable && resolved.qos.durability is .TransientLocal
+    let missing: Option<TopicCommand> = try resolve_topic_echo(inferred, [])
+    let ambiguous: Option<TopicCommand> = try resolve_topic_echo(inferred, [writer.clone(),
+        query_endpoint("rt/probe", "std_msgs::msg::dds_::String_", 2, 0x03)])
+    assert missing.is_none() && ambiguous.is_none()
+
+    let overridden = parse_topic_command(["topic", "echo", "/probe", "--once", "--raw", "--qos-depth", "2"])?
+    let custom = resolve_topic_echo(overridden, [writer])?
+    assert custom.qos.reliability is .BestEffort && custom.qos.durability is .Volatile && custom.qos.depth == 2
+}
+
+test "raw topic echo rejects conflicting and malformed flags before subscription" {
+    let cases: Vec<Vec<str>> = [
+        ["--raw"],
+        ["--raw", "--once", "--raw"],
+        ["--raw", "--once", "--field", "data"],
+        ["--field", "data", "--raw", "--once"],
+        ["--no-arr", "--once", "--raw"],
+        ["--raw", "--once", "--no-arr"],
+        ["--raw", "--once", "--truncate-length"],
+        ["--raw", "--once", "--truncate-length", "-1"],
+        ["--raw", "--once", "-l", "2", "--truncate-length", "3"],
+        ["--raw", "--once", "-f", "--full-length"],
+        ["--once", "--truncate-length", "4"],
+        ["--once", "--full-length"],
+    ]
+    for flags in cases {
+        let args: Vec<str> = ["topic", "echo", "/probe"]
+        for flag in flags { args.push(flag.clone()) }
+        assert (try parse_topic_command(args)).is_err()
+    }
+    assert (try parse_topic_command(["topic", "echo", "/probe", "invalid", "--once", "--raw"])).is_err()
+    assert (try parse_topic_command(["topic", "pub", "/probe", "std_msgs/msg/Int8", "--times", "1", "--raw"])).is_err()
+}
+
+test "raw topic echo prints exactly one opaque sample with stock escaping and padding" {
+    provide { bros.Transport.Memory, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(2) }
+        let config = bros.EndpointConfig {
+            topic: "/probe", type_name: "std_msgs/msg/UInt8MultiArray", qos, raw_payload: true,
+        }
+        let pub_id = bros.Transport.advertise(config)?
+        let payload = b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x00\x00\t\n\r\x1f \"'A\\~\x7f\x80\xff\x00\x00"
+        bros.Transport.publish(pub_id, payload)?
+        bros.Transport.publish(pub_id, b"second sample")?
+        echo_sample(config, std.time.Timer.start(), raw_echo_text)?
+        assert std.sys.Stdio.Capture.stdout_text()? ==
+            "b'\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x0e\\x00\\x00\\x00\\x00\\t\\n\\r\\x1f \"\\'A\\\\~\\x7f\\x80\\xff\\x00\\x00'\n---\n"
+    }
+    assert raw_echo_text(b"a'b")? == "b\"a'b\"\n---\n"
+    let long_payload: Vec<u8> = Vec.filled(160, 'x')
+    assert raw_echo_text(long_payload)? == "b'${std.text.repeat("x", 160)}'\n---\n"
+}
