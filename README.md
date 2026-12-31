@@ -168,8 +168,8 @@ four 0.5 m sides, turns 90° at each corner, then checks that the robot
 has stopped at its starting pose. Missing feedback triggers a stop.
 
 The [Burger route example](examples/burger_route/README.md) plans around a
-virtual occupied cell in the room map, follows the detour using odometry,
-and verifies that the simulated drive stops at the goal.
+solid obstacle in the room map, follows the detour using odometry, and
+verifies that the simulated drive stops at the goal.
 
 ### Drive the simulator over DDS without ROS
 
@@ -250,6 +250,13 @@ known room geometry at 5 cm resolution with one occupied border cell
 outside each wall. `/points` is a best-effort `sensor_msgs/msg/PointCloud2`
 in the scanner frame, with packed XYZ coordinates for valid beams.
 The two flags work independently. The default run omits both topics.
+
+Add `--obstacle` to `burger_udp` to put a 5 cm square in column 45,
+row 41 of the room grid, about 20 cm ahead of the initial pose.
+The drive, lidar, optional map and projected points share its bounds.
+The circular footprint blocks forward motion about 10 cm from the
+starting pose. Rotation remains possible. This changes the simulator
+only; the standalone map and planning servers still use the empty room.
 
 For additional point fields, use
 [`bros.laser_geometry.project_laser_with_options`](laser_geometry/project_laser_with_options.blood).

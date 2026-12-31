@@ -14,13 +14,12 @@ goal and faces +X. Two Blood nodes exchange `/odom` and bounded
 `geometry_msgs/msg/TwistStamped` commands on `/cmd_vel` over
 `Transport.Memory`, at 20 ms simulated intervals.
 
-The virtual cell is a planning obstacle only. It is not added to the
-simulator's physical room or lidar model, and the example does not use
-sensor data to detect it. The example checks the complete planned segments
-against the inflated cell, including both links between exact endpoints
-and snapped centers. Each simulated command is either straight motion
-or an in-place turn, so the same continuous check covers every actual
-step before it is applied. The simulated drive separately handles walls.
+The planner and simulated drive share the occupied cell's bounds. The
+example checks every planned segment, including both links between exact
+endpoints and cell centers. The drive checks the swept footprint on each
+step. If a collision blocks translation, the controller detects the
+velocity mismatch in odometry and stops. The route uses a known map;
+it does not rely on lidar to detect obstacles.
 
 On completion or failure, the controller sends zero and checks the next
 odometry sample for unchanged pose and zero twist. If stop delivery

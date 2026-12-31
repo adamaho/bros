@@ -26,8 +26,8 @@ priv fn DriveCommand.velocity(command: DriveCommand, elapsed_ns: u64) -> (f64, f
     if elapsed_ns < command.expires_ns { (command.linear, command.angular) } else { (0.0, 0.0) }
 }
 
-priv fn simulate(publish_map: bool, publish_points: bool) -> str needs { bros.Transport, std.sys.Clock } fails {
-    bros.NameError, bros.TransportError, std.Malformed, std.Overflow, bros.sim.RoomDriveError,
+priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool = false) -> str needs { bros.Transport, std.sys.Clock } fails {
+    bros.NameError, bros.TransportError, std.Malformed, std.Overflow, bros.sim.RoomDriveError, bros.sim.RoomObstacleError,
 } {
     let robot = bros.Node.new("burger", "/")?
     let command_sub = robot.create_subscription<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", bros.QoS.keep_last(1))?
@@ -64,9 +64,12 @@ priv fn simulate(publish_map: bool, publish_points: bool) -> str needs { bros.Tr
 
     static_tf.send_transforms(bros.sim.fixed_transforms())?
     description.publish(bros.sim.robot_description())?
-    if map is .Some(publisher) {
+    let obstacles: Vec<bros.sim.RoomObstacle> = []
+    if publish_map || obstacle {
         let start = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
-        publisher.publish(bros.sim.room_map(start))?
+        let grid = bros.sim.room_map(start)
+        if obstacle { obstacles.push(bros.sim.RoomObstacle.add_cell(mut grid, 45, 41)?) }
+        if map is .Some(publisher) { publisher.publish(grid)? }
     }
 
     let timer = std.time.Timer.start()
@@ -82,7 +85,7 @@ priv fn simulate(publish_map: bool, publish_points: bool) -> str needs { bros.Tr
             command.update(message.twist.linear.x, message.twist.angular.z, elapsed)
         }
         let (linear, angular) = command.velocity(elapsed)
-        drive.step_in_room(linear, angular)?
+        drive.step_with_obstacles(linear, angular, obstacles)?
         let stamp = clock.step(STEP_NS)?
         let state = drive.odometry(stamp)
         velocity = (state.twist.twist.linear.x, state.twist.twist.angular.z)
@@ -93,7 +96,9 @@ priv fn simulate(publish_map: bool, publish_points: bool) -> str needs { bros.Tr
         steps += 1
         if steps % SCAN_STEPS == 0 {
             // The scanner's fixed offset is vertical; use the drive's XY pose.
-            let sample = bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp)
+            let sample = if obstacle {
+                bros.sim.room_scan_with_obstacles(drive.x, drive.y, drive.yaw, stamp, obstacles)?
+            } else { bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp) }
             scan.publish(sample)?
             if points is .Some(publisher) {
                 publisher.publish(bros.laser_geometry.project_laser(sample)?)?
@@ -114,13 +119,15 @@ pub fn main() -> u8 {
         let publish_map = false
         let publish_points = false
         let multi_peer = false
+        let obstacle = false
         for arg in std.os.args() {
             match arg {
                 "--map" if !publish_map => publish_map = true,
                 "--points" if !publish_points => publish_points = true,
                 "--multi-peer" if !multi_peer => multi_peer = true,
+                "--obstacle" if !obstacle => obstacle = true,
                 _ => {
-                    std.sys.Stdio.eprintln("Usage: burger_udp [--map] [--points] [--multi-peer]")
+                    std.sys.Stdio.eprintln("Usage: burger_udp [--map] [--points] [--multi-peer] [--obstacle]")
                     return 2
                 },
             }
@@ -128,11 +135,11 @@ pub fn main() -> u8 {
         try {
             if multi_peer {
                 provide { bros.dds.MultiLoopback(0, 1, [0, 2]) } {
-                    std.sys.Stdio.write_out(simulate(publish_map, publish_points)?)?
+                    std.sys.Stdio.write_out(simulate(publish_map, publish_points, obstacle)?)?
                 }
             } else {
                 provide { bros.dds.SharedLoopback(0, 1, 0) } {
-                    std.sys.Stdio.write_out(simulate(publish_map, publish_points)?)?
+                    std.sys.Stdio.write_out(simulate(publish_map, publish_points, obstacle)?)?
                 }
             }
             0
