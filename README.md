@@ -10,8 +10,9 @@ through May 2031). This is a proposed baseline, not a support claim.
 ## Definition of done
 
 Completion requires both the ROS 2 stack below and a **ground-up replacement
-for RViz**. Build the visualization application in Blood with
-[anomalyco/blood-web](https://github.com/anomalyco/blood-web). Give it an
+for RViz**. Use [Blood UI](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui)
+for the native workspace and [blood-web](https://github.com/anomalyco/blood-web)
+for the browser. Share scene data and interaction logic in Blood. Give it an
 original visual identity and interaction design, with the robot scene taking
 priority. Preserve existing RViz workflows, configuration and extension
 contracts. Track each compatibility gap until it has a passing test.

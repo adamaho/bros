@@ -6,6 +6,7 @@ contracts. Use Blood services and layers for injectable dependencies.
 Use stock ROS only as an external reference or test peer.
 Run Blood commands sequentially within each checkout, including `blood lint`.
 Integrate reviewed changes directly on dev. No pull requests.
-The definition of done includes the complete RViz rewrite in anomalyco/blood-web
-with an original design. Author application code in Blood. Keep browser runtime
+The definition of done includes the complete RViz rewrite in Blood UI (native)
+and anomalyco/blood-web (browser) with an original design. See RVIZ.md.
+Author application code in Blood. Keep browser runtime
 adapters in the upstream framework. Verify visualization and ROS behavior together.

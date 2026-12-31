@@ -47,8 +47,13 @@ the [default workspace][default].
 ## Release gates
 
 - **Blood implementation.** Build the app, renderer, ROS integration,
-  extension API, tests and generators in Blood using experimental
-  [`anomalyco/blood-web`](https://github.com/anomalyco/blood-web). Pin the
+  extension API, tests and generators in Blood. Use the official
+  [Blood UI toolkit](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui)
+  for the native workspace and experimental
+  [`anomalyco/blood-web`](https://github.com/anomalyco/blood-web) for the
+  browser. Share the scene model, transforms, selection and command logic.
+  Exercise the same fixtures and operator actions on both surfaces. Isolate
+  platform access in the UI packages, outside the ROS library. Pin the
   framework and Blood toolchain; disclose which framework-owned JavaScript
   runtime bundles and browser adapters ship, and use them from the pinned
   revision. No bros-authored JavaScript/TypeScript or native app shims,
@@ -99,13 +104,14 @@ the [default workspace][default].
 - **Release evidence.** Publish a pass/fail matrix for every inventory entry
   and gate, with reproducible configs, fixtures, commands and results. Run
   live Lyrical peers and replay a representative robot bag with simulated
-  time, TF, maps, images/clouds and markers. Compare both implementations
-  under matched workloads; record hardware, browser and revisions, workload
+  time, TF, maps, images/clouds and markers. Compare native Blood UI and
+  browser blood-web separately against stock RViz under matched workloads.
+  Record hardware, browser where applicable, revisions, workload
   rates/scene sizes, frame-time percentiles, message-to-render latency, CPU,
   memory and dropped data. Meet published performance budgets set before
   measurement for startup, sustained load and interaction responsiveness.
   Include matched scene captures and workflow recordings. Require human
-  sign-off in the running app on rendering fidelity and that the new design
+  sign-off for each running target on rendering fidelity and that the new design
   makes the common workflows clearer and easier than stock.
 
 [rviz]: https://github.com/ros2/rviz/tree/4644b8662a9b043b30b480f3260c45fbe08a1d42
