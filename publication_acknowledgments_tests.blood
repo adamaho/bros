@@ -2,7 +2,7 @@ namespace bros
 
 priv fn check_memory_ack_wait()
     needs { Transport, PublicationAcknowledgments, std.sys.Clock, std.r#test.Asserts }
-    fails { NameError, TransportError, std.Overflow, std.Malformed } {
+    fails { NameError, TransportError, std.Overflow, std.Malformed, std.tasks.Cancelled } {
     let node = Node.new("ack_test", "/")?
     for qos in [QoS.default(), QoS.sensor_data()] {
         let publisher = node.create_publisher<bros.std_msgs.msg.String>("acked", qos)?
@@ -14,7 +14,139 @@ priv fn check_memory_ack_wait()
         assert std.sys.Clock.now() == start
         assert reader.take()? is .Some(sample) && sample.data == "unread"
         publisher.destroy()?
-        assert (try publisher.wait_for_all_acked()) is .Err(TransportError.UnknownPublisher)
+        assert try {
+            let _ = publisher.wait_for_all_acked()?
+            false
+        } catch {
+            TransportError.UnknownPublisher => true,
+            _ => ?,
+        }
+    }
+}
+
+priv layer DelayedAckCheck(acked: bool, cancel: bool, source: std.tasks.CancelSource): PublicationAcknowledgments
+    needs { std.sys.Clock.TestControl } {
+    fn all_acked(_id: PublisherId) -> bool {
+        std.sys.Clock.Test.advance(std.time.millis(2))
+        if cancel { source.cancel() }
+        acked
+    }
+}
+
+priv layer RejectAckDeadlinePoll: Transport needs { Transport } {
+    fn poll() { assert false }
+    ..
+}
+
+test "publisher acknowledgment wait checks cancellation and deadline after the initial status" {
+    provide { std.sys.Clock.Test, Transport.Memory } {
+        let node = Node.new("ack_test", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("acked", QoS.default())?
+        defer publisher.destroy()?
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        provide { RejectAckDeadlinePoll } {
+            for acked in [true, false] {
+                provide { DelayedAckCheck(acked, false, source) } {
+                    assert !publisher.wait_for_all_acked(std.time.millis(1))?
+                }
+            }
+            provide { DelayedAckCheck(true, true, source) } {
+                assert try {
+                    let _ = publisher.wait_for_all_acked_cancelable(std.time.millis(1), source)?
+                    false
+                } catch {
+                    std.tasks.Cancelled {} => true,
+                    _ => ?,
+                }
+            }
+        }
+    }
+}
+
+priv layer PendingPublicationAcks: PublicationAcknowledgments {
+    fn all_acked(_id: PublisherId) -> bool { false }
+}
+
+priv layer ObservePublicationScopeSleep(sleeping: std.tasks.CancelSource): std.sys.Clock
+    needs { std.sys.Clock.TestControl, std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        assert !sleeping.is_cancelled()
+        std.sys.Clock.Test.advance(duration)
+        sleeping.cancel()
+        provide { std.sys.Clock.Live } {
+            for _ in 0..2_000 {
+                if std.tasks.scope_cancelled() { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        assert std.tasks.scope_cancelled()
+    }
+}
+
+priv fn publication_wait_cancelled(publisher: Publisher<bros.std_msgs.msg.String>, explicit: bool,
+    source: std.tasks.CancelSource, timeout: std.time.Duration)
+    -> bool needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError } {
+    try {
+        let _ = if explicit {
+            publisher.wait_for_all_acked_cancelable(timeout, source)?
+        } else {
+            publisher.wait_for_all_acked(timeout)?
+        }
+        false
+    } catch {
+        std.tasks.Cancelled {} => true,
+        _ => ?,
+    }
+}
+
+priv fn publication_wait_cancelled_on_wake(explicit: bool, explicit_source: std.tasks.CancelSource,
+    sleeping: std.tasks.CancelSource) -> bool
+    needs { std.sys.Clock, std.sys.Clock.TestControl } fails { NameError, TransportError } {
+    provide { Transport.Memory } {
+        let node = Node.new("ack_test", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("acked", QoS.default())?
+        defer publisher.destroy()?
+        let start = std.sys.Clock.now()
+        let cancelled = provide { PendingPublicationAcks, ObservePublicationScopeSleep(sleeping) } {
+            publication_wait_cancelled(publisher, explicit, explicit_source, std.time.millis(-1))?
+        }
+        cancelled && std.sys.Clock.now() - start == 1_000_000
+    }
+}
+
+test "publisher acknowledgment waits honor ambient scope cancellation before work and while asleep" {
+    provide { std.sys.Clock.Test, Transport.Memory, std.tasks.PoolTasks } {
+        let node = Node.new("ack_test", "/")?
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("acked", QoS.default())?
+        defer publisher.destroy()?
+        let explicit_source = std.tasks.CancelSource.new()
+        defer explicit_source.close()
+        scope {
+            std.tasks.scope_token().cancel()
+            for explicit in [false, true] {
+                assert publication_wait_cancelled(publisher, explicit, explicit_source, std.time.millis(0))?
+            }
+        }
+        for explicit in [false, true] {
+            let sleeping = std.tasks.CancelSource.new()
+            defer sleeping.close()
+            scope {
+                let waiter = fork {
+                    provide { std.sys.Clock.Test } {
+                        publication_wait_cancelled_on_wake(explicit, explicit_source, sleeping) ?? false
+                    }
+                }
+                let entered_sleep = sleeping.token().wait_timeout(2_000_000_000)
+                std.tasks.scope_token().cancel()
+                assert std.tasks.Task.join(move waiter) is .Ok(true)
+                assert entered_sleep
+            }
+            assert !explicit_source.is_cancelled()
+        }
     }
 }
 

@@ -178,6 +178,35 @@ test "DDS multi writer bounds fanout to 32 readers across prefixes" {
     }
 }
 
+test "DDS topic acknowledgment wait reports untracked reliable matches and recovers after disposal" {
+    let config = session_config()
+    config.qos.reliability = .Reliable
+    let session = new_shared_session([1; 12], 100, 0, 1, config, [0, 0, 17, 3])?
+    let prefixes: [[u8; 12]; 2] = [[2; 12], [3; 12]]
+    let peers: Vec<Peer> = []
+    for prefix in prefixes {
+        let endpoints: Vec<bros.rtps.SedpEndpoint> = []
+        for i in 1..=17 {
+            let guid = packet_guid(prefix, [0, 0, i.to_u8(), 4])
+            endpoints.push(session_test_endpoint(guid, 7411, .Reliable))
+        }
+        let peer = multi_writer_test_peer(session, prefix, endpoints)?
+        reconcile_multi_match(mut session, prefix, peer, [])
+        peers.push(move peer)
+    }
+    assert acknowledged_reader_count(peers[0]) + acknowledged_reader_count(peers[1]) == 34
+    let .Some(writer) = session.writer else { assert false }
+    assert writer.readers.len() == 32
+    assert (try topic_all_acked(session, .Some(peers))) is .Err(bros.TransportError.Backend { .. })
+
+    let retired: Vec<[u8; 16]> = [peers[1].endpoints()[0].endpoint_guid, peers[1].endpoints()[1].endpoint_guid]
+    let remaining = multi_writer_test_peer(session, prefixes[1], peers[1].endpoints()[2..])?
+    reconcile_multi_match(mut session, prefixes[1], remaining, retired)
+    peers[1] = move remaining
+    assert acknowledged_reader_count(peers[0]) + acknowledged_reader_count(peers[1]) == 32
+    assert topic_all_acked(session, .Some(peers))?
+}
+
 test "DDS multi writer rotates best-effort readers within the shared fanout budget" {
     provide { std.sys.Net.Live, std.sys.Clock.Fixed } {
         let tx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?

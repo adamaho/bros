@@ -290,44 +290,55 @@ pub fn Publisher.subscription_count<M: Message>(publisher: Publisher<M>)
 /// Disconnected readers and samples removed from history no longer hold up the wait.
 /// Best-effort publishers complete immediately. Zero checks without sleeping;
 /// a negative timeout waits indefinitely. Return false when the monotonic timeout expires.
+/// Cancellation of the current task scope fails with std.tasks.Cancelled.
 pub fn Publisher.wait_for_all_acked<M: Message>(publisher: Publisher<M>,
     timeout: std.time.Duration = std.time.Duration { ns: -1 }) -> bool
-    needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError } {
-    wait_for_publication_acks(publisher.id, timeout) { }?
+    needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, std.tasks.Cancelled } {
+    wait_for_publication_acks(publisher.id, timeout, std.tasks.scope_cancelled)?
 }
 
-/// Like wait_for_all_acked, with cancellation checked before polling and after
-/// each poll or sleep. Cancellation fails with std.tasks.Cancelled.
+/// Like wait_for_all_acked, also observing an explicit cancellation source.
+/// Either cancellation takes precedence over acknowledgment and timeout.
 pub fn Publisher.wait_for_all_acked_cancelable<M: Message>(publisher: Publisher<M>,
     timeout: std.time.Duration, cancellation: std.tasks.CancelSource) -> bool
     needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, std.tasks.Cancelled } {
-    wait_for_publication_acks(publisher.id, timeout) {
-        if cancellation.is_cancelled() { fail std.tasks.Cancelled {} }
-    }?
+    wait_for_publication_acks(publisher.id, timeout, || cancellation.is_cancelled() || std.tasks.scope_cancelled())?
 }
 
-priv fn wait_for_publication_acks(id: PublisherId, timeout: std.time.Duration, check_cancellation: () -> () fails E)
-    -> bool needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, E } {
-    check_cancellation()?
-    let start = std.sys.Clock.now()
-    if PublicationAcknowledgments.all_acked(id)? { return true }
+priv fn wait_for_publication_acks(id: PublisherId, timeout: std.time.Duration, cancelled: () -> bool)
+    -> bool needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, std.tasks.Cancelled } {
+    if cancelled() { fail std.tasks.Cancelled {} }
+    let start = if timeout.ns > 0 { std.sys.Clock.now() } else { 0u64 }
+    let initial = try PublicationAcknowledgments.all_acked(id)
+    let elapsed = if timeout.ns > 0 { std.sys.Clock.now().saturating_sub(start) } else { 0u64 }
+    if cancelled() { fail std.tasks.Cancelled {} }
+    let acked = initial?
+    if timeout.ns > 0 {
+        let limit = timeout.ns.to_u64()
+        if elapsed > limit || (elapsed == limit && !acked) { return false }
+    }
+    if acked { return true }
     loop {
-        Transport.poll()?
-        check_cancellation()?
-        let acked = PublicationAcknowledgments.all_acked(id)?
+        let progress = try Transport.poll()
+        if cancelled() { fail std.tasks.Cancelled {} }
+        progress?
+        let status = try PublicationAcknowledgments.all_acked(id)
+        let elapsed = if timeout.ns > 0 { std.sys.Clock.now().saturating_sub(start) } else { 0u64 }
+        if cancelled() { fail std.tasks.Cancelled {} }
+        let acked = status?
         if timeout.ns == 0 { return acked }
         let remaining = 1_000_000u64
         if timeout.ns > 0 {
             let limit = timeout.ns.to_u64()
-            let elapsed = std.sys.Clock.now().saturating_sub(start)
             if elapsed > limit { return false }
             if acked { return true }
             if elapsed == limit { return false }
             remaining = std.num.min(remaining, limit - elapsed)
         } else if acked { return true }
         std.sys.Clock.sleep(std.time.nanos(remaining))
-        check_cancellation()?
-        if timeout.ns > 0 && std.sys.Clock.now().saturating_sub(start) > timeout.ns.to_u64() { return false }
+        let expired = timeout.ns > 0 && std.sys.Clock.now().saturating_sub(start) > timeout.ns.to_u64()
+        if cancelled() { fail std.tasks.Cancelled {} }
+        if expired { return false }
     }
 }
 

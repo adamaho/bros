@@ -718,6 +718,32 @@ an ordinary `HEARTBEAT` can still trigger whole-sample repair. The
 check ordered delivery through both paths. Service requests and replies
 still need to fit in a single datagram.
 
+**Wait for publisher acknowledgments**
+
+Call `publisher.wait_for_all_acked(timeout)` after publishing to check whether
+the currently matched reliable readers have acknowledged the samples still in
+the writer's history. Like Lyrical Fast DDS, the wait uses the live reader set:
+concurrent publishes and newly matched transient-local readers can add work.
+Disconnected readers and samples removed by eviction or lifespan expiry no
+longer hold up the wait. A `true` result does not prove that the application
+took any sample, or that a reader received a sample that was evicted.
+
+A zero timeout checks without sleeping. A positive timeout uses the injected
+monotonic clock and returns `false` on expiry. A negative timeout (the default)
+waits indefinitely. Both wait methods report `std.tasks.Cancelled` if the
+current task scope is cancelled; `publisher.wait_for_all_acked_cancelable(timeout, source)`
+also observes an explicit cancellation source. Cancellation takes precedence
+over completion and timeout. Best-effort publishers and in-memory transports
+have no pending acknowledgments.
+
+The wait polls the transport for discovery and repairs, but does not wait for a
+match to appear: no matched reliable readers means nothing is pending. With
+dynamic `MultiLoopback`, drive `MultiDiscovery.poll_peers` separately to admit
+multicast peers; the wait only advances unicast discovery. DDS tracks up to
+32 reliable readers per writer. A matched reliable reader without a tracked
+route makes the wait fail with `TransportError.Backend`; match counts and
+publication behavior are unchanged.
+
 `SerializedClient.open_owned` and `SerializedServer.open_owned` advertise
 both service endpoints under one ROS node on a single local DDS participant.
 Pass the same remote slot for both legs to talk to a stock participant, or
