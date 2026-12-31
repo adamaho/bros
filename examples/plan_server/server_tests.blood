@@ -78,7 +78,17 @@ test "GetPlan returns an empty odom path for invalid tolerance or endpoints" {
     assert respond(grid, request).plan.poses.is_empty()
 }
 
-test "Blood peer receives a typed GetPlan reply after a malformed request is discarded" {
+priv fn match_client(mut server: Server, mut client: bros.services.SerializedClient)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl } fails { bros.services.Error } {
+    for _ in 0..8 {
+        let _ = server.poll()?
+        if client.poll()? { return }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+    }
+    fail .Unavailable
+}
+
+test "Blood peer receives a typed GetPlan reply after eight malformed requests are discarded" {
     provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
         let domain: u32 = 193
         let server = Server.open(domain, true)?
@@ -86,16 +96,15 @@ test "Blood peer receives a typed GetPlan reply after a malformed request is dis
         let client = bros.services.SerializedClient.open(domain, CLIENT_SLOT, SERVER_SLOT, SERVER_SLOT + 1,
             SERVICE, SERVICE_TYPE, 1)?
         defer client.close()
-        for _ in 0..8 {
-            let _ = server.poll()?
-            if client.poll()? { break }
-            std.sys.Clock.Test.advance(std.time.millis(250))
-        }
+        match_client(mut server, mut client)?
 
-        let malformed = client.send_request([0, 1, 0, 0, 0, 0, 0, 0])?
-        assert server.poll()? == 0
-        assert client.take_response(malformed)?.is_none()
-        assert client.remove_pending_request(malformed)
+        // Fill the server's eight pending slots if malformed request IDs leak.
+        for _ in 0..8 {
+            let malformed = client.send_request([0, 1, 0, 0, 0, 0, 0, 0])?
+            assert server.poll()? == 0
+            assert client.take_response(malformed)?.is_none()
+            assert client.remove_pending_request(malformed)
+        }
 
         let request = bros.nav_msgs.srv.GetPlanRequest {
             start: pose(1.825, 0.025),
@@ -108,5 +117,71 @@ test "Blood peer receives a typed GetPlan reply after a malformed request is dis
         let response = bros.nav_msgs.srv.GetPlanResponse.decode(payload)?
         assert response.plan.header.frame_id == "odom" && response.plan.poses.len() == 2
         assert (response.plan.poses[1].pose.position.x - 1.875).abs() < 1e-6
+    }
+}
+
+priv fn contains_data(bytes: [u8]) -> bool {
+    try {
+        let message = bros.rtps.parse_message(bytes)?
+        while message.next()? is .Some(submessage) {
+            if submessage.id == bros.rtps.DATA { return true }
+        }
+        false
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv layer DropReplySends(port: u16): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if addr.port() == port && contains_data(bytes) { fail std.sys.io(.Invalid, "test reply send failure") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+priv layer BrokenReceive: std.sys.Net needs { std.sys.Net } {
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64)
+        -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "test socket receive failure")
+    }
+    ..
+}
+
+test "GetPlan recovers from an abandoned reply but propagates a request poll failure" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let domain: u32 = 192
+        let server = Server.open(domain, true)?
+        defer server.close()
+        let client = bros.services.SerializedClient.open(domain, CLIENT_SLOT, SERVER_SLOT, SERVER_SLOT + 1,
+            SERVICE, SERVICE_TYPE, 1)?
+        defer client.close()
+        match_client(mut server, mut client)?
+
+        let request = bros.nav_msgs.srv.GetPlanRequest { start: pose(0.0, 0.0), goal: pose(0.05, 0.05) }
+        let payload = request.encode()?
+        let dropped = client.send_request(payload)?
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), CLIENT_SLOT + 1)?
+        provide { DropReplySends(ports.user) } {
+            assert server.poll()? == 0
+            assert server.poll()? == 0
+            assert server.poll()? == 0
+        }
+        assert client.take_response(dropped)?.is_none()
+        assert client.remove_pending_request(dropped)
+        provide { BrokenReceive } {
+            assert (try server.poll()) is .Err(bros.services.Error.Unavailable)
+        }
+        let next = client.send_request(payload)?
+        assert server.poll()? == 1
+        for _ in 0..8 {
+            if client.take_response(next)? is .Some(response) {
+                assert !bros.nav_msgs.srv.GetPlanResponse.decode(response)?.plan.poses.is_empty()
+                return
+            }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+            let _ = server.poll()?
+        }
+        fail bros.services.Error.Unavailable
     }
 }
