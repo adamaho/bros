@@ -40,8 +40,13 @@ call set_parameters_atomically SetParametersAtomically \
   '{parameters: [{name: camera.rate, value: {type: 2, integer_value: 90}}, {name: camera.model, value: {type: 4, string_value: changed}}]}'
 
 sleep 2
-kill -0 "$observer" "$server"
+kill -0 "$observer"
+kill -0 "$server"
 test "$(grep -c '^---$' /tmp/events.yaml)" -eq 3
+test "$(grep -c '^node: /interop/blood_parameters$' /tmp/events.yaml)" -eq 3
+test "$(grep -c '^  sec: 123$' /tmp/events.yaml)" -eq 3
+test "$(grep -c '^  nanosec: 456$' /tmp/events.yaml)" -eq 3
+if grep -Eq 'camera\.model|integer_value: (90|999)$' /tmp/events.yaml; then exit 1; fi
 SH
 ```
 
