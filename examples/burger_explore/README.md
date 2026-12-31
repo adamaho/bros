@@ -498,3 +498,19 @@ failures, ten exhausted the tick budget and two stopped when scans
 invalidated the third route. The benchmark exited 1. All 360 runs,
 including controls, ended at zero twist without a collision veto or drive
 error. These trials vary sensor noise within the same two room layouts.
+
+### Short routes after moving the obstacle
+
+We shifted the moved obstacle's Y interval `[0.24, 0.28]` m by −0.10,
+−0.05, +0.05 and +0.10 m, keeping X at `[−0.36, −0.33]` m. Each
+placement used the four encoder profiles, stationary seeds 101, 2027 and
+8191, and motion seed 541. The longest planned route was 1.00 m, below
+the 2.64 m threshold. No waypoints were skipped. These cases check that
+enabling shortcuts preserves short routes.
+
+Both controllers completed 45/48 cases with identical motion ticks, scans
+and outcomes in every pair. All three failures occurred at −0.10 m. A
+scan invalidated the first route, then replanning reported `NoFrontier`
+once and `StartBlocked` twice. Translation feedback without replanning
+completed 48/48. All 240 runs including controls ended at zero twist
+without a reported collision veto or drive error.
