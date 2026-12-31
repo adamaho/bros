@@ -23,8 +23,9 @@ test "map server surfaces socket failures while polling for requests" {
         let server = bros.services.SerializedServer.open(198, 1, 13, 14, SERVICE, "nav_msgs/srv/GetMap", 1)?
         defer server.close()
         let reply = bros.services.ReplyBuffer.new()
+        let events = MapEvents {}
         provide { FailReceive } {
-            assert (try poll_serving(mut server, mut reply, [])) is .Err(bros.services.Error.Unavailable)
+            assert (try poll_serving(mut server, mut reply, [], mut events)) is .Err(bros.services.Error.Unavailable)
         }
     }
 }
@@ -48,27 +49,62 @@ test "map server abandons an undeliverable response and serves the next call" {
         let reply = bros.services.ReplyBuffer.new()
         let id = client.send_request(request)?
         let ports = bros.addressing.unicast_ports(domain.to_u64(), 14)?
+        let first = client.event_info(id, bros.service_msgs.msg.REQUEST_SENT, stamp)?
         provide { RejectMapReply(ports.user, response.len()) } {
-            for _ in 0..2 {
-                assert poll_serving(mut server, mut reply, response)? == 0
-                assert reply.is_pending()
+            for attempt in 0..3 {
+                let events = MapEvents { enabled: true }
+                assert poll_serving(mut server, mut reply, response, mut events)? == 0
+                assert reply.is_pending() == (attempt < 2)
+                assert events.response.is_none()
+                if attempt == 0 {
+                    let .Some(received) = events.request else {
+                        assert false
+                        return
+                    }
+                    assert received.event_type == bros.service_msgs.msg.REQUEST_RECEIVED
+                    assert received.sequence_number == first.sequence_number
+                    assert received.client_gid == first.client_gid
+                } else {
+                    assert events.request.is_none()
+                }
             }
-            assert poll_serving(mut server, mut reply, response)? == 0
-            assert !reply.is_pending()
         }
-        assert poll_serving(mut server, mut reply, response)? == 0
+        let idle = MapEvents { enabled: true }
+        assert poll_serving(mut server, mut reply, response, mut idle)? == 0
+        assert idle.request.is_none() && idle.response.is_none()
         assert client.take_response(id)?.is_none()
         assert client.remove_pending_request(id)
 
         let next = client.send_request(request)?
-        assert poll_serving(mut server, mut reply, response)? == 1
+        let accepted = MapEvents { enabled: true }
+        provide { RejectMapReply(ports.user, response.len()) } {
+            assert poll_serving(mut server, mut reply, response, mut accepted)? == 0
+        }
+        let .Some(received) = accepted.request else {
+            assert false
+            return
+        }
+        assert accepted.response.is_none()
+        let sent = MapEvents { enabled: true }
+        assert poll_serving(mut server, mut reply, response, mut sent)? == 1
+        assert sent.request.is_none()
+        let .Some(info) = sent.response else {
+            assert false
+            return
+        }
+        assert info.event_type == bros.service_msgs.msg.RESPONSE_SENT
+        assert info.client_gid == received.client_gid
+        assert info.sequence_number == received.sequence_number
+        assert info.sequence_number == next.sequence.to_i64()
         for _ in 0..8 {
             if client.take_response(next)? is .Some(payload) {
                 assert payload == response
                 return
             }
             std.sys.Clock.Test.advance(std.time.millis(250))
-            let _ = poll_serving(mut server, mut reply, response)?
+            let events = MapEvents { enabled: true }
+            let _ = poll_serving(mut server, mut reply, response, mut events)?
+            assert events.request.is_none() && events.response.is_none()
         }
         assert false
     }

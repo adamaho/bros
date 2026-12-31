@@ -5,11 +5,29 @@ priv const SERVICE_TYPE: str = "nav_msgs/srv/GetMap"
 priv const RUN_MS: u64 = 30_000
 priv const POLL_MS: i64 = 10
 priv const MAX_REQUESTS: u64 = 8
+priv const USAGE: str = "Usage: map-server [--blood-peer | --owned | --discover-peers] [--obstacle] [--introspection]\n       --introspection enables peer discovery and metadata-only service events"
 
-priv fn poll_serving(mut server: bros.services.SerializedServer, mut reply: bros.services.ReplyBuffer, response: [u8])
-    -> u64 needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
-    let delivery = if reply.is_pending() {
-        try reply.flush(mut server)
+priv struct MapEvents {
+    enabled: bool = false
+    request: Option<bros.service_msgs.msg.ServiceEventInfo> = .None
+    response: Option<bros.service_msgs.msg.ServiceEventInfo> = .None
+}
+
+priv fn map_event_info(server: bros.services.SerializedServer, id: bros.services.RequestId, event_type: u8)
+    -> Option<bros.service_msgs.msg.ServiceEventInfo> needs { std.sys.Clock } {
+    // Metadata is optional; a timestamp or correlation failure cannot stop the RPC.
+    let result: Option<bros.service_msgs.msg.ServiceEventInfo> = try {
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(std.time.wall_ns())?
+        server.event_info(id, event_type, stamp)?
+    }
+    result
+}
+
+priv fn poll_serving(mut server: bros.services.SerializedServer, mut reply: bros.services.ReplyBuffer, response: [u8],
+    mut events: MapEvents) -> u64 needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    let pending = reply.pending_id()
+    let id = if pending is .Some(id) {
+        id
     } else {
         let incoming = server.take_request() catch { std.Malformed { .. } => .None, _ => ? }
         let .Some(call) = move incoming else { return 0 }
@@ -17,13 +35,36 @@ priv fn poll_serving(mut server: bros.services.SerializedServer, mut reply: bros
             let _ = server.discard_request(call.id)
             return 0
         }
-        try reply.send(mut server, call.id, response.to_vec())
+        if events.enabled {
+            events.request = map_event_info(server, call.id, bros.service_msgs.msg.REQUEST_RECEIVED)
+        }
+        call.id
+    }
+    let sent: Option<bros.service_msgs.msg.ServiceEventInfo> =
+        if events.enabled { map_event_info(server, id, bros.service_msgs.msg.RESPONSE_SENT) } else { .None }
+    let delivery = if pending.is_some() {
+        try reply.flush(mut server)
+    } else {
+        try reply.send(mut server, id, response.to_vec())
     }
     if delivery is .Err(bros.services.Error.Unavailable) { return 0 }
-    delivery?
+    let count = delivery?
+    if count != 0 { events.response = sent }
+    count
 }
 
-priv fn serve(blood_peer: bool, obstacle: bool, owned: bool, discover: bool)
+priv fn publish_map_event(mut server: bros.services.SerializedServer, event: Option<bros.service_msgs.msg.ServiceEventInfo>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let .Some(info) = event else { return }
+    try {
+        let payload = bros.nav_msgs.srv.GetMap_Event { info }.encode()?
+        server.publish_event(payload)?
+    } catch {
+        _ => std.sys.Stdio.eprintln("map-server: could not publish $SERVICE service event"),
+    }
+}
+
+priv fn serve(blood_peer: bool, obstacle: bool, owned: bool, discover: bool, introspection: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc }
     fails { bros.TransportError, bros.services.Error, bros.sim.RoomObstacleError, std.sys.IoError, std.Malformed, std.Overflow } {
     let stamp = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
@@ -33,9 +74,15 @@ priv fn serve(blood_peer: bool, obstacle: bool, owned: bool, discover: bool)
     // The stock Fast DDS caller uses slot 0 for both service legs.
     let (request_slot, reply_slot): (u64, u64) = if blood_peer { (13, 14) } else { (0, 0) }
     let owner = bros.EndpointOwner { name: "map_server", node_namespace: "/" }
-    let server = if discover {
+    let server = if discover || introspection {
+        let event: Option<bros.EndpointConfig> = if introspection {
+            .Some(bros.EndpointConfig {
+                topic: "$SERVICE/_service_event", type_name: bros.nav_msgs.srv.GetMap_Event.type_name(),
+                qos: bros.QoS.keep_last(10),
+            })
+        } else { .None }
         provide { bros.rtps.SpdpSocket.Live } {
-            bros.services.SerializedServer.open_owned_discovered(0, 1, SERVICE, SERVICE_TYPE, MAX_REQUESTS, owner)?
+            bros.services.SerializedServer.open_owned_discovered(0, 1, SERVICE, SERVICE_TYPE, MAX_REQUESTS, owner, event)?
         }
     } else if owned {
         bros.services.SerializedServer.open_owned(0, 1, 0, 0, SERVICE, SERVICE_TYPE, MAX_REQUESTS, owner)?
@@ -48,7 +95,11 @@ priv fn serve(blood_peer: bool, obstacle: bool, owned: bool, discover: bool)
     std.sys.Stdio.write_out("Serving $SERVICE for ${RUN_MS / 1000}s\n")?
     let timer = std.time.Timer.start()
     while timer.elapsed_ms() < RUN_MS {
-        let _ = poll_serving(mut server, mut reply, response)?
+        let events = MapEvents { enabled: introspection }
+        let result = try poll_serving(mut server, mut reply, response, mut events)
+        publish_map_event(mut server, events.request)
+        publish_map_event(mut server, events.response)
+        let _ = result?
         std.sys.Clock.sleep(std.time.millis(POLL_MS))
     }
 }
@@ -59,20 +110,26 @@ pub fn main() -> u8 {
         let owned = false
         let discover = false
         let obstacle = false
+        let introspection = false
         for arg in std.os.args() {
             match arg {
                 "--blood-peer" if !blood_peer && !owned && !discover => blood_peer = true,
                 "--owned" if !owned && !blood_peer && !discover => owned = true,
                 "--discover-peers" if !discover && !blood_peer && !owned => discover = true,
                 "--obstacle" if !obstacle => obstacle = true,
+                "--introspection" if !introspection => introspection = true,
                 _ => {
-                    std.sys.Stdio.eprintln("Usage: map-server [--blood-peer | --owned | --discover-peers] [--obstacle]")
+                    std.sys.Stdio.eprintln(USAGE)
                     return 2
                 },
             }
         }
+        if introspection && (blood_peer || owned) {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
         try {
-            serve(blood_peer, obstacle, owned, discover)?
+            serve(blood_peer, obstacle, owned, discover, introspection)?
             0
         } catch {
             bros.TransportError.Backend { message } => {
