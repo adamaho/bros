@@ -7,6 +7,16 @@ or a `PlanError`. For the ideal Burger room from `bros.sim.room_map`, use
 endpoints in `odom` and a radius of `0.1` m, matching the simulated drive's
 wall clearance. A radius of zero uses point occupancy.
 
+`bros.navigation.plan_with_tolerance(grid, start, goal, footprint_radius,
+tolerance)` has the same validation and path format. If the in-bounds goal
+or its snapped center is blocked and tolerance is finite and positive, the
+same bounded search finds the nearest reachable, footprint-clear center
+within tolerance. Distance is measured in meters in the grid's world XY
+plane, from the original goal position to the center as returned in the
+Path. Ties favor the lowest row-major cell index. If no center qualifies,
+the planner returns `GoalBlocked`. A clear but disconnected goal still
+returns `NoPath`. Nonpositive or nonfinite tolerance uses strict planning.
+
 - Both endpoints must already be in the grid's nonempty frame. No TF lookup
   or time synchronization is performed. The Path and all waypoints copy the
   grid header, including its stamp.
