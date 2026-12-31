@@ -1,0 +1,53 @@
+namespace bros_cli
+
+test "node list accepts bounded fractional discovery times and the stock all flags" {
+    let defaults = parse_node_list(["node", "list"])?
+    assert defaults.spin_ns == 5_000_000_000 && !defaults.include_hidden
+    let custom = parse_node_list(["node", "list", "--all", "--spin-time", "1.25"])?
+    assert custom.spin_ns == 1_250_000_000 && custom.include_hidden
+    assert parse_node_list(["node", "list", "--spin-time", "10", "-a"])?.include_hidden
+    assert parse_node_list(["node", "list", "--spin-time", "0"])?.spin_ns == 0
+}
+
+test "node list rejects unknown, repeated, missing and out-of-range arguments" {
+    assert (try parse_node_list(["node"])).is_err()
+    assert (try parse_node_list(["node", "info"])).is_err()
+    assert (try parse_node_list(["node", "list", "/camera"])).is_err()
+    assert (try parse_node_list(["node", "list", "-a", "--all"])).is_err()
+    assert (try parse_node_list(["node", "list", "--spin-time"])).is_err()
+    assert (try parse_node_list(["node", "list", "--spin-time", "0", "--spin-time", "1"])).is_err()
+    for seconds in ["", "-0.01", "10.01", "NaN", "inf", "1e999", "1s"] {
+        assert (try parse_node_list(["node", "list", "--spin-time", seconds.clone()])).is_err()
+    }
+}
+
+test "node list sorts full names and hides only private basenames without dropping duplicates" {
+    let gid = bros.rmw_dds_common.msg.Gid { data: [0; 16] }
+    let nodes = [
+        bros.graph.NodeInfo { participant_gid: gid, name: "cam", node_namespace: "/robot" },
+        bros.graph.NodeInfo { participant_gid: gid, name: "_internal", node_namespace: "/robot" },
+        bros.graph.NodeInfo { participant_gid: gid, name: "root", node_namespace: "/" },
+        bros.graph.NodeInfo { participant_gid: gid, name: "cam", node_namespace: "/_robot" },
+        bros.graph.NodeInfo { participant_gid: gid, name: "cam", node_namespace: "/robot" },
+    ]
+    let visible = visible_node_names(nodes, false)
+    assert visible.len() == 4
+    assert visible[0] == "/_robot/cam" && visible[1] == "/robot/cam"
+    assert visible[2] == "/robot/cam" && visible[3] == "/root"
+    let all = visible_node_names(nodes, true)
+    assert all.len() == 5
+    assert all[0] == "/_robot/cam" && all[1] == "/robot/_internal"
+    assert all[2] == "/robot/cam" && all[3] == "/robot/cam" && all[4] == "/root"
+}
+
+test "node list waits only its discovery window and succeeds with an empty graph" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let options = NodeListOptions { spin_ns: 25_000_000, include_hidden: false }
+        assert discover_node_names(219, options)?.is_empty()
+        assert std.sys.Clock.Test.reading() == 25_000_000
+
+        let immediate = NodeListOptions { spin_ns: 0, include_hidden: false }
+        assert discover_node_names(219, immediate)?.is_empty()
+        assert std.sys.Clock.Test.reading() == 25_000_000
+    }
+}

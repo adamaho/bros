@@ -1,0 +1,82 @@
+namespace bros_cli
+
+priv const DEFAULT_NODE_SPIN_NS: u64 = 5_000_000_000
+priv const MAX_NODE_SPIN_SECONDS: u64 = 10
+priv const NODE_POLL_NS: u64 = 10_000_000
+
+@derive(Copy)
+priv struct NodeListOptions {
+    spin_ns: u64,
+    include_hidden: bool,
+}
+
+priv fn parse_node_list(args: [str]) -> NodeListOptions fails { UsageError } {
+    if args.len() < 2 || args[1] != "list" {
+        fail UsageError { message: "expected node list" }
+    }
+    let spin_ns: Option<u64> = .None
+    let include_hidden = false
+    let at: u64 = 2
+    while at < args.len() {
+        let flag = args[at]
+        at += 1
+        match flag {
+            "-a" | "--all" if !include_hidden => include_hidden = true,
+            "--spin-time" if spin_ns.is_none() => {
+                let error = UsageError { message: "--spin-time requires seconds from 0 to ${MAX_NODE_SPIN_SECONDS}" }
+                if at == args.len() { fail error }
+                let seconds = std.num.parse_f64(args[at]) catch { std.Malformed { .. } => fail error }
+                if !seconds.is_finite() || seconds < 0.0 || seconds > MAX_NODE_SPIN_SECONDS.to_f64() { fail error }
+                spin_ns = .Some((seconds * 1_000_000_000.0).to_u64())
+                at += 1
+            },
+            _ => fail UsageError { message: "unexpected or repeated option: $flag" },
+        }
+    }
+    NodeListOptions { spin_ns: spin_ns ?? DEFAULT_NODE_SPIN_NS, include_hidden }
+}
+
+priv fn visible_node_names(nodes: [bros.graph.NodeInfo], include_hidden: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    for node in nodes {
+        if !include_hidden && node.name.starts_with("_") { continue }
+        let separator = if node.node_namespace == "/" { "" } else { "/" }
+        names.push("${node.node_namespace}$separator${node.name}")
+    }
+    names.sort()
+    names
+}
+
+priv fn discover_node_names(domain: u32, options: NodeListOptions) -> Vec<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
+    let cache = bros.graph.Cache.new()
+    let reader = bros.dds.GraphReader.open(domain, 1, 0)?
+    defer reader.close(mut cache)
+
+    let timer = std.time.Timer.start()
+    loop {
+        reader.poll(mut cache)?
+        let remaining = options.spin_ns.saturating_sub(timer.elapsed_ns())
+        if remaining == 0 { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(NODE_POLL_NS, remaining)))
+        if timer.elapsed_ns() >= options.spin_ns { break }
+    }
+    visible_node_names(cache.nodes(), options.include_hidden)
+}
+
+priv fn node_command(args: [str])
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { UsageError, bros.TransportError, std.sys.IoError } {
+    let options = parse_node_list(args)?
+    let domain = parse_domain(std.sys.Env.var("ROS_DOMAIN_ID"))?
+    let names = discover_node_names(domain, options)?
+    if names.is_empty() { return }
+    for at in 1..names.len() {
+        if names[at - 1] == names[at] {
+            std.sys.Stdio.eprintln("WARNING: Be aware that there are nodes in the graph that share an exact name, which can have unintended side effects.")
+            break
+        }
+    }
+    let output = std.text.join(names, "\n")
+    std.sys.Stdio.write_out("$output\n")?
+}

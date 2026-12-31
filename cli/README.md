@@ -30,6 +30,29 @@ samples sent before matching can be dropped. A successful exit does
 not confirm delivery; check the subscriber. Usage errors exit 2;
 transport, message, and I/O errors exit 1.
 
+## List nodes
+
+```sh
+.blood/bros node list --spin-time 5
+.blood/bros node list --all
+```
+
+`node list` prints sorted, fully qualified names, one per line. `--all`
+(`-a`) includes hidden nodes whose basename starts with `_`. An underscore
+at the start of a namespace component alone does not hide a node. Duplicate
+names are printed once per advertised node and produce a warning on stderr.
+
+`--spin-time` is the discovery window in seconds (default `5`, range
+`0`–`10`, fractions accepted). Zero performs one poll without waiting.
+If no visible nodes are discovered, the command exits 0 with no output.
+Invalid arguments exit 2; transport and output errors exit 1.
+
+This is direct UDPv4 loopback discovery in `ROS_DOMAIN_ID`, using slot 1
+for `bros` and slot 0 for a single peer that publishes the ROS DDS graph.
+Run the peer first, and run only one `bros` CLI per domain. There is no
+daemon, multi-participant aggregation, or discovery across hosts. A short
+window or an incompatible peer can yield an empty list.
+
 ## Run an installed executable
 
 ```sh
@@ -126,3 +149,22 @@ wait "$peer"
 ```
 
 Expect `data: hello` followed by `---` from the stock subscriber.
+
+For graph discovery, start another fresh container with the same options:
+
+```sh
+ros2 run tf2_ros static_transform_publisher --frame-id map --child-frame-id base \
+  --ros-args -r __node:=static_tf -r __ns:=/robot &
+peer=$!
+```
+
+Once the publisher reports it is spinning, run:
+
+```sh
+/bros node list --spin-time 5
+ros2 node list --no-daemon --spin-time 3
+kill "$peer"
+```
+
+Expect `/robot/static_tf` from both commands. Run the list commands
+sequentially so each can use participant slot 1.
