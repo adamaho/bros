@@ -140,3 +140,71 @@ test "PlayNext retries its reply without stepping again and retires a failed pub
         assert bros.Transport.take(sub)?.is_none()
     }
 }
+
+priv layer AcknowledgePlaybackAt(ready_ns: u64): bros.PublicationAcknowledgments needs { std.sys.Clock } {
+    fn all_acked(_id: bros.PublisherId) -> bool { std.sys.Clock.now() >= ready_ns }
+}
+
+test "controlled playback flushes the final PlayNext reply and serves requests during its acknowledgment wait" {
+    for ack_delay_ms in [0u64, 5u64] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+            std.sys.Random.Fixed, bros.Transport.Memory } {
+            let domain: u32 = 232
+            let owner = bros.EndpointOwner { name: "test_player", node_namespace: "/bag" }
+            let controls = PlayerControls.open(owner, domain, 1, 6, 2)?
+            defer controls.close()
+            let client = bros.services.SerializedClient.open_owned(domain, 6, 5, 5,
+                "/bag/test_player/play_next", "rosbag2_interfaces/srv/PlayNext", 2,
+                bros.EndpointOwner { name: "test_client", node_namespace: "/" })?
+            defer client.close()
+            let matched = false
+            for _ in 0..40 {
+                let ready = controls.play_next.wire.poll()?
+                if client.poll()? && ready {
+                    matched = true
+                    break
+                }
+                std.sim.Env.advance(std.time.millis(250))
+            }
+            assert matched
+
+            let bag = clock_bag()
+            let data = b"\0\x01\0\0\x01\0\0\0\0\0\0\0"
+            bag.messages.push(sample(1, 0, data))
+            let plan = Plan.new(move bag, ["/clock"])?
+            let cursor = plan.open(bros.QoS.default())?
+            defer {
+                let _ = cursor.close()?
+            }
+            cursor.pause()
+            let request = bros.rosbag2_interfaces.srv.PlayNextRequest {}.encode()
+            let last = client.send_request(request)?
+            let port = bros.addressing.unicast_ports(domain.to_u64(), 6)?.user
+            provide { RejectControlReply(port) } {
+                assert controls.poll(mut cursor)? == 0
+                assert controls.play_next.reply.is_pending()
+            }
+            assert cursor.step()? is .Finished
+            // Let the client request a repair for the failed DDS send
+            // without polling the request handler or retrying the reply.
+            std.sim.Env.advance(std.time.millis(100))
+            let _ = controls.play_next.wire.poll()?
+            assert client.take_response(last)?.is_none()
+            let extra: Option<bros.services.RequestId> = if ack_delay_ms == 0 { .None } else { .Some(client.send_request(request)?) }
+
+            let ready_ns = std.sys.Clock.now() + ack_delay_ms * 1_000_000
+            provide { AcknowledgePlaybackAt(ready_ns) } {
+                controls.wait_for_all_acked(mut cursor, 0) { topic, result =>
+                    assert topic == "/clock" && result is .Ok(true)
+                }?
+            }
+            assert !controls.play_next.reply.is_pending()
+            let .Some(last_reply) = client.take_response(last)? else { assert false; return }
+            assert bros.rosbag2_interfaces.srv.PlayNextResponse.decode(last_reply)?.success
+            if extra is .Some(id) {
+                let .Some(extra_reply) = client.take_response(id)? else { assert false; return }
+                assert !bros.rosbag2_interfaces.srv.PlayNextResponse.decode(extra_reply)?.success
+            }
+        }
+    }
+}

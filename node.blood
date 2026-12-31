@@ -312,7 +312,17 @@ pub fn Publisher.wait_for_all_acked<M: Message>(publisher: Publisher<M>,
 /// The same acknowledgment wait for a publisher opened directly through Transport.
 pub fn PublisherId.wait_for_all_acked(id: PublisherId, timeout: std.time.Duration) -> bool
     needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, std.tasks.Cancelled } {
-    wait_for_publication_acks(id, timeout, std.tasks.scope_cancelled)?
+    let result = wait_for_publication_acks(id, timeout, std.tasks.scope_cancelled, || {})?
+    result?
+}
+
+/// Like `wait_for_all_acked`, also run `progress` on each pending iteration.
+/// Time spent in `progress` counts toward the timeout. Transport failures
+/// from the acknowledgment wait are returned separately from callback failures.
+pub fn PublisherId.wait_for_all_acked_with_progress(id: PublisherId, timeout: std.time.Duration,
+    progress: () -> () fails E) -> Result<bool, TransportError>
+    needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { std.tasks.Cancelled, E } {
+    wait_for_publication_acks(id, timeout, std.tasks.scope_cancelled, progress)?
 }
 
 /// Like wait_for_all_acked, also observing an explicit cancellation source.
@@ -320,43 +330,57 @@ pub fn PublisherId.wait_for_all_acked(id: PublisherId, timeout: std.time.Duratio
 pub fn Publisher.wait_for_all_acked_cancelable<M: Message>(publisher: Publisher<M>,
     timeout: std.time.Duration, cancellation: std.tasks.CancelSource) -> bool
     needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, std.tasks.Cancelled } {
-    wait_for_publication_acks(publisher.id, timeout, || cancellation.is_cancelled() || std.tasks.scope_cancelled())?
+    let result = wait_for_publication_acks(publisher.id, timeout,
+        || cancellation.is_cancelled() || std.tasks.scope_cancelled(), || {})?
+    result?
 }
 
-priv fn wait_for_publication_acks(id: PublisherId, timeout: std.time.Duration, cancelled: () -> bool)
-    -> bool needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { TransportError, std.tasks.Cancelled } {
+priv fn wait_for_publication_acks(id: PublisherId, timeout: std.time.Duration, cancelled: () -> bool,
+    progress: () -> () fails E) -> Result<bool, TransportError>
+    needs { Transport, PublicationAcknowledgments, std.sys.Clock } fails { std.tasks.Cancelled, E } {
     if cancelled() { fail std.tasks.Cancelled {} }
     let start = if timeout.ns > 0 { std.sys.Clock.now() } else { 0u64 }
     let initial = try PublicationAcknowledgments.all_acked(id)
     let elapsed = if timeout.ns > 0 { std.sys.Clock.now().saturating_sub(start) } else { 0u64 }
     if cancelled() { fail std.tasks.Cancelled {} }
-    let acked = initial?
+    let acked = match move initial {
+        .Ok(acked) => acked,
+        .Err(error) => return .Err(move error),
+    }
     if timeout.ns > 0 {
         let limit = timeout.ns.to_u64()
-        if elapsed > limit || (elapsed == limit && !acked) { return false }
+        if elapsed > limit || (elapsed == limit && !acked) { return .Ok(false) }
     }
-    if acked { return true }
+    if acked { return .Ok(true) }
     loop {
-        let progress = try Transport.poll()
+        let polled = try Transport.poll()
         if cancelled() { fail std.tasks.Cancelled {} }
-        progress?
+        if polled is .Err(error) { return .Err(move error) }
+        progress()?
+        if cancelled() { fail std.tasks.Cancelled {} }
+        if timeout.ns > 0 && std.sys.Clock.now().saturating_sub(start) > timeout.ns.to_u64() {
+            return .Ok(false)
+        }
         let status = try PublicationAcknowledgments.all_acked(id)
         let elapsed = if timeout.ns > 0 { std.sys.Clock.now().saturating_sub(start) } else { 0u64 }
         if cancelled() { fail std.tasks.Cancelled {} }
-        let acked = status?
-        if timeout.ns == 0 { return acked }
+        let acked = match move status {
+            .Ok(acked) => acked,
+            .Err(error) => return .Err(move error),
+        }
+        if timeout.ns == 0 { return .Ok(acked) }
         let remaining = 1_000_000u64
         if timeout.ns > 0 {
             let limit = timeout.ns.to_u64()
-            if elapsed > limit { return false }
-            if acked { return true }
-            if elapsed == limit { return false }
+            if elapsed > limit { return .Ok(false) }
+            if acked { return .Ok(true) }
+            if elapsed == limit { return .Ok(false) }
             remaining = std.num.min(remaining, limit - elapsed)
-        } else if acked { return true }
+        } else if acked { return .Ok(true) }
         std.sys.Clock.sleep(std.time.nanos(remaining))
         let expired = timeout.ns > 0 && std.sys.Clock.now().saturating_sub(start) > timeout.ns.to_u64()
         if cancelled() { fail std.tasks.Cancelled {} }
-        if expired { return false }
+        if expired { return .Ok(false) }
     }
 }
 

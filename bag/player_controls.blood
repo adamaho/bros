@@ -1,5 +1,8 @@
 namespace bros.bag.playback
 
+priv const CONTROL_REPLY_DRAIN_NS: u64 = 500_000_000
+priv const CONTROL_REPLY_POLL_NS: u64 = 10_000_000
+
 @derive(Copy)
 priv enum PlayerService {
     Pause,
@@ -157,7 +160,7 @@ priv fn player_control_response(service: PlayerService, mut cursor: Cursor, payl
 
 priv fn ControlEndpoint.serve(mut endpoint: ControlEndpoint, mut cursor: Cursor, service: PlayerService)
     -> u64 needs { bros.Transport, std.sys.Net, std.sys.Clock } fails { bros.services.Error, bros.TransportError } {
-    if endpoint.reply.is_pending() { return endpoint.reply.flush(mut endpoint.wire)? }
+    if endpoint.reply.is_pending() { return endpoint.flush_reply()? }
     let incoming = endpoint.wire.take_request() catch { std.Malformed { .. } => .None, _ => ? }
     let .Some(call) = move incoming else { return 0 }
     let payload = player_control_response(service, mut cursor, call.payload) catch {
@@ -171,6 +174,20 @@ priv fn ControlEndpoint.serve(mut endpoint: ControlEndpoint, mut cursor: Cursor,
         },
     }
     endpoint.reply.send(mut endpoint.wire, call.id, move payload)?
+}
+
+priv fn ControlEndpoint.flush_reply(mut endpoint: ControlEndpoint) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    endpoint.reply.flush(mut endpoint.wire)?
+}
+
+priv fn ControlEndpoint.drain_reply(mut endpoint: ControlEndpoint)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    if endpoint.reply.is_pending() {
+        let _ = endpoint.flush_reply()?
+    } else {
+        let _ = endpoint.wire.poll()?
+    }
 }
 
 /// Service each endpoint once, in slot order, and return the number of
@@ -197,4 +214,48 @@ pub fn PlayerControls.poll(mut controls: PlayerControls, mut cursor: Cursor) -> 
     let get_rate = controls.rates[0].serve(mut cursor, .GetRate)?
     let set_rate = controls.rates[1].serve(mut cursor, .SetRate)?
     replies + get_rate + set_rate
+}
+
+/// After playback finishes, keep serving controls while topic acknowledgments
+/// are pending. Before returning, retry replies already accepted by `poll`,
+/// even when every publisher was acknowledged on the first check.
+pub fn PlayerControls.wait_for_all_acked(mut controls: PlayerControls, mut cursor: Cursor, timeout_ms: u64,
+    report: (str, Result<bool, bros.TransportError>) -> ())
+    needs { bros.Transport, bros.PublicationAcknowledgments, std.sys.Net, std.sys.Clock }
+    fails { bros.services.Error, bros.TransportError, std.tasks.Cancelled } {
+    let publishers = ack_publishers(cursor)
+    let retrying_reply = controls.has_pending_reply()
+    wait_for_playback_acks(publishers, timeout_ms, report, || {
+        let _ = controls.poll(mut cursor)?
+        retrying_reply = retrying_reply || controls.has_pending_reply()
+    })?
+    if retrying_reply { controls.drain_replies()? }
+}
+
+priv fn PlayerControls.has_pending_reply(controls: PlayerControls) -> bool {
+    controls.pause.reply.is_pending() || controls.is_paused.reply.is_pending() ||
+        controls.toggle_paused.reply.is_pending() || controls.resume.reply.is_pending() ||
+        controls.play_next.reply.is_pending() ||
+        (controls.rates.len_linear() != 0 &&
+            (controls.rates[0].reply.is_pending() || controls.rates[1].reply.is_pending()))
+}
+
+priv fn PlayerControls.drain_replies(mut controls: PlayerControls)
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error, std.tasks.Cancelled } {
+    // A failed send can leave a gap before its successful retry in DDS
+    // history. Keep the service writers alive long enough to repair it.
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < CONTROL_REPLY_DRAIN_NS || controls.has_pending_reply() {
+        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+        controls.pause.drain_reply()?
+        controls.is_paused.drain_reply()?
+        controls.toggle_paused.drain_reply()?
+        controls.resume.drain_reply()?
+        controls.play_next.drain_reply()?
+        for index in 0..controls.rates.len_linear() {
+            controls.rates[index].drain_reply()?
+        }
+        let remaining = CONTROL_REPLY_DRAIN_NS.saturating_sub(timer.elapsed_ns())
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(CONTROL_REPLY_POLL_NS, remaining)))
+    }
 }

@@ -1576,7 +1576,8 @@ played. `TIMEOUT` is a nonnegative integer in milliseconds, with a separate
 budget for each publisher. `0` waits indefinitely; interrupt the player to
 stop an indefinite wait. Omit the option to keep the usual half-second drain.
 This also works with `--start-paused`: startup, stepping, and resuming behave
-as usual.
+as usual. The control services keep responding during the acknowledgment wait,
+and the player retries any pending control replies before closing them.
 
 Only matched reliable readers are waited on. The player warns about selected
 best-effort bag topics and does not wait for their acknowledgments. A generated

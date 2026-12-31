@@ -538,21 +538,30 @@ pub fn Cursor.wait_step(mut cursor: Cursor, budget: std.time.Duration) -> Progre
 pub fn Cursor.wait_for_all_acked(cursor: Cursor, timeout_ms: u64,
     report: (str, Result<bool, bros.TransportError>) -> ())
     needs { bros.Transport, bros.PublicationAcknowledgments, std.sys.Clock } fails { std.tasks.Cancelled } {
-    if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    wait_for_playback_acks(ack_publishers(cursor), timeout_ms, report, || {})?
+}
+
+priv fn ack_publishers(cursor: Cursor) -> Vec<(str, bros.PublisherId)> {
+    let publishers: Vec<(str, bros.PublisherId)> = []
     for index in 0..cursor.plan.topics.len() {
-        let .Some(publisher) = cursor.publishers[index] else { continue }
-        let topic = cursor.plan.topics[index].name
+        if cursor.publishers[index] is .Some(id) {
+            publishers.push((cursor.plan.topics[index].name.clone(), id))
+        }
+    }
+    publishers
+}
+
+priv fn wait_for_playback_acks(publishers: [(str, bros.PublisherId)], timeout_ms: u64,
+    report: (str, Result<bool, bros.TransportError>) -> (), progress: () -> () fails E)
+    needs { bros.Transport, bros.PublicationAcknowledgments, std.sys.Clock } fails { std.tasks.Cancelled, E } {
+    if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+    for (topic, publisher) in publishers {
         if timeout_ms > std.i64.MAX.to_u64() / 1_000_000 {
             report(topic, .Err(bros.TransportError.Backend { message: "timeout is out of range for signed 64-bit nanoseconds" }))
             continue
         }
         let timeout = std.time.millis(if timeout_ms == 0 { -1 } else { timeout_ms.to_i64() })
-        let result: Result<bool, bros.TransportError> = try {
-            .Ok(publisher.wait_for_all_acked(timeout)?)
-        } catch {
-            std.tasks.Cancelled {} => fail std.tasks.Cancelled {},
-            err => .Err(err),
-        }
+        let result = publisher.wait_for_all_acked_with_progress(timeout, progress)?
         report(topic, result)
     }
 }
