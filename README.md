@@ -53,6 +53,12 @@ owning guard handle, including handles made with `share`. Guard readiness is
 polled on the existing interval of up to 1 ms. There are no RMW wait sets,
 OS wakeups for the executor, or combined subscription/timer/guard spins.
 
+For multiple guards and timers, use [`Context.create_wait_set`](wait_set.blood).
+Register each guard once with `add_guard`. Pass the timer slice, clock and
+timeout to `wait`. Ready indices identify the triggered guards and due
+timers. Waiting consumes guard triggers and leaves timers scheduled.
+Call `close` to release the wait set's shared guard handles.
+
 Local `AddTwoInts` clients and servers can use an injected memory layer or
 [reliable UDP](services/loopback.blood). TF lookups
 compose static and timestamped edges at a common time. `bros.rosidl` can

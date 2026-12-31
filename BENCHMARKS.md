@@ -45,20 +45,23 @@ the observed run-to-run variation.
 
 ### Reproduce the laser projection runs
 
-From the checkout containing the benchmarks, copy the XYZ file unchanged
-into a detached baseline worktree and run the benchmarks sequentially:
+From the repository root, use two detached worktrees and the benchmark
+files from `e45c17c`. Run the benchmarks sequentially:
 
 ```sh
 (
 set -e
-current=$PWD
-before="$current/../bros-laser-before"
+current="$PWD/../bros-laser-current"
+before="$PWD/../bros-laser-before"
 xyz=laser_geometry/project_laser_bench_tests.blood
 channels=laser_geometry/project_laser_with_options_bench_tests.blood
-export BLOOD_JOBS=1 TMPDIR="$current/.blood/tmp"
+export BLOOD_JOBS=1 TMPDIR="$PWD/.blood/tmp"
 mkdir -p "$TMPDIR"
 git worktree add --detach "$before" c6376d0
-cp "$xyz" "$before/$xyz"
+git worktree add --detach "$current" a55cb01
+git show "e45c17c:$xyz" > "$current/$xyz"
+git show "e45c17c:$channels" > "$current/$channels"
+cp "$current/$xyz" "$before/$xyz"
 
 run_bench() (
   cd "$1"
