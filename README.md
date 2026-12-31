@@ -243,9 +243,12 @@ blood build bros_cli.main -o .blood/bros
 blood build rosidl_gen.main -o .blood/rosidl_gen
 ```
 
-The [CLI](cli/README.md) lists nodes from one loopback peer, inspects
-MCAP files, replays selected topics and runs ament executables. Its
-`topic echo` and `topic pub` commands support `std_msgs/msg/String`.
+The [CLI](cli/README.md) lists nodes, queries and changes parameters
+and lifecycle states, inspects MCAP files and replays selected topics.
+Use `bros pkg list` to see installed packages and `bros run` to start
+an installed executable. For example, `bros pkg prefix --share std_msgs`
+locates the shared files for `std_msgs`.
+The `topic echo` and `topic pub` commands support `std_msgs/msg/String`.
 With a best-effort publisher in participant slot 0, run
 `.blood/bros topic echo /chatter std_msgs/msg/String --once`. The command
 uses `ROS_DOMAIN_ID` and waits up to ten seconds.

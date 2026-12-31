@@ -191,6 +191,14 @@ observed cumulative ACK bases 2 and 3. Separately, a Blood reader received
 live samples from stock reliable and best-effort writers advertising
 a 10-second lifespan. That stock check covered live delivery only.
 
+### Installed package discovery
+
+In an isolated `ros:lyrical-ros-base` container, `bros pkg list` and
+`ros2 pkg list` produced byte-identical output for all 194 installed
+packages. Both CLIs returned the same `pkg prefix --share std_msgs` path.
+These checks exercise lookup against an existing ament index. They do
+not establish that Blood can build or install those packages.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
