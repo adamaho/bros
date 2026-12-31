@@ -1,0 +1,146 @@
+namespace bros.bag.writer
+
+priv const MAGIC: [u8; 8] = b"\x89MCAP0\r\n"
+
+pub struct Schema {
+    pub id: u16,
+    /// Fully qualified ROS 2 interface name, e.g. `std_msgs/msg/String`.
+    pub name: str,
+    /// ROS 2 .msg text, including dependency definitions when needed.
+    pub definition: str,
+}
+
+pub struct Channel {
+    pub id: u16,
+    pub schema_id: u16,
+    pub topic: str,
+}
+
+@derive(Copy)
+pub enum Error {
+    InvalidSchema { id: u16 },
+    InvalidChannel { id: u16 },
+    UnknownChannel { id: u16 },
+    FieldTooLong,
+}
+
+/// Encode a standalone ROS 2 MCAP file in memory, with `ros2msg` schemas and
+/// `cdr` channels. Message bytes must already include CDR encapsulation.
+/// Messages are written in input order without chunking. The summary contains
+/// schemas, channels and statistics; playback uses a linear scan.
+pub fn write(schemas: [Schema], channels: [Channel], messages: [bros.bag.mcap.Message])
+    -> Vec<u8> fails { Error } {
+    let schema_ids = Set.new<u16>()
+    let schema_records = std.bytes.Bytes.new()
+    for schema in schemas {
+        if schema.id == 0 || schema.name.is_empty() || !schema_ids.insert(schema.id) {
+            fail .InvalidSchema { id: schema.id }
+        }
+        write_schema(mut schema_records, schema)?
+    }
+
+    let counts = Map.new<u16, u64>()
+    let channel_records = std.bytes.Bytes.new()
+    for channel in channels {
+        if channel.topic.is_empty() || counts.contains(channel.id) || !schema_ids.contains(channel.schema_id) {
+            fail .InvalidChannel { id: channel.id }
+        }
+        counts.insert(channel.id, 0)
+        write_channel(mut channel_records, channel)?
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(MAGIC)
+    let header = start_record(mut out, 0x01)
+    write_string(mut out, "ros2")?
+    write_string(mut out, "bros")?
+    end_record(mut out, header)
+    out.push_bytes(schema_records)
+    out.push_bytes(channel_records)
+
+    let start_time: u64 = if messages.is_empty() { 0 } else { std.u64.MAX }
+    let end_time: u64 = 0
+    for message in messages {
+        let .Some(count) = counts.lookup(message.channel_id) else {
+            fail .UnknownChannel { id: message.channel_id }
+        }
+        counts.insert(message.channel_id, count + 1)
+        start_time = std.num.min(start_time, message.log_time_ns)
+        end_time = std.num.max(end_time, message.log_time_ns)
+
+        let record = start_record(mut out, 0x05)
+        out.push_u16_le(message.channel_id)
+        out.push_u32_le(message.sequence)
+        out.push_u64_le(message.log_time_ns)
+        out.push_u64_le(message.publish_time_ns)
+        out.push_bytes(message.data)
+        end_record(mut out, record)
+    }
+    let data_end = start_record(mut out, 0x0f)
+    out.push_u32_le(0) // No data section CRC.
+    end_record(mut out, data_end)
+
+    let summary_start = out.len()
+    out.push_bytes(schema_records)
+    out.push_bytes(channel_records)
+    let statistics = start_record(mut out, 0x0b)
+    out.push_u64_le(messages.len())
+    out.push_u16_le(schemas.len().to_u16())
+    out.push_u32_le(channels.len().to_u32())
+    out.push_u32_le(0) // Attachments.
+    out.push_u32_le(0) // Metadata records.
+    out.push_u32_le(0) // Chunks.
+    out.push_u64_le(start_time)
+    out.push_u64_le(end_time)
+    out.push_u32_le((channels.len() * 10).to_u32())
+    counts.for_each { id, count =>
+        out.push_u16_le(id)
+        out.push_u64_le(count)
+    }
+    end_record(mut out, statistics)
+
+    let footer = start_record(mut out, 0x02)
+    out.push_u64_le(summary_start)
+    out.push_u64_le(0) // No summary offset section.
+    out.push_u32_le(0) // No summary CRC.
+    end_record(mut out, footer)
+    out.push_bytes(MAGIC)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_schema(mut out: std.bytes.Bytes, schema: Schema) fails { Error } {
+    let record = start_record(mut out, 0x03)
+    out.push_u16_le(schema.id)
+    write_string(mut out, schema.name)?
+    write_string(mut out, "ros2msg")?
+    write_string(mut out, schema.definition)?
+    end_record(mut out, record)
+}
+
+priv fn write_channel(mut out: std.bytes.Bytes, channel: Channel) fails { Error } {
+    let record = start_record(mut out, 0x04)
+    out.push_u16_le(channel.id)
+    out.push_u16_le(channel.schema_id)
+    write_string(mut out, channel.topic)?
+    write_string(mut out, "cdr")?
+    out.push_u32_le(0) // No channel metadata.
+    end_record(mut out, record)
+}
+
+priv fn write_string(mut out: std.bytes.Bytes, value: str) fails { Error } {
+    if value.len() > std.u32.MAX.to_u64() { fail .FieldTooLong }
+    out.push_u32_le(value.len().to_u32())
+    out.push_str(value)
+}
+
+priv fn start_record(mut out: std.bytes.Bytes, opcode: u8) -> u64 {
+    out.push_byte(opcode)
+    let length_offset = out.len()
+    out.push_u64_le(0)
+    length_offset
+}
+
+priv fn end_record(mut out: std.bytes.Bytes, length_offset: u64) {
+    let size = out.len() - length_offset - 8
+    out.put_u64_le(length_offset, size)
+}

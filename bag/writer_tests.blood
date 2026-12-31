@@ -1,0 +1,79 @@
+namespace bros.bag.writer
+
+priv fn string_schema() -> Schema {
+    Schema { id: 11, name: "std_msgs/msg/String", definition: "string data\n" }
+}
+
+test "MCAP writer roundtrips ROS 2 CDR messages and timestamps in file order" {
+    let schemas = [string_schema()]
+    let channels = [
+        Channel { id: 24, schema_id: 11, topic: "/mcap_string" },
+        Channel { id: 30, schema_id: 11, topic: "/other" },
+        Channel { id: 42, schema_id: 11, topic: "/unused" },
+    ]
+    let first = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "first" })?
+    let second = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "second" })?
+    let messages = [
+        bros.bag.mcap.Message { channel_id: 24, sequence: 12, log_time_ns: 300, publish_time_ns: 250, data: first },
+        bros.bag.mcap.Message { channel_id: 30, sequence: 0, log_time_ns: 100, publish_time_ns: 0, data: second },
+    ]
+    let bytes = write(schemas, channels, messages)?
+    let bag = bros.bag.mcap.read(bytes)?
+    assert bag.header.profile == "ros2"
+    assert bag.schemas.len() == 1
+    assert bag.schemas.get(11)?.name == "std_msgs/msg/String"
+    assert bag.schemas.get(11)?.encoding == "ros2msg"
+    assert bag.channels.len() == 3
+    assert bag.channels.get(24)?.topic == "/mcap_string"
+    assert bag.channels.get(30)?.schema_id == 11
+    assert bag.channels.get(42)?.message_encoding == "cdr"
+    assert bag.messages.len() == messages.len()
+    for index in 0..messages.len() {
+        assert bag.messages[index].channel_id == messages[index].channel_id
+        assert bag.messages[index].sequence == messages[index].sequence
+        assert bag.messages[index].log_time_ns == messages[index].log_time_ns
+        assert bag.messages[index].publish_time_ns == messages[index].publish_time_ns
+        assert bag.messages[index].data == messages[index].data
+    }
+    assert bros.std_msgs.msg.String.decode(bag.messages[0].data)?.data == "first"
+    assert bros.std_msgs.msg.String.decode(bag.messages[1].data)?.data == "second"
+
+    // The reader skips Statistics; check its framing, log-time range and counts.
+    let footer = bytes.len() - 37
+    assert bytes[footer] == 0x02
+    let summary = std.bytes.load_u64_le(bytes, footer + 9)
+    let statistics = footer - 85
+    assert bytes[summary] == 0x03
+    assert bytes[statistics] == 0x0b
+    assert std.bytes.load_u64_le(bytes, statistics + 1) == 76
+    let body = statistics + 9
+    assert std.bytes.load_u64_le(bytes, body) == 2
+    assert std.bytes.load_u16_le(bytes, body + 8) == 1
+    assert std.bytes.load_u32_le(bytes, body + 10) == 3
+    assert std.bytes.load_u64_le(bytes, body + 26) == 100
+    assert std.bytes.load_u64_le(bytes, body + 34) == 300
+    assert std.bytes.load_u32_le(bytes, body + 42) == 30
+    assert std.bytes.load_u16_le(bytes, body + 46) == 24
+    assert std.bytes.load_u64_le(bytes, body + 48) == 1
+    assert std.bytes.load_u16_le(bytes, body + 56) == 30
+    assert std.bytes.load_u64_le(bytes, body + 58) == 1
+    assert std.bytes.load_u16_le(bytes, body + 66) == 42
+    assert std.bytes.load_u64_le(bytes, body + 68) == 0
+}
+
+test "MCAP writer supports empty bags and rejects invalid references and duplicate IDs" {
+    let empty = bros.bag.mcap.read(write([], [], [])?)?
+    assert empty.schemas.is_empty()
+    assert empty.channels.is_empty()
+    assert empty.messages.is_empty()
+    assert (try write([Schema { id: 0, name: "std_msgs/msg/String", definition: "string data\n" }], [], [])).is_err()
+    assert (try write([string_schema(), string_schema()], [], [])).is_err()
+    assert (try write([], [Channel { id: 24, schema_id: 11, topic: "/mcap_string" }], [])).is_err()
+    assert (try write([string_schema()], [
+        Channel { id: 24, schema_id: 11, topic: "/mcap_string" },
+        Channel { id: 24, schema_id: 11, topic: "/other" },
+    ], [])).is_err()
+    assert (try write([], [], [
+        bros.bag.mcap.Message { channel_id: 24, sequence: 0, log_time_ns: 0, publish_time_ns: 0, data: [] },
+    ])).is_err()
+}
