@@ -215,6 +215,34 @@ reader=$!
 wait "$reader"
 ```
 
+### Check String streaming with three readers
+
+Run these commands together in an isolated Lyrical container with the
+Blood CLI mounted at `/bros`. The stock reader, the explicit Blood reader
+and the Blood reader that infers the type each use a different participant.
+The publisher waits for all three before sending four messages.
+
+```sh
+set -e
+ros2 topic echo /chatter std_msgs/msg/String --no-daemon --qos-reliability reliable \
+  --timeout 8 --field data >/tmp/stock &
+stock=$!
+/bros topic echo /chatter std_msgs/msg/String --local-slot 7 --discover-peers \
+  --timeout 8 --field data >/tmp/explicit &
+explicit=$!
+/bros topic echo /chatter --local-slot 8 --discover-peers \
+  --timeout 8 --field data >/tmp/inferred &
+inferred=$!
+/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --discover-peers \
+  -w 3 --max-wait-time-secs 5 --times 4 --rate 5 --keep-alive 1
+wait "$stock"
+wait "$explicit"
+wait "$inferred"
+test "$(grep -cx hello /tmp/stock)" = 4
+cmp /tmp/stock /tmp/explicit
+cmp /tmp/stock /tmp/inferred
+```
+
 ## Publish standard scalar messages
 
 Under `std_msgs/msg/`, `pub` supports `Bool`, `Byte`, `Char`, `Empty`,
