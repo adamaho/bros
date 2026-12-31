@@ -15,14 +15,22 @@ dependencies. The [RViz project](RVIZ.md) is paused and optional.
 
 ## What works
 
-Run `blood test --engine native` with Blood 0.0.28. Two Blood nodes can
-exchange `std_msgs/msg/String` messages offline using `Transport.Memory`.
-Nodes resolve absolute, relative, and private topic names. The memory
+Run `blood test --engine native` with Blood 0.0.28. Blood nodes can exchange
+typed messages including `std_msgs/msg/String` and `geometry_msgs/msg/Twist`
+offline using `Transport.Memory`. Nodes support exact topic remapping and
+local parameter declarations, reads and atomic updates. The memory
 transport supports volatile KeepLast queues and reliability matching.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
-on the transport that created them. Separate tests exercise RTPS DATA over UDP
-loopback and decode a captured participant announcement. The node API still
-needs a network transport and discovery integration.
+on the transport that created them. The separate loopback probe below uses
+native RTPS. Wiring network delivery into the typed Node API remains open.
+
+`spin_once_with_timer` dispatches a single subscription or timer. Local
+`AddTwoInts` clients and servers use an injected memory layer. TF lookups
+compose static and timestamped edges at a common time. `bros.rosidl` can
+generate Blood structs and CDR1 codecs for a subset of `.msg` definitions.
+The generator limits fixed primitive arrays to 64 KiB total per schema.
+`Time`, `Header`, and `LaserScan` have typed codecs tested against Lyrical
+fixtures. The live probe currently exchanges only `String`.
 
 `lib.blood` emits unpadded little-endian CDR1 and accepts that representation
 and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
@@ -65,6 +73,7 @@ or times out after five seconds and exits 1.
 From the repository root, build the probe and start an isolated container:
 
 ```sh
+mkdir -p .blood
 blood build discover_once.main -o .blood/discover-once
 docker run --rm -it --network none \
   --mount "type=bind,src=$PWD/.blood/discover-once,dst=/discover-once,readonly" \
@@ -100,6 +109,34 @@ received an announcement while the same publisher was running. Active also
 timed out without a peer. Passive received an announcement when the publisher
 was instead started with `ROS_STATIC_PEERS=127.0.0.1`.
 
+### One-shot String exchange with stock ROS 2
+
+Use the same container setup above, starting a **fresh container for each
+direction**. Both modes target a single Fast DDS peer on loopback in domain 0,
+slot 0. They time out after five seconds. Use short, unfragmented, little-endian
+CDR1 messages and volatile, best-effort delivery.
+
+Stock publisher → Blood receiver:
+
+```sh
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=0
+timeout 9s ros2 topic pub -r 10 /chatter std_msgs/msg/String '{data: "hello from ROS"}' &
+/discover-once --receive
+```
+
+Blood sender → stock subscriber:
+
+```sh
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp ROS_DOMAIN_ID=0
+timeout 9s ros2 topic echo /chatter std_msgs/msg/String --once --no-daemon --qos-reliability best_effort &
+peer=$!
+/discover-once --send 'hello from Blood' && wait "$peer"
+```
+
+Check the receiving process for the exact text. A successful local send alone
+does not establish delivery. These probes do not implement general ROS graph
+visibility, reliable user data, or a long-running executor.
+
 ## Benchmarks
 
 See the [ROS 2 Lyrical C++ baseline](BENCHMARKS.md) for matched String
@@ -126,7 +163,7 @@ Run `blood test --engine native` to verify behavior separately.
 These measurements cover steady-state local work. Benchmark sample percentiles
 describe batch averages, not individual message latency over a network.
 
-## First milestone: `/chatter` in both directions
+## Next milestone: `/chatter` through the typed Node API
 
 1. Exercise the same publisher and subscription with a native Blood DDS/RTPS
    layer. Use the [ROS middleware API](https://github.com/ros2/rmw/blob/lyrical/rmw/include/rmw/rmw.h)
