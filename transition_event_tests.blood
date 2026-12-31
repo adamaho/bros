@@ -1,0 +1,56 @@
+namespace bros
+
+test "TransitionEvent publisher delivers clock-stamped events on the node's private topic" {
+    let qos = QoS.transition_events()
+    assert qos.depth == 10 && qos.reliability is .Reliable && qos.durability is .Volatile && qos.lifespan_ns.is_none()
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let source = Node.new("source", "/robot")?
+        let listener = Node.new("listener", "/other")?
+        let publisher = source.create_transition_event_publisher()?
+        defer publisher.destroy()?
+
+        let clock = time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        clock.set_ros_time_override(123000456789)?
+        let machine = lifecycle.StateMachine.new()
+        let started = machine.start(lifecycle_msgs.msg.TRANSITION_CONFIGURE)?
+        let event = lifecycle_msgs.msg.TransitionEvent.from_clock(started, clock)?
+        publisher.publish(event)?
+
+        let reader = listener.create_subscription<lifecycle_msgs.msg.TransitionEvent>("/robot/source/transition_event", qos)?
+        defer reader.destroy()?
+        assert reader.take()?.is_none()
+        publisher.publish(event)?
+        clock.set_ros_time_override(123000456790)?
+        let finished = machine.finish(.Success)?
+        publisher.publish(lifecycle_msgs.msg.TransitionEvent.from_clock(finished, clock)?)?
+
+        let .Some(begin_event) = reader.take()? else { assert false; return }
+        let .Some(end_event) = reader.take()? else { assert false; return }
+        assert begin_event.stamp.sec == 123 && begin_event.stamp.nanosec == 456789
+        assert begin_event.transition.id == lifecycle_msgs.msg.TRANSITION_CONFIGURE
+        assert end_event.stamp.sec == 123 && end_event.stamp.nanosec == 456790
+        assert end_event.transition.id == lifecycle_msgs.msg.TRANSITION_ON_CONFIGURE_SUCCESS
+        assert reader.take()?.is_none()
+    }
+}
+
+test "TransitionEvent publisher honors a private topic remap at the root namespace" {
+    provide { Transport.Memory } {
+        let source = Node.with_topic_remaps("source", "/", ["~/transition_event:=/events"])?
+        let listener = Node.new("listener", "/")?
+        let publisher = source.create_transition_event_publisher()?
+        defer publisher.destroy()?
+        let reader = listener.create_subscription<lifecycle_msgs.msg.TransitionEvent>("/events", QoS.default())?
+        defer reader.destroy()?
+        let original = listener.create_subscription<lifecycle_msgs.msg.TransitionEvent>("/source/transition_event", QoS.default())?
+        defer original.destroy()?
+        let machine = lifecycle.StateMachine.new()
+        let edge = machine.start(lifecycle_msgs.msg.TRANSITION_CONFIGURE)?
+        let stamp = builtin_interfaces.msg.Time { sec: -2, nanosec: 987654321 }
+        publisher.publish(lifecycle_msgs.msg.TransitionEvent.from_transition(edge, stamp))?
+        let .Some(event) = reader.take()? else { assert false; return }
+        assert event.stamp.sec == -2 && event.stamp.nanosec == 987654321
+        assert original.take()?.is_none()
+    }
+}
