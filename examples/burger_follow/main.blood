@@ -30,35 +30,48 @@ priv struct Inputs {
     odom: bros.Subscription<bros.nav_msgs.msg.Odometry>
 }
 
+// Report whether either subscription yielded a sample, even for duplicate stamps.
 priv fn take_feedback(inputs: Inputs, timer: std.time.Timer, mut feedback: Feedback)
-    -> Option<bros.nav_msgs.msg.Odometry> needs { bros.Transport, std.sys.Clock }
+    -> (bool, Option<bros.nav_msgs.msg.Odometry>) needs { bros.Transport, std.sys.Clock }
     fails { FollowError, bros.TransportError, std.Malformed } {
-    if inputs.clock.take()? is .Some(tick) {
+    let clock = inputs.clock.take()?
+    if clock is .Some(tick) {
         let stamp = tick.to_ns() ?? -1
         if stamp < 0 || stamp < feedback.clock.stamp_ns { fail .InvalidClock }
         update_time(mut feedback.clock, stamp, timer.elapsed_ns())
     }
-    let .Some(odom) = move inputs.odom.take()? else { return .None }
+    let .Some(odom) = move inputs.odom.take()? else { return (clock.is_some(), .None) }
     odom_yaw(odom)?
     let stamp = bros.rosgraph_msgs.msg.Clock { clock: odom.header.stamp }.to_ns() ?? -1
     if stamp < 0 || stamp < feedback.odom.stamp_ns { fail .InvalidOdometry }
-    if !update_time(mut feedback.odom, stamp, timer.elapsed_ns()) { return .None }
-    .Some(move odom)
+    if !update_time(mut feedback.odom, stamp, timer.elapsed_ns()) { return (true, .None) }
+    (true, .Some(move odom))
 }
 
 priv fn refresh_feedback(inputs: Inputs, timer: std.time.Timer, mut feedback: Feedback)
     -> bros.geometry_msgs.msg.Point needs { bros.Transport, std.sys.Clock }
     fails { FollowError, bros.TransportError, std.Malformed } {
-    let clock_before = feedback.clock.stamp_ns
     let deadline = timer.elapsed_ns() + 2 * FEEDBACK_NS
+    // Drain both queues, including repeated stamps, before taking the baseline.
     while timer.elapsed_ns() < deadline {
         if inputs.map.take()?.is_some() { fail .MultipleMaps }
-        let sample = take_feedback(inputs, timer, mut feedback)?
-        if sample is .Some(odom) && feedback.clock.stamp_ns > clock_before &&
-            feedback_ready(feedback, timer.elapsed_ns()) {
-            return odom.pose.pose.position
+        let (received, _) = take_feedback(inputs, timer, mut feedback)?
+        if !received { break }
+    }
+    let clock_before = feedback.clock.stamp_ns
+    let odom_before = feedback.odom.stamp_ns
+    let position: Option<bros.geometry_msgs.msg.Point> = .None
+    while timer.elapsed_ns() < deadline {
+        if inputs.map.take()?.is_some() { fail .MultipleMaps }
+        let (_, sample) = take_feedback(inputs, timer, mut feedback)?
+        if sample is .Some(odom) { position = .Some(odom.pose.pose.position) }
+        let now = timer.elapsed_ns()
+        if now >= deadline { break }
+        if position is .Some(point) && feedback.clock.stamp_ns > clock_before &&
+            feedback.odom.stamp_ns > odom_before && feedback_ready(feedback, now) {
+            return point
         }
-        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, deadline - now)))
     }
     fail .FeedbackLost
 }
@@ -91,7 +104,7 @@ priv fn follow(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, inputs:
     let stopped: Option<(i64, bros.geometry_msgs.msg.Point, f64)> = .None
     while timer.elapsed_ns() < RUN_NS {
         if inputs.map.take()?.is_some() { fail .MultipleMaps }
-        let sample = take_feedback(inputs, timer, mut feedback)?
+        let (_, sample) = take_feedback(inputs, timer, mut feedback)?
         let now = timer.elapsed_ns()
         if now >= RUN_NS { fail .RunTimeout }
         if !feedback_ready(feedback, now) { fail .FeedbackLost }
@@ -157,7 +170,7 @@ priv fn run(options: Options) needs { bros.Transport, std.sys.Net, std.sys.Clock
             if room.is_some() { fail .MultipleMaps }
             room = .Some(move grid)
         }
-        let sample = take_feedback(inputs, timer, mut feedback)?
+        let (_, sample) = take_feedback(inputs, timer, mut feedback)?
         if feedback_ready(feedback, timer.elapsed_ns()) && room.is_some() && sample.is_some() {
             if map.take()?.is_some() { fail .MultipleMaps }
             let .Some(grid) = move room.take() else { fail .StartupTimeout }
