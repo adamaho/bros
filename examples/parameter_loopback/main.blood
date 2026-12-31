@@ -5,6 +5,9 @@ namespace parameter_loopback
 priv const DOMAIN: u32 = 0
 priv const WAIT_MS: u64 = 15_000
 priv const POLL_MS: i64 = 10
+priv const BENCHMARK_POLL_NS: u64 = 100_000
+priv const WARMUP_CALLS: u64 = 10
+priv const MEASURED_CALLS: u64 = 1_000
 priv const REPAIR_MS: u64 = 500
 priv const PARAMETER: str = "use_sim_time"
 priv const SERVICE_TYPE: str = "rcl_interfaces/srv/GetParameters"
@@ -53,7 +56,7 @@ priv fn decode_request(payload: [u8]) -> bros.rcl_interfaces.srv.GetParametersRe
     }
 }
 
-priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str)
+priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str, benchmark: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio }
     fails { bros.TransportError, bros.services.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let discovery = std.time.Timer.start()
@@ -67,10 +70,35 @@ priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str)
         fail bros.TransportError.Backend { message: "timed out matching $service" }
     }
 
-    let client = bros.services.Client { id: 1 }
     let correlation = bros.services.ClientCorrelation.new(1)
     let request = bros.rcl_interfaces.srv.GetParametersRequest { names: [PARAMETER] }
+    if !benchmark {
+        let value = call_parameter(mut tx, mut rx, mut correlation, request, service, false)?
+        std.sys.Stdio.write_out("$service: $PARAMETER=$value\n")?
+        return
+    }
+
+    let latencies = Vec.with_capacity<u64>(MEASURED_CALLS)
+    for i in 0..(WARMUP_CALLS + MEASURED_CALLS) {
+        let start = std.time.Timer.start()
+        let _ = call_parameter(mut tx, mut rx, mut correlation, request, service, true)?
+        let elapsed_ns = start.elapsed_ns()
+        if i >= WARMUP_CALLS { latencies.push(elapsed_ns) }
+    }
+    latencies.sort()
+    // Nearest rank is ceil(percent * count / 100), with one-based ranks.
+    let p50 = latencies[(50 * MEASURED_CALLS + 99) / 100 - 1]
+    let p95 = latencies[(95 * MEASURED_CALLS + 99) / 100 - 1]
+    let p99 = latencies[(99 * MEASURED_CALLS + 99) / 100 - 1]
+    std.sys.Stdio.write_out("$service: $PARAMETER benchmark warmup=$WARMUP_CALLS measured=${latencies.len()} p50=${p50}ns p95=${p95}ns p99=${p99}ns\n")?
+}
+
+priv fn call_parameter(mut tx: Endpoint, mut rx: Endpoint, mut correlation: bros.services.ClientCorrelation,
+    request: bros.rcl_interfaces.srv.GetParametersRequest, service: str, benchmark: bool,
+) -> bool needs { std.sys.Net, std.sys.Clock }
+    fails { bros.TransportError, bros.services.Error, std.Malformed, std.Overflow } {
     let payload = request.encode()?
+    let client = bros.services.Client { id: 1 }
     let reader = rx.session.endpoint_guid()
     let related = bros.services.request_related_identity(reader)
     let identity = tx.session.publish_related(tx.meta, tx.user, payload, related)?
@@ -81,16 +109,19 @@ priv fn get_parameter(mut tx: Endpoint, mut rx: Endpoint, service: str)
     let reply = std.time.Timer.start()
     while reply.elapsed_ms() < WAIT_MS {
         tx.session.poll(tx.meta, tx.user)?
-        if rx.session.take_sample(rx.meta, rx.user)? is .Some(sample)
-            && correlation.match_response(client, sample.related) == .Some(id) {
-            let response = bros.rcl_interfaces.srv.GetParametersResponse.decode(sample.payload)?
-            if response.values.len() != 1 || response.values[0].r#type != bros.rcl_interfaces.msg.PARAMETER_BOOL {
-                fail bros.TransportError.Backend { message: "$service: expected one boolean value for $PARAMETER" }
+        if rx.session.take_sample(rx.meta, rx.user)? is .Some(sample) {
+            if correlation.match_response(client, sample.related) == .Some(id) {
+                let _ = correlation.remove_request(client, id)
+                let response = bros.rcl_interfaces.srv.GetParametersResponse.decode(sample.payload)?
+                if response.values.len() != 1 || response.values[0].r#type != bros.rcl_interfaces.msg.PARAMETER_BOOL {
+                    fail bros.TransportError.Backend { message: "$service: expected one boolean value for $PARAMETER" }
+                }
+                return response.values[0].bool_value
             }
-            std.sys.Stdio.write_out("$service: $PARAMETER=${response.values[0].bool_value}\n")?
-            return
+            if benchmark { continue }
         }
-        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+        let delay = if benchmark { std.time.nanos(BENCHMARK_POLL_NS) } else { std.time.millis(POLL_MS) }
+        std.sys.Clock.sleep(delay)
     }
     fail bros.TransportError.Backend { message: "timed out waiting for a correlated reply from $service" }
 }
@@ -127,7 +158,7 @@ priv fn serve_parameter(mut rx: Endpoint, mut tx: Endpoint, node: bros.Node, ser
     fail bros.TransportError.Backend { message: "timed out waiting for a request on $service" }
 }
 
-priv fn run(node_name: str, client: bool)
+priv fn run(node_name: str, client: bool, benchmark: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random }
     fails { bros.NameError, bros.TransportError, bros.services.Error, bros.parameters.Error,
         std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
@@ -140,7 +171,7 @@ priv fn run(node_name: str, client: bool)
     defer close_endpoint(move response)
 
     if client {
-        get_parameter(mut request, mut response, service)?
+        get_parameter(mut request, mut response, service, benchmark)?
     } else {
         let _ = node.declare_parameter(PARAMETER, .Bool(true), bros.parameters.Descriptor {})?
         serve_parameter(mut request, mut response, node, service)?
@@ -150,12 +181,13 @@ priv fn run(node_name: str, client: bool)
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
-        if args.len() != 2 || (args[0] != "--client" && args[0] != "--server") {
-            std.sys.Stdio.eprintln("Usage: parameter-loopback (--client|--server) NODE")
+        let benchmark = args.len() == 3 && args[0] == "--client" && args[2] == "--benchmark"
+        if !benchmark && (args.len() != 2 || (args[0] != "--client" && args[0] != "--server")) {
+            std.sys.Stdio.eprintln("Usage: parameter-loopback --client NODE [--benchmark] | --server NODE")
             return 2
         }
         try {
-            run(args[1], args[0] == "--client")?
+            run(args[1], args[0] == "--client", benchmark)?
             0
         } catch {
             bros.TransportError.Backend { message } => {
