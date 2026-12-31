@@ -7,6 +7,9 @@ test "dynamic endpoint creation preserves expired disposal history outside the l
         defer std.sys.Net.close_quiet(move local)
         let config = shared_string_config("/churn", bros.QoS.default())
         let prefix: [u8; 12] = [91; 12]
+        let reader = bros.udp.bind(std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(7, 1)?.discovery))?
+        defer std.sys.Net.close_quiet(move reader)
+        let retired: Vec<[u8; 16]> = []
         let limit = MULTI_PEER_LIMIT * SHARED_HISTORY_LIMIT
         let now: u64 = 0
         for cycle in 0..(limit / SHARED_ENDPOINT_LIMIT) {
@@ -14,17 +17,29 @@ test "dynamic endpoint creation preserves expired disposal history outside the l
             for _i in 0..SHARED_ENDPOINT_LIMIT {
                 ids.push(add_multi_endpoint(mut state, config, true, .None)?)
             }
-            let packet = participant_packet_with_endpoints(prefix, 7, 1, 0x3f, cycle.to_i64() + 1)?
+            let packet = participant_packet_with_endpoints(prefix, 7, 1, 0x3f, cycle.to_i64() * 2 + 1)?
             assert admit_multi_peer(mut state, local, 1, packet, now)? == .Some(0)
+            expect_admission_replay(state, reader, prefix, retired)?
+            for endpoint in state.endpoints { retired.push(endpoint.session.endpoint_guid()) }
             now += PEER_IDLE_NS
             expire_multi_peers(mut state, now)
             for id in ids { remove_multi_endpoint(mut state, id, true)? }
             assert state.disposals.len() == (cycle + 1) * SHARED_ENDPOINT_LIMIT
+            if state.disposals.len() == SHARED_HISTORY_LIMIT {
+                let returning = participant_packet_with_endpoints(prefix, 7, 1, 0x3f, cycle.to_i64() * 2 + 2)?
+                assert admit_multi_peer(mut state, local, 1, returning, now)? == .Some(0)
+                expect_admission_replay(state, reader, prefix, retired)?
+                let blocked: Option<u64> = try add_multi_endpoint(mut state, config, true, .None)
+                assert blocked.is_none()
+                now += PEER_IDLE_NS
+                expire_multi_peers(mut state, now)
+            }
         }
         assert multi_history_full(state)
         let packet = participant_packet_with_endpoints(prefix, 7, 1, 0x3f, 100)?
         assert admit_multi_peer(mut state, local, 1, packet, now)? == .Some(0)
         assert multi_sedp_history(state, 0, .Publication).len() == limit + 1
+        expect_admission_replay(state, reader, prefix, retired)?
         let denied: Option<u64> = try add_multi_endpoint(mut state, config, true, .None)
         assert denied.is_none()
         let ack = directed_discovery_packet(prefix, state.local)
