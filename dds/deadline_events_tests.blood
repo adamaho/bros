@@ -91,3 +91,46 @@ test "DDS MultiLoopback deadline events track reliable receipt and successful wr
         check_udp_deadline_events(200, .Reliable)?
     }
 }
+
+priv layer SlowFailedDeadlineReply: std.sys.Net needs { std.sys.Net, std.sys.Clock.TestControl } {
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2 })
+        fail std.sys.io_of(std.os.EIO, "deadline test reply")
+    }
+    ..
+}
+
+test "DDS reliable deadline records admitted DATA before a slow failed reply" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, SlowFailedDeadlineReply } {
+        let socket = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move socket)
+        let config = bros.EndpointConfig {
+            topic: "/deadline_samples", type_name: "std_msgs/msg/UInt8",
+            qos: bros.QoS { deadline_ns: .Some(10), ..bros.QoS.keep_last(1) },
+        }
+        let reader = Session.new(RX_LOCAL, 0, 2, 3, config, false)?
+        let reader_guid = reader.endpoint_guid()
+        let writers = [rx_writer(1)]
+        let payload: [u8; 8] = [0, 1, 0, 0, 17, 0, 0, 0]
+        let first = data_packet(RX_REMOTE, reader_guid, 1, payload)?
+        receive_session_samples(mut reader, socket, first, RX_REMOTE, std.time.wall_ns(), .Some(writers))?
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 9 })
+        let second = std.bytes.Bytes.new()
+        second.push_bytes(data_packet(RX_REMOTE, reader_guid, 2, payload)?)
+        second.push_bytes(rx_heartbeat(SAMPLE_WRITER_ID, 2, 1)?)
+        let reply_failed = try {
+            receive_session_samples(mut reader, socket, second, RX_REMOTE, std.time.wall_ns(), .Some(writers))?
+            false
+        } catch {
+            std.sys.IoError { path, .. } => path == "deadline test reply",
+            err => fail err,
+        }
+        assert reply_failed
+        assert reader.deadline.take(std.sys.Clock.now()).is_none()
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 8 })
+        assert reader.deadline.take(std.sys.Clock.now()) ==
+            .Some(bros.DeadlineMissedStatus { total_count: 1, total_count_change: 1 })
+    }
+}

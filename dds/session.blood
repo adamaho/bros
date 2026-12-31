@@ -182,7 +182,7 @@ pub fn Session.publish(mut session: Session, meta: std.os.Fd, user: std.os.Fd, p
         fail .Backend { message: "DDS loopback service writes require a related sample identity" }
     }
     let _ = publish_session_sample(mut session, meta, user, payload, .None)?
-    record_session_activity(mut session)
+    record_session_activity(mut session.deadline)
 }
 
 /// Publish correlated service DATA and return the identity allocated by the writer.
@@ -236,12 +236,12 @@ priv fn publish_session_user(mut session: Session, user: std.os.Fd, payload: [u8
     }
     validate_session_sample(session, payload.len(), false)?
     let _ = send_session_sample(mut session, user, payload, .None, peers)?
-    record_session_activity(mut session)
+    record_session_activity(mut session.deadline)
 }
 
-priv fn record_session_activity(mut session: Session) needs { std.sys.Clock } {
-    if session.deadline.is_periodic() {
-        session.deadline.record_activity(std.sys.Clock.now())
+priv fn record_session_activity(mut deadline: bros.DeadlineCounter) needs { std.sys.Clock } {
+    if deadline.is_periodic() {
+        deadline.record_activity(std.sys.Clock.now())
     }
 }
 
@@ -586,28 +586,22 @@ priv fn observe_session_user_at(mut session: Session, user: std.os.Fd, raw: [u8]
 priv fn receive_session_samples(mut session: Session, user: std.os.Fd, raw: [u8], remote: [u8; 12],
     now: i64, peer_writers: Option<[bros.rtps.SedpEndpoint]> = .None)
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let deadline = session.deadline
+    defer { session.deadline = deadline }
+    let writers = peer_writers ?? session.peer.endpoints()
+    let scoped = peer_writers.is_some()
     if session.config.qos.reliability is .Reliable {
-        // Keep accepted activity even if later parsing or reply transmission fails.
-        defer {
-            if std.mem.take(mut session.reliable_inbox.accepted_sample) { record_session_activity(mut session) }
-        }
-        let replies = if peer_writers is .Some(writers) {
-            session.reliable_inbox.receive_peer_at(raw, session.local, remote, writers, now)?
-        } else {
-            session.reliable_inbox.receive_at(raw, session.local, remote, session.peer.endpoints(), now)?
-        }
+        let scope: Option<[u8; 12]> = if scoped { .Some(remote) } else { .None }
+        let replies = receive_reliable_samples(mut session.reliable_inbox, raw, session.local, remote, writers, scope, .Some(now)) {
+            record_session_activity(mut deadline)
+        }?
         for reply in replies {
             let _ = send_session_packet(user, std.sys.SocketAddr.localhost(reply.port), reply.packet)?
         }
     } else {
-        defer {
-            if std.mem.take(mut session.inbox.accepted_sample) { record_session_activity(mut session) }
-        }
-        if peer_writers is .Some(writers) {
-            session.inbox.receive_peer_at(raw, session.local, remote, writers, now)?
-        } else {
-            session.inbox.receive_at(raw, session.local, remote, session.peer.endpoints(), now)?
-        }
+        receive_samples(mut session.inbox, raw, session.local, remote, writers, scoped, .Some(now)) {
+            record_session_activity(mut deadline)
+        }?
     }
 }
 

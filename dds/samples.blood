@@ -63,7 +63,6 @@ pub struct Inbox {
     priv next_expiry: Option<i64>
     priv sequences: Vec<SampleSequence>
     priv pending: Vec<PendingSample>
-    priv accepted_sample: bool = false
 }
 
 /// A KeepLast queue for a positive reader depth and a ROS message type name.
@@ -86,29 +85,25 @@ pub fn Inbox.new_with_reader_id(depth: u64, type_name: str, reader_id: [u8; 4]) 
 
 pub fn Inbox.receive(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
-    retain_sample_writers(mut inbox, remote, writers)
-    receive_samples(mut inbox, raw, local, remote, writers, false, .None)?
+    receive_samples(mut inbox, raw, local, remote, writers, false, .None) {}?
 }
 
 /// Receive using wall-clock nanoseconds and the matched writer's lifespan.
 pub fn Inbox.receive_at(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint], now: i64) fails { std.Malformed } {
-    retain_sample_writers(mut inbox, remote, writers)
-    receive_samples(mut inbox, raw, local, remote, writers, false, .Some(now))?
+    receive_samples(mut inbox, raw, local, remote, writers, false, .Some(now)) {}?
 }
 
 /// Ingest a datagram with the source peer's match list, preserving other peers' protocol state.
 /// Admit up to 32 writers with replay or fragment state across all peers.
 pub fn Inbox.receive_peer(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint]) fails { std.Malformed } {
-    inbox.reconcile_peer(remote, writers)
-    receive_samples(mut inbox, raw, local, remote, writers, true, .None)?
+    receive_samples(mut inbox, raw, local, remote, writers, true, .None) {}?
 }
 
 pub fn Inbox.receive_peer_at(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
     writers: [bros.rtps.SedpEndpoint], now: i64) fails { std.Malformed } {
-    inbox.reconcile_peer(remote, writers)
-    receive_samples(mut inbox, raw, local, remote, writers, true, .Some(now))?
+    receive_samples(mut inbox, raw, local, remote, writers, true, .Some(now)) {}?
 }
 
 /// Retire unmatched writers for this prefix only. Pass an empty list when the peer expires.
@@ -119,7 +114,12 @@ pub fn Inbox.reconcile_peer(mut inbox: Inbox, remote: [u8; 12], writers: [bros.r
 }
 
 priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u8; 12],
-    writers: [bros.rtps.SedpEndpoint], limit_writers: bool, now: Option<i64>) fails { std.Malformed } {
+    writers: [bros.rtps.SedpEndpoint], limit_writers: bool, now: Option<i64>, on_sample: () -> ()) fails { std.Malformed } {
+    if limit_writers {
+        inbox.reconcile_peer(remote, writers)
+    } else {
+        retain_sample_writers(mut inbox, remote, writers)
+    }
     let message = bros.rtps.parse_message(raw)?
     if message.header.guid_prefix != remote { return }
     let addressed_to_us = true
@@ -159,6 +159,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
                     info: bros.MessageInfo { source_timestamp_ns: first.source ?? 0 },
                 }
                 store_sample(mut inbox, TimedSample { sample: move sample, expires_at }, now)
+                on_sample()
             }
         } else if sub.id == bros.rtps.DATA_FRAG {
             let frag = bros.rtps.parse_data_frag(sub) catch { std.Malformed { .. } => continue }
@@ -172,6 +173,7 @@ priv fn receive_samples(mut inbox: Inbox, raw: [u8], local: [u8; 12], remote: [u
             sample.sample.payload.truncate(size)
             record_sample_sequence(mut inbox, sequence)
             store_sample(mut inbox, move sample, now)
+            on_sample()
         }
     }
 }
@@ -291,7 +293,6 @@ priv fn store_sample(mut inbox: Inbox, move received: TimedSample<bros.Serialize
     if inbox.samples.len() == inbox.depth { let _ = inbox.samples.pop_front() }
     inbox.next_expiry = earliest_sample_expiry(inbox.next_expiry, received.expires_at)
     inbox.samples.push_back(move received)
-    inbox.accepted_sample = true
 }
 
 priv fn pending_sample_index(inbox: Inbox, sequence: SampleSequence) -> Option<u64> {
