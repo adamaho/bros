@@ -951,6 +951,8 @@ itself, and 9 and 10 for `list --all`.
 .blood/bros pkg list
 .blood/bros pkg prefix std_msgs
 .blood/bros pkg prefix --share std_msgs
+.blood/bros pkg xml std_msgs
+.blood/bros pkg xml std_msgs --tag version
 .blood/bros pkg executables
 .blood/bros pkg executables --full-path tf2_ros
 ```
@@ -960,6 +962,11 @@ set by sourcing the ROS installation or overlay. `pkg list` prints each package
 name once in alphabetical order, one per line. `pkg prefix` prints the first
 matching prefix in search-path order, so an overlay before its underlay wins.
 `--share` prints `PREFIX/share/PACKAGE` even if that directory is absent.
+`pkg xml` reads `package.xml` from that package directory. Use `-t` or
+`--tag` for a relative element path such as `export/build_type`. The selector
+supports `*` and `.//` but omits XPath predicates. Manifests are limited to
+1 MiB and 64 levels. DTDs and custom entities are rejected.
+
 `pkg executables` scans `lib/PACKAGE` in the first matching prefix for
 each package, or for just the named package. It prints `PACKAGE EXECUTABLE`
 in package-name then executable-path order. `--full-path` prints the
@@ -1210,6 +1217,7 @@ used by their messages. Files without these optional indexes are supported.
 ```sh
 .blood/bros bag play recording.mcap --topics /clock /odom /scan
 .blood/bros bag play capture --topics /clock /odom /scan --start-offset 12.5 --rate 2
+.blood/bros bag play capture --topics /clock /odom /scan --delay 3
 ```
 
 `bag play` accepts the same standalone files and directories as `bag info`.
@@ -1266,6 +1274,12 @@ timestamp disables that limit. Durations are truncated toward zero to whole
 nanoseconds before checking the sign. A negative result disables the duration
 limit. A zero result (including `-0.0000000005` seconds) publishes nothing
 unless a positive absolute cutoff also applies.
+
+`--delay SECONDS` (`-d`) gives subscribers time to connect before the first
+sample. It uses wall time, independent of playback rate and bag offset.
+Discovery continues during the delay. Automatic playback keeps its usual
+discovery warmup as a minimum. With `--start-paused`, control services
+remain available; stepping or resuming cannot publish before the delay ends.
 
 ### Start paused
 
