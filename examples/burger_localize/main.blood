@@ -1,0 +1,141 @@
+namespace burger_localize
+
+priv const TIMEOUT_NS: u64 = 6_000_000_000
+priv const POLL_NS: u64 = 2_000_000
+priv const MAP_FRAME: str = "odom"
+priv const SENSOR_FRAME: str = "base_scan"
+priv const BASE_FRAME: str = "base_footprint"
+
+priv enum ObserverError {
+    Invalid { topic: str, detail: str }
+    Refinement(bros.localization.RefinementError)
+    TimedOut { saw_map: bool, saw_scan: bool, saw_odom: bool }
+}
+
+priv fn live_stamp(stamp: bros.builtin_interfaces.msg.Time, topic: str) -> i64 fails { ObserverError } {
+    let ns = stamp.to_ns() catch {
+        _ => fail .Invalid { topic: topic.clone(), detail: "invalid timestamp" },
+    }
+    if ns <= 0 { fail .Invalid { topic: topic.clone(), detail: "expected a positive simulation timestamp" } }
+    ns
+}
+
+priv fn estimate(
+    scan: bros.sensor_msgs.msg.LaserScan,
+    prior: bros.mapping.SensorPose,
+) -> bros.localization.StampedSensorPose fails { ObserverError } {
+    if scan.header.frame_id != SENSOR_FRAME {
+        fail .Invalid { topic: "/scan", detail: "expected base_scan frame" }
+    }
+    let _ = live_stamp(scan.header.stamp, "/scan")?
+    bros.localization.StampedSensorPose {
+        header: bros.std_msgs.msg.Header { stamp: scan.header.stamp, frame_id: MAP_FRAME },
+        sensor_frame_id: SENSOR_FRAME,
+        pose: prior,
+    }
+}
+
+priv fn observe(prior: bros.mapping.SensorPose) -> Report needs { bros.Transport, std.sys.Clock }
+    fails { bros.NameError, bros.TransportError, std.Malformed, ObserverError } {
+    let node = bros.Node.new("burger_localize", "/")?
+    let retained = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+    let map_sub = node.create_subscription<bros.nav_msgs.msg.OccupancyGrid>("/map", retained)?
+    defer map_sub.destroy()?
+    let scan_qos = bros.QoS { depth: 1, ..bros.QoS.sensor_data() }
+    let scan_sub = node.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", scan_qos)?
+    defer scan_sub.destroy()?
+    let odom_sub = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", bros.QoS.keep_last(ODOM_DEPTH))?
+    defer odom_sub.destroy()?
+
+    let grid: Option<bros.nav_msgs.msg.OccupancyGrid> = .None
+    let scan: Option<bros.sensor_msgs.msg.LaserScan> = .None
+    let fit: Option<bros.localization.StampedSensorPose> = .None
+    let history = new_oracle_history()
+    let saw_scan = false
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < TIMEOUT_NS {
+        if grid.is_none() && map_sub.take()? is .Some(message) {
+            if message.header.frame_id != MAP_FRAME {
+                fail .Invalid { topic: "/map", detail: "expected odom frame" }
+            }
+            grid = .Some(move message)
+        }
+        if scan_sub.take()? is .Some(message) {
+            saw_scan = true
+            scan = .Some(move message)
+        }
+
+        // Refine from the supplied prior, live scan and retained map alone.
+        if grid is .Some(map) && move scan.take() is .Some(laser) {
+            let initial = estimate(laser, prior)?
+            let solution = bros.localization.refine(map, laser, initial) catch {
+                error => fail .Refinement(error),
+            }
+            fit = .Some(move solution)
+        }
+
+        if odom_sub.take()? is .Some(message) {
+            history.remember(oracle_sample(message)?)
+        }
+        if fit is .Some(solution) {
+            let ns = live_stamp(solution.header.stamp, "/scan")?
+            if history.at(ns) is .Some(oracle) {
+                if timer.elapsed_ns() >= TIMEOUT_NS { break }
+                return measure(prior, solution.pose, oracle)
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, TIMEOUT_NS.saturating_sub(timer.elapsed_ns()))))
+    }
+    fail .TimedOut { saw_map: grid.is_some(), saw_scan, saw_odom: !history.samples.is_empty() }
+}
+
+priv fn parse_prior(args: [str]) -> bros.mapping.SensorPose fails { std.Malformed } {
+    if args.len() != 4 || args[0] != "--prior" { fail std.Malformed { at: 0 } }
+    let x = std.num.parse_f64(args[1])?
+    let y = std.num.parse_f64(args[2])?
+    let yaw = std.num.parse_f64(args[3])?
+    if !x.is_finite() || !y.is_finite() || !yaw.is_finite() { fail std.Malformed { at: 1 } }
+    bros.mapping.SensorPose { x, y, yaw }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let prior = parse_prior(std.os.args()) catch {
+            _ => {
+                std.sys.Stdio.eprintln("Usage: burger_localize --prior X_M Y_M YAW_RAD (isolated stationary Burger simulator only)")
+                return 2
+            },
+        }
+        try {
+            provide { bros.dds.SharedLoopback(0, 2, 1) } {
+                let result = observe(prior)?
+                std.sys.Stdio.write_out("Burger localize: odom -> base_scan at ${result.stamp_ns} ns; XY error ${result.before.xy} -> ${result.after.xy} m; absolute yaw error ${result.before.yaw} -> ${result.after.yaw} rad\n")?
+                if result.improved() { 0 } else {
+                    std.sys.Stdio.eprintln("burger_localize: expected both errors to decrease and finish within 0.03 m and 0.025 rad")
+                    1
+                }
+            }
+        } catch {
+            ObserverError.Invalid { topic, detail } => {
+                std.sys.Stdio.eprintln("burger_localize: $topic: $detail")
+                1
+            },
+            ObserverError.TimedOut { saw_map, saw_scan, saw_odom } => {
+                std.sys.Stdio.eprintln("burger_localize: timed out waiting for retained /map and an exact /scan–/odom stamp; received /map=$saw_map /scan=$saw_scan /odom=$saw_odom")
+                1
+            },
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("burger_localize: $message")
+                1
+            },
+            ObserverError.Refinement(error) => {
+                std.sys.Stdio.eprintln("burger_localize: refinement failed: ${std.text.show(error)}")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("burger_localize: subscription or message error")
+                1
+            },
+        }
+    }
+}

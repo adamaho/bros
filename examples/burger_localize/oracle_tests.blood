@@ -1,0 +1,76 @@
+namespace burger_localize
+
+priv const TEST_STAMP: bros.builtin_interfaces.msg.Time =
+    bros.builtin_interfaces.msg.Time { sec: 2, nanosec: 200_000_000 }
+
+test "the supplied prior uses the scan frame and exact first-ray stamp" {
+    let prior = parse_prior(["--prior", "0.26", "-0.17", "0.16"])?
+    let scan = bros.sim.room_scan(0.0, 0.0, 0.0, TEST_STAMP)
+    let initial = estimate(scan, prior)?
+    assert initial.pose.x == 0.26 && initial.pose.y == -0.17 && initial.pose.yaw == 0.16
+    assert initial.header.frame_id == "odom" && initial.sensor_frame_id == "base_scan"
+    assert initial.header.stamp.sec == TEST_STAMP.sec && initial.header.stamp.nanosec == TEST_STAMP.nanosec
+    scan.header.frame_id = "laser"
+    assert (try estimate(scan, prior)).is_err()
+    scan.header.frame_id = "base_scan"
+    scan.header.stamp.nanosec = 1_000_000_000
+    assert (try estimate(scan, prior)).is_err()
+}
+
+test "the observer requires three finite prior components" {
+    assert (try parse_prior([])).is_err()
+    assert (try parse_prior(["0.26", "-0.17", "0.16"])).is_err()
+    assert (try parse_prior(["--prior", "0", "bad", "0"])).is_err()
+    assert (try parse_prior(["--prior", "0", "0", "1e999"])).is_err()
+}
+
+test "the odometry oracle rejects wrong frames, malformed time, motion and nonplanar poses" {
+    let drive = bros.sim.Drive.new()
+    let odom = drive.odometry(TEST_STAMP)
+    let oracle = oracle_sample(odom)?
+    assert oracle.stamp_ns == 2_200_000_000
+    assert oracle.pose.x == 0.0 && oracle.pose.y == 0.0 && oracle.pose.yaw == 0.0
+    odom.child_frame_id = "base_scan"
+    assert (try oracle_sample(odom)).is_err()
+    odom.child_frame_id = "base_footprint"
+    odom.header.frame_id = "map"
+    assert (try oracle_sample(odom)).is_err()
+    odom.header.frame_id = "odom"
+    odom.header.stamp.nanosec = 1_000_000_000
+    assert (try oracle_sample(odom)).is_err()
+    odom.header.stamp = TEST_STAMP
+    odom.twist.twist.angular.z = 0.01
+    assert (try oracle_sample(odom)).is_err()
+    odom.twist.twist.angular.z = 0.0
+    odom.pose.pose.orientation.x = 0.01
+    assert (try oracle_sample(odom)).is_err()
+}
+
+test "bounded oracle history matches only the exact stamp and evicts the oldest sample" {
+    let oracle = oracle_sample(bros.sim.Drive.new().odometry(TEST_STAMP))?
+    let history = new_oracle_history()
+    for index in 0..ODOM_DEPTH + 1 {
+        history.remember(OracleSample { stamp_ns: oracle.stamp_ns + index.to_i64() * 20_000_000, pose: oracle.pose })
+    }
+    assert history.samples.len() == ODOM_DEPTH
+    assert history.at(2_200_000_000).is_none()
+    assert history.at(2_220_000_000).is_some()
+    assert history.at(2_220_000_001).is_none()
+    assert history.at(3_220_000_000).is_none()
+}
+
+test "verification measures wrapped yaw and requires improvement in both errors" {
+    let truth = bros.mapping.SensorPose { x: 0.0, y: 0.0, yaw: -std.f64.PI + 0.005 }
+    let oracle = OracleSample { stamp_ns: 2_200_000_000, pose: truth }
+    let prior = bros.mapping.SensorPose { x: 0.2, y: -0.1, yaw: 3.0 }
+    let fit = bros.mapping.SensorPose { x: 0.003, y: -0.004, yaw: std.f64.PI - 0.005 }
+    let report = measure(prior, fit, oracle)
+    assert report.improved()
+    assert (report.after.xy - 0.005).abs() < 1e-9
+    assert (report.after.yaw - 0.010).abs() < 1e-9
+    fit.yaw = prior.yaw
+    assert !measure(prior, fit, oracle).improved()
+    fit.yaw = truth.yaw
+    fit.x = 0.04
+    assert !measure(prior, fit, oracle).improved()
+}
