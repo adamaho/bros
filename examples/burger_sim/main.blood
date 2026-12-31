@@ -37,7 +37,7 @@ priv struct SmokeRun {
     messages: Vec<bros.bag.mcap.Message>,
 }
 
-priv fn simulate(record: bool) -> SmokeRun needs { bros.Transport, std.sys.Clock } fails {
+priv fn simulate(record: bool, local_scan: bool) -> SmokeRun needs { bros.Transport, std.sys.Clock } fails {
     SmokeError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow,
     bros.sim.DriveError, bros.time.ClockError, bros.rosgraph_msgs.msg.TimestampError,
     bros.tf.BufferError, bros.tf.TransformError, bros.tf.IngestError,
@@ -58,10 +58,15 @@ priv fn simulate(record: bool) -> SmokeRun needs { bros.Transport, std.sys.Clock
     defer joints_pub.destroy()?
     let joints_sub = observer.create_subscription<bros.sensor_msgs.msg.JointState>("/joint_states", qos)?
     defer joints_sub.destroy()?
-    let scan_pub = robot.create_publisher<bros.sensor_msgs.msg.LaserScan>("/scan", sensor_qos)?
-    defer scan_pub.destroy()?
-    let scan_sub = observer.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", sensor_qos)?
-    defer scan_sub.destroy()?
+    let scans_local: bros.local.SensorQueue<bros.sensor_msgs.msg.LaserScan> = bros.local.SensorQueue.new()
+    let scan_pub: Option<bros.Publisher<bros.sensor_msgs.msg.LaserScan>> = if local_scan { .None } else {
+        .Some(robot.create_publisher<bros.sensor_msgs.msg.LaserScan>("/scan", sensor_qos)?)
+    }
+    defer { if scan_pub is .Some(endpoint) { endpoint.destroy()? } }
+    let scan_sub: Option<bros.Subscription<bros.sensor_msgs.msg.LaserScan>> = if local_scan { .None } else {
+        .Some(observer.create_subscription<bros.sensor_msgs.msg.LaserScan>("/scan", sensor_qos)?)
+    }
+    defer { if scan_sub is .Some(endpoint) { endpoint.destroy()? } }
     let imu_pub = robot.create_publisher<bros.sensor_msgs.msg.Imu>("/imu", sensor_qos)?
     defer imu_pub.destroy()?
     let imu_sub = observer.create_subscription<bros.sensor_msgs.msg.Imu>("/imu", sensor_qos)?
@@ -139,7 +144,12 @@ priv fn simulate(record: bool) -> SmokeRun needs { bros.Transport, std.sys.Clock
         let scan_due = step % SCAN_STEPS == 0
         if scan_due {
             // The fixed scanner offset is vertical, so it shares the drive's XY pose.
-            scan_pub.publish(bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp))?
+            let sample = bros.sim.room_scan(drive.x, drive.y, drive.yaw, stamp)
+            if scan_pub is .Some(endpoint) {
+                endpoint.publish(sample)?
+            } else {
+                check(!scans_local.publish(move sample), "/scan overflow", step)?
+            }
         }
 
         // Closed-form expectations for the straight segment and the in-place turn.
@@ -189,7 +199,7 @@ priv fn simulate(record: bool) -> SmokeRun needs { bros.Transport, std.sys.Clock
             imu.angular_velocity.z == angular && near(imu.orientation.z, rotation_z) &&
             near(imu.orientation.w, rotation_w), "/imu", step)?
 
-        let scan = scan_sub.take()?
+        let scan = if scan_sub is .Some(endpoint) { endpoint.take()? } else { scans_local.take() }
         check(scan.is_some() == scan_due, "/scan cadence", step)?
         if scan is .Some(message) {
             check(has_stamp(message.header, stamp) && message.header.frame_id == "base_scan" &&
@@ -241,23 +251,25 @@ priv fn simulate(record: bool) -> SmokeRun needs { bros.Transport, std.sys.Clock
     }
 }
 
-priv fn smoke(record: bool) -> SmokeRun fails {
+priv fn smoke(record: bool, local_scan: bool) -> SmokeRun fails {
     SmokeError, bros.NameError, bros.TransportError, std.Malformed, std.Overflow,
     bros.sim.DriveError, bros.time.ClockError, bros.rosgraph_msgs.msg.TimestampError,
     bros.tf.BufferError, bros.tf.TransformError, bros.tf.IngestError,
 } {
     provide { bros.Transport.Memory, std.sys.Clock.Fixed } {
-        simulate(record)?
+        simulate(record, local_scan)?
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.SystemStdio, std.sys.SystemEnv } {
-        let extra = std.sys.Env.arg(1).is_some()
-        let record = match std.sys.Env.arg(0) {
+        let local_scan = std.sys.Env.arg(0) == .Some("--local-scan")
+        let index: u64 = if local_scan { 1 } else { 0 }
+        let extra = std.sys.Env.arg(index + 1).is_some()
+        let record = match std.sys.Env.arg(index) {
             .None => false,
             .Some(arg) if arg == "--mcap" && !extra => true,
-            .Some(arg) if arg == "--urdf" && !extra => {
+            .Some(arg) if arg == "--urdf" && !extra && !local_scan => {
                 std.sys.Stdio.write_out(bros.sim.robot_description().data) catch {
                     std.sys.IoError { .. } => {
                         std.sys.Stdio.eprintln("Burger: failed to write URDF")
@@ -267,12 +279,12 @@ pub fn main() -> u8 {
                 return 0
             },
             _ => {
-                std.sys.Stdio.eprintln("Usage: burger_sim [--mcap | --urdf]")
+                std.sys.Stdio.eprintln("Usage: burger_sim [--local-scan] [--mcap] | --urdf")
                 return 2
             },
         }
         try {
-            let run = smoke(record)?
+            let run = smoke(record, local_scan)?
             if record {
                 std.sys.Stdio.write_out(encode_bag(run.messages)?)?
             } else {
@@ -293,7 +305,7 @@ pub fn main() -> u8 {
 }
 
 test "Burger smoke exchanges and verifies the complete run over Memory" {
-    let result = smoke(false)?
+    let result = smoke(false, false)?
     assert result.report.starts_with("Burger smoke passed: 200 steps, clock=4000000000 ns")
     assert result.messages.is_empty()
 }

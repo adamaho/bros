@@ -191,6 +191,14 @@ separation, and a centered scanner in a 4 m square room. The motion is
 ideal and the sensors are noiseless. This run uses no network, Gazebo,
 stock ROS installation or physical robot.
 
+Run `blood run --release burger_sim.main -- --local-scan` to move each
+`LaserScan` directly from the simulator to its observer. Only `/scan`
+changes: it has no registered endpoints in this mode. The two stages run
+in one execution context, and `bros.local.SensorQueue` keeps the five
+newest unread samples. `publish(move sample)` reports whether it had to
+discard the oldest sample. `take()` transfers ownership to the consumer.
+Use `--local-scan --mcap` to serialize the received scans at recording time.
+
 For a closed-loop run, use `blood run --release burger_square.main`.
 The [controller](examples/burger_square/main.blood) reads odometry and
 sends stamped velocity commands to a second in-memory node. It drives
