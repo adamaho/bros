@@ -1,33 +1,51 @@
 namespace bros_cli
 
+@derive(Copy, Eq)
+priv enum ServiceQueryKind { Info, Type, Find }
+
 priv struct ServiceQuery {
     operand: str,
-    by_type: bool,
+    kind: ServiceQueryKind,
     options: GraphListOptions,
 }
 
 priv fn parse_service_query(args: [str], verb_at: u64 = 1) -> ServiceQuery fails { UsageError } {
-    let by_type = args[verb_at] == "find"
-    let kind = if by_type { GraphListKind.ServiceFind } else { GraphListKind.ServiceType }
-    let (options, operand) = parse_graph_args(args[(verb_at + 1)..args.len()], kind)?
+    let verb = args[verb_at]
+    let (kind, graph_kind) = match verb {
+        "info" => (ServiceQueryKind.Info, GraphListKind.ServiceInfo),
+        "type" => (ServiceQueryKind.Type, GraphListKind.ServiceType),
+        "find" => (ServiceQueryKind.Find, GraphListKind.ServiceFind),
+        _ => fail UsageError { message: "expected service info NAME, type NAME, or find TYPE" },
+    }
+    let (options, operand) = parse_graph_args(args[(verb_at + 1)..args.len()], graph_kind)?
     let .Some(operand) = operand else {
-        let required = if by_type { "find requires TYPE" } else { "type requires NAME" }
-        fail UsageError { message: "service $required" }
+        let required = if kind == .Find { "TYPE" } else { "NAME" }
+        fail UsageError { message: "service $verb requires $required" }
     }
     // Lyrical's list and find have their own flag, overriding the service-level default.
-    if !by_type && verb_at > 1 { options.include_hidden = true }
+    if kind != .Find && verb_at > 1 { options.include_hidden = true }
     // Lyrical compares operands literally, so malformed names and types are misses.
-    ServiceQuery { operand, by_type, options }
+    ServiceQuery { operand, kind, options }
 }
 
 priv fn format_service_query(endpoints: [bros.rtps.SedpEndpoint], query: ServiceQuery) -> Option<str> {
     let matches: Vec<str> = []
+    let clients: u64 = 0
+    let servers: u64 = 0
     for service in sorted_services(endpoints, query.options.include_hidden) {
-        let value = if query.by_type {
+        let value = if query.kind == .Find {
             if service.service_type != query.operand { continue }
             service.service_name
         } else {
             if service.service_name != query.operand { continue }
+            // Fast DDS counts reply readers as clients and request readers as servers.
+            // The corresponding writer need not have been discovered.
+            if query.kind == .Info && service.reader {
+                match service.direction {
+                    .Request => servers += 1,
+                    .Response => clients += 1,
+                }
+            }
             service.service_type
         }
         if matches.is_empty() || matches[matches.len() - 1] != value {
@@ -36,7 +54,13 @@ priv fn format_service_query(endpoints: [bros.rtps.SedpEndpoint], query: Service
     }
     if query.options.count { return .Some("${matches.len()}\n") }
     if matches.is_empty() {
-        return if query.by_type { .Some("") } else { .None }
+        return if query.kind == .Find { .Some("") } else { .None }
+    }
+    if query.kind == .Info {
+        // Demangled service types contain only identifiers and slashes.
+        let service_type = if matches.len() == 1 { matches[0].clone() }
+            else { "['${std.text.join(matches, "', '")}']" }
+        return .Some("Type: $service_type\nClients count: $clients\nServices count: $servers\n")
     }
     .Some("${std.text.join(matches, "\n")}\n")
 }
@@ -46,7 +70,10 @@ priv fn service_query(query: ServiceQuery) -> u8
     fails { UsageError, bros.TransportError, std.sys.IoError } {
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), query.options)?
     let endpoints = discover_graph_endpoints(domain, query.options, true)?
-    let .Some(output) = format_service_query(endpoints, query) else { return 1 }
+    let .Some(output) = format_service_query(endpoints, query) else {
+        if query.kind == .Info { std.sys.Stdio.eprintln("Unknown service '${query.operand}'") }
+        return 1
+    }
     if !output.is_empty() { std.sys.Stdio.write_out(output)? }
     0
 }

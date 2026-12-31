@@ -7,7 +7,7 @@ test "service queries share graph options and scope service flags" {
         assert false
         return
     }
-    assert query.by_type && query.operand == "std_srvs/srv/Trigger"
+    assert query.kind == .Find && query.operand == "std_srvs/srv/Trigger"
     assert query.options.count && query.options.include_hidden && query.options.spin_ns == 500_000_000
     assert query.options.local_slot == 0 && query.options.peer_slots == [1, 2]
     assert (try parse_command(["service", "type"])).is_err()
@@ -89,5 +89,53 @@ test "service queries match stock Lyrical output for ambiguous hidden client-onl
     for type_name in ["std_srvs/srv/Empty", "std_srvs/Trigger", "invalid", ""] {
         assert format_service_query(endpoints, parse_service_query(["service", "find", type_name.clone()])?) == .Some("")
         assert format_service_query(endpoints, parse_service_query(["service", "find", type_name.clone(), "-c"])?) == .Some("0\n")
+    }
+}
+
+test "service info accepts graph options around the name and the hidden flag before info" {
+    let .ServiceQuery(info) = parse_command(["service", "--include-hidden-services", "info",
+        "--peer-slot", "2", "/_hidden/reset", "--spin-time", "0.5", "--peer-slot", "3",
+        "--local-slot", "1"])? else {
+        assert false
+        return
+    }
+    assert info.kind == .Info && info.operand == "/_hidden/reset" && info.options.include_hidden
+    assert info.options.peer_slots == [2, 3] && info.options.local_slot == 1
+    assert info.options.spin_ns == 500_000_000
+    assert (try parse_command(["service", "info"])).is_err()
+    assert (try parse_command(["service", "info", "/reset", "/extra"])).is_err()
+    for option in ["--include-hidden-services", "-t", "-c", "--count-services", "-v", "--verbose"] {
+        assert (try parse_command(["service", "info", option.clone(), "/reset"])).is_err()
+        assert (try parse_command(["service", "info", "/reset", option.clone()])).is_err()
+    }
+}
+
+test "service info counts readers across types and keeps partially discovered services visible" {
+    let trigger_request = "std_srvs::srv::dds_::Trigger_Request_"
+    let trigger_reply = "std_srvs::srv::dds_::Trigger_Response_"
+    let endpoints = [
+        test_service_endpoint("rq/ambiRequest", trigger_request, 4),
+        test_service_endpoint("rr/ambiReply", trigger_reply, 3),
+        test_service_endpoint("rr/ambiReply", trigger_reply, 4, 1),
+        test_service_endpoint("rr/ambiReply", trigger_reply, 4, 2),
+        test_service_endpoint("rq/ambiRequest", "std_srvs::srv::dds_::SetBool_Request_", 7, 3),
+        test_service_endpoint("rr/client_onlyReply", trigger_reply, 7),
+        test_service_endpoint("rq/client_onlyRequest", trigger_request, 3),
+        test_service_endpoint("rq/request_onlyRequest", trigger_request, 4),
+        test_service_endpoint("rr/writer_onlyReply", trigger_reply, 2),
+        test_service_endpoint("rq/_hidden/resetRequest", trigger_request, 4),
+    ]
+    assert format_service_query(endpoints, parse_service_query(["service", "info", "/ambi"])?)
+        == .Some("Type: ['std_srvs/srv/SetBool', 'std_srvs/srv/Trigger']\nClients count: 2\nServices count: 2\n")
+    assert format_service_query(endpoints, parse_service_query(["service", "info", "/client_only"])?)
+        == .Some("Type: std_srvs/srv/Trigger\nClients count: 1\nServices count: 0\n")
+    assert format_service_query(endpoints, parse_service_query(["service", "info", "/request_only"])?)
+        == .Some("Type: std_srvs/srv/Trigger\nClients count: 0\nServices count: 1\n")
+    assert format_service_query(endpoints, parse_service_query(["service", "info", "/writer_only"])?)
+        == .Some("Type: std_srvs/srv/Trigger\nClients count: 0\nServices count: 0\n")
+    assert format_service_query(endpoints, parse_service_query(["service", "--include-hidden-services",
+        "info", "/_hidden/reset"], 2)?) == .Some("Type: std_srvs/srv/Trigger\nClients count: 0\nServices count: 1\n")
+    for name in ["/missing", "ambi", "/bad//name", "/_hidden/reset"] {
+        assert format_service_query(endpoints, parse_service_query(["service", "info", name.clone()])?).is_none()
     }
 }

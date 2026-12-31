@@ -147,6 +147,7 @@ geometry_msgs/msg/TwistStamped
 ```sh
 .blood/bros service list
 .blood/bros service list -t --include-hidden-services --peer-slot 1 --peer-slot 2
+.blood/bros service info /map
 .blood/bros service type /map
 .blood/bros service find nav_msgs/srv/GetMap
 .blood/bros service find nav_msgs/srv/GetMap --count-services
@@ -157,6 +158,13 @@ geometry_msgs/msg/TwistStamped
 `/map [nav_msgs/srv/GetMap]`. `-c` (`--count-services`) prints only the
 number of distinct visible service names, even with `-t`.
 
+`service info NAME` prints `Type:`, `Clients count:`, and `Services count:`.
+If the name has multiple types, `Type:` shows a sorted, quoted list and the
+counts cover all types. As in Lyrical Fast DDS, a reply reader counts as a
+client and a request reader counts as a server, even when its paired writer
+has not been discovered. An unknown name prints `Unknown service 'NAME'` to
+stderr and exits 1. Only nonverbose output is supported.
+
 `service type NAME` matches a fully qualified service name and prints its
 distinct types in lexical order, one per line. It exits silently with status 1
 if the name does not match a discovered service.
@@ -166,8 +174,9 @@ if the name does not match a discovered service.
 `-c` (`--count-services`) prints the number of matching names instead.
 An empty `list` or `find` result exits 0; `find -c` prints `0` in that case.
 
-All three commands include client-only services and accept
+All four commands include client-only services and accept
 `--include-hidden-services` to include names with a component starting with `_`.
+For `info`, put the flag before the verb: `service --include-hidden-services info NAME`.
 Use `service --include-hidden-services type NAME` or put the flag after `type`.
 For `list` and `find`, put it after the verb: as in Lyrical, a service-level flag
 alone has no effect on those two commands. Query options can appear before or
