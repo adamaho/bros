@@ -13,7 +13,7 @@ priv struct DeferredResult {
     request: bros.tf2_msgs.action.LookupTransform_GetResult_Request
 }
 
-priv fn serve() needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn serve(blood_peer: bool) needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, bros.services.Error, bros.actions.GoalResultOptionsError,
         bros.tf.BufferError, bros.tf.TransformError, std.sys.IoError, std.Malformed, std.Overflow } {
     let buffer = bros.tf.Buffer.new()
@@ -21,8 +21,13 @@ priv fn serve() needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Rand
     buffer.set_transform_static("map", "odom", map_from_odom)?
     let server = bros.tf.LookupTransformServer.new(MAX_GOALS, RESULT_TIMEOUT_NS)?
     let node = bros.Node.new("tf2_buffer_server", "/")?
-    // The topic transport uses local slots starting at 7; the services use 1–6.
-    let wire = bros.tf.LookupTransformWire.open(node, ACTION, 0, 1, 0, 0, MAX_REQUESTS)?
+    // The topic publishers use slots 7–8. The Blood client pairs 9–14 with
+    // the server's 1–6; the stock peer uses slot 0 for all six legs.
+    let wire = if blood_peer {
+        bros.tf.LookupTransformWire.open_paired(node, ACTION, 0, 1, 9, MAX_REQUESTS)?
+    } else {
+        bros.tf.LookupTransformWire.open(node, ACTION, 0, 1, 0, 0, MAX_REQUESTS)?
+    }
     // This also releases any outstanding request IDs on shutdown.
     defer wire.close()?
     let deferred = Vec.with_capacity<DeferredResult>(MAX_REQUESTS)
@@ -94,9 +99,15 @@ priv fn serve() needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Rand
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let blood_peer = args.len() == 1 && args[0] == "--blood-peer"
+        if !args.is_empty() && !blood_peer {
+            std.sys.Stdio.eprintln("Usage: buffer-server [--blood-peer]")
+            return 2
+        }
         try {
-            provide { bros.dds.Loopback(0, 7, 0) } { serve()? }
+            provide { bros.dds.Loopback(0, 7, 0) } { serve(blood_peer)? }
             0
         } catch {
             bros.TransportError.Backend { message } => {

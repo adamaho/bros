@@ -40,27 +40,60 @@ pub fn LookupTransformWire.open(node: bros.Node, action_name: str, domain: u32, 
 ) -> LookupTransformWire from {}
     needs { bros.Transport, std.sys.Net, std.sys.Random }
     fails { bros.NameError, bros.TransportError } {
-    bros.validate_full_topic_name(action_name)?
+    let peer = (peer_request_slot, peer_reply_slot)
+    open_lookup_wire(node, action_name, domain, first_slot, [peer, peer, peer], max_pending)?
+}
+
+/// Open against a peer with its own six consecutive UDP slots. Both sides
+/// allocate request then reply for send-goal, get-result and cancel-goal, in
+/// that order. The local and peer ranges must be disjoint.
+pub fn LookupTransformWire.open_paired(node: bros.Node, action_name: str, domain: u32, first_slot: u64,
+    first_peer_slot: u64, max_pending: u64,
+) -> LookupTransformWire from {}
+    needs { bros.Transport, std.sys.Net, std.sys.Random }
+    fails { bros.NameError, bros.TransportError } {
+    let last_peer_slot = last_lookup_service_slot(domain, first_peer_slot)?
+    open_lookup_wire(node, action_name, domain, first_slot, [
+        (first_peer_slot, first_peer_slot + 1),
+        (first_peer_slot + 2, first_peer_slot + 3),
+        (first_peer_slot + 4, last_peer_slot),
+    ], max_pending)?
+}
+
+priv fn last_lookup_service_slot(domain: u32, first_slot: u64) -> u64 fails { bros.TransportError } {
     let last_slot = std.u64.checked_add(first_slot, 5) catch {
         std.Overflow { .. } => fail .Backend { message: "LookupTransform service slots out of range" },
     }
     let _ = bros.addressing.unicast_ports(domain.to_u64(), last_slot) catch {
         std.Overflow { .. } => fail .Backend { message: "LookupTransform service slots out of range" },
     }
-    for peer_slot in [peer_request_slot, peer_reply_slot] {
-        if peer_slot >= first_slot && peer_slot <= last_slot {
+    last_slot
+}
+
+priv fn open_lookup_wire(node: bros.Node, action_name: str, domain: u32, first_slot: u64,
+    peers: [(u64, u64); 3], max_pending: u64,
+) -> LookupTransformWire from {}
+    needs { bros.Transport, std.sys.Net, std.sys.Random }
+    fails { bros.NameError, bros.TransportError } {
+    bros.validate_full_topic_name(action_name)?
+    let last_slot = last_lookup_service_slot(domain, first_slot)?
+    for (request, reply) in peers {
+        if (request >= first_slot && request <= last_slot) || (reply >= first_slot && reply <= last_slot) {
             fail .Backend { message: "LookupTransform requires distinct local and peer service slots" }
         }
     }
 
     let prefix = "$action_name/_action"
-    let goal = bros.services.SerializedServer.open(domain, first_slot, peer_request_slot, peer_reply_slot,
+    let (goal_request, goal_reply) = peers[0]
+    let goal = bros.services.SerializedServer.open(domain, first_slot, goal_request, goal_reply,
         "$prefix/send_goal", "tf2_msgs/action/LookupTransform_SendGoal", max_pending)?
     errdefer goal.close()
-    let result = bros.services.SerializedServer.open(domain, first_slot + 2, peer_request_slot, peer_reply_slot,
+    let (result_request, result_reply) = peers[1]
+    let result = bros.services.SerializedServer.open(domain, first_slot + 2, result_request, result_reply,
         "$prefix/get_result", "tf2_msgs/action/LookupTransform_GetResult", max_pending)?
     errdefer result.close()
-    let cancel = bros.services.SerializedServer.open(domain, first_slot + 4, peer_request_slot, peer_reply_slot,
+    let (cancel_request, cancel_reply) = peers[2]
+    let cancel = bros.services.SerializedServer.open(domain, first_slot + 4, cancel_request, cancel_reply,
         "$prefix/cancel_goal", "action_msgs/srv/CancelGoal", max_pending)?
     errdefer cancel.close()
 

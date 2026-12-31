@@ -1,6 +1,7 @@
 namespace lookup_client
 
 // Build with `blood build lookup_client.main -o .blood/lookup-client`.
+// For a Blood buffer server, use --blood-peer; see ../buffer_server/README.md.
 // Run the binary in the same `docker run --network none` container as
 // `ros2 run tf2_ros buffer_server`, on ros:lyrical-ros-base with ROS_DOMAIN_ID=0
 // and RMW_IMPLEMENTATION=rmw_fastrtps_cpp. No TF publishers are needed.
@@ -101,11 +102,24 @@ priv fn cancel_goal(mut client: bros.services.SerializedClient, goal_id: bros.un
     }
 }
 
-priv fn run_cancel_test(mut send: bros.services.SerializedClient, mut result: bros.services.SerializedClient)
+priv fn open_service(blood_peer: bool, server_slot: u64, name: str, type_name: str)
+    -> bros.services.SerializedClient from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    // The Blood client pairs 9–14 with the server's 1–6. With stock Fast DDS,
+    // reuse the local slots 1–6 and send all service traffic to slot 0.
+    let (slot, peer_request, peer_reply): (u64, u64, u64) = if blood_peer {
+        (server_slot + 8, server_slot, server_slot + 1)
+    } else {
+        (server_slot, 0, 0)
+    }
+    bros.services.SerializedClient.open(0, slot, peer_request, peer_reply, "$ACTION/$name", type_name, 1)?
+}
+
+priv fn run_cancel_test(mut send: bros.services.SerializedClient, mut result: bros.services.SerializedClient, blood_peer: bool)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { ExampleError, bros.TransportError, bros.services.Error, std.os.Errno,
         std.Overflow, std.Malformed, std.sys.IoError } {
-    let cancel = bros.services.SerializedClient.open(0, 5, 0, 0, "$ACTION/cancel_goal", "action_msgs/srv/CancelGoal", 1)?
+    let cancel = open_service(blood_peer, 5, "cancel_goal", "action_msgs/srv/CancelGoal")?
     defer cancel.close()
     let timer = std.time.Timer.start()
     while !cancel.poll()? {
@@ -127,14 +141,12 @@ priv fn run_cancel_test(mut send: bros.services.SerializedClient, mut result: br
     std.sys.Stdio.write_out("queued lookup: canceled\n")?
 }
 
-priv fn run(cancel_test: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn run(blood_peer: bool, cancel_test: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { ExampleError, bros.TransportError, bros.services.Error, std.os.Errno,
         std.Overflow, std.Malformed, std.sys.IoError } {
-    // Stock Fast DDS occupies slot 0. Each client binds a distinct pair of
-    // slots with reliable, volatile service QoS and one pending request.
-    let send = bros.services.SerializedClient.open(0, 1, 0, 0, "$ACTION/send_goal", "${LOOKUP}_SendGoal", 1)?
+    let send = open_service(blood_peer, 1, "send_goal", "${LOOKUP}_SendGoal")?
     defer send.close()
-    let result = bros.services.SerializedClient.open(0, 3, 0, 0, "$ACTION/get_result", "${LOOKUP}_GetResult", 1)?
+    let result = open_service(blood_peer, 3, "get_result", "${LOOKUP}_GetResult")?
     defer result.close()
     let timer = std.time.Timer.start()
     loop {
@@ -171,19 +183,25 @@ priv fn run(cancel_test: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Rando
     }
     std.sys.Stdio.write_out("unknown frame: LOOKUP_ERROR\n")?
 
-    if cancel_test { run_cancel_test(mut send, mut result)? }
+    if cancel_test { run_cancel_test(mut send, mut result, blood_peer)? }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
-        let args = std.os.args()
-        let cancel_test = args.len() == 1 && args[0] == "--cancel-test"
-        if !args.is_empty() && !cancel_test {
-            std.sys.Stdio.eprintln("Usage: lookup-client [--cancel-test]")
-            return 2
+        let blood_peer = false
+        let cancel_test = false
+        for arg in std.os.args() {
+            match arg {
+                "--blood-peer" if !blood_peer => { blood_peer = true },
+                "--cancel-test" if !cancel_test => { cancel_test = true },
+                _ => {
+                    std.sys.Stdio.eprintln("Usage: lookup-client [--blood-peer] [--cancel-test]")
+                    return 2
+                },
+            }
         }
         try {
-            run(cancel_test)?
+            run(blood_peer, cancel_test)?
             0
         } catch {
             ExampleError.Failed { message } | bros.TransportError.Backend { message } => {
