@@ -1,0 +1,216 @@
+namespace bros.lifecycle
+
+// IDs from the installed Lyrical lifecycle_msgs 2.4.5 State.msg/Transition.msg.
+// Labels, order, and endpoints read from the unmodified rcl_lifecycle 10.4.6
+// default state machine in ros:lyrical-ros-base (fcc6bb91c412).
+priv const STOCK_STATES: [(State, u8, str); 11] = [
+    (.Unknown, 0, "unknown"),
+    (.Unconfigured, 1, "unconfigured"),
+    (.Inactive, 2, "inactive"),
+    (.Active, 3, "active"),
+    (.Finalized, 4, "finalized"),
+    (.Configuring, 10, "configuring"),
+    (.CleaningUp, 11, "cleaningup"),
+    (.ShuttingDown, 12, "shuttingdown"),
+    (.Activating, 13, "activating"),
+    (.Deactivating, 14, "deactivating"),
+    (.ErrorProcessing, 15, "errorprocessing"),
+]
+
+// (transition ID, label, start state ID, goal state ID).
+priv const STOCK_EDGES: [(u8, str, u8, u8); 25] = [
+    (1, "configure", 1, 10),
+    (10, "transition_success", 10, 2),
+    (11, "transition_failure", 10, 1),
+    (12, "transition_error", 10, 15),
+    (2, "cleanup", 2, 11),
+    (20, "transition_success", 11, 1),
+    (21, "transition_failure", 11, 2),
+    (22, "transition_error", 11, 15),
+    (3, "activate", 2, 13),
+    (30, "transition_success", 13, 3),
+    (31, "transition_failure", 13, 2),
+    (32, "transition_error", 13, 15),
+    (4, "deactivate", 3, 14),
+    (40, "transition_success", 14, 2),
+    (41, "transition_failure", 14, 3),
+    (42, "transition_error", 14, 15),
+    (5, "shutdown", 1, 12),
+    (6, "shutdown", 2, 12),
+    (7, "shutdown", 3, 12),
+    (50, "transition_success", 12, 4),
+    (51, "transition_failure", 12, 4),
+    (52, "transition_error", 12, 15),
+    (60, "transition_success", 15, 1),
+    (61, "transition_failure", 15, 4),
+    (62, "transition_error", 15, 4),
+]
+
+priv const OUTCOMES: [(CallbackOutcome, u8, str); 3] = [
+    (.Success, 97, "transition_success"),
+    (.Failure, 98, "transition_failure"),
+    (.Error, 99, "transition_error"),
+]
+
+priv fn assert_edge(actual: Transition, expected: (u8, str, u8, u8)) {
+    let (id, label, start, goal) = expected
+    assert actual.id == id
+    assert actual.label == label
+    assert actual.start.to_u8() == start
+    assert actual.goal.to_u8() == goal
+}
+
+test "Lyrical lifecycle state labels and all outgoing graph edges match stock" {
+    for (state, state_id, state_label) in STOCK_STATES {
+        assert state.to_u8() == state_id
+        assert state.label() == state_label
+        let edges = state.available_transitions()
+        let index: u64 = 0
+        for expected in STOCK_EDGES {
+            let (_, _, start, _) = expected
+            if start == state_id {
+                assert index < edges.len()
+                assert_edge(edges[index], expected)
+                index += 1
+            }
+        }
+        assert index == edges.len()
+    }
+}
+
+// Reach intermediate and terminal states through the public operations.
+priv fn machine_in(state: State) -> StateMachine fails { TransitionError } {
+    let machine = StateMachine.new()
+    if state == .Unconfigured {
+        return machine
+    }
+    machine.start(1)?
+    if state == .Configuring {
+        return machine
+    }
+    if state == .ErrorProcessing {
+        machine.finish(.Error)?
+        return machine
+    }
+    machine.finish(.Success)?
+    match state {
+        .Inactive => (),
+        .CleaningUp => { machine.start(2)? },
+        .ShuttingDown => { machine.start(6)? },
+        .Finalized => {
+            machine.start(6)?
+            machine.finish(.Success)?
+        },
+        _ => {
+            machine.start(3)?
+            if state != .Activating {
+                machine.finish(.Success)?
+                if state == .Deactivating {
+                    machine.start(4)?
+                }
+            }
+        },
+    }
+    machine
+}
+
+test "Lyrical lifecycle accepts only public edges by ID and label in each reachable state" {
+    let labels: [str; 12] = [
+        "configure", "cleanup", "activate", "deactivate", "shutdown",
+        "transition_success", "transition_failure", "transition_error",
+        "create", "destroy", "Shutdown", "",
+    ]
+    for (state, state_id, _) in STOCK_STATES {
+        if state == .Unknown {
+            continue
+        }
+        for id in 0..256 {
+            let machine = machine_in(state)?
+            assert machine.state() == state
+            let result = try machine.start(id.to_u8())
+            let matched = false
+            for expected in STOCK_EDGES {
+                let (edge_id, _, start, goal) = expected
+                if edge_id < 10 && edge_id == id.to_u8() && start == state_id {
+                    let .Ok(edge) = result else { assert false }
+                    assert_edge(edge, expected)
+                    assert machine.state().to_u8() == goal
+                    matched = true
+                }
+            }
+            if !matched {
+                assert result.is_err()
+                assert machine.state() == state
+            }
+        }
+        for label in labels {
+            let machine = machine_in(state)?
+            let result = try machine.start_by_label(label)
+            let matched = false
+            for expected in STOCK_EDGES {
+                let (id, edge_label, start, goal) = expected
+                if id < 10 && edge_label == label && start == state_id {
+                    let .Ok(edge) = result else { assert false }
+                    assert_edge(edge, expected)
+                    assert machine.state().to_u8() == goal
+                    matched = true
+                }
+            }
+            if !matched {
+                assert result.is_err()
+                assert machine.state() == state
+            }
+        }
+    }
+}
+
+test "Lyrical lifecycle applies every stock callback outcome" {
+    for (state, state_id, _) in STOCK_STATES {
+        if state == .Unknown {
+            continue
+        }
+        for (outcome, code, label) in OUTCOMES {
+            assert outcome.to_u8() == code
+            let machine = machine_in(state)?
+            let result = try machine.finish(outcome)
+            let matched = false
+            for expected in STOCK_EDGES {
+                let (_, edge_label, start, goal) = expected
+                if edge_label == label && start == state_id {
+                    let .Ok(edge) = result else { assert false }
+                    assert_edge(edge, expected)
+                    assert machine.state().to_u8() == goal
+                    matched = true
+                }
+            }
+            if !matched {
+                assert result.is_err()
+                assert machine.state() == state
+            }
+        }
+    }
+}
+
+test "every Lyrical lifecycle request preserves its primary state through on_error" {
+    for (id, _, start, _) in STOCK_EDGES {
+        if id >= 10 {
+            continue
+        }
+        for (outcome, _, _) in OUTCOMES {
+            for (state, state_id, _) in STOCK_STATES {
+                if state_id != start {
+                    continue
+                }
+                let machine = machine_in(state)?
+                assert machine.callback_previous_state().is_none()
+                machine.start(id)?
+                assert machine.callback_previous_state() == .Some(state)
+                machine.finish(.Error)?
+                assert machine.state() == .ErrorProcessing
+                assert machine.callback_previous_state() == .Some(state)
+                machine.finish(outcome)?
+                assert machine.callback_previous_state().is_none()
+            }
+        }
+    }
+}

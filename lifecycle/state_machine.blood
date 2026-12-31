@@ -1,0 +1,194 @@
+namespace bros.lifecycle
+
+/// Primary and intermediate states from Lyrical `lifecycle_msgs/msg/State`.
+@derive(Copy, Eq)
+pub enum State {
+    Unknown,
+    Unconfigured,
+    Inactive,
+    Active,
+    Finalized,
+    Configuring,
+    CleaningUp,
+    ShuttingDown,
+    Activating,
+    Deactivating,
+    ErrorProcessing,
+}
+
+pub fn State.to_u8(state: State) -> u8 {
+    match state {
+        .Unknown => 0,
+        .Unconfigured => 1,
+        .Inactive => 2,
+        .Active => 3,
+        .Finalized => 4,
+        .Configuring => 10,
+        .CleaningUp => 11,
+        .ShuttingDown => 12,
+        .Activating => 13,
+        .Deactivating => 14,
+        .ErrorProcessing => 15,
+    }
+}
+
+pub fn State.label(state: State) -> str {
+    match state {
+        .Unknown => "unknown",
+        .Unconfigured => "unconfigured",
+        .Inactive => "inactive",
+        .Active => "active",
+        .Finalized => "finalized",
+        .Configuring => "configuring",
+        .CleaningUp => "cleaningup",
+        .ShuttingDown => "shuttingdown",
+        .Activating => "activating",
+        .Deactivating => "deactivating",
+        .ErrorProcessing => "errorprocessing",
+    }
+}
+
+/// Return codes from `lifecycle_msgs/msg/Transition`, distinct from edge IDs.
+@derive(Copy)
+pub enum CallbackOutcome {
+    Success,
+    Failure,
+    Error,
+}
+
+pub fn CallbackOutcome.to_u8(outcome: CallbackOutcome) -> u8 {
+    match outcome {
+        .Success => 97,
+        .Failure => 98,
+        .Error => 99,
+    }
+}
+
+priv fn CallbackOutcome.label(outcome: CallbackOutcome) -> str {
+    match outcome {
+        .Success => SUCCESS_LABEL,
+        .Failure => FAILURE_LABEL,
+        .Error => ERROR_LABEL,
+    }
+}
+
+pub struct Transition {
+    pub id: u8,
+    pub label: str,
+    pub start: State,
+    pub goal: State,
+}
+
+priv const SUCCESS_LABEL: str = "transition_success"
+priv const FAILURE_LABEL: str = "transition_failure"
+priv const ERROR_LABEL: str = "transition_error"
+
+// Order and edges from rcl_lifecycle_init_default_state_machine. Create (0)
+// and Destroy (8) are message constants, but are not registered edges.
+priv const TRANSITIONS: [Transition; 25] = [
+    Transition { id: 1, label: "configure", start: .Unconfigured, goal: .Configuring },
+    Transition { id: 10, label: SUCCESS_LABEL, start: .Configuring, goal: .Inactive },
+    Transition { id: 11, label: FAILURE_LABEL, start: .Configuring, goal: .Unconfigured },
+    Transition { id: 12, label: ERROR_LABEL, start: .Configuring, goal: .ErrorProcessing },
+    Transition { id: 2, label: "cleanup", start: .Inactive, goal: .CleaningUp },
+    Transition { id: 20, label: SUCCESS_LABEL, start: .CleaningUp, goal: .Unconfigured },
+    Transition { id: 21, label: FAILURE_LABEL, start: .CleaningUp, goal: .Inactive },
+    Transition { id: 22, label: ERROR_LABEL, start: .CleaningUp, goal: .ErrorProcessing },
+    Transition { id: 3, label: "activate", start: .Inactive, goal: .Activating },
+    Transition { id: 30, label: SUCCESS_LABEL, start: .Activating, goal: .Active },
+    Transition { id: 31, label: FAILURE_LABEL, start: .Activating, goal: .Inactive },
+    Transition { id: 32, label: ERROR_LABEL, start: .Activating, goal: .ErrorProcessing },
+    Transition { id: 4, label: "deactivate", start: .Active, goal: .Deactivating },
+    Transition { id: 40, label: SUCCESS_LABEL, start: .Deactivating, goal: .Inactive },
+    Transition { id: 41, label: FAILURE_LABEL, start: .Deactivating, goal: .Active },
+    Transition { id: 42, label: ERROR_LABEL, start: .Deactivating, goal: .ErrorProcessing },
+    Transition { id: 5, label: "shutdown", start: .Unconfigured, goal: .ShuttingDown },
+    Transition { id: 6, label: "shutdown", start: .Inactive, goal: .ShuttingDown },
+    Transition { id: 7, label: "shutdown", start: .Active, goal: .ShuttingDown },
+    Transition { id: 50, label: SUCCESS_LABEL, start: .ShuttingDown, goal: .Finalized },
+    Transition { id: 51, label: FAILURE_LABEL, start: .ShuttingDown, goal: .Finalized },
+    Transition { id: 52, label: ERROR_LABEL, start: .ShuttingDown, goal: .ErrorProcessing },
+    Transition { id: 60, label: SUCCESS_LABEL, start: .ErrorProcessing, goal: .Unconfigured },
+    Transition { id: 61, label: FAILURE_LABEL, start: .ErrorProcessing, goal: .Finalized },
+    Transition { id: 62, label: ERROR_LABEL, start: .ErrorProcessing, goal: .Finalized },
+]
+
+/// Outgoing edges in stock order, including callback edges in intermediate states.
+pub fn State.available_transitions(state: State) -> Vec<Transition> {
+    let edges: Vec<Transition> = []
+    for edge in TRANSITIONS {
+        if edge.start == state {
+            edges.push(edge.clone())
+        }
+    }
+    edges
+}
+
+@derive(Copy)
+pub enum TransitionError {
+    InvalidRequest,
+    NoPendingCallback,
+}
+
+/// The caller runs callbacks between `start` and `finish`. If `finish` enters
+/// ErrorProcessing, run the error callback and pass its outcome to `finish`.
+@derive(Copy)
+pub struct StateMachine {
+    priv state: State,
+    priv previous: Option<State>,
+}
+
+pub fn StateMachine.new() -> StateMachine {
+    StateMachine { state: .Unconfigured, previous: .None }
+}
+
+pub fn StateMachine.state(machine: StateMachine) -> State {
+    machine.state
+}
+
+/// The primary state passed to the pending callback, including on_error.
+pub fn StateMachine.callback_previous_state(machine: StateMachine) -> Option<State> {
+    machine.previous
+}
+
+priv fn StateMachine.begin(mut machine: StateMachine, matches: (Transition) -> bool)
+    -> Transition fails { TransitionError } {
+    for edge in TRANSITIONS {
+        if edge.start == machine.state && edge.id < 10 && matches(edge) {
+            machine.previous = .Some(edge.start)
+            machine.state = edge.goal
+            return edge.clone()
+        }
+    }
+    fail .InvalidRequest
+}
+
+/// Starts a public transition using its `lifecycle_msgs/msg/Transition` ID.
+pub fn StateMachine.start(mut machine: StateMachine, id: u8)
+    -> Transition fails { TransitionError } {
+    machine.begin { edge => edge.id == id }?
+}
+
+/// Starts a public transition using its stock label. `"shutdown"` selects the
+/// shutdown ID for the current primary state.
+pub fn StateMachine.start_by_label(mut machine: StateMachine, label: str)
+    -> Transition fails { TransitionError } {
+    machine.begin { edge => edge.label == label }?
+}
+
+/// Applies one callback outcome, preserving the original primary state only
+/// when the next callback is `on_error`.
+pub fn StateMachine.finish(mut machine: StateMachine, outcome: CallbackOutcome)
+    -> Transition fails { TransitionError } {
+    let label = outcome.label()
+    for edge in TRANSITIONS {
+        if edge.start == machine.state && edge.label == label {
+            machine.state = edge.goal
+            if edge.goal != .ErrorProcessing {
+                machine.previous = .None
+            }
+            return edge.clone()
+        }
+    }
+    fail .NoPendingCallback
+}
