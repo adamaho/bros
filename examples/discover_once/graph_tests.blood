@@ -75,3 +75,41 @@ test "graph publication and snapshot each require a send before accepting a cumu
     assert (read_graph_packet(mut state, snapshot_reply, local, remote)?).is_none()
     assert state.snapshot is .Acked
 }
+
+test "another graph reader cannot acknowledge a snapshot sent to the selected reader" {
+    let local: [u8; 12] = [1; 12]
+    let remote: [u8; 12] = [2; 12]
+    let selected = GraphReader { entity: [0, 0, 2, 4], port: 7411 }
+    let other = GraphReader { entity: [0, 0, 3, 4], port: 7415 }
+    let state = GraphPeer {
+        subscriptions: bros.rtps.ReaderState.new(), reader: .Some(selected),
+        publication: .Acked, snapshot: .Sent,
+    }
+    let subscription = bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
+        endpoint_guid: endpoint_guid(remote, other.entity),
+        topic_name: GRAPH_TOPIC,
+        type_name: GRAPH_TYPE,
+        reliability: .Reliable,
+        durability: .TransientLocal,
+        unicast: [bros.rtps.Udpv4Locator { address: LOOPBACK, port: other.port }],
+    }, .Subscription)?
+    let ack = bros.rtps.AckNack {
+        reader_id: other.entity, writer_id: GRAPH_WRITER,
+        reader_sn_state: bros.rtps.SequenceNumberSet.new(2, [])?, count: 1, final_flag: true,
+    }
+    let packet = send_packet(remote, local)
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: SUBSCRIPTIONS_READER, writer_id: SUBSCRIPTIONS_WRITER, writer_sn: 1,
+        inline_qos: .None, payload: subscription,
+    }, true)?)
+    packet.push_bytes(bros.rtps.encode_acknack(ack, true))
+    assert (read_graph_packet(mut state, packet, local, remote)?).is_none()
+    assert state.snapshot is .Sent
+    assert state.subscriptions.next_expected() == 2
+    let .Some(reader) = state.reader else { assert false; return }
+    assert reader.entity == selected.entity && reader.port == selected.port
+
+    ack.reader_id = selected.entity
+    assert (read_graph_packet(mut state, publication_ack(remote, local, ack), local, remote)?).is_none()
+    assert state.snapshot is .Acked
+}
