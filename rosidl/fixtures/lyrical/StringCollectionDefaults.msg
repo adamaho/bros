@@ -1,0 +1,8 @@
+string[3] fixed ["a,b", '', 'can\'t']
+string[] words [plain words, 'C:\path', ' spaced ']
+string<=4[2] bounded_fixed ['abcd', 'x,y']
+string<=5[] bounded_words [hello, 'bye']
+string[<=3] capped ['only',]
+string<=2[<=2] capped_elements ['ok', '']
+string<=2[<=1] empty_values []
+string[] both_quotes ["can't \"go"]

@@ -25,31 +25,78 @@ priv fn parse_field_default(field: Field, type_text: str, text: str, line: u64) 
         }
         return .Scalar { value: move value }
     }
-    let .Primitive { kind } = field.element else {
+    if field.element is .Nested { .. } | .Primitive { kind: .WString } {
         fail .InvalidField { line, detail: "field defaults and extra tokens are unsupported" }
     }
-    if kind is .String | .WString {
-        fail .InvalidField { line, detail: "field defaults and extra tokens are unsupported" }
-    }
+    let values = parse_collection_default(field, type_text, text, line)?
+    .Collection { values: move values }
+}
+
+priv fn parse_collection_default(field: Field, type_text: str, text: str, line: u64)
+    -> Vec<ScalarDefault> fails { MsgError } {
     if !text.starts_with("[") || !text.ends_with("]") {
         fail .InvalidField { line, detail: "array default must start with '[' and end with ']'" }
     }
-    let contents = text[1..text.len() - 1].clone()
-    let elements = if contents.is_empty() { [] } else { contents.split(",") }
-    let count = elements.len()
-    match field.cardinality {
-        .Array { length } if count != length.to_u64() =>
-            fail .InvalidField { line, detail: "fixed array default must have exactly $length elements, found $count" },
-        .BoundedSequence { maximum } if count > maximum.to_u64() =>
-            fail .InvalidField { line, detail: "bounded sequence default must have at most $maximum elements, found $count" },
-        _ => {},
+    let string_bound: Option<u32> = match field.element {
+        .Primitive { kind: .String } => .Some(std.u32.MAX),
+        .BoundedString { maximum } => .Some(maximum),
+        _ => .None,
     }
-    let values: Vec<ScalarDefault> = Vec.with_capacity(count)
+    let values: Vec<ScalarDefault> = []
     let base_type = type_text[..type_text.find("[") ?? type_text.len()]
-    for element in elements {
-        values.push(parse_scalar_default(kind, base_type, element.trim(), line)?)
+    let end = text.len() - 1
+    let at: u64 = 1
+    while at < end {
+        // Reject the first excess element without scanning or allocating its token.
+        let count = values.len()
+        match field.cardinality {
+            .Array { length } if count == length.to_u64() =>
+                fail .InvalidField { line, detail: "fixed array default must have exactly $length elements" },
+            .BoundedSequence { maximum } if count == maximum.to_u64() =>
+                fail .InvalidField { line, detail: "bounded sequence default must have at most $maximum elements" },
+            _ => {},
+        }
+        if string_bound is .Some(maximum) {
+            let next = string_collection_element_end(text, at, end, line)?
+            // Lyrical removes the list delimiter quotes before trimming and
+            // applying the primitive string parser.
+            let element = unquote_string_default(text[at..next].trim(), line)?
+            let value = unquote_string_default(element.trim(), line)?
+            values.push(validated_string_default(move value, maximum, line)?)
+            at = next
+            while at < end && std.text.is_ascii_space(text.byte(at)) { at += 1 }
+            if at < end && text.byte(at) != ',' {
+                fail .InvalidField { line, detail: "expected ',' after string array element" }
+            }
+        } else if field.element is .Primitive { kind } {
+            let next = std.bytes.find_byte(text, at, end, ',')
+            values.push(parse_scalar_default(kind, base_type, text[at..next].trim(), line)?)
+            if next + 1 == end {
+                fail .InvalidField { line, detail: "missing array default element after ','" }
+            }
+            at = next
+        }
+        at += 1
     }
-    .Collection { values: move values }
+    if field.cardinality is .Array { length } && values.len() != length.to_u64() {
+        fail .InvalidField { line, detail: "fixed array default must have exactly $length elements, found ${values.len()}" }
+    }
+    values
+}
+
+priv fn string_collection_element_end(text: str, start: u64, end: u64, line: u64)
+    -> u64 fails { MsgError } {
+    let at = start
+    while at < end && std.text.is_ascii_space(text.byte(at)) { at += 1 }
+    if at == end || text.byte(at) == ',' {
+        fail .InvalidField { line, detail: "missing string array element" }
+    }
+    if text.byte(at) == '"' || text.byte(at) == '\'' {
+        let closing = string_quote_end(text, at, end)
+        if closing == end { fail .InvalidField { line, detail: "invalid quoted string array element" } }
+        return closing + 1
+    }
+    std.bytes.find_byte(text, at, end, ',')
 }
 
 priv fn blood_field_default(default_value: FieldDefault) -> str {
@@ -69,7 +116,12 @@ priv fn description_field_default(default_value: FieldDefault) -> str {
         .Collection { values } => {
             // rosidl_adapter stores collection defaults as Python tuple reprs.
             let items: Vec<str> = Vec.with_capacity(values.len())
-            for item in values { items.push(description_default(item)) }
+            for item in values {
+                items.push(match item {
+                    .String { value } => description_collection_string(value),
+                    _ => description_default(item),
+                })
+            }
             let trailing = if items.len() == 1 { "," } else { "" }
             "(${std.text.join(items, ", ")}$trailing)"
         },
@@ -81,7 +133,11 @@ priv fn parse_string_default(text: str, maximum: u32, line: u64) -> ScalarDefaul
     if (first == '"' || first == '\'') && string_quote_end(text, 0, text.len()) != text.len() - 1 {
         fail .InvalidField { line, detail: "invalid quoted string default" }
     }
-    let value = unquote_string_default(text, line)?
+    validated_string_default(unquote_string_default(text, line)?, maximum, line)?
+}
+
+priv fn validated_string_default(move value: str, maximum: u32, line: u64)
+    -> ScalarDefault fails { MsgError } {
     // Generated CDR codecs enforce bounds on the UTF-8 bytes before the terminator.
     if value.len() > maximum.to_u64() {
         fail .InvalidField { line, detail: "string default exceeds its UTF-8 byte bound" }
@@ -90,6 +146,29 @@ priv fn parse_string_default(text: str, maximum: u32, line: u64) -> ScalarDefaul
         fail .InvalidField { line, detail: "string default contains NUL" }
     }
     .String { value: move value }
+}
+
+priv fn description_collection_string(value: str) -> str {
+    // Python repr prefers single quotes unless only single quotes need escaping.
+    // The IDL annotation reader then collapses doubled backslashes.
+    let quote = if value.contains("'") && !value.contains("\"") { "\"" } else { "'" }
+    let text = quote.clone()
+    for char in value.chars() {
+        let code: u32 = char
+        match code {
+            9 => text.push("\\t"),
+            10 => text.push("\\n"),
+            13 => text.push("\\r"),
+            39 if quote == "'" => text.push("\\'"),
+            _ if code < 32 || code >= 127 && code < 160 || code == 160 || code == 173 => {
+                text.push("\\x")
+                std.text.push_hex_u64(mut text, code.to_u64(), 2)
+            },
+            _ => std.text.push_char(mut text, char),
+        }
+    }
+    text.push(quote)
+    text
 }
 
 priv fn parse_scalar_default(kind: Primitive, type_text: str, text: str, line: u64)
