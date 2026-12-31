@@ -89,6 +89,30 @@ Spawn errors, failed child exits (including the planner), and a 15-second
 timeout cause failure and stop and reap the remaining children. Child
 output is inherited.
 
+## Discover a simulated Burger from a late observer
+
+`--discover-telemetry` starts `burger_udp` alone and waits until it has
+published its one-time transient-local `/map` before starting
+`burger_observer`. Both processes enable loopback multicast SPDP in domain
+0 and start with empty peer lists. Slots 1 and 2 identify their own
+listening ports; each learns the other participant through DDS discovery.
+The simulated Burger remains stationary.
+
+```sh
+mkdir -p .blood/burger_launch
+blood build burger_launch.main -o .blood/burger_launch/burger_launch
+blood build burger_udp.main -o .blood/burger_launch/burger_udp
+blood build burger_observer.main -o .blood/burger_launch/burger_observer
+docker run --init --rm --network none \
+  -v "$PWD/.blood/burger_launch:/demo:ro" \
+  ubuntu:26.04 /demo/burger_launch /demo/burger_udp /demo/burger_observer --discover-telemetry
+```
+
+The observer checks the retained room map and advancing timestamps on
+`/clock`, `/odom`, `/scan`, `/tf`, `/imu`, and `/joint_states`, including a
+timestamp common to all six. It reports success only after both checks
+pass; the launcher exits nonzero if either process fails.
+
 ## Observe the turn from a third DDS participant
 
 After building the three programs above, add the Blood CLI. The driver

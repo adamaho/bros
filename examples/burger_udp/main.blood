@@ -26,8 +26,10 @@ priv fn DriveCommand.velocity(command: DriveCommand, elapsed_ns: u64) -> (f64, f
     if elapsed_ns < command.expires_ns { (command.linear, command.angular) } else { (0.0, 0.0) }
 }
 
-priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool = false) -> str needs { bros.Transport, std.sys.Clock } fails {
+priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool, ready_file: Option<str>,
+    poll_discovery: () -> Result<(), bros.TransportError>) -> str needs { bros.Transport, std.sys.Clock, std.sys.Fs } fails {
     bros.NameError, bros.TransportError, std.Malformed, std.Overflow, bros.sim.RoomDriveError, bros.sim.RoomObstacleError,
+    std.sys.IoError,
 } {
     let robot = bros.Node.new("burger", "/")?
     let command_sub = robot.create_subscription<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", bros.QoS.keep_last(1))?
@@ -71,6 +73,11 @@ priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool = false
         if obstacle { obstacles.push(bros.sim.add_demo_obstacle(mut grid)?) }
         if map is .Some(publisher) { publisher.publish(grid)? }
     }
+    if ready_file is .Some(path) {
+        // The launcher starts the observer only after this one-time map write.
+        let marker = std.sys.Fs.open(path, .CreateNew)?
+        std.sys.Fs.close(move marker)?
+    }
 
     let timer = std.time.Timer.start()
     let drive = bros.sim.Drive.new()
@@ -78,6 +85,7 @@ priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool = false
     let velocity: (f64, f64) = (0.0, 0.0)
     let steps: u64 = 0
     while timer.elapsed_ns() < RUN_NS {
+        poll_discovery()?
         let sample = command_sub.take()?
         let elapsed = timer.elapsed_ns()
         if elapsed >= RUN_NS { break }
@@ -115,37 +123,70 @@ priv fn simulate(publish_map: bool, publish_points: bool, obstacle: bool = false
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv,
+        std.sys.SystemFs } {
         let publish_map = false
         let publish_points = false
         let multi_peer = false
+        let discover_peers = false
         let obstacle = false
+        let ready_file: Option<str> = .None
+        let expect_path = false
+        let usage = "Usage: burger_udp [--map] [--points] [--multi-peer | --discover-peers] [--obstacle] [--ready-file PATH (requires --map --discover-peers)]"
         for arg in std.os.args() {
             match arg {
+                path if expect_path && !path.is_empty() && !path.starts_with("--") => {
+                    ready_file = .Some(path.clone())
+                    expect_path = false
+                },
+                _ if expect_path => {
+                    std.sys.Stdio.eprintln(usage)
+                    return 2
+                },
                 "--map" if !publish_map => publish_map = true,
                 "--points" if !publish_points => publish_points = true,
                 "--multi-peer" if !multi_peer => multi_peer = true,
+                "--discover-peers" if !discover_peers => discover_peers = true,
                 "--obstacle" if !obstacle => obstacle = true,
+                "--ready-file" if ready_file.is_none() => expect_path = true,
                 _ => {
-                    std.sys.Stdio.eprintln("Usage: burger_udp [--map] [--points] [--multi-peer] [--obstacle]")
+                    std.sys.Stdio.eprintln(usage)
                     return 2
                 },
             }
         }
+        if expect_path || (multi_peer && discover_peers) || (ready_file.is_some() && !(publish_map && discover_peers)) {
+            std.sys.Stdio.eprintln(usage)
+            return 2
+        }
         try {
-            if multi_peer {
+            if discover_peers {
+                provide { std.os.Libc, bros.rtps.SpdpSocket.Live, bros.dds.MultiLoopback(0, 1, []) } {
+                    let listener = bros.rtps.LoopbackSpdpListener.open(0, 1)?
+                    defer bros.rtps.LoopbackSpdpListener.close(move listener)
+                    bros.dds.enable_shared_spdp_multicast()?
+                    let report = simulate(publish_map, publish_points, obstacle, ready_file) {
+                        try bros.dds.MultiDiscovery.poll_peers(mut listener)
+                    }?
+                    std.sys.Stdio.write_out(report)?
+                }
+            } else if multi_peer {
                 provide { bros.dds.MultiLoopback(0, 1, [0, 2]) } {
-                    std.sys.Stdio.write_out(simulate(publish_map, publish_points, obstacle)?)?
+                    std.sys.Stdio.write_out(simulate(publish_map, publish_points, obstacle, .None) { .Ok(()) }?)?
                 }
             } else {
                 provide { bros.dds.SharedLoopback(0, 1, 0) } {
-                    std.sys.Stdio.write_out(simulate(publish_map, publish_points, obstacle)?)?
+                    std.sys.Stdio.write_out(simulate(publish_map, publish_points, obstacle, .None) { .Ok(()) }?)?
                 }
             }
             0
         } catch {
             bros.TransportError.Backend { message } => {
                 std.sys.Stdio.eprintln("burger_udp: $message")
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("burger_udp: ${kind.message()} ($path)")
                 1
             },
             _ => {

@@ -2,12 +2,12 @@ namespace burger_launch
 
 priv const TIMEOUT_NS: u64 = 15_000_000_000
 priv const POLL_NS: u64 = 20_000_000
-priv const OBSERVER_READY_TIMEOUT_NS: u64 = 2_000_000_000
+priv const READY_TIMEOUT_NS: u64 = 2_000_000_000
 
 priv struct Launch {
     plans: Vec<bros.launch.Plan>,
     planner: Option<u64>,
-    observer: bool,
+    wait_for_ready: bool,
 }
 
 priv fn parse_plan_service(args: [str]) -> Option<Launch> {
@@ -24,7 +24,7 @@ priv fn parse_plan_service(args: [str]) -> Option<Launch> {
     let follower: Vec<str> = [args[1].clone(), "--plan-service"]
     if motion { follower.push("--simulate") }
     plans.push(bros.launch.Plan { argv: move follower })
-    .Some(Launch { plans: move plans, planner: .Some(1), observer: verify })
+    .Some(Launch { plans: move plans, planner: .Some(1), wait_for_ready: verify })
 }
 
 priv fn parse_plans(args: [str]) -> Option<Launch> {
@@ -32,8 +32,14 @@ priv fn parse_plans(args: [str]) -> Option<Launch> {
     if !args[0].contains("/") || !args[1].contains("/") { return .None }
     if args.len() >= 4 && args[3] == "--plan-service" { return parse_plan_service(args) }
     if args.len() > 4 { return .None }
+    if args.len() == 3 && args[2] == "--discover-telemetry" {
+        return .Some(Launch { planner: .None, wait_for_ready: true, plans: [
+            bros.launch.Plan { argv: [args[0].clone(), "--discover-peers", "--map"] },
+            bros.launch.Plan { argv: [args[1].clone(), "--discover-peers"] },
+        ] })
+    }
     if args.len() == 3 && args[2] == "--scene" {
-        return .Some(Launch { planner: .None, observer: false, plans: [
+        return .Some(Launch { planner: .None, wait_for_ready: false, plans: [
             bros.launch.Plan { argv: [args[0].clone(), "--multi-peer", "--map", "--obstacle", "--points"] },
             bros.launch.Plan { argv: [args[1].clone()] },
         ] })
@@ -44,7 +50,7 @@ priv fn parse_plans(args: [str]) -> Option<Launch> {
             if args[3] != "--simulate" { return .None }
             follower.push("--simulate")
         }
-        return .Some(Launch { planner: .None, observer: false, plans: [
+        return .Some(Launch { planner: .None, wait_for_ready: false, plans: [
             bros.launch.Plan { argv: [args[0].clone(), "--multi-peer", "--map", "--obstacle"] },
             bros.launch.Plan { argv: move follower },
         ] })
@@ -58,7 +64,7 @@ priv fn parse_plans(args: [str]) -> Option<Launch> {
         if args[3] != "--turn-left" { return .None }
         drive_args.push("--turn-left")
     }
-    .Some(Launch { planner: .None, observer: false, plans: [
+    .Some(Launch { planner: .None, wait_for_ready: false, plans: [
         bros.launch.Plan { argv: [args[0].clone(), "--multi-peer"] },
         bros.launch.Plan { argv: move drive_args },
     ] })
@@ -90,16 +96,16 @@ priv fn supervise(launch: Launch) -> bool
     needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs }
     fails { bros.launch.StartError, std.sys.IoError }
 {
-    if !launch.observer { return supervise_plans(launch.plans, launch.planner, .None)? }
+    if !launch.wait_for_ready { return supervise_plans(launch.plans, launch.planner, .None)? }
     let (directory, complete) = {
         let directory = std.r#test.TempDir.with_prefix("burger-launch")?
         errdefer std.r#test.TempDir.close_quiet(move directory)
         let ready_file = directory.join("ready")?
         let plans: Vec<bros.launch.Plan> = []
         for plan in launch.plans { plans.push(bros.launch.Plan { argv: plan.argv.clone() }) }
-        let observer = plans.len() - 2
-        plans[observer].argv.push("--ready-file")
-        plans[observer].argv.push(ready_file.clone())
+        let ready_child = plans.len() - 2
+        plans[ready_child].argv.push("--ready-file")
+        plans[ready_child].argv.push(ready_file.clone())
         let complete = supervise_plans(plans, launch.planner, .Some(move ready_file))?
         (move directory, complete)
     }
@@ -118,22 +124,22 @@ priv fn supervise_plans(plans: [bros.launch.Plan], planner: Option<u64>, ready_f
     let supervisor = bros.launch.Supervisor.start(peers)?
     defer supervisor.shutdown()
     if ready_file is .Some(path) {
-        let observer_index = peers.len() - 1
+        let ready_child = peers.len() - 1
         loop {
             let ready = std.sys.Fs.exists(path)?
             let statuses = supervisor.poll()?
             if child_completion(statuses, peers, planner).is_none() { return false }
-            if statuses[observer_index].is_some() {
-                std.sys.Stdio.eprintln("${peers[observer_index].argv[0]}: exited before the follower started")
+            if statuses[ready_child].is_some() {
+                std.sys.Stdio.eprintln("${peers[ready_child].argv[0]}: exited before the final process started")
                 return false
             }
             let elapsed = timer.elapsed_ns()
-            if elapsed >= OBSERVER_READY_TIMEOUT_NS {
-                std.sys.Stdio.eprintln("burger_launch: timed out waiting for detour observer readiness")
+            if elapsed >= READY_TIMEOUT_NS {
+                std.sys.Stdio.eprintln("burger_launch: timed out waiting for ${peers[ready_child].argv[0]} readiness")
                 return false
             }
             if ready { break }
-            std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, OBSERVER_READY_TIMEOUT_NS - elapsed)))
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(POLL_NS, READY_TIMEOUT_NS - elapsed)))
         }
     }
     let driver = try {
@@ -160,6 +166,7 @@ pub fn main() -> u8 {
         let .Some(launch) = parse_plans(std.os.args()) else {
             std.sys.Stdio.eprintln("Usage: burger_launch /path/to/burger_udp /path/to/burger_drive [--simulate [--turn-left]]")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_scene --scene")
+            std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_observer --discover-telemetry")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_follow --detour [--simulate]")
             std.sys.Stdio.eprintln("       burger_launch /path/to/burger_udp /path/to/burger_follow /path/to/plan_server --plan-service [--simulate [--verify-detour /path/to/burger_observer]]")
             return 2
