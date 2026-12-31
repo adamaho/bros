@@ -1,5 +1,45 @@
 namespace bros.dds
 
+/// Socket setup hook for SharedLoopback. Use enable_shared_spdp_multicast
+/// to opt in to outbound multicast announcements.
+pub service SharedSpdp {
+    fn configure(configure_socket: |std.os.Fd, u32| -> Result<SharedSpdpMulticast, bros.TransportError>)
+        fails { bros.TransportError }
+}
+
+/// A multicast destination whose socket was configured for loopback only.
+@derive(Copy)
+pub struct SharedSpdpMulticast {
+    priv destination: std.sys.SocketAddr
+}
+
+/// Send periodic SPDP announcements to the domain multicast group on
+/// 127.0.0.1 with TTL 0. Requires a native Linux socket.
+pub fn enable_shared_spdp_multicast()
+    needs { std.sys.Net, std.os.Libc, SharedSpdp } fails { bros.TransportError } {
+    if !(std.os.target() is .Linux) {
+        fail .Backend { message: "shared loopback multicast SPDP requires Linux" }
+    }
+    SharedSpdp.configure { meta, domain =>
+        let group = bros.addressing.multicast_destinations(domain.to_u64()) catch {
+            std.Overflow { .. } => return .Err(bros.TransportError.Backend { message: "shared loopback multicast SPDP port out of range" }),
+        }
+        if std.sys.Net.native_fd(meta).is_none() {
+            return .Err(bros.TransportError.Backend { message: "shared loopback multicast SPDP requires a native socket" })
+        }
+        // Linux IPPROTO_IP options. IP_MULTICAST_IF takes four address bytes in
+        // network order; IP_MULTICAST_TTL and IP_MULTICAST_LOOP take integers.
+        try {
+            std.os.set_option(meta, 0, 32, std.os.htonl(std.sys.Ipv4Addr.LOCALHOST.bits()).to_i32())?
+            std.os.set_option(meta, 0, 33, 0)?
+            std.os.set_option(meta, 0, 34, 1)?
+            .Ok(SharedSpdpMulticast { destination: group.discovery })
+        } catch {
+            std.os.Errno { code } => .Err(bros.TransportError.Backend { message: "shared loopback multicast SPDP socket setup: errno $code" }),
+        }
+    }?
+}
+
 priv fn open_shared_participant(domain: u32, slot: u64, peer_slot: u64, ports: bros.addressing.UnicastPorts)
     -> std.sync.Shared<std.sync.Mutex<SharedParticipant>> from {} needs { std.sys.Random } fails { bros.TransportError } {
     let local = loopback_prefix(std.sync.next_unique_id())?
@@ -60,16 +100,34 @@ priv fn take_shared_sample(state: std.sync.Shared<std.sync.Mutex<SharedParticipa
 
 /// Direct UDPv4 loopback with one participant, one ROS graph writer and up to
 /// sixteen KeepLast topic endpoints on the same metatraffic and user sockets.
-/// As with Loopback, all discovery targets the one configured peer slot.
+/// Discovery targets the configured peer slot by default. SharedSpdp can
+/// opt into additional outbound participant announcements.
 pub layer SharedLoopback(domain: u32, slot: u64, peer_slot: u64):
     bros.Transport, bros.SubscriptionReadiness, bros.DeadlineEvents, bros.IncompatibleQoSEvents, bros.MatchedEvents,
-    bros.LivelinessEvents
+    bros.LivelinessEvents, SharedSpdp
     needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let ports: bros.addressing.UnicastPorts = loopback_ports(domain, slot, peer_slot)?
     let sockets: LoopbackSockets = bind_loopback_primary(ports)?
     defer close_loopback_sockets(move sockets)
     let state: std.sync.Shared<std.sync.Mutex<SharedParticipant>> = open_shared_participant(domain, slot, peer_slot, ports)?
     defer close_shared_participant(move state)
+
+    fn configure(configure_socket: |std.os.Fd, u32| -> Result<SharedSpdpMulticast, bros.TransportError>)
+        fails { bros.TransportError } {
+        std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {
+            try {
+                if active.spdp_multicast.is_none() {
+                    match configure_socket(sockets.meta, active.domain) {
+                        .Ok(configured) => {
+                            active.spdp_multicast = .Some(configured.destination)
+                            active.next_spdp = 0
+                        },
+                        .Err(err) => fail err,
+                    }
+                }
+            }
+        })?
+    }
 
     fn advertise(config: bros.EndpointConfig, owner: Option<bros.EndpointOwner>) -> bros.PublisherId fails { bros.TransportError } {
         let value = std.sync.Shared.with_mutex(state, |mut active: SharedParticipant| {

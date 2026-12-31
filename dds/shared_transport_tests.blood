@@ -4,6 +4,58 @@ priv fn shared_string_config(topic: str, qos: bros.QoS) -> bros.EndpointConfig {
     bros.EndpointConfig { topic: topic.clone(), type_name: "std_msgs/msg/String", qos }
 }
 
+// Redirect the multicast send to loopback unicast without multicasting in tests.
+priv layer CaptureSharedSpdp(group: std.sys.SocketAddr, peer: std.sys.SocketAddr, capture: std.sys.SocketAddr):
+    std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        assert addr == group || addr == peer
+        std.sys.Net.send_to(fd, if addr == group { capture } else { peer }, bytes)?
+    }
+    ..
+}
+
+test "shared loopback multicast SPDP mirrors the unicast participant packet and sequence" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test } {
+        let domain: u32 = 183
+        let ports = loopback_ports(domain, 1, 0)?
+        let sockets = bind_loopback_primary(ports)?
+        defer close_loopback_sockets(move sockets)
+        let state = new_shared_participant([27; 12], domain, 1, 0, ports.user)?
+        let peer = bros.udp.bind(state.peer_meta)?
+        defer std.sys.Net.close_quiet(move peer)
+        let capture = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move capture)
+        let capture_addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(capture)?)
+        let group = bros.addressing.multicast_destinations(domain.to_u64())?.discovery
+        let bytes = std.bytes.Bytes.new()
+
+        provide { CaptureSharedSpdp(group, state.peer_meta, capture_addr) } {
+            poll_shared_sockets(mut state, sockets)?
+            assert bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?.is_some()
+            assert std.bytes.eq(bytes, state.sedp.participant_packet(domain, 1, 1)?)
+            bytes.clear()
+            assert bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)?.is_none()
+        }
+
+        state.spdp_multicast = .Some(group)
+        std.sys.Clock.Test.advance(std.time.millis(250))
+        let expected = state.sedp.participant_packet(domain, 1, 2)?
+        provide { CaptureSharedSpdp(group, state.peer_meta, capture_addr) } {
+            poll_shared_sockets(mut state, sockets)?
+            let unicast = bros.udp.receive(peer, mut bytes, SESSION_MAX_DATAGRAM)?
+            assert unicast.is_some()
+            assert std.bytes.eq(bytes, expected)
+            bytes.clear()
+            let .Some(multicast) = bros.udp.receive(capture, mut bytes, SESSION_MAX_DATAGRAM)? else {
+                fail std.Malformed { at: 0 }
+            }
+            assert multicast.addr == std.sys.SocketAddr.localhost(ports.discovery)
+            assert std.bytes.eq(bytes, expected)
+            assert state.spdp_sn == 2
+        }
+    }
+}
+
 priv fn pump_shared_test_pair(mut a: SharedParticipant, a_sockets: LoopbackSockets,
     mut b: SharedParticipant, b_sockets: LoopbackSockets)
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {

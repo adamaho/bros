@@ -1134,6 +1134,35 @@ stock `tf2_ros` 0.45.12 aborts on the `EXECUTING` to `CANCELED` transition.
 
 ### Live discovery probe
 
+On Linux, a `bros.dds.SharedLoopback` participant can opt in to multicast
+SPDP by calling `bros.dds.enable_shared_spdp_multicast()` inside the layer
+with `std.os.Libc` provided.
+On subsequent polls, the participant also sends its usual SPDP
+packet to the domain's discovery multicast group using `127.0.0.1` and
+TTL 0. Socket setup errors are reported to the caller. By default,
+`SharedLoopback` sends SPDP only to its configured peer.
+
+To see a Blood publisher at domain 0, slot 1 through the passive probe:
+
+```sh
+mkdir -p .blood
+blood build rosout.main -o .blood/rosout
+blood build discover_once.main -o .blood/discover-once
+docker run --rm --init --network none \
+  -v "$PWD/.blood/rosout:/rosout:ro" \
+  -v "$PWD/.blood/discover-once:/discover:ro" debian:13 sh -ec '
+    /rosout --announce-spdp &
+    /discover --slots'
+```
+
+Expect `peer slot: 1`. Omitting `--announce-spdp` gives no slots from this
+publisher. The option sends only participant announcements: `SharedLoopback`
+does not join the multicast group or use the observed slots to find peers.
+For endpoint discovery and data exchange, configure the two participants
+with each other's unicast slots (`rosout` uses local slot 1 and peer slot 0).
+The probe only lists slots whose discovery and user ports lie in the
+domain's default port block.
+
 On Linux, `discover_once --slots` passively listens for domain 0 participant
 announcements on `239.255.0.1:7400` through the loopback interface. It does
 not send an announcement. Start a publisher during the five-second window
