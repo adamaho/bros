@@ -37,7 +37,8 @@ compose static and timestamped edges at a common time. `bros.rosidl` can
 generate Blood structs and CDR1 codecs for a subset of `.msg` definitions,
 `.srv` requests and responses, and `.action` goal, result and feedback payloads.
 Actions also generate `FeedbackMessage` and both sides of `SendGoal` and
-`GetResult`. Live action clients and servers remain open.
+`GetResult`. The TF2 `LookupTransform` implementation includes a
+[local goal server](tf/lookup_server.blood) and a [DDS adapter](tf/lookup_wire.blood).
 The generator limits fixed primitive arrays to 64 KiB total per schema.
 Typed codecs include `Time`, `Header`, `Image`, `LaserScan`, `Imu`,
 `JointState`, `TwistStamped`, `Odometry`, and `TFMessage`. `TimeSource` can
@@ -196,7 +197,9 @@ blood build bros_cli.main -o .blood/bros
 blood build rosidl_gen.main -o .blood/rosidl_gen
 ```
 
-The [CLI](cli/README.md) supports `std_msgs/msg/String` on loopback.
+The [CLI](cli/README.md) lists nodes from one loopback peer, inspects
+MCAP files, replays selected topics and runs ament executables. Its
+`topic echo` and `topic pub` commands support `std_msgs/msg/String`.
 With a best-effort publisher in participant slot 0, run
 `.blood/bros topic echo /chatter std_msgs/msg/String --once`. The command
 uses `ROS_DOMAIN_ID` and waits up to ten seconds.
@@ -282,10 +285,12 @@ sample, the writer sends a GAP so the reader can continue. Repair requires
 continued polling. Call `bros.Transport.poll()` to advance every endpoint
 when idle. The reliable example polls for another 500 ms after its last
 publish; this gives the reader time to request repairs without guaranteeing
-an acknowledgment. A missing fragment triggers a request for the whole
-sample. The [UDP repair test](dds/reliable_image_tests.blood) drops one
-fragment and checks ordered delivery after retransmission. Selective
-fragment repair and fragmented service requests or replies remain unsupported.
+an acknowledgment. On `HEARTBEAT_FRAG`, a reader can request just the
+missing fragments with `NACK_FRAG`. If the fragment heartbeat is lost,
+an ordinary `HEARTBEAT` can still trigger whole-sample repair. The
+[UDP repair tests](dds/reliable_image_tests.blood) drop a fragment and
+check ordered delivery through both paths. Service requests and replies
+still need to fit in a single datagram.
 
 For late subscribers, configure both endpoints with reliable,
 transient-local QoS. The writer can replay the samples still in its

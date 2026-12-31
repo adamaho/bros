@@ -13,8 +13,8 @@ blood build bros_cli.main -o .blood/bros
 ```
 
 Both commands accept `--qos-reliability best_effort`. This is also the
-default; the transport uses volatile, best-effort KeepLast QoS. The CLI
-supports only `std_msgs/msg/String` and fully qualified topic names. It
+default; the transport uses volatile, best-effort KeepLast QoS. These
+commands support only `std_msgs/msg/String` and fully qualified topic names. The CLI
 uses UDPv4 loopback, with DDS participant slot 1 for `bros` and slot 0 for
 its peer. Run only one `bros` CLI per domain. `ROS_DOMAIN_ID` must be a
 decimal integer in `0`–`232` and defaults to `0` when unset. Socket
