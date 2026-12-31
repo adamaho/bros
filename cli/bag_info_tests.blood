@@ -1,0 +1,125 @@
+namespace bros_cli
+
+priv fn add_mcap_record(mut file: std.bytes.Bytes, opcode: u8, body: [u8]) {
+    file.push_byte(opcode)
+    file.push_u64_le(body.len())
+    file.push_bytes(body)
+}
+
+priv fn add_mcap_string(mut bytes: std.bytes.Bytes, value: str) {
+    bytes.push_u32_le(value.len().to_u32())
+    bytes.push_str(value)
+}
+
+priv fn add_mcap_channel(mut file: std.bytes.Bytes, id: u16, schema: u16, topic: str) {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_le(id)
+    body.push_u16_le(schema)
+    add_mcap_string(mut body, topic)
+    add_mcap_string(mut body, "cdr")
+    body.push_u32_le(0)
+    add_mcap_record(mut file, 0x04, body)
+}
+
+priv fn add_mcap_message(mut file: std.bytes.Bytes, id: u16, log_time: u64) {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_le(id)
+    body.push_u32_le(0)
+    body.push_u64_le(log_time)
+    body.push_u64_le(42)
+    add_mcap_record(mut file, 0x05, body)
+}
+
+priv fn add_mcap_chunk(mut file: std.bytes.Bytes, compression: str, records: [u8]) {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_le(0)
+    body.push_u64_le(0)
+    body.push_u64_le(records.len())
+    body.push_u32_le(0)
+    add_mcap_string(mut body, compression)
+    body.push_u64_le(records.len())
+    body.push_bytes(records)
+    add_mcap_record(mut file, 0x06, body)
+}
+
+priv fn start_mcap() -> std.bytes.Bytes {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"\x89MCAP0\r\n")
+    let body = std.bytes.Bytes.new()
+    add_mcap_string(mut body, "ros2")
+    add_mcap_string(mut body, "bros CLI test")
+    add_mcap_record(mut file, 0x01, body)
+    file
+}
+
+priv fn finish_mcap(mut file: std.bytes.Bytes) {
+    add_mcap_record(mut file, 0x0f, [0; 4])
+    add_mcap_record(mut file, 0x02, [0; 20])
+    file.push_bytes(b"\x89MCAP0\r\n")
+}
+
+test "bag info groups direct and chunk messages and reports log-time range" {
+    let file = start_mcap()
+    let schema = std.bytes.Bytes.new()
+    schema.push_u16_le(1)
+    add_mcap_string(mut schema, "std_msgs/msg/String")
+    add_mcap_string(mut schema, "ros2msg")
+    add_mcap_string(mut schema, "string data\n")
+    add_mcap_record(mut file, 0x03, schema)
+
+    add_mcap_channel(mut file, 1, 1, "/example")
+    add_mcap_channel(mut file, 2, 1, "/example")
+    add_mcap_channel(mut file, 3, 0, "/example")
+    add_mcap_channel(mut file, 4, 1, "/empty")
+    add_mcap_message(mut file, 1, 500)
+    let chunk = std.bytes.Bytes.new()
+    add_mcap_message(mut chunk, 2, 100)
+    add_mcap_message(mut chunk, 3, 300)
+    add_mcap_chunk(mut file, "", chunk)
+    finish_mcap(mut file)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/recording.mcap", std.bytes.Bytes.into_vec(move file))?
+        let summary = bag_info("/recording.mcap")?
+        let expected = """
+        Messages: 3
+        Start (Unix ns): 100
+        End (Unix ns): 500
+        Duration (ns): 400
+        Topics:
+          "/empty" | Type: "std_msgs/msg/String" | Count: 0
+          "/example" | Type: "std_msgs/msg/String" | Count: 2
+          "/example" | Type: <unknown> | Count: 1
+        """
+        assert summary == "$expected\n"
+    }
+}
+
+test "bag info distinguishes an empty bag from unreadable, malformed and compressed files" {
+    provide { std.sys.MemFs } {
+        let empty = start_mcap()
+        finish_mcap(mut empty)
+        std.sys.Fs.write("/empty.mcap", std.bytes.Bytes.into_vec(move empty))?
+        assert bag_info("/empty.mcap")? == "Messages: 0\nStart (Unix ns): n/a\nEnd (Unix ns): n/a\nDuration (ns): 0\nTopics:\n"
+
+        let malformed = start_mcap()
+        add_mcap_message(mut malformed, 1, 100)
+        finish_mcap(mut malformed)
+        std.sys.Fs.write("/malformed.mcap", std.bytes.Bytes.into_vec(move malformed))?
+        let malformed_error = bag_info("/malformed.mcap") catch { BagInfoError { message } => message, _ => ? }
+        assert malformed_error.starts_with("malformed MCAP at byte ")
+
+        let compressed = start_mcap()
+        add_mcap_chunk(mut compressed, "zstd", [])
+        finish_mcap(mut compressed)
+        std.sys.Fs.write("/compressed.mcap", std.bytes.Bytes.into_vec(move compressed))?
+        let compressed_error = bag_info("/compressed.mcap") catch { BagInfoError { message } => message, _ => ? }
+        assert compressed_error == "unsupported MCAP chunk compression: \"zstd\" (/compressed.mcap)"
+
+        let missing = bag_info("/missing.mcap") catch {
+            std.sys.IoError { kind: .NotFound, .. } => "missing",
+            _ => ?,
+        }
+        assert missing == "missing"
+    }
+}

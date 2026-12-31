@@ -1,4 +1,4 @@
-# `bros` topic CLI
+# `bros` CLI
 
 Build from the workspace root:
 
@@ -29,6 +29,25 @@ many publish calls. Discovery advances on each call, and volatile
 samples sent before matching can be dropped. A successful exit does
 not confirm delivery; check the subscriber. Usage errors exit 2;
 transport, message, and I/O errors exit 1.
+
+## Inspect an MCAP bag
+
+```sh
+.blood/bros bag info recording.mcap
+```
+
+`bag info` runs offline and ignores `ROS_DOMAIN_ID`. It reports the total
+message count, the earliest and latest message log times as Unix
+nanoseconds, and the elapsed duration in nanoseconds. It lists each
+topic and schema type with a message count, combining channels that
+share both. Channels without a schema are shown as `<unknown>`. An
+empty bag has no start or end time and a duration of zero.
+
+The command reads one regular MCAP file up to 64 MiB into memory. It
+supports direct records and uncompressed chunks; compressed chunks
+(including zstd and LZ4) are unsupported. Malformed records detected by
+the MCAP reader, unsupported compression, and file errors exit 1 without
+printing a summary. The reader does not verify CRCs or indexes.
 
 ## Message argument
 

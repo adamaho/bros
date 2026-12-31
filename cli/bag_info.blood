@@ -1,0 +1,74 @@
+namespace bros_cli
+
+priv const BAG_SIZE_LIMIT: u64 = 64 * 1024 * 1024
+
+priv struct BagInfoError { message: str }
+
+priv struct TopicCount {
+    topic: str,
+    type_label: str,
+    count: u64,
+}
+
+priv fn bag_info(path: str) -> str needs { std.sys.Fs } fails { BagInfoError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, BAG_SIZE_LIMIT) catch {
+        std.sys.IoError { kind: .Invalid, .. } =>
+            fail BagInfoError { message: "expected a regular MCAP file up to 64 MiB ($path)" },
+        _ => ?,
+    }
+    let bag = bros.bag.mcap.read(bytes) catch {
+        bros.bag.mcap.Error.Malformed { at } => fail BagInfoError { message: "malformed MCAP at byte $at ($path)" },
+        bros.bag.mcap.Error.UnsupportedCompression { compression } =>
+            fail BagInfoError { message: "unsupported MCAP chunk compression: ${std.json.encode(compression)} ($path)" },
+    }
+    format_bag_info(bag)
+}
+
+priv fn format_bag_info(bag: bros.bag.mcap.Bag) -> str {
+    let counts: Map<u16, u64> = Map.new()
+    let start = std.u64.MAX
+    let end: u64 = 0
+    for message in bag.messages {
+        counts.insert(message.channel_id, (counts.lookup(message.channel_id) ?? 0) + 1)
+        start = std.num.min(start, message.log_time_ns)
+        end = std.num.max(end, message.log_time_ns)
+    }
+
+    let rows: Vec<TopicCount> = []
+    bag.channels.for_each { id, channel =>
+        let type_label = if bag.schemas.get_view(channel.schema_id) is .Some(schema) {
+            std.json.encode(schema.name)
+        } else {
+            "<unknown>"
+        }
+        rows.push(TopicCount {
+            topic: channel.topic.clone(),
+            type_label,
+            count: counts.lookup(id) ?? 0,
+        })
+    }
+    rows.sort_by { left, right =>
+        if left.topic == right.topic { std.text.cmp(left.type_label, right.type_label) }
+        else { std.text.cmp(left.topic, right.topic) }
+    }
+
+    let out = "Messages: ${bag.messages.len()}\n"
+    if bag.messages.is_empty() {
+        out.push("Start (Unix ns): n/a\nEnd (Unix ns): n/a\nDuration (ns): 0\n")
+    } else {
+        out.push("Start (Unix ns): $start\nEnd (Unix ns): $end\nDuration (ns): ${end - start}\n")
+    }
+    out.push("Topics:\n")
+    let at: u64 = 0
+    while at < rows.len() {
+        let row = rows[at]
+        let count = row.count
+        at += 1
+        while at < rows.len() && rows[at].topic == row.topic && rows[at].type_label == row.type_label {
+            count += rows[at].count
+            at += 1
+        }
+        out.push("  ${std.json.encode(row.topic)} | Type: ${row.type_label} | Count: $count\n")
+    }
+    out
+}
