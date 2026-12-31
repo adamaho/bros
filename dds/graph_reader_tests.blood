@@ -1,0 +1,102 @@
+namespace bros.dds
+
+priv fn graph_reader_test_data(source: [u8; 12], destination: [u8; 12], writer: [u8; 4], sn: i64,
+    payload: [u8]) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    let packet = directed_discovery_packet(source, destination)
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: GRAPH_READER_ID, writer_id: writer, writer_sn: sn, inline_qos: .None, payload,
+    }, true)?)
+    packet.push_bytes(bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: GRAPH_READER_ID, writer_id: writer, first_sn: 1, last_sn: sn,
+        count: sn.to_i32(), final_flag: false, liveliness: false,
+    }, true)?)
+    std.bytes.Bytes.into_vec(move packet)
+}
+
+priv fn graph_reader_test_sub(packet: [u8], local: [u8; 12], remote: [u8; 12]) -> bros.rtps.Submessage
+    fails { std.Malformed } {
+    let message = bros.rtps.parse_message(packet)?
+    assert message.header.guid_prefix == local
+    let .Some(destination) = message.next()? else { fail std.Malformed { at: 20 } }
+    assert destination.id == SAMPLE_INFO_DST && std.bytes.eq(destination.body, remote)
+    let .Some(sub) = message.next()? else { fail std.Malformed { at: 36 } }
+    bros.rtps.Submessage { id: sub.id, flags: sub.flags, body: packet[40..40 + sub.body.len()] }
+}
+
+test "DDS graph reader acknowledges matched data and expires the source-checked snapshot" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 203
+        let remote = GRAPH_TEST_LOCAL
+        let unrelated = GRAPH_TEST_REMOTE
+        let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.discovery))?
+        defer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.user))?
+        defer std.sys.Net.close_quiet(move user)
+        let cache = bros.graph.Cache.new()
+        let reader = GraphReader.open(domain, 1, 0)?
+        defer reader.close(mut cache)
+        let local = reader.peer.local
+        let meta_addr = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery)
+        let user_addr = std.sys.SocketAddr.localhost(reader.user_port)
+        let graph_writer = GraphWriter.new(remote, meta_addr.port(), true)?
+        let spdp = graph_writer.participant_packet(domain, 0, 1)?
+        bros.udp.send(meta, meta_addr, spdp)?
+        reader.poll(mut cache)?
+
+        let participant = bros.rtps.decode_spdp_packet(session_test_datagram(meta)?)?
+        assert participant[0].builtin_endpoint_set == 0x1b
+        assert participant[0].metatraffic_unicast[0].port == meta_addr.port()
+        let announcement = session_test_datagram(meta)?
+        let sub = graph_reader_test_sub(announcement, local, remote)?
+        let .Some(sedp) = bros.rtps.decode_sedp_data(sub, local)? else { fail std.Malformed { at: 0 } }
+        assert sedp.kind is .Subscription
+        assert sedp.endpoint.endpoint_guid == packet_guid(local, GRAPH_READER_ID)
+        assert sedp.endpoint.topic_name == GRAPH_TOPIC && sedp.endpoint.type_name == GRAPH_TYPE
+        assert sedp.endpoint.reliability is .Reliable && sedp.endpoint.durability is .TransientLocal
+        assert sedp.endpoint.unicast[0].port == user_addr.port()
+
+        let ack = directed_discovery_packet(remote, local)
+        ack.push_bytes(match_ack(PEER_SUBSCRIPTIONS_READER, PEER_SUBSCRIPTIONS_WRITER, 2, [])?)
+        bros.udp.send(meta, meta_addr, ack)?
+        bros.udp.send(meta, meta_addr, graph_writer.announcement(local, peer_ports.user, match_config(), 1)?)?
+        reader.poll(mut cache)?
+        assert reader.peer.acked()
+        let reply = session_test_datagram(meta)?
+        let meta_ack = bros.rtps.parse_acknack(graph_reader_test_sub(reply, local, remote)?)?
+        assert meta_ack.writer_id == PEER_PUBLICATIONS_WRITER && meta_ack.reader_sn_state.base() == 3
+
+        let snapshot = graph_test_snapshot("stock_tf")
+        let payload = snapshot.encode()?
+        bros.udp.send(user, user_addr, graph_reader_test_data(unrelated, local, GRAPH_WRITER_ID, 1, payload)?)?
+        bros.udp.send(user, user_addr, graph_reader_test_data(remote, unrelated, GRAPH_WRITER_ID, 1, payload)?)?
+        bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, SAMPLE_WRITER_ID, 1, payload)?)?
+        reader.poll(mut cache)?
+        assert cache.nodes().is_empty()
+
+        bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 1, payload)?)?
+        reader.poll(mut cache)?
+        assert cache.nodes().len() == 1
+        assert cache.nodes()[0].name == "stock_tf" && cache.nodes()[0].node_namespace == "/robot"
+        let reply = session_test_datagram(user)?
+        let user_ack = bros.rtps.parse_acknack(graph_reader_test_sub(reply, local, remote)?)?
+        assert user_ack.writer_id == GRAPH_WRITER_ID && user_ack.reader_id == GRAPH_READER_ID
+        assert user_ack.reader_sn_state.base() == 2
+
+        let forged = graph_test_snapshot("forged")
+        forged.gid = graph_participant_gid(unrelated)
+        bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 2, forged.encode()?)?)?
+        reader.poll(mut cache)?
+        assert cache.nodes().len() == 1 && cache.nodes()[0].name == "stock_tf"
+
+        std.sys.Clock.Test.advance(std.time.millis(4_000))
+        bros.udp.send(meta, meta_addr, spdp)?
+        reader.poll(mut cache)?
+        std.sys.Clock.Test.advance(std.time.millis(4_000))
+        reader.poll(mut cache)?
+        assert cache.nodes().len() == 1
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        reader.poll(mut cache)?
+        assert cache.nodes().is_empty() && reader.peer.remote().is_none()
+    }
+}
