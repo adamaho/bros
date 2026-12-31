@@ -22,17 +22,137 @@ pub fn Buffer.transform_pose(buffer: Buffer, target_frame: str, input: bros.geom
     fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError, TransformError } {
     let stamp = input.header.stamp
     let transform = buffer.lookup_transform_at(target_frame, input.header.frame_id, stamp.to_ns()?)?
-    let p = input.pose.position
-    let q = input.pose.orientation
+    bros.geometry_msgs.msg.PoseStamped {
+        header: bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp: stamp },
+        pose: apply_pose(transform, input.pose)?,
+    }
+}
+
+/// Rotates a vector from its header frame at its exact header time (including
+/// zero). The returned header names target_frame and keeps that timestamp.
+pub fn Buffer.transform_vector(buffer: Buffer, target_frame: str, input: bros.geometry_msgs.msg.Vector3Stamped)
+    -> bros.geometry_msgs.msg.Vector3Stamped fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError } {
+    let stamp = input.header.stamp
+    let transform = buffer.lookup_transform_at(target_frame, input.header.frame_id, stamp.to_ns()?)?
+    let vector = input.vector
+    let xyz = rotate_vector(transform, [vector.x, vector.y, vector.z])
+    bros.geometry_msgs.msg.Vector3Stamped {
+        header: bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp: stamp },
+        vector: bros.geometry_msgs.msg.Vector3 { x: xyz[0], y: xyz[1], z: xyz[2] },
+    }
+}
+
+/// Left-multiplies the input quaternion by the frame rotation at the exact
+/// header time, preserving that timestamp and the input quaternion's scale.
+pub fn Buffer.transform_quaternion(
+    buffer: Buffer, target_frame: str, input: bros.geometry_msgs.msg.QuaternionStamped,
+) -> bros.geometry_msgs.msg.QuaternionStamped fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError } {
+    let stamp = input.header.stamp
+    let transform = buffer.lookup_transform_at(target_frame, input.header.frame_id, stamp.to_ns()?)?
+    let q = input.quaternion
+    let xyzw = multiply_quaternions(transform.rotation_xyzw(), [q.x, q.y, q.z, q.w])
+    bros.geometry_msgs.msg.QuaternionStamped {
+        header: bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp: stamp },
+        quaternion: bros.geometry_msgs.msg.Quaternion { x: xyzw[0], y: xyzw[1], z: xyzw[2], w: xyzw[3] },
+    }
+}
+
+/// Transforms each polygon vertex as a point at the exact header time,
+/// preserving vertex order and the input timestamp.
+pub fn Buffer.transform_polygon(buffer: Buffer, target_frame: str, input: bros.geometry_msgs.msg.PolygonStamped)
+    -> bros.geometry_msgs.msg.PolygonStamped fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError } {
+    let stamp = input.header.stamp
+    let transform = buffer.lookup_transform_at(target_frame, input.header.frame_id, stamp.to_ns()?)?
+    let points = Vec.with_capacity<bros.geometry_msgs.msg.Point32>(input.polygon.points.len())
+    for point in input.polygon.points {
+        let xyz = transform.apply_point([point.x.to_f64(), point.y.to_f64(), point.z.to_f64()])
+        points.push(bros.geometry_msgs.msg.Point32 {
+            x: xyz[0].to_f32(), y: xyz[1].to_f32(), z: xyz[2].to_f32(),
+        })
+    }
+    bros.geometry_msgs.msg.PolygonStamped {
+        header: bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp: stamp },
+        polygon: bros.geometry_msgs.msg.Polygon { points: move points },
+    }
+}
+
+/// Rotates force and torque and shifts the torque to the target origin at the
+/// exact header time. The returned header keeps that timestamp.
+pub fn Buffer.transform_wrench(buffer: Buffer, target_frame: str, input: bros.geometry_msgs.msg.WrenchStamped)
+    -> bros.geometry_msgs.msg.WrenchStamped fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError } {
+    let stamp = input.header.stamp
+    let transform = buffer.lookup_transform_at(target_frame, input.header.frame_id, stamp.to_ns()?)?
+    let force = input.wrench.force
+    let torque = input.wrench.torque
+    let rotated_force = rotate_vector(transform, [force.x, force.y, force.z])
+    let rotated_torque = rotate_vector(transform, [torque.x, torque.y, torque.z])
+    let offset_torque = cross(transform.translation(), rotated_force)
+    bros.geometry_msgs.msg.WrenchStamped {
+        header: bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp: stamp },
+        wrench: bros.geometry_msgs.msg.Wrench {
+            force: bros.geometry_msgs.msg.Vector3 { x: rotated_force[0], y: rotated_force[1], z: rotated_force[2] },
+            torque: bros.geometry_msgs.msg.Vector3 {
+                x: rotated_torque[0] + offset_torque[0],
+                y: rotated_torque[1] + offset_torque[1],
+                z: rotated_torque[2] + offset_torque[2],
+            },
+        },
+    }
+}
+
+/// Transforms the pose and its covariance at the exact header time, preserving
+/// that timestamp. The orientation has the same requirements as transform_pose.
+pub fn Buffer.transform_pose_with_covariance(
+    buffer: Buffer, target_frame: str, input: bros.geometry_msgs.msg.PoseWithCovarianceStamped,
+) -> bros.geometry_msgs.msg.PoseWithCovarianceStamped
+    fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError, TransformError } {
+    let stamp = input.header.stamp
+    let transform = buffer.lookup_transform_at(target_frame, input.header.frame_id, stamp.to_ns()?)?
+    let pose = apply_pose(transform, input.pose.pose)?
+    bros.geometry_msgs.msg.PoseWithCovarianceStamped {
+        header: bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp: stamp },
+        pose: bros.geometry_msgs.msg.PoseWithCovariance {
+            pose: move pose,
+            covariance: rotate_pose_covariance(transform, input.pose.covariance),
+        },
+    }
+}
+
+priv fn apply_pose(transform: Transform, pose: bros.geometry_msgs.msg.Pose)
+    -> bros.geometry_msgs.msg.Pose fails { TransformError } {
+    let p = pose.position
+    let q = pose.orientation
     let source_from_pose = Transform.new([p.x, p.y, p.z], [q.x, q.y, q.z, q.w])?
     let target_from_pose = transform.compose(source_from_pose)
     let xyz = target_from_pose.translation()
     let xyzw = target_from_pose.rotation_xyzw()
-    bros.geometry_msgs.msg.PoseStamped {
-        header: bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp: stamp },
-        pose: bros.geometry_msgs.msg.Pose {
-            position: bros.geometry_msgs.msg.Point { x: xyz[0], y: xyz[1], z: xyz[2] },
-            orientation: bros.geometry_msgs.msg.Quaternion { x: xyzw[0], y: xyzw[1], z: xyzw[2], w: xyzw[3] },
-        },
+    bros.geometry_msgs.msg.Pose {
+        position: bros.geometry_msgs.msg.Point { x: xyz[0], y: xyz[1], z: xyz[2] },
+        orientation: bros.geometry_msgs.msg.Quaternion { x: xyzw[0], y: xyzw[1], z: xyzw[2], w: xyzw[3] },
     }
+}
+
+priv fn rotate_pose_covariance(transform: Transform, covariance: [f64; 36]) -> [f64; 36] {
+    // tf2_geometry_msgs applies R * block * R^T to all four row-major
+    // 3x3 blocks. Rotate each column, then rotate each row as a vector.
+    let result: [f64; 36] = [0.0; 36]
+    for row_start in [0u64, 18] {
+        for col in 0..6 {
+            let i = row_start + col
+            let xyz = rotate_vector(transform, [covariance[i], covariance[i + 6], covariance[i + 12]])
+            result[i] = xyz[0]
+            result[i + 6] = xyz[1]
+            result[i + 12] = xyz[2]
+        }
+    }
+    for row in 0..6 {
+        for col_start in [0u64, 3] {
+            let i = row * 6 + col_start
+            let xyz = rotate_vector(transform, [result[i], result[i + 1], result[i + 2]])
+            result[i] = xyz[0]
+            result[i + 1] = xyz[1]
+            result[i + 2] = xyz[2]
+        }
+    }
+    result
 }
