@@ -1082,9 +1082,12 @@ each component ID and node name. An empty container produces no output.
 `--containers-only` checks that the named container exists and skips the
 service call. Listing all containers without a name is not supported yet.
 
-`--spin-time` controls graph discovery. The separate `--timeout` budget
-for service discovery and the reply defaults to five seconds. Zero checks
-without waiting for a reply; a negative value allows an indefinite wait.
+`--spin-time` controls graph discovery. After that, `--timeout` gives the
+service client one budget for matching, sending and receiving the reply
+(default five seconds). Zero skips the call; a negative value allows an
+indefinite wait. With a 0 or 10 ms budget in the Lyrical comparison, both
+CLIs exited 1. Blood's new client had no match yet and reported no service;
+stock ROS reported no response.
 
 ## List registered component types
 
