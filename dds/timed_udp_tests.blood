@@ -1,5 +1,77 @@
 namespace bros.dds
 
+priv fn check_subscription_readiness(domain: u32, reliability: bros.Reliability)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, bros.Transport, bros.SubscriptionReadiness }
+    fails { bros.TransportError } {
+    let sockets = bind_loopback_primary(loopback_ports(domain, 3, 2)?)?
+    defer close_loopback_sockets(move sockets)
+    let config = bros.EndpointConfig {
+        topic: "/ready_samples", type_name: "std_msgs/msg/UInt8",
+        qos: bros.QoS { reliability, ..bros.QoS.keep_last(3) },
+    }
+    let offered = config.clone()
+    offered.qos.lifespan_ns = .Some(1_000_000_000)
+    let writer = Session.new([81; 12], domain, 3, 2, offered, true)?
+    let reader = bros.Transport.subscribe(config)?
+    for _ in 0..8 {
+        writer.poll(sockets.meta, sockets.user)?
+        bros.Transport.poll()?
+    }
+    assert writer.matched()
+    assert !bros.SubscriptionReadiness.ready(reader)?
+
+    writer.publish(sockets.meta, sockets.user, [0, 1, 0, 0, 1])?
+    writer.poll(sockets.meta, sockets.user)?
+    // A datagram waiting on the socket is not yet a queued sample.
+    assert !bros.SubscriptionReadiness.ready(reader)?
+    bros.Transport.poll()?
+    assert bros.SubscriptionReadiness.ready(reader)?
+
+    std.sys.Clock.Test.advance(std.time.millis(500))
+    let second: Vec<u8> = [0, 1, 0, 0, 2]
+    let third: Vec<u8> = [0, 1, 0, 0, 3]
+    writer.publish(sockets.meta, sockets.user, second)?
+    writer.publish(sockets.meta, sockets.user, third)?
+    writer.poll(sockets.meta, sockets.user)?
+    bros.Transport.poll()?
+    std.sys.Clock.Test.advance(std.time.millis(500))
+    // The oldest sample expired, but two later samples remain, in FIFO order.
+    assert bros.SubscriptionReadiness.ready(reader)?
+    assert bros.SubscriptionReadiness.ready(reader)?
+    assert bros.Transport.take(reader)? == .Some(second)
+    assert bros.SubscriptionReadiness.ready(reader)?
+    assert bros.Transport.take(reader)? == .Some(third)
+    assert !bros.SubscriptionReadiness.ready(reader)?
+
+    writer.publish(sockets.meta, sockets.user, [0, 1, 0, 0, 4])?
+    writer.poll(sockets.meta, sockets.user)?
+    bros.Transport.poll()?
+    assert bros.SubscriptionReadiness.ready(reader)?
+    std.sys.Clock.Test.advance(std.time.millis(1_000))
+    assert !bros.SubscriptionReadiness.ready(reader)?
+    assert bros.Transport.take(reader)?.is_none()
+    bros.Transport.unsubscribe(reader)?
+    assert (try bros.SubscriptionReadiness.ready(reader)) is .Err(bros.TransportError.UnknownSubscription)
+}
+
+test "DDS Loopback readiness checks reliable samples without polling or taking" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, Loopback(198, 2, 3) } {
+        check_subscription_readiness(198, .Reliable)?
+    }
+}
+
+test "DDS SharedLoopback readiness checks best-effort samples without polling or taking" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, SharedLoopback(198, 2, 3) } {
+        check_subscription_readiness(198, .BestEffort)?
+    }
+}
+
+test "DDS MultiLoopback readiness checks reliable samples without polling or taking" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, MultiLoopback(198, 2, [3]) } {
+        check_subscription_readiness(198, .Reliable)?
+    }
+}
+
 test "reliable DDS loopback expires queued DATA without breaking cumulative ACKs" {
     provide { std.sys.Net.Live, std.sys.Clock.Test } {
         let domain: u32 = 198
