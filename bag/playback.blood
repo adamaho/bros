@@ -230,6 +230,7 @@ pub struct Cursor {
     priv rate: f64,
     priv anchor_log_time_ns: u64,
     priv elapsed_ns: u64 = 0,
+    priv stepped_at: Option<(u64, u64)> = .None,
     priv last_clock_ns: Option<u64> = .None,
 }
 
@@ -314,7 +315,8 @@ pub fn Cursor.set_rate(mut cursor: Cursor, rate: f64) -> bool needs { std.sys.Cl
         elapsed_ns = elapsed_ns.saturating_add(now - previous)
         last_clock_ns = .Some(now)
     }
-    let position = cursor.anchor_log_time_ns.saturating_add(bag_elapsed(elapsed_ns, cursor.rate))
+    let (reference_log_time_ns, reference_elapsed_ns) = cursor.stepped_at ?? (cursor.anchor_log_time_ns, 0)
+    let position = reference_log_time_ns.saturating_add(bag_elapsed(elapsed_ns - reference_elapsed_ns, cursor.rate))
     if cursor.next > cursor.plan.first_sample {
         // Scaled deadlines round down; do not rebase behind a sample already published.
         position = std.num.max(position, cursor.plan.samples[cursor.next - 1].log_time_ns)
@@ -329,6 +331,7 @@ pub fn Cursor.set_rate(mut cursor: Cursor, rate: f64) -> bool needs { std.sys.Cl
     cursor.rate = rate
     cursor.anchor_log_time_ns = position
     cursor.elapsed_ns = 0
+    cursor.stepped_at = .None
     cursor.last_clock_ns = last_clock_ns
     true
 }
@@ -339,8 +342,12 @@ pub fn Cursor.play_next(mut cursor: Cursor) -> bool needs { bros.Transport } fai
     if !cursor.paused || cursor.next == cursor.plan.samples.len() { return false }
     let log_time_ns = cursor.plan.samples[cursor.next].log_time_ns
     cursor.publish_next()?
-    cursor.anchor_log_time_ns = log_time_ns
-    cursor.elapsed_ns = 0
+    // An overdue sample can precede the origin of a new rate segment.
+    cursor.anchor_log_time_ns = std.num.min(cursor.anchor_log_time_ns, log_time_ns)
+    cursor.elapsed_ns = cursor.deadline(log_time_ns)
+    // Keep the rounded deadline origin for the current rate, and remember
+    // the exact stepped timestamp for the next rate change.
+    cursor.stepped_at = .Some((log_time_ns, cursor.elapsed_ns))
     true
 }
 
@@ -353,13 +360,17 @@ pub fn Cursor.play_next(mut cursor: Cursor) -> bool needs { bros.Transport } fai
 pub fn Cursor.step(mut cursor: Cursor) -> Progress needs { bros.Transport, std.sys.Clock } fails { bros.TransportError } {
     if cursor.closed || cursor.next == cursor.plan.samples.len() { return .Finished }
     if !cursor.paused { cursor.advance_clock() }
-    let remaining = cursor.plan.samples[cursor.next].log_time_ns.saturating_sub(cursor.anchor_log_time_ns)
-    // Planning and rate changes bound delays even after a PlayNext jump.
-    let due_ns = scale_delay(remaining, cursor.rate) ?? std.u64.MAX
+    let due_ns = cursor.deadline(cursor.plan.samples[cursor.next].log_time_ns)
     let wait_ns = due_ns.saturating_sub(cursor.elapsed_ns)
     if cursor.paused || wait_ns > 0 { return .Pending { wait_ns } }
     cursor.publish_next()?
     .Published
+}
+
+priv fn Cursor.deadline(cursor: Cursor, log_time_ns: u64) -> u64 {
+    let remaining = log_time_ns.saturating_sub(cursor.anchor_log_time_ns)
+    // Planning and rate changes bound delays even after a PlayNext jump.
+    scale_delay(remaining, cursor.rate) ?? std.u64.MAX
 }
 
 priv fn Cursor.advance_clock(mut cursor: Cursor) needs { std.sys.Clock } {
