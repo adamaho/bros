@@ -4,9 +4,9 @@ namespace lookup_client
 // Run the binary in the same `docker run --network none` container as
 // `ros2 run tf2_ros buffer_server`, on ros:lyrical-ros-base with ROS_DOMAIN_ID=0
 // and RMW_IMPLEMENTATION=rmw_fastrtps_cpp. No TF publishers are needed.
-// Stock tf2_ros 0.45.12 aborts on cancellation of a queued lookup because it
-// tries to transition directly from EXECUTING to CANCELED. The probe reports
-// the missing cancel reply as a timeout and exits nonzero.
+// Use --cancel-test to also probe cancellation of a queued lookup. Stock
+// tf2_ros 0.45.12 was observed aborting on an invalid EXECUTING to CANCELED
+// transition. The probe reports the missing cancel reply and exits nonzero.
 priv const ACTION: str = "/tf2_buffer_server/_action"
 priv const LOOKUP: str = "tf2_msgs/action/LookupTransform"
 priv const WAIT_MS: u64 = 5_000
@@ -101,7 +101,33 @@ priv fn cancel_goal(mut client: bros.services.SerializedClient, goal_id: bros.un
     }
 }
 
-priv fn run() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+priv fn run_cancel_test(mut send: bros.services.SerializedClient, mut result: bros.services.SerializedClient)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { ExampleError, bros.TransportError, bros.services.Error, std.os.Errno,
+        std.Overflow, std.Malformed, std.sys.IoError } {
+    let cancel = bros.services.SerializedClient.open(0, 5, 0, 0, "$ACTION/cancel_goal", "action_msgs/srv/CancelGoal", 1)?
+    defer cancel.close()
+    let timer = std.time.Timer.start()
+    while !cancel.poll()? {
+        if timer.elapsed_ms() >= DISCOVERY_MS {
+            fail .Failed { message: "discovery timed out (cancel_goal=false)" }
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+
+    // Give the server a finite fallback timeout if the remote cancel cannot
+    // be delivered. It must be long enough to keep the goal queued for cancel.
+    let queued = send_goal(mut send, FRAME, MISSING, 15)?
+    cancel_goal(mut cancel, queued)?
+    let terminal = get_result(mut result, queued)?
+    let canceled: bros.actions.GoalStatus = .Canceled
+    if terminal.status != canceled.to_i8() {
+        fail .Failed { message: "queued lookup: expected CANCELED (status ${terminal.status})" }
+    }
+    std.sys.Stdio.write_out("queued lookup: canceled\n")?
+}
+
+priv fn run(cancel_test: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { ExampleError, bros.TransportError, bros.services.Error, std.os.Errno,
         std.Overflow, std.Malformed, std.sys.IoError } {
     // Stock Fast DDS occupies slot 0. Each client binds a distinct pair of
@@ -110,23 +136,18 @@ priv fn run() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio 
     defer send.close()
     let result = bros.services.SerializedClient.open(0, 3, 0, 0, "$ACTION/get_result", "${LOOKUP}_GetResult", 1)?
     defer result.close()
-    let cancel = bros.services.SerializedClient.open(0, 5, 0, 0, "$ACTION/cancel_goal", "action_msgs/srv/CancelGoal", 1)?
-    defer cancel.close()
-
     let timer = std.time.Timer.start()
     loop {
         let send_ready = send.poll()?
         let result_ready = result.poll()?
-        let cancel_ready = cancel.poll()?
-        if send_ready && result_ready && cancel_ready { break }
+        if send_ready && result_ready { break }
         if timer.elapsed_ms() >= DISCOVERY_MS {
-            fail .Failed { message: "discovery timed out (send_goal=$send_ready, get_result=$result_ready, cancel_goal=$cancel_ready)" }
+            fail .Failed { message: "discovery timed out (send_goal=$send_ready, get_result=$result_ready)" }
         }
         std.sys.Clock.sleep(std.time.millis(POLL_MS))
     }
 
     let succeeded: bros.actions.GoalStatus = .Succeeded
-    let canceled: bros.actions.GoalStatus = .Canceled
     let identity = send_goal(mut send, FRAME, FRAME, 0)?
     let found = get_result(mut result, identity)?
     let stamped = found.result.transform
@@ -150,21 +171,19 @@ priv fn run() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio 
     }
     std.sys.Stdio.write_out("unknown frame: LOOKUP_ERROR\n")?
 
-    // Give the server a finite fallback timeout if the remote cancel cannot
-    // be delivered. It must be long enough to keep the goal queued for cancel.
-    let queued = send_goal(mut send, FRAME, MISSING, 15)?
-    cancel_goal(mut cancel, queued)?
-    let terminal = get_result(mut result, queued)?
-    if terminal.status != canceled.to_i8() {
-        fail .Failed { message: "queued lookup: expected CANCELED (status ${terminal.status})" }
-    }
-    std.sys.Stdio.write_out("queued lookup: canceled\n")?
+    if cancel_test { run_cancel_test(mut send, mut result)? }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let cancel_test = args.len() == 1 && args[0] == "--cancel-test"
+        if !args.is_empty() && !cancel_test {
+            std.sys.Stdio.eprintln("Usage: lookup-client [--cancel-test]")
+            return 2
+        }
         try {
-            run()?
+            run(cancel_test)?
             0
         } catch {
             ExampleError.Failed { message } | bros.TransportError.Backend { message } => {
