@@ -4,29 +4,29 @@ test "room route validation checks frames, footprint, endpoints and cardinal spa
     let request = bros.nav_msgs.srv.GetPlanRequest { start: endpoint(0.125, 0.125), goal: endpoint(0.625, 0.375) }
     let grid = bros.sim.room_map(request.start.header.stamp)
     let path = bros.navigation.plan(grid, request.start, request.goal, FOOTPRINT_RADIUS)?
-    validate_route(path, request)?
+    validate_route(path, request, .None)?
 
     path.header.frame_id = "map"
-    assert (try validate_route(path, request)).is_err()
+    assert (try validate_route(path, request, .None)).is_err()
     path.header.frame_id = FRAME
     path.poses[0].header.frame_id = "map"
-    assert (try validate_route(path, request)).is_err()
+    assert (try validate_route(path, request, .None)).is_err()
     path.poses[0].header.frame_id = FRAME
 
     let waypoint = path.poses[1].clone()
     path.poses[1] = endpoint(1.925, 0.125)
-    assert (try validate_route(path, request)).is_err()
+    assert (try validate_route(path, request, .None)).is_err()
     path.poses[1] = endpoint(0.175, 0.175)
-    assert (try validate_route(path, request)).is_err()
+    assert (try validate_route(path, request, .None)).is_err()
     path.poses[1] = endpoint(0.225, 0.125)
-    assert (try validate_route(path, request)).is_err()
+    assert (try validate_route(path, request, .None)).is_err()
     path.poses[1] = waypoint
 
     request.start = endpoint(0.175, 0.125)
-    assert (try validate_route(path, request)).is_err()
+    assert (try validate_route(path, request, .None)).is_err()
     request.start = endpoint(0.125, 0.125)
     request.goal = endpoint(0.625, 0.425)
-    assert (try validate_route(path, request)).is_err()
+    assert (try validate_route(path, request, .None)).is_err()
 }
 
 test "room route validation distinguishes blocked and tolerated goals" {
@@ -34,14 +34,44 @@ test "room route validation distinguishes blocked and tolerated goals" {
     let grid = bros.sim.room_map(request.start.header.stamp)
     let empty = bros.nav_msgs.msg.Path { header: grid.header.clone(), poses: [] }
     validate_blocked(empty)?
-    assert (try validate_route(empty, request)).is_err()
+    assert (try validate_route(empty, request, .None)).is_err()
 
     let nearby = bros.navigation.plan(grid, request.start, endpoint(1.875, 0.125), FOOTPRINT_RADIUS)?
     assert (try validate_blocked(nearby)).is_err()
-    assert (try validate_route(nearby, request)).is_err()
+    assert (try validate_route(nearby, request, .None)).is_err()
     request.tolerance = 0.2
-    validate_route(nearby, request)?
+    validate_route(nearby, request, .None)?
 
     let too_far = bros.navigation.plan(grid, request.start, endpoint(1.825, 0.275), FOOTPRINT_RADIUS)?
-    assert (try validate_route(too_far, request)).is_err()
+    assert (try validate_route(too_far, request, .None)).is_err()
+}
+
+test "obstacle route validation rejects the empty-room route from the exact probe endpoints" {
+    let request = bros.nav_msgs.srv.GetPlanRequest { start: endpoint(0.0, 0.0), goal: endpoint(0.5, 0.0) }
+    let grid = bros.sim.room_map(request.start.header.stamp)
+    let direct = bros.navigation.plan(grid, request.start, request.goal, FOOTPRINT_RADIUS)?
+    let obstacle = bros.sim.add_demo_obstacle(mut grid)?
+    assert !obstacle.segment_clear(request.start.pose.position, request.goal.pose.position)
+    assert (try validate_route(direct, request, .Some(obstacle))).is_err()
+
+    let detour = bros.navigation.plan(grid, request.start, request.goal, FOOTPRINT_RADIUS)?
+    assert detour.poses.len() > direct.poses.len()
+    validate_route(detour, request, .Some(obstacle))?
+}
+
+test "obstacle route validation checks clearance between each exact endpoint and its center" {
+    let obstacle = bros.sim.RoomObstacle { left: 0.0, bottom: 0.0, right: 0.05, top: 0.05 }
+    let exact = endpoint(-0.08, -0.0601)
+    let center = endpoint(-0.0601, -0.08)
+    assert obstacle.segment_clear(exact.pose.position, exact.pose.position)
+    assert obstacle.segment_clear(center.pose.position, center.pose.position)
+
+    let path = bros.nav_msgs.msg.Path { header: center.header.clone(), poses: [center.clone()] }
+    let request = bros.nav_msgs.srv.GetPlanRequest { start: exact.clone(), goal: center.clone() }
+    assert (try validate_route(path, request, .Some(obstacle))) is .Err(ProbeError { message }) &&
+        message == "segment to waypoint 0 lacks obstacle clearance"
+    request.start = center.clone()
+    request.goal = exact.clone()
+    assert (try validate_route(path, request, .Some(obstacle))) is .Err(ProbeError { message }) &&
+        message == "last waypoint cannot connect safely to the exact goal"
 }

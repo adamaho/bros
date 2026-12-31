@@ -27,6 +27,24 @@ The probe checks three requests from `(0.125, 0.125)`:
 
 Both nonempty routes must start at the requested center and consist of
 5 cm cardinal steps in `odom` with footprint clearance from the room walls.
+
+Add `--obstacle` to both binaries to probe the room with the same occupied
+cell as `burger_udp --obstacle`:
+
+```sh
+docker run --init --rm --network none \
+  -v "$PWD/.blood/plan-client:/client:ro" \
+  -v "$PWD/.blood/plan-server:/server:ro" \
+  ubuntu:26.04 sh -ec '/server --blood-peer --obstacle & /client --obstacle'
+```
+
+The obstacle probe checks a detour from `(0, 0)` to `(0.50, 0)` and verifies
+footprint clearance along the cardinal route and the short connectors to
+the exact endpoints. A goal at the obstacle center returns an empty `odom`
+path with zero or `0.13` m tolerance. With `0.16` m tolerance it returns
+a route to a clear nearby cell center. A goal in the wrong frame still
+returns an empty path at `0.16` m.
+
 Each request has a five-second deadline shared by discovery, sending, and
 waiting for a reply. The probe reports failures with a nonzero exit status.
 

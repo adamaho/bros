@@ -5,14 +5,15 @@ It uses the simulated room map, a 0.10 m circular footprint radius, and
 the [grid planner](../../navigation/README.md). Send planar poses in `odom`
 with unit yaw quaternions (`orientation: {w: 1.0}` for zero yaw).
 The Path and its cell-center waypoints use the map's `odom` frame and
-zero timestamp.
+zero timestamp. The room is empty by default. Pass `--obstacle` to add the
+same occupied cell as `burger_udp --obstacle`.
 
 Tolerance must be finite and nonnegative. The server first tries the
 requested goal. If the goal is inside the grid but blocked and tolerance is
-positive, the server tries the nearest footprint-clear cell center within
-that Euclidean distance (meters) of the requested position. Invalid poses,
-blocked starts, out-of-bounds endpoints, and unsuccessful planning return an
-empty `odom` Path. Malformed serialized requests are discarded.
+positive, the server tries the nearest reachable, footprint-clear cell
+center within that Euclidean distance (meters) of the requested position.
+Invalid poses, blocked starts, out-of-bounds endpoints, and unsuccessful
+planning return an empty `odom` Path. Malformed serialized requests are discarded.
 
 The server uses loopback slots 1 and 2 on domain 0. By default it expects
 stock Fast DDS on slot 0. With `--blood-peer`, it receives from slot 13
@@ -53,3 +54,15 @@ call 1.975 0.05 > /tmp/get-plan-blocked.txt
 grep "GetPlan_Response.*frame_id='odom'.*poses=\[\]" /tmp/get-plan-blocked.txt
 SH
 ```
+
+To request the obstacle detour with stock ROS 2, start `/plan-server --obstacle`
+in the same container and call:
+
+```sh
+ros2 service call --timeout 10 /make_plan nav_msgs/srv/GetPlan \
+  '{start: {header: {frame_id: odom}, pose: {position: {x: 0.0, y: 0.0}, orientation: {w: 1.0}}}, goal: {header: {frame_id: odom}, pose: {position: {x: 0.50, y: 0.0}, orientation: {w: 1.0}}}, tolerance: 0.0}'
+```
+
+The path detours around the occupied cell and returns the start and goal
+cell centers as waypoints. The [Blood obstacle probe](../plan_client/README.md)
+also checks the short connectors from the exact poses to those centers.

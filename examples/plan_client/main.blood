@@ -57,7 +57,8 @@ priv fn call(mut client: bros.services.SerializedClient, request: bros.nav_msgs.
     fail ProbeError { message: "$label: timed out waiting for reply" }
 }
 
-priv fn validate_route(path: bros.nav_msgs.msg.Path, request: bros.nav_msgs.srv.GetPlanRequest) fails { ProbeError } {
+priv fn validate_route(path: bros.nav_msgs.msg.Path, request: bros.nav_msgs.srv.GetPlanRequest,
+    obstacle: Option<bros.sim.RoomObstacle>) fails { ProbeError } {
     if path.header.frame_id != FRAME || path.poses.is_empty() {
         fail ProbeError { message: "expected a nonempty $FRAME path" }
     }
@@ -65,12 +66,27 @@ priv fn validate_route(path: bros.nav_msgs.msg.Path, request: bros.nav_msgs.srv.
     let goal = request.goal.pose.position
     let first = path.poses[0].pose.position
     let last = path.poses[path.poses.len() - 1].pose.position
-    if std.f64.hypot(first.x - start.x, first.y - start.y) > EPSILON {
-        fail ProbeError { message: "path does not start at the requested pose" }
+    let start_offset = std.f64.hypot(first.x - start.x, first.y - start.y)
+    // GetPlan returns cell centers, so an off-center request can be snapped
+    // by up to half a cell on each axis.
+    let snap = CELL_SIZE / 2.0 + EPSILON
+    let start_matches = if obstacle.is_some() {
+        (first.x - start.x).abs() <= snap && (first.y - start.y).abs() <= snap
+    } else {
+        start_offset <= EPSILON
     }
-    if std.f64.hypot(last.x - goal.x, last.y - goal.y) > request.tolerance.to_f64() + EPSILON {
+    if !start_matches { fail ProbeError { message: "path does not start at the requested cell" } }
+
+    let exact_obstacle_route = obstacle.is_some() && request.tolerance == 0.0
+    let goal_matches = if exact_obstacle_route {
+        (last.x - goal.x).abs() <= snap && (last.y - goal.y).abs() <= snap
+    } else {
+        std.f64.hypot(last.x - goal.x, last.y - goal.y) <= request.tolerance.to_f64() + EPSILON
+    }
+    if !goal_matches {
         fail ProbeError { message: "path ends outside the requested goal tolerance" }
     }
+    let previous = start
     for i in 0..path.poses.len() {
         let waypoint = path.poses[i]
         let point = waypoint.pose.position
@@ -82,7 +98,6 @@ priv fn validate_route(path: bros.nav_msgs.msg.Path, request: bros.nav_msgs.srv.
             fail ProbeError { message: "waypoint $i is outside the clear room interior" }
         }
         if i > 0 {
-            let previous = path.poses[i - 1].pose.position
             let dx = (point.x - previous.x).abs()
             let dy = (point.y - previous.y).abs()
             if !(dx <= EPSILON && (dy - CELL_SIZE).abs() <= EPSILON ||
@@ -90,40 +105,84 @@ priv fn validate_route(path: bros.nav_msgs.msg.Path, request: bros.nav_msgs.srv.
                 fail ProbeError { message: "waypoint $i is not one cardinal cell from its predecessor" }
             }
         }
+        if obstacle is .Some(rectangle) && !rectangle.segment_clear(previous, point) {
+            fail ProbeError { message: "segment to waypoint $i lacks obstacle clearance" }
+        }
+        previous = point
+    }
+    if obstacle is .Some(rectangle) && exact_obstacle_route && !rectangle.segment_clear(last, goal) {
+        fail ProbeError { message: "last waypoint cannot connect safely to the exact goal" }
     }
 }
 
 priv fn validate_blocked(path: bros.nav_msgs.msg.Path) fails { ProbeError } {
-    if !path.poses.is_empty() {
-        fail ProbeError { message: "expected an empty path to the blocked goal with zero tolerance" }
+    if path.header.frame_id != FRAME || !path.poses.is_empty() {
+        fail ProbeError { message: "expected an empty $FRAME path" }
     }
 }
 
-priv fn run_probe() needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { bros.TransportError, bros.services.Error, std.Malformed, std.Overflow, std.sys.IoError, ProbeError } {
+priv fn run_probe(with_obstacle: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.TransportError, bros.services.Error, bros.sim.RoomObstacleError, std.Malformed, std.Overflow,
+        std.sys.IoError, ProbeError } {
+    let obstacle: Option<bros.sim.RoomObstacle> = if with_obstacle {
+        let grid = bros.sim.room_map(bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })
+        .Some(bros.sim.add_demo_obstacle(mut grid)?)
+    } else {
+        .None
+    }
     let client = bros.services.SerializedClient.open(0, 13, 1, 2, SERVICE, "nav_msgs/srv/GetPlan", 1)?
     defer client.close()
 
     let request = bros.nav_msgs.srv.GetPlanRequest { start: endpoint(0.125, 0.125), goal: endpoint(0.625, 0.375) }
-    let exact = call(mut client, request, "room route")?
-    validate_route(exact.plan, request)?
-    std.sys.Stdio.write_out("Room route: ${exact.plan.poses.len()} cardinal waypoints in $FRAME\n")?
+    if with_obstacle {
+        request.start = endpoint(0.0, 0.0)
+        request.goal = endpoint(0.5, 0.0)
+    }
+    let label = if with_obstacle { "Obstacle detour" } else { "Room route" }
+    let exact = call(mut client, request, label)?
+    validate_route(exact.plan, request, obstacle)?
+    std.sys.Stdio.write_out("$label: ${exact.plan.poses.len()} cardinal waypoints in $FRAME\n")?
 
-    request.goal = endpoint(1.975, 0.125)
+    request.goal = if obstacle is .Some(rectangle) {
+        endpoint((rectangle.left + rectangle.right) / 2.0, (rectangle.bottom + rectangle.top) / 2.0)
+    } else {
+        endpoint(1.975, 0.125)
+    }
     let blocked = call(mut client, request, "blocked goal")?
     validate_blocked(blocked.plan)?
     std.sys.Stdio.write_out("Blocked goal: empty path at zero tolerance\n")?
 
-    request.tolerance = 0.2
+    if with_obstacle {
+        request.tolerance = 0.13
+        let too_short = call(mut client, request, "insufficient tolerance")?
+        validate_blocked(too_short.plan)?
+        std.sys.Stdio.write_out("Insufficient tolerance: empty path at 0.13 m\n")?
+
+        request.goal.header.frame_id = "map"
+        request.tolerance = 0.16
+        let invalid = call(mut client, request, "invalid goal frame")?
+        validate_blocked(invalid.plan)?
+        request.goal.header.frame_id = FRAME
+        std.sys.Stdio.write_out("Invalid goal frame: empty path at 0.16 m\n")?
+    } else {
+        request.tolerance = 0.2
+    }
     let nearby = call(mut client, request, "nearby goal")?
-    validate_route(nearby.plan, request)?
-    std.sys.Stdio.write_out("Nearby goal: ${nearby.plan.poses.len()} cardinal waypoints to within 0.2 m of the blocked goal\n")?
+    validate_route(nearby.plan, request, obstacle)?
+    let tolerance = if with_obstacle { "0.16" } else { "0.2" }
+    std.sys.Stdio.write_out("Nearby goal: ${nearby.plan.poses.len()} cardinal waypoints to within $tolerance m of the blocked goal\n")?
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let obstacle = args.len() == 1 && args[0] == "--obstacle"
+        if !args.is_empty() && !obstacle {
+            std.sys.Stdio.eprintln("Usage: plan-client [--obstacle]")
+            return 2
+        }
         try {
-            run_probe()?
+            run_probe(obstacle)?
             0
         } catch {
             bros.TransportError.Backend { message } | ProbeError { message } => {

@@ -264,8 +264,8 @@ The circular footprint blocks forward motion about 10 cm from the
 starting pose. Rotation remains possible. The lidar has a 12 cm minimum
 range, so nearby obstacle faces can disappear from `/scan` and `/points`
 while still blocking motion. The [map server](examples/map_server/README.md)
-accepts the same `--obstacle` flag. The standalone planning server uses
-the empty room.
+and the [standalone planning server](examples/plan_server/README.md)
+accept the same `--obstacle` flag. Both default to the empty room.
 
 The [read-only scene probe](examples/burger_scene/README.md) joins after
 map publication and checks all 360 laser returns against that map. It
