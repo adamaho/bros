@@ -48,7 +48,36 @@ returns `NoPath`. Nonpositive or nonfinite tolerance uses strict planning.
   search. At most 8,000,000 candidate cell-square checks are budgeted for
   clearance. Exceeding either bound returns `PlanError.Limit`.
 
-This is an in-process, static-map planner for the simulator. It does not
+## Exploration frontier routes
+
+`bros.navigation.plan_frontier(grid, start, footprint_radius)` returns
+`FrontierResult.Route(Path)` or `FrontierResult.NoFrontier`, and uses the same
+grid, frame, start-pose, and footprint validation as `plan`. `NoFrontier`
+means no reachable observation center qualifies on this snapshot; it includes
+fully known maps and unknown regions that are occluded or unreachable.
+Invalid inputs and exhausted work budgets return `PlanError`.
+
+- The route ends at the closest qualifying center by number of cardinal
+  steps. At equal route lengths, the first center found by the `+X`, `+Y`,
+  `-X`, `-Y` breadth-first search wins. If the start center qualifies, the
+  path has one pose. The disk must be clear at the exact start, the snapped
+  start, and along the returned center-to-center route. A mapper snapshot
+  can report `StartBlocked` if the current footprint is still unknown,
+  including inside a lidar's blind zone.
+- A center qualifies if a cardinal ray finds an in-grid unknown square
+  through only free squares. Occupied cells stop the ray and the exterior
+  does not count as unknown. A point footprint looks one cell away. For a
+  disk of radius `r` **in cells**, the ray takes at most `floor(r + 0.5) + 2`
+  steps: the smallest center offset that puts the square beyond the footprint,
+  plus one cell of additional standoff.
+  This is a local grid visibility test, not a lidar or information-gain model.
+- The final pose faces the first qualifying ray in grid order `+X`, `+Y`,
+  `-X`, `-Y`, rotated into the grid's frame. Other poses retain identity
+  orientation. The Path and all waypoints copy the grid header.
+- The same 65,536-cell limit applies. Footprint and ray probes share the
+  8,000,000-check budget.
+
+These are in-process, static-map planners for the simulator. They do not
 produce trajectories or validate motion between the exact input poses
-and their snapped cell centers. It is not a controller, ROS node, Nav2
-replacement, or hardware navigation feature.
+and their snapped cell centers. They are not controllers, ROS nodes, Nav2
+replacements, or hardware navigation features.

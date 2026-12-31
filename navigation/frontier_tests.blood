@@ -1,0 +1,137 @@
+namespace bros.navigation
+
+test "frontier route stops at footprint standoff and faces the first unknown cell" {
+    let grid = test_grid(9, 7, Vec.filled(63, 0i8))
+    for row in 0..7 { grid.data[row * 9 + 7] = -1 }
+    let start = test_endpoint("map", 2.5, 3.5, 0.0)
+
+    // At 1.5 m the disk would touch the frontier from column 5.
+    let result = plan_frontier(grid, start, 1.5)?
+    assert result is .Route(_)
+    let .Route(path) = result else { return }
+    assert path.poses.len() == 2
+    for step in 0..2 {
+        let pose = path.poses[step]
+        assert pose.pose.position.x == 2.5 + step.to_f64() && pose.pose.position.y == 3.5
+        assert pose.pose.orientation.z == 0.0 && pose.pose.orientation.w == 1.0
+    }
+    let point_result = plan_frontier(grid, start, 0.0)?
+    assert point_result is .Route(_)
+    let .Route(point_path) = point_result else { return }
+    assert point_path.poses.len() == 5 && point_path.poses[4].pose.position.x == 6.5
+    assert (try plan_frontier(grid, test_endpoint("map", 5.5, 3.5, 0.0), 1.5)) is .Err(.StartBlocked)
+    assert (try plan_frontier(grid, test_endpoint("map", 7.5, 3.5, 0.0), 0.0)) is .Err(.StartBlocked)
+}
+
+test "frontier route breaks equal-distance and heading ties in grid order on a rotated map" {
+    let grid = test_grid(4, 4, Vec.filled(16, 0i8))
+    grid.data[7] = -1
+    grid.data[10] = -1
+    grid.data[13] = -1
+    grid.info.resolution = 0.5
+    grid.info.origin.position = bros.geometry_msgs.msg.Point { x: 4.0, y: -6.0, z: 2.0 }
+    let half = std.f64.sqrt(0.5)
+    grid.info.origin.orientation.z = half
+    grid.info.origin.orientation.w = half
+    let start = test_endpoint("map", 3.25, -5.25, 2.0)
+    let result = plan_frontier(grid, start, 0.0)?
+    assert result is .Route(_)
+    let .Route(path) = result else { return }
+
+    // Both +X and +Y yield an observation one step away. At +X, there are
+    // two unknowns to face. Grid +X wins both ties and points along world +Y.
+    assert path.poses.len() == 2
+    let last = path.poses[1]
+    assert last.pose.position.x == 3.25 && last.pose.position.y == -4.75 && last.pose.position.z == 2.0
+    assert (last.pose.orientation.z - half).abs() < 1e-12 && (last.pose.orientation.w - half).abs() < 1e-12
+    assert path.poses[0].pose.orientation.z == 0.0 && path.poses[0].pose.orientation.w == 1.0
+    assert path.header.frame_id == "map" && path.header.stamp.sec == 4
+    assert last.header.frame_id == "map" && last.header.stamp.sec == 4 && last.header.stamp.nanosec == 20
+    let current = plan_frontier(grid, last, 0.0)?
+    assert current is .Route(_)
+    let .Route(already_there) = current else { return }
+    assert already_there.poses.len() == 1
+}
+
+test "frontier route skips occluded or unreachable unknowns and distinguishes a complete map" {
+    let grid = test_grid(9, 7, Vec.filled(63, 0i8))
+    let start = test_endpoint("map", 2.5, 3.5, 0.0)
+    assert plan_frontier(grid, start, 0.9)? is .NoFrontier
+    for row in 0..7 { grid.data[row * 9 + 4] = 100 }
+    grid.data[3 * 9 + 5] = -1
+    assert plan_frontier(grid, start, 0.9)? is .NoFrontier
+    assert plan_frontier(grid, start, 0.0)? is .NoFrontier
+
+    // An independent unknown is visible on this side of the wall.
+    grid.data[3 * 9] = -1
+    let result = plan_frontier(grid, start, 0.9)?
+    assert result is .Route(_)
+    let .Route(path) = result else { return }
+    assert path.poses.len() == 1
+    assert (path.poses[0].pose.orientation.z - 1.0).abs() < 1e-12
+}
+
+test "frontier route enforces the map and probe limits and validates the start" {
+    let grid = test_grid(128, 128, Vec.filled(16_384, 0i8))
+    let start = test_endpoint("map", 63.5, 63.5, 0.0)
+    assert plan_frontier(grid, start, 30.0)? is .NoFrontier
+    grid.data[0] = -1
+    assert (try plan_frontier(grid, start, 30.0)) is .Err(.Limit)
+    let oversized = test_grid(257, 256, Vec.filled(65_792, 0i8))
+    assert (try plan_frontier(oversized, start, 0.0)) is .Err(.Limit)
+    assert (try plan_frontier(grid, start, std.f64.NAN)) is .Err(.InvalidFootprint)
+    assert (try plan_frontier(grid, test_endpoint("odom", 63.5, 63.5, 0.0), 0.0)) is .Err(.FrameMismatch)
+    assert (try plan_frontier(grid, test_endpoint("map", 128.0, 63.5, 0.0), 0.0)) is .Err(.StartOutOfBounds)
+}
+
+test "frontier route observes unknown on an actual partial Burger mapper grid without entering it" {
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 4, nanosec: 20 }
+    let truth = bros.sim.room_map(stamp)
+    let obstacle = bros.sim.add_demo_obstacle(mut truth)?
+    // The Burger mapper's real grid configuration and scan integration.
+    let mapper = bros.mapping.Mapper.new(bros.mapping.GridConfig {
+        frame_id: "odom", resolution: 0.05, width: 83, height: 83, origin_x: -2.075, origin_y: -2.075,
+    }, stamp)?
+    let scan = bros.sim.room_scan_with_obstacles(0.0, 0.0, 0.0, stamp, [obstacle])?
+    mapper.integrate(scan, bros.mapping.SensorPose { x: 0.0, y: 0.0, yaw: 0.0 })?
+    let grid = mapper.snapshot()
+    assert grid.data[41 * 83 + 45] == 100 && grid.data[42 * 83 + 51] == -1
+    let scan_pose = test_endpoint("odom", 0.0, 0.0, 0.0)
+    assert (try plan_frontier(grid, scan_pose, 0.1)) is .Err(.StartBlocked)
+    let start = test_endpoint("odom", 0.45, -0.5, 0.0)
+    let result = plan_frontier(grid, start, 0.1)?
+    assert result is .Route(_)
+    let .Route(path) = result else { return }
+    assert path.poses.len() > 1 && path.header.frame_id == "odom" && path.header.stamp.nanosec == 20
+
+    let resolution = grid.info.resolution.to_f64()
+    let origin = grid.info.origin.position
+    for waypoint in path.poses {
+        let position = waypoint.pose.position
+        for cell in 0..grid.data.len() {
+            if grid.data[cell] == 0 { continue }
+            let left = origin.x + (cell % 83).to_f64() * resolution
+            let bottom = origin.y + (cell / 83).to_f64() * resolution
+            let dx = position.x - std.f64.clamp(position.x, left, left + resolution)
+            let dy = position.y - std.f64.clamp(position.y, bottom, bottom + resolution)
+            assert std.f64.hypot(dx, dy) > 0.1
+        }
+    }
+    let final_pose = path.poses[path.poses.len() - 1].pose
+    let q = final_pose.orientation
+    let dx = (q.w * q.w - q.z * q.z) * resolution
+    let dy = (2.0 * q.w * q.z) * resolution
+    // A 10 cm disk on the 5 cm grid must see through at least two free cells.
+    let first_unknown: u64 = 0
+    for step in 1..=4 {
+        let x = ((final_pose.position.x + dx * step.to_f64() - origin.x) / resolution).floor().to_u64()
+        let y = ((final_pose.position.y + dy * step.to_f64() - origin.y) / resolution).floor().to_u64()
+        let cell = grid.data[y * 83 + x]
+        if cell == -1 {
+            first_unknown = step
+            break
+        }
+        assert cell == 0
+    }
+    assert first_unknown >= 3
+}

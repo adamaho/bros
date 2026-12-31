@@ -1,7 +1,7 @@
 namespace bros.navigation
 
 priv const MAX_CELLS: u64 = 65_536
-priv const MAX_CLEARANCE_PROBES: u64 = 8_000_000
+priv const MAX_CELL_PROBES: u64 = 8_000_000
 priv const PLANAR_TOLERANCE: f64 = 1e-6
 priv const BOUNDARY_ROUNDING_FACTOR: f64 = 8.0 * std.f64.EPSILON
 priv const MAX_BOUNDARY_TOLERANCE: f64 = 1e-8
@@ -22,6 +22,11 @@ pub enum PlanError {
     GoalBlocked
     NoPath
     Limit
+}
+
+pub enum FrontierResult {
+    Route(bros.nav_msgs.msg.Path)
+    NoFrontier
 }
 
 @derive(Copy)
@@ -71,15 +76,11 @@ pub fn plan_with_tolerance(
     let .Some((goal_x, goal_y, target)) = geometry.local_endpoint(goal.pose.position) else {
         fail .GoalOutOfBounds
     }
-    let (source_x, source_y) = geometry.center(source)
     let (target_x, target_y) = geometry.center(target)
     let data = grid.data.view_of()
     let radius = footprint_radius / geometry.resolution
-    let probes = MAX_CLEARANCE_PROBES
-    if (radius > 0.0 && !geometry.clear_at(data, start_x, start_y, radius, mut probes)?) ||
-        !geometry.clear_at(data, source_x, source_y, radius, mut probes)? {
-        fail .StartBlocked
-    }
+    let probes = MAX_CELL_PROBES
+    geometry.check_start(data, start_x, start_y, source, radius, mut probes)?
     let goal_clear = (radius == 0.0 || geometry.clear_at(data, goal_x, goal_y, radius, mut probes)?) &&
         geometry.clear_at(data, target_x, target_y, radius, mut probes)?
     let fallback: Option<(bros.geometry_msgs.msg.Point, f64)> = if goal_clear {
@@ -90,13 +91,79 @@ pub fn plan_with_tolerance(
     }
 
     let cells = geometry.shortest_path(data, source, target, fallback, radius, mut probes)?
+    path_from_cells(grid, geometry, cells, 0.0)
+}
+
+/// Returns the shortest clear route to a center that can observe unknown
+/// space just beyond the circular footprint. See navigation/README.md.
+pub fn plan_frontier(grid: bros.nav_msgs.msg.OccupancyGrid, start: bros.geometry_msgs.msg.PoseStamped,
+    footprint_radius: f64) -> FrontierResult fails { PlanError } {
+    if grid.header.frame_id.is_empty() || start.header.frame_id != grid.header.frame_id { fail .FrameMismatch }
+    if !footprint_radius.is_finite() || footprint_radius < 0.0 { fail .InvalidFootprint }
+    let geometry = grid_geometry(grid)?
+    if !planar_pose(start.pose, geometry.origin.z) { fail .InvalidStart }
+    let .Some((x, y, source)) = geometry.local_endpoint(start.pose.position) else {
+        fail .StartOutOfBounds
+    }
+    let data = grid.data.view_of()
+    let radius = footprint_radius / geometry.resolution
+    let probes = MAX_CELL_PROBES
+    geometry.check_start(data, x, y, source, radius, mut probes)?
+    if !grid.data.contains(-1) { return .NoFrontier }
+
+    // An unknown square N steps away starts N - 0.5 cells from the
+    // center. Allow one extra step beyond the first square outside a disk,
+    // so the closest possible center need not itself be reachable.
+    let lookahead = if radius == 0.0 { 1 } else { (radius + 0.5).floor().to_u64() + 2 }
+    let search = CellSearch.new(data.len(), source)
+    while search.next() is .Some(cell) {
+        if geometry.frontier_direction(data, cell, lookahead, mut probes)? is .Some(direction) {
+            let yaw = std.f64.atan2(geometry.sin_yaw, geometry.cos_yaw) + direction.to_f64() * std.f64.HALF_PI
+            let cells = search.path(cell)
+            return .Route(path_from_cells(grid, geometry, cells, yaw))
+        }
+        search.expand(geometry, data, cell, UNSEEN, radius, mut probes)?
+    }
+    .NoFrontier
+}
+
+priv fn GridGeometry.frontier_direction(geometry: GridGeometry, data: [i8], cell: u64, lookahead: u64,
+    mut probes: u64) -> Option<u64> fails { PlanError } {
+    let x = cell % geometry.width
+    let y = cell / geometry.width
+    let width = geometry.width.to_i64()
+    let rays: [(u64, i64); 4] = [
+        (geometry.width - x - 1, 1),
+        (geometry.height - y - 1, width),
+        (x, -1),
+        (y, -width),
+    ]
+    for direction in 0..4 {
+        let (steps, delta) = rays[direction]
+        for distance in 1..=std.num.min(steps, lookahead) {
+            if probes == 0 { fail .Limit }
+            probes -= 1
+            let value = data[(cell.to_i64() + distance.to_i64() * delta).to_u64()]
+            if value == -1 { return .Some(direction) }
+            if value != 0 { break }
+        }
+    }
+    .None
+}
+
+priv fn path_from_cells(grid: bros.nav_msgs.msg.OccupancyGrid, geometry: GridGeometry,
+    cells: [u64], final_yaw: f64) -> bros.nav_msgs.msg.Path {
     let poses = Vec.with_capacity<bros.geometry_msgs.msg.PoseStamped>(cells.len())
+    let (z, w) = std.f64.sin_cos(final_yaw / 2.0)
+    let facing = bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z, w }
+    let identity = bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
     for cell in cells {
+        let orientation = if poses.len() + 1 == cells.len() { facing } else { identity }
         poses.push(bros.geometry_msgs.msg.PoseStamped {
             header: grid.header.clone(),
             pose: bros.geometry_msgs.msg.Pose {
                 position: geometry.world_center(cell),
-                orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                orientation,
             },
         })
     }
@@ -213,20 +280,89 @@ priv fn GridGeometry.clear_at(geometry: GridGeometry, data: [i8], x: f64, y: f64
     true
 }
 
-priv fn GridGeometry.shortest_path(geometry: GridGeometry, data: [i8], source: u64, target: u64,
-    fallback: Option<(bros.geometry_msgs.msg.Point, f64)>, radius: f64, mut probes: u64)
-    -> Vec<u64> fails { PlanError } {
-    let count = data.len()
+priv fn GridGeometry.check_start(geometry: GridGeometry, data: [i8], x: f64, y: f64, source: u64,
+    radius: f64, mut probes: u64) fails { PlanError } {
+    let (cx, cy) = geometry.center(source)
+    if (radius > 0.0 && !geometry.clear_at(data, x, y, radius, mut probes)?) ||
+        !geometry.clear_at(data, cx, cy, radius, mut probes)? {
+        fail .StartBlocked
+    }
+}
+
+priv struct CellSearch {
+    parent: Vec<u64>
+    queue: Vec<u64>
+    head: u64
+}
+
+priv fn CellSearch.new(count: u64, source: u64) -> CellSearch {
     let parent = Vec.filled(count, UNSEEN)
     let queue = Vec.with_capacity<u64>(count)
     parent[source] = source
     queue.push(source)
-    let head: u64 = 0
+    CellSearch { parent: move parent, queue: move queue, head: 0 }
+}
+
+priv fn CellSearch.next(mut search: CellSearch) -> Option<u64> {
+    if search.head == search.queue.len() { return .None }
+    let cell = search.queue[search.head]
+    search.head += 1
+    .Some(cell)
+}
+
+priv fn GridGeometry.neighbors(geometry: GridGeometry, cell: u64, count: u64) -> [u64; 4] {
+    let x = cell % geometry.width
+    [
+        if x + 1 < geometry.width { cell + 1 } else { UNSEEN },
+        if cell + geometry.width < count { cell + geometry.width } else { UNSEEN },
+        if x > 0 { cell - 1 } else { UNSEEN },
+        if cell >= geometry.width { cell - geometry.width } else { UNSEEN },
+    ]
+}
+
+// A known-clear exact goal can be connected without probing it again.
+priv fn CellSearch.expand(mut search: CellSearch, geometry: GridGeometry, data: [i8], cell: u64,
+    clear_goal: u64, radius: f64, mut probes: u64) fails { PlanError } {
+    for neighbor in geometry.neighbors(cell, data.len()) {
+        if neighbor == UNSEEN || search.parent[neighbor] != UNSEEN { continue }
+        if neighbor == clear_goal {
+            search.parent[neighbor] = cell
+            return
+        }
+        let (nx, ny) = geometry.center(neighbor)
+        // Along a cardinal center-to-center segment the closest point to
+        // any grid square is attained at one or both endpoints.
+        if geometry.clear_at(data, nx, ny, radius, mut probes)? {
+            search.parent[neighbor] = cell
+            search.queue.push(neighbor)
+        } else {
+            search.parent[neighbor] = BLOCKED
+        }
+    }
+}
+
+priv fn CellSearch.path(move search: CellSearch, destination: u64) -> Vec<u64> {
+    let queue = move search.queue
+    queue.clear()
+    let cell = destination
+    queue.push(cell)
+    while cell != search.parent[cell] {
+        cell = search.parent[cell]
+        queue.push(cell)
+    }
+    queue.reverse()
+    queue
+}
+
+priv fn GridGeometry.shortest_path(geometry: GridGeometry, data: [i8], source: u64, target: u64,
+    fallback: Option<(bros.geometry_msgs.msg.Point, f64)>, radius: f64, mut probes: u64)
+    -> Vec<u64> fails { PlanError } {
+    let search = CellSearch.new(data.len(), source)
+    let clear_goal = if fallback.is_none() { target } else { UNSEEN }
     let nearest = UNSEEN
     let nearest_distance = std.f64.INFINITY
-    while head < queue.len() && (fallback.is_some() || parent[target] == UNSEEN) {
-        let cell = queue[head]
-        head += 1
+    while fallback.is_some() || search.parent[target] == UNSEEN {
+        let .Some(cell) = search.next() else { break }
         if fallback is .Some((goal, tolerance)) {
             let center = geometry.world_center(cell)
             let distance = std.f64.hypot(center.x - goal.x, center.y - goal.y)
@@ -236,45 +372,15 @@ priv fn GridGeometry.shortest_path(geometry: GridGeometry, data: [i8], source: u
                 nearest_distance = distance
             }
         }
-        let x = cell % geometry.width
-        let neighbors: [u64; 4] = [
-            if x + 1 < geometry.width { cell + 1 } else { UNSEEN },
-            if cell + geometry.width < count { cell + geometry.width } else { UNSEEN },
-            if x > 0 { cell - 1 } else { UNSEEN },
-            if cell >= geometry.width { cell - geometry.width } else { UNSEEN },
-        ]
-        for neighbor in neighbors {
-            if neighbor == UNSEEN || parent[neighbor] != UNSEEN { continue }
-            if fallback.is_none() && neighbor == target {
-                parent[neighbor] = cell
-                break
-            }
-            let (nx, ny) = geometry.center(neighbor)
-            // Along a cardinal center-to-center segment the closest point to
-            // any grid square is attained at one or both endpoints.
-            if geometry.clear_at(data, nx, ny, radius, mut probes)? {
-                parent[neighbor] = cell
-                queue.push(neighbor)
-            } else {
-                parent[neighbor] = BLOCKED
-            }
-        }
+        search.expand(geometry, data, cell, clear_goal, radius, mut probes)?
     }
     let destination = if fallback.is_some() {
         if nearest == UNSEEN { fail .GoalBlocked }
         nearest
     } else {
-        if parent[target] == UNSEEN { fail .NoPath }
+        if search.parent[target] == UNSEEN { fail .NoPath }
         target
     }
 
-    queue.clear()
-    let cell = destination
-    while cell != source {
-        queue.push(cell)
-        cell = parent[cell]
-    }
-    queue.push(source)
-    queue.reverse()
-    queue
+    search.path(destination)
 }
