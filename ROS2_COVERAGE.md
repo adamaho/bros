@@ -42,6 +42,21 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" \
     rosidl/action_type_description_tests.blood --show-output
 ```
 
+### Installed message binding generation
+
+The [generator test](rosidl/installed_generator_tests.blood) uses the same
+extracted share to generate all 172 installed `.msg` bindings across 21
+packages. It builds them together in a temporary Blood package with the
+production `bros.Message` trait and CDR runtime, then runs the executable
+to check each generated type name. This verifies native compilation of the
+message codecs and their cross-package dependencies. Services, actions and
+message wire compatibility are outside this test's scope.
+
+```sh
+BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
+  blood test --engine native rosidl/installed_generator_tests.blood --timeout 240 --show-output
+```
+
 ### Loopback discovery and publisher QoS
 
 - **Stock wire:** Two concurrent Blood [SPDP listeners](README.md#live-discovery-probe)

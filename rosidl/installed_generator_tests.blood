@@ -1,0 +1,72 @@
+namespace bros.rosidl
+
+test "installed Lyrical message bindings compile together" {
+    provide { std.sys.Host } {
+        let .Some(share) = std.sys.Env.var_non_empty("BROS_LYRICAL_SHARE") else {
+            std.r#test.skip("BROS_LYRICAL_SHARE is not set")
+            return
+        }
+        let temp = std.r#test.TempDir.with_prefix("rosidl-installed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.write_text("$dir/package.blood", "Package { name: \"bros\", entry: \"verify.main\" }\n")?
+        // Use the production runtime without importing the handwritten bindings
+        // that occupy the same namespaces as the generated messages.
+        for path in ["message.blood", "cdr.blood", "rosidl/nested_cdr.blood"] {
+            let filename = std.path.file_name_in(std.path.host_flavor(), path)?
+            std.sys.Fs.write("$dir/$filename", std.sys.Fs.read(path)?)?
+        }
+
+        let index = "$share/ament_index/resource_index/rosidl_interfaces"
+        let names: Set<str> = Set.new()
+        let calls: Vec<str> = []
+        for entry in std.sys.Fs.list(index)? {
+            let package_name = entry.name
+            let marker = std.sys.Fs.read_text("$index/$package_name")?
+            for line in marker.lines() {
+                if !line.starts_with("msg/") || !line.ends_with(".idl") { continue }
+                let name = line[4..line.len() - 4].clone()
+                let qualified = "$package_name/msg/$name"
+                assert names.insert(qualified.clone())
+                errdefer dbg(qualified)
+                let source = std.sys.Fs.read_text("$share/$qualified.msg")?
+                let message = parse_message(package_name, name, source)?
+                std.sys.write_text("$dir/${package_name}_$name.blood", generate_message(message)?)?
+                calls.push("        verify_codec<bros.$package_name.msg.$name>(payload, \"$qualified\")?\n")
+            }
+        }
+        assert names.len() == 172
+        calls.sort()
+        let main = """
+namespace verify
+
+priv fn verify_codec<T: bros.Message>(payload: [u8], name: str) fails { std.Malformed, std.Overflow } {
+    assert T.type_name() == name
+    if (try T.decode(payload)) is .Ok(message) {
+        let _ = T.encode(message)?
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let payload = std.sys.Stdio.read_all_bytes(1024)?
+"""
+        main.push("\n")
+        main.push(std.text.join(calls, ""))
+        main.push("    }\n}\n")
+        std.sys.write_text("$dir/main.blood", main)?
+
+        let command = std.sys.command("blood")
+        std.sys.in_dir(mut command, dir)
+        std.sys.arg(mut command, "build")
+        std.sys.arg(mut command, "-o")
+        std.sys.arg(mut command, "$dir/verify")
+        let output = std.sys.Process.run_status(command)?
+        if !(output.status is .Code { code: 0 }) {
+            dbg(output.stdout)
+            dbg(output.stderr)
+            assert false
+        }
+        let _ = std.sys.Process.run(std.sys.command("$dir/verify"))?
+    }
+}
