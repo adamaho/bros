@@ -213,6 +213,114 @@ test "Stamped TF point, pose, vector, quaternion and polygon resolve zero at the
     assert empty.polygon.points.is_empty()
 }
 
+test "Stamped TF vector and quaternion distinguish exact zero from latest" {
+    let buffer = Buffer.new()
+    let h = (0.5f64).sqrt()
+    buffer.set_transform_dynamic("map", "sensor", 0, Transform.new([8.0, 20.0, 30.0], [0.0, 0.0, 0.0, 1.0])?)?
+    buffer.set_transform_dynamic("map", "sensor", 10, Transform.new([12.0, 20.0, 30.0], [0.0, 0.0, h, h])?)?
+    let vector = bros.geometry_msgs.msg.Vector3Stamped {
+        header: bros.std_msgs.msg.Header { frame_id: "sensor", stamp: bros.builtin_interfaces.msg.Time.from_ns(0)? },
+        vector: bros.geometry_msgs.msg.Vector3 { x: 1.0, y: 0.0, z: 2.0 },
+    }
+    let quaternion = bros.geometry_msgs.msg.QuaternionStamped {
+        header: vector.header.clone(),
+        quaternion: bros.geometry_msgs.msg.Quaternion { x: 2.0, y: 0.0, z: 0.0, w: 0.0 },
+    }
+
+    let exact_vector = buffer.transform_vector_exact("map", vector)?
+    assert_geometry_header(exact_vector.header, "map", 0)?
+    let v = exact_vector.vector
+    assert_transform_point([v.x, v.y, v.z], [1.0, 0.0, 2.0])
+    let exact_quaternion = buffer.transform_quaternion_exact("map", quaternion)?
+    assert_geometry_header(exact_quaternion.header, "map", 0)?
+    let q = exact_quaternion.quaternion
+    assert_transform_point([q.x, q.y, q.z], [2.0, 0.0, 0.0])
+    assert q.w == 0.0
+
+    let latest_vector = buffer.transform_vector("map", vector)?
+    assert_geometry_header(latest_vector.header, "map", 10)?
+    let v = latest_vector.vector
+    assert_transform_point([v.x, v.y, v.z], [0.0, 1.0, 2.0])
+    let latest_quaternion = buffer.transform_quaternion("map", quaternion)?
+    assert_geometry_header(latest_quaternion.header, "map", 10)?
+    let q = latest_quaternion.quaternion
+    assert_transform_point([q.x, q.y, q.z], [2.0 * h, 2.0 * h, 0.0])
+    assert q.w == 0.0
+
+    vector.header.stamp.nanosec = 5
+    quaternion.header.stamp.nanosec = 5
+    let interpolated_vector = buffer.transform_vector("map", vector)?
+    assert_geometry_header(interpolated_vector.header, "map", 5)?
+    let v = interpolated_vector.vector
+    assert_transform_point([v.x, v.y, v.z], [h, h, 2.0])
+    let interpolated_quaternion = buffer.transform_quaternion("map", quaternion)?
+    assert_geometry_header(interpolated_quaternion.header, "map", 5)?
+    let q = interpolated_quaternion.quaternion
+    assert_transform_point([q.x, q.y, q.z], [2.0 * ((1.0 + h) / 2.0).sqrt(), 2.0 * ((1.0 - h) / 2.0).sqrt(), 0.0])
+    assert q.w == 0.0
+}
+
+test "Stamped TF vector and quaternion propagate lookup and timestamp failures" {
+    let buffer = Buffer.new()
+    buffer.set_transform_dynamic("map", "sensor", 10, Transform.new([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?)?
+    let vector = bros.geometry_msgs.msg.Vector3Stamped {
+        header: bros.std_msgs.msg.Header { frame_id: "sensor", stamp: bros.builtin_interfaces.msg.Time.from_ns(0)? },
+        vector: bros.geometry_msgs.msg.Vector3.default(),
+    }
+    let quaternion = bros.geometry_msgs.msg.QuaternionStamped {
+        header: vector.header.clone(),
+        quaternion: bros.geometry_msgs.msg.Quaternion.default(),
+    }
+
+    let unknown_frame = try {
+        let _ = buffer.transform_vector("missing", vector)?
+        false
+    } catch {
+        BufferError.UnknownFrame { frame_id: "missing" } => true,
+        _ => ?,
+    }
+    let invalid_frame = try {
+        let _ = buffer.transform_quaternion("/map", quaternion)?
+        false
+    } catch {
+        BufferError.InvalidFrameId { frame_id: "/map" } => true,
+        _ => ?,
+    }
+    let vector_extrapolated = try {
+        let _ = buffer.transform_vector_exact("map", vector)?
+        false
+    } catch {
+        BufferError.CacheError { cause: .PastExtrapolation { stamp_ns: 0, oldest_ns: 10 } } => true,
+        _ => ?,
+    }
+    let quaternion_extrapolated = try {
+        let _ = buffer.transform_quaternion_exact("map", quaternion)?
+        false
+    } catch {
+        BufferError.CacheError { cause: .PastExtrapolation { stamp_ns: 0, oldest_ns: 10 } } => true,
+        _ => ?,
+    }
+    assert unknown_frame && invalid_frame && vector_extrapolated && quaternion_extrapolated
+
+    vector.header.stamp.nanosec = 1_000_000_000
+    quaternion.header.stamp.nanosec = 1_000_000_000
+    let invalid_vector_stamp = try {
+        let _ = buffer.transform_vector("map", vector)?
+        false
+    } catch {
+        bros.builtin_interfaces.msg.NanosecondsError.InvalidNanosec => true,
+        _ => ?,
+    }
+    let invalid_quaternion_stamp = try {
+        let _ = buffer.transform_quaternion_exact("map", quaternion)?
+        false
+    } catch {
+        bros.builtin_interfaces.msg.NanosecondsError.InvalidNanosec => true,
+        _ => ?,
+    }
+    assert invalid_vector_stamp && invalid_quaternion_stamp
+}
+
 test "Stamped TF point and pose use zero on static paths and report disjoint dynamic times" {
     let buffer = Buffer.new()
     let identity: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
