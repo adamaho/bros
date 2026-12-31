@@ -3,6 +3,13 @@ namespace burger_explore
 priv const CALIBRATION_TICKS: u64 = 128
 
 @derive(Copy)
+priv enum GyroCorrection {
+    Raw
+    CalibrationOnly
+    WheelAssisted
+}
+
+@derive(Copy)
 priv struct GyroCalibration {
     bias: f64,
     noise_band: f64,
@@ -22,8 +29,7 @@ priv fn calibrate_gyro(mut drive: bros.sim.Drive, model: BenchmarkImu) -> GyroCa
     fails { ExploreError, bros.sim.DriveError } {
     let initial = drive.joint_state(stamp_at(0))
     let stationary_wheels = (initial.position[0], initial.position[1])
-    // Independent warmup stream. The motion stream retains the sensitivity
-    // benchmark's seed and the same offset past its single startup reading.
+    // Hold the independent warmup stream fixed while varying motion noise.
     let rng = std.rand.seeded(GYRO_SEED + 1)
     let samples = Vec.with_capacity<f64>(CALIBRATION_TICKS)
     for tick in 1..=CALIBRATION_TICKS {
@@ -54,9 +60,8 @@ priv fn estimate_gyro_calibration(samples: [f64]) -> GyroCalibration fails { Exp
     GyroCalibration { bias: mean, noise_band }
 }
 
-priv fn calibrated_rate(calibration: GyroCalibration, reading: f64, previous: (f64, f64),
+priv fn wheel_assisted_rate(rate: f64, noise_band: f64, previous: (f64, f64),
     current: (f64, f64)) -> f64 {
-    let rate = reading - calibration.bias
     let (previous_left, previous_right) = previous
     let (left, right) = current
     let config = bros.sim.WheelOdometryConfig.burger()
@@ -71,13 +76,13 @@ priv fn calibrated_rate(calibration: GyroCalibration, reading: f64, previous: (f
     // the empirically measured noise band. Other turns keep gyro yaw.
     let wheel_rate = 2.0 * pivot_speed / config.wheel_separation
     if pivot_speed != 0.0 && straight_speed.abs() <= pivot_speed.abs() * PIVOT_TOLERANCE &&
-        (wheel_rate - rate).abs() <= calibration.noise_band {
+        (wheel_rate - rate).abs() <= noise_band {
         return wheel_rate
     }
     // For straight travel (or rest), ignore rates indistinguishable from
     // stationary noise. The wheel distances still supply forward motion.
     if pivot_speed.abs() <= straight_speed.abs() * PIVOT_TOLERANCE &&
-        rate.abs() <= calibration.noise_band {
+        rate.abs() <= noise_band {
         return 0.0
     }
     rate

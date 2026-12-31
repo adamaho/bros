@@ -27,30 +27,78 @@ test "gyro calibration bounds correction and preserves tight-arc yaw" {
     let pivot = (-rotation, rotation)
     let arc = (0.02 - rotation, 0.02 + rotation)
     let rest: (f64, f64) = (0.0, 0.0)
-    assert calibrated_rate(calibration, 0.15, rest, straight) == 0.0
-    assert calibrated_rate(calibration, 0.25, rest, straight) == 0.125
-    assert (calibrated_rate(calibration, 1.15, rest, pivot) - 1.0).abs() < 1e-12
-    assert calibrated_rate(calibration, 1.25, rest, pivot) == 1.125
-    assert calibrated_rate(calibration, 1.125, rest, arc) == 1.0
-    assert calibrated_rate(calibration, 1.09, rest, arc) == 1.09 - 0.125
+    assert wheel_assisted_rate(0.025, calibration.noise_band, rest, straight) == 0.0
+    assert wheel_assisted_rate(0.125, calibration.noise_band, rest, straight) == 0.125
+    assert (wheel_assisted_rate(1.025, calibration.noise_band, rest, pivot) - 1.0).abs() < 1e-12
+    assert wheel_assisted_rate(1.125, calibration.noise_band, rest, pivot) == 1.125
+    assert wheel_assisted_rate(1.0, calibration.noise_band, rest, arc) == 1.0
+    assert wheel_assisted_rate(0.965, calibration.noise_band, rest, arc) == 0.965
 }
 
-test "calibrated and raw exploration use the same post-startup gyro noise stream" {
-    let source = PoseSource.Benchmark(CALIBRATIONS[1], .Noisy)
-    let raw_drive = bros.sim.Drive.new()
-    let calibrated_drive = bros.sim.Drive.new()
-    let raw = new_explorer(mut raw_drive, source)?
-    let calibrated = new_explorer(mut calibrated_drive, source, true)?
-    assert calibrated.ticks == 0 && calibrated.scans == 0
-    assert calibrated.odom.header.stamp.sec == stamp_at(CALIBRATION_TICKS).sec
-    assert calibrated.odom.header.stamp.nanosec == stamp_at(CALIBRATION_TICKS).nanosec
-    for _tick in 0..MAX_TICKS {
-        let raw_imu = raw_drive.imu(stamp_at(0))
-        let calibrated_imu = raw_drive.imu(stamp_at(0))
-        perturb_gyro(mut raw_imu, .Noisy, mut raw.gyro_rng)
-        perturb_gyro(mut calibrated_imu, .Noisy, mut calibrated.gyro_rng)
-        assert raw_imu.angular_velocity.z == calibrated_imu.angular_velocity.z
+test "all three correction modes use the requested post-startup gyro noise stream" {
+    let source = PoseSource.Benchmark(STRESS_CALIBRATIONS[0], .Noisy)
+    for seed in STRESS_MOTION_SEEDS {
+        let raw_drive = bros.sim.Drive.new()
+        let stationary_drive = bros.sim.Drive.new()
+        let assisted_drive = bros.sim.Drive.new()
+        let raw = new_explorer(mut raw_drive, source, .Raw, seed)?
+        let stationary = new_explorer(mut stationary_drive, source, .CalibrationOnly, seed)?
+        let assisted = new_explorer(mut assisted_drive, source, .WheelAssisted, seed)?
+        assert assisted.ticks == 0 && assisted.scans == 0
+        assert assisted.odom.header.stamp.sec == stamp_at(CALIBRATION_TICKS).sec
+        assert assisted.odom.header.stamp.nanosec == stamp_at(CALIBRATION_TICKS).nanosec
+
+        let rng = std.rand.seeded(seed)
+        let stamp = stamp_at(0)
+        let startup = raw_drive.imu(stamp)
+        perturb_gyro(mut startup, .Noisy, mut rng)
+        for _tick in 0..MAX_TICKS {
+            let expected = raw_drive.imu(stamp)
+            let raw_imu = raw_drive.imu(stamp)
+            let stationary_imu = raw_drive.imu(stamp)
+            let assisted_imu = raw_drive.imu(stamp)
+            perturb_gyro(mut expected, .Noisy, mut rng)
+            perturb_gyro(mut raw_imu, .Noisy, mut raw.gyro_rng)
+            perturb_gyro(mut stationary_imu, .Noisy, mut stationary.gyro_rng)
+            perturb_gyro(mut assisted_imu, .Noisy, mut assisted.gyro_rng)
+            assert raw_imu.angular_velocity.z == expected.angular_velocity.z
+            assert stationary_imu.angular_velocity.z == expected.angular_velocity.z
+            assert assisted_imu.angular_velocity.z == expected.angular_velocity.z
+        }
     }
+}
+
+test "calibration-only retains the residual gyro yaw on a straight wheel sample" {
+    let source = PoseSource.Benchmark(STRESS_CALIBRATIONS[0], .Noisy)
+    let drive = bros.sim.Drive.new()
+    let assisted_drive = bros.sim.Drive.new()
+    let stationary = new_explorer(mut drive, source, .CalibrationOnly)?
+    let assisted = new_explorer(mut assisted_drive, source, .WheelAssisted)?
+    let .Some(calibration) = stationary.gyro_calibration else {
+        assert false
+        return
+    }
+    let .Some(assisted_calibration) = assisted.gyro_calibration else {
+        assert false
+        return
+    }
+    assert assisted_calibration.bias == calibration.bias
+    assert assisted_calibration.noise_band == calibration.noise_band
+    let residual = calibration.noise_band * 0.5
+    assert residual > 0.0
+
+    drive.step(0.1, 0.0, STEP_NS)?
+    stationary.ticks += 1
+    assisted.ticks += 1
+    let stamp = sim_stamp(stationary, 0)
+    let imu = drive.imu(stamp)
+    imu.angular_velocity.z = calibration.bias + residual
+    let stationary_twist = update_odometry(mut stationary, drive.joint_state(stamp), .Some(imu.clone()))?
+    let assisted_twist = update_odometry(mut assisted, drive.joint_state(stamp), .Some(move imu))?
+    assert (stationary_twist.angular.z - residual).abs() < 1e-12
+    assert assisted_twist.angular.z == 0.0
+    assert (assisted_twist.linear.x - 0.1005).abs() < 1e-12
+    assert stationary_twist.linear.x == assisted_twist.linear.x
 }
 
 test "gyro startup calibration completes both asymmetric drifts across sensitivity profiles" {
@@ -59,7 +107,7 @@ test "gyro startup calibration completes both asymmetric drifts across sensitivi
         for model in models {
             let source = PoseSource.Benchmark(CALIBRATIONS[index], model)
             let raw = run(MAX_TICKS, source)?
-            let calibrated = run(MAX_TICKS, source, true)?
+            let calibrated = run(MAX_TICKS, source, .WheelAssisted)?
             assert calibrated.outcome.is_ok()
             assert calibrated.frontiers_reached > 0 && calibrated.scans > 1 && calibrated.ticks < MAX_TICKS
             assert calibrated.after.free > calibrated.before.free
@@ -79,7 +127,32 @@ test "gyro startup calibration completes both asymmetric drifts across sensitivi
             }
         }
     }
-    let limited = run(1, .Benchmark(CALIBRATIONS[1], .Noisy), true)?
+    let limited = run(1, .Benchmark(CALIBRATIONS[1], .Noisy), .WheelAssisted)?
     assert limited.outcome is .Err(.TickLimit) && limited.ticks == 1
     assert limited.stopped.linear.x == 0.0 && limited.stopped.angular.z == 0.0
+}
+
+test "non-cancelling encoder errors give scored partial and completed wheel-assisted runs" {
+    for seed in STRESS_MOTION_SEEDS {
+        for index in 0..STRESS_CALIBRATIONS.len() {
+            let source = PoseSource.Benchmark(STRESS_CALIBRATIONS[index], .Noisy)
+            let report = run(MAX_TICKS, source, .WheelAssisted, seed)?
+            if index == 0 {
+                assert report.outcome is .Err(.TickLimit)
+                assert report.ticks == MAX_TICKS && report.frontiers_reached == 0
+            } else {
+                assert report.outcome.is_ok()
+                assert report.ticks < MAX_TICKS && report.frontiers_reached > 0
+            }
+            assert report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
+            assert report.scans > 1
+            assert report.after.free > report.before.free && report.after.occupied > report.before.occupied
+            let .Some(score) = report.drift else {
+                assert false
+                return
+            }
+            assert score.position_error > 1e-4 && score.yaw_error > 1e-4
+            assert intersection_over_union(score.occupied) < 1.0
+        }
+    }
 }

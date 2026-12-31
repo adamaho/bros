@@ -12,6 +12,14 @@ priv const CALIBRATIONS: [WheelCalibration; 3] = [
     WheelCalibration { left: 0.99, right: 1.01 },
 ]
 
+// Each pair changes both the wheel mean on straights and the wheel yaw
+// on pivots: their average scale is 1.005 and 0.995, respectively.
+priv const STRESS_CALIBRATIONS: [WheelCalibration; 2] = [
+    WheelCalibration { left: 1.015, right: 0.995 },
+    WheelCalibration { left: 0.985, right: 1.005 },
+]
+priv const STRESS_MOTION_SEEDS: [u64; 3] = [137, GYRO_SEED, 1729]
+
 @derive(Copy)
 priv enum BenchmarkImu {
     Off
@@ -113,12 +121,12 @@ priv fn imu_sensitivity_benchmark() -> u8 needs { std.sys.Stdio } {
     if passed { 0 } else { 1 }
 }
 
-priv fn drift_label(calibration: WheelCalibration, imu: BenchmarkImu) -> str {
+priv fn drift_label(calibration: WheelCalibration, imu: BenchmarkImu, motion_seed: u64 = GYRO_SEED) -> str {
     let estimator = match imu {
         .Off => "",
         .Ideal => " with IMU yaw rate",
         .Biased => " with IMU yaw rate (bias $GYRO_BIAS rad/s)",
-        .Noisy => " with IMU yaw rate (bias $GYRO_BIAS rad/s, uniform noise ±$GYRO_NOISE rad/s, seed $GYRO_SEED)",
+        .Noisy => " with IMU yaw rate (bias $GYRO_BIAS rad/s, uniform noise ±$GYRO_NOISE rad/s, seed $motion_seed)",
     }
     "left ×${calibration.left}, right ×${calibration.right}$estimator"
 }
@@ -155,20 +163,36 @@ priv fn imu_calibration_benchmark() -> u8 needs { std.sys.Stdio } {
     let models: [BenchmarkImu; 3] = [.Ideal, .Biased, .Noisy]
     for index in 1..CALIBRATIONS.len() {
         for model in models {
-            let raw_passed = report_calibration(CALIBRATIONS[index], model, false)
-            let calibrated_passed = report_calibration(CALIBRATIONS[index], model, true)
+            let raw_passed = report_calibration(CALIBRATIONS[index], model, .Raw, "raw")
+            let calibrated_passed = report_calibration(CALIBRATIONS[index], model, .WheelAssisted, "calibrated")
             passed = passed && raw_passed && calibrated_passed
         }
     }
     if passed { 0 } else { 1 }
 }
 
-priv fn report_calibration(calibration: WheelCalibration, imu: BenchmarkImu, calibrate: bool) -> bool
+priv fn imu_calibration_stress_benchmark() -> u8 needs { std.sys.Stdio } {
+    // Raw and calibration-only are controls. As in the baseline calibration
+    // comparison, every case must be reportable and stop, and the assisted
+    // case must complete exploration.
+    let passed = true
+    for calibration in STRESS_CALIBRATIONS {
+        for seed in STRESS_MOTION_SEEDS {
+            let raw_passed = report_calibration(calibration, .Noisy, .Raw, "raw", seed)
+            let calibration_passed = report_calibration(calibration, .Noisy, .CalibrationOnly, "calibration-only (bias subtraction)", seed)
+            let assisted_passed = report_calibration(calibration, .Noisy, .WheelAssisted, "wheel-assisted", seed)
+            passed = passed && raw_passed && calibration_passed && assisted_passed
+        }
+    }
+    if passed { 0 } else { 1 }
+}
+
+priv fn report_calibration(calibration: WheelCalibration, imu: BenchmarkImu, correction: GyroCorrection,
+    mode: str, motion_seed: u64 = GYRO_SEED) -> bool
     needs { std.sys.Stdio } {
-    let label = drift_label(calibration, imu)
-    let mode = if calibrate { "calibrated" } else { "raw" }
+    let label = drift_label(calibration, imu, motion_seed)
     try {
-        let report = run(MAX_TICKS, .Benchmark(calibration, imu), calibrate)?
+        let report = run(MAX_TICKS, .Benchmark(calibration, imu), correction, motion_seed)?
         let stopped = report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
         let outcome = if report.outcome is .Err(error) { "$error" } else { "completed" }
         std.sys.Stdio.write_out("Burger IMU calibration ($label, $mode): $outcome; ${report.frontiers_reached} frontiers, ${report.scans} scans, ${report.ticks} motion ticks; zero twist: $stopped\n")?
@@ -177,7 +201,7 @@ priv fn report_calibration(calibration: WheelCalibration, imu: BenchmarkImu, cal
         }
         std.sys.Stdio.write_out("  Coverage: free ${report.before.free} -> ${report.after.free} cells, occupied ${report.before.occupied} -> ${report.after.occupied} cells\n")?
         if report.drift is .Some(score) { write_drift_score(score)? }
-        stopped && (!calibrate || report.outcome.is_ok())
+        stopped && (!(correction is .WheelAssisted) || report.outcome.is_ok())
     } catch {
         _ => {
             std.sys.Stdio.eprintln("Burger IMU calibration ($label, $mode): setup, stop, scoring, or output error")
