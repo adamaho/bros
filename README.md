@@ -80,12 +80,14 @@ Readers may advertise loopback unicast locators in SEDP or inherit them
 from SPDP. Large best-effort samples use RTPS fragmentation. The receiver
 bounds pending reassembly to 32 samples and 16 MiB.
 
-Reliable writers retain up to 32 samples per endpoint and accept serialized
+Reliable writers retain up to 100 samples per endpoint and accept serialized
 samples up to 65,447 bytes. The reader requests missing sequence numbers
 and releases repaired messages in order. Once history evicts a requested
 sample, the writer sends a GAP so the reader can continue. Repair requires
-continued polling. A caller using `Session` directly can call `Session.poll`
-after the last publish. Reliable fragmentation and live transient-local
+continued polling. Call `bros.Transport.poll()` to advance every endpoint
+when idle. The reliable example polls for another 500 ms after its last
+publish; this gives the reader time to request repairs without guaranteeing
+an acknowledgment. Reliable fragmentation and live transient-local
 durability remain unsupported.
 
 **Keep this demo isolated.** Its `--send-twist` mode publishes velocity
