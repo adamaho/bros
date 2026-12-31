@@ -37,7 +37,7 @@ pub struct Session {
     priv peer_meta: std.sys.SocketAddr
     priv config: bros.EndpointConfig
     priv publisher: bool
-    priv service_request: Option<bool>
+    priv service_direction: Option<ServiceDirection>
     priv peer: Peer
     priv inbox: Inbox
     priv reliable_inbox: ReliableInbox
@@ -61,16 +61,16 @@ pub fn Session.new(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, conf
 
 /// One reliable, volatile request or reply endpoint for a canonical ROS service.
 pub fn Session.new_service(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, config: bros.EndpointConfig,
-    publisher: bool, request: bool) -> Session fails { bros.TransportError } {
+    publisher: bool, direction: ServiceDirection) -> Session fails { bros.TransportError } {
     if config.qos.durability is .TransientLocal { fail .UnsupportedDurability }
     if config.qos.reliability is .BestEffort {
         fail .Backend { message: "DDS loopback service endpoints require reliable QoS" }
     }
-    new_session(local, domain, slot, peer_slot, config, publisher, .Some(request))?
+    new_session(local, domain, slot, peer_slot, config, publisher, .Some(direction))?
 }
 
 priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, config: bros.EndpointConfig,
-    publisher: bool, service_request: Option<bool>) -> Session fails { bros.TransportError } {
+    publisher: bool, service_direction: Option<ServiceDirection>) -> Session fails { bros.TransportError } {
     if local == [0; 12] { fail .Backend { message: "DDS loopback requires a nonzero GUID prefix" } }
     if slot == peer_slot { fail .Backend { message: "DDS loopback requires distinct local and peer slots" } }
     let ports = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
@@ -79,7 +79,7 @@ priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, con
     let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
         std.Overflow { .. } => fail .Backend { message: "DDS loopback peer slot is out of range for the domain" },
     }
-    let peer = new_session_peer(local, peer_ports.discovery, config, publisher, service_request) catch {
+    let peer = new_session_peer(local, peer_ports.discovery, config, publisher, service_direction) catch {
         std.Malformed { at } => fail .Backend { message: "DDS loopback endpoint name is invalid at byte $at" },
         std.Overflow { .. } => fail .Backend { message: "DDS loopback endpoint name is too long" },
     }
@@ -95,7 +95,7 @@ priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, con
     }
     Session {
         local, domain, slot, user_port: ports.user, peer_meta: std.sys.SocketAddr.localhost(peer_ports.discovery),
-        config: config.clone(), publisher, service_request, peer, inbox: Inbox.new(depth, config.type_name),
+        config: config.clone(), publisher, service_direction, peer, inbox: Inbox.new(depth, config.type_name),
         reliable_inbox: ReliableInbox.new(depth, config.type_name), writer: move writer,
         last_peer_spdp: .None, next_spdp: 0, next_sedp: 0, spdp_sn: 0, sedp_count: 0, user_sn: 0,
         bytes: std.bytes.Bytes.new(),
@@ -103,8 +103,8 @@ priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, con
 }
 
 priv fn new_session_peer(local: [u8; 12], port: u16, config: bros.EndpointConfig, publisher: bool,
-    service_request: Option<bool>) -> Peer fails { std.Malformed, std.Overflow } {
-    if service_request is .Some(request) { return Peer.new_service(local, port, config, publisher, request)? }
+    service_direction: Option<ServiceDirection>) -> Peer fails { std.Malformed, std.Overflow } {
+    if service_direction is .Some(direction) { return Peer.new_service(local, port, config, publisher, direction)? }
     Peer.new(local, port, config, publisher)?
 }
 
@@ -115,7 +115,7 @@ pub fn Session.endpoint_guid(session: Session) -> [u8; 16] {
 /// Whether discovery is acknowledged and a compatible peer endpoint is known.
 pub fn Session.matched(session: Session) -> bool {
     if !session.peer.acked() { return false }
-    if session.service_request.is_some() && session.writer is .Some(writer) {
+    if session.service_direction.is_some() && session.writer is .Some(writer) {
         return !writer.readers.is_empty()
     }
     !session.peer.endpoints().is_empty()
@@ -124,7 +124,7 @@ pub fn Session.matched(session: Session) -> bool {
 pub fn Session.publish(mut session: Session, meta: std.os.Fd, user: std.os.Fd, payload: [u8])
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     if !session.publisher { fail .UnknownPublisher }
-    if session.service_request.is_some() {
+    if session.service_direction.is_some() {
         fail .Backend { message: "DDS loopback service writes require a related sample identity" }
     }
     let _ = publish_session_sample(mut session, meta, user, payload, .None)?
@@ -135,7 +135,7 @@ pub fn Session.publish_related(mut session: Session, meta: std.os.Fd, user: std.
     related: bros.rtps.SampleIdentity) -> bros.rtps.SampleIdentity
     needs { std.sys.Net, std.sys.Clock } fails { bros.TransportError } {
     if !session.publisher { fail .UnknownPublisher }
-    if session.service_request.is_none() {
+    if session.service_direction.is_none() {
         fail .Backend { message: "DDS loopback related sample identities require a service writer" }
     }
     let sequence_number = publish_session_sample(mut session, meta, user, payload, .Some(related))?
@@ -261,7 +261,7 @@ priv fn observe_meta(mut session: Session, now: u64) -> (Option<bros.rtps.AckNac
         // A fresh Peer can become matched only if this datagram contains an
         // accepted SPDP announcement. Keep the active SEDP state on refresh.
         let candidate = new_session_peer(session.local, session.peer_meta.port(), session.config, session.publisher,
-            session.service_request)?
+            session.service_direction)?
         let reply = candidate.observe(session.bytes)?
         if candidate.remote().is_some() {
             if candidate.remote() != previous {
@@ -336,7 +336,7 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     if session.last_peer_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
         let previous = session.peer.remote()
         session.peer = new_session_peer(session.local, session.peer_meta.port(), session.config, session.publisher,
-            session.service_request)?
+            session.service_direction)?
         reconcile_session_matches(mut session, previous, [])
         session.last_peer_spdp = .None
         session.next_sedp = 0
@@ -372,9 +372,9 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
 
     if session.peer.remote() is .Some(remote) && now >= session.next_sedp {
         let count = if session.sedp_count == std.u32.MAX { 0 } else { session.sedp_count + 1 }
-        let packet = if session.service_request is .Some(request) {
+        let packet = if session.service_direction is .Some(direction) {
             service_endpoint_packet(session.local, remote, session.user_port, session.config, session.publisher,
-                count.to_i32(), request)?
+                count.to_i32(), direction)?
         } else {
             endpoint_packet(session.local, remote, session.user_port, session.config, session.publisher, count.to_i32())?
         }
