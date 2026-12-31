@@ -1,0 +1,70 @@
+namespace bros.type_description_interfaces.msg
+
+test "FieldType preserves 64-bit capacities and CDR1 alignment" {
+    let fixture: Vec<u8> = [
+        0, 1, 0, 0,
+        117, 0, 0, 0, 0, 0, 0, 0,
+        8, 7, 6, 5, 4, 3, 2, 1,
+        17, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 120, 0,
+    ]
+    let field = FieldType {
+        type_id: FieldType.FIELD_TYPE_BOUNDED_STRING_BOUNDED_SEQUENCE,
+        capacity: 0x0102030405060708,
+        string_capacity: 17,
+        nested_type_name: "x",
+    }
+    let default = FieldType {}
+    assert default.type_id == FieldType.FIELD_TYPE_NOT_SET
+    assert field.encode()? == fixture
+    let decoded: FieldType = bros.Message.decode(fixture)?
+    assert decoded.type_id == field.type_id
+    assert decoded.capacity == field.capacity
+    assert decoded.string_capacity == field.string_capacity
+    assert decoded.nested_type_name == "x"
+}
+
+test "description names are limited to 255 bytes including when nested" {
+    let name = ""
+    for _ in 0..127 { name.push("é") }
+    name.push("x")
+    let kind = FieldType { nested_type_name: name.clone() }
+    let description = TypeDescription {
+        type_description: IndividualTypeDescription {
+            type_name: name.clone(),
+            fields: [Field { r#type: move kind }],
+        },
+    }
+    let encoded = description.encode()?
+    let decoded: TypeDescription = bros.Message.decode(encoded)?
+    assert decoded.type_description.type_name == name
+    assert decoded.type_description.fields[0].r#type.nested_type_name == name
+
+    name.push("x")
+    description.type_description.type_name = name.clone()
+    let too_long: Option<Vec<u8>> = try description.encode()
+    assert too_long.is_none()
+    description.type_description.type_name = ""
+    description.type_description.fields[0].r#type.nested_type_name = name.clone()
+    let nested_too_long: Option<Vec<u8>> = try description.encode()
+    assert nested_too_long.is_none()
+
+    let writer = bros.cdr.Writer.new()
+    writer.write_string(name)?
+    writer.write_u32(0)
+    assert (try IndividualTypeDescription.decode(writer.finish())).is_err()
+
+    let nested = bros.cdr.Writer.new()
+    nested.write_string("field")?
+    nested.write_u8(1)
+    nested.write_u64(0)
+    nested.write_u64(0)
+    nested.write_string(name)?
+    nested.write_string("")?
+    assert (try Field.decode(nested.finish())).is_err()
+}
+
+test "individual descriptions reject impossible field counts" {
+    let fixture: Vec<u8> = [0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]
+    assert (try IndividualTypeDescription.decode(fixture)).is_err()
+}
