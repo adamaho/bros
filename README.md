@@ -19,7 +19,9 @@ The [RViz project](RVIZ.md) is paused and optional.
 Run `blood test --engine native` with Blood 0.0.28. Blood nodes can exchange
 typed messages including `std_msgs/msg/String` and `geometry_msgs/msg/Twist`
 offline using `Transport.Memory`. Nodes support exact topic remapping and
-local parameter declarations, reads and atomic updates. The memory
+local parameter declarations, reads and atomic updates. `--ros-args -p`
+and `--param` can override declaration defaults for the remapped node.
+The memory
 transport supports volatile queues, transient-local KeepLast replay and
 reliability matching.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
@@ -31,6 +33,8 @@ typed `Node` API to a single local RTPS peer over UDP.
 compose static and timestamped edges at a common time. `bros.rosidl` can
 generate Blood structs and CDR1 codecs for a subset of `.msg` definitions,
 `.srv` requests and responses, and `.action` goal, result and feedback payloads.
+Actions also generate `FeedbackMessage` and both sides of `SendGoal` and
+`GetResult`. Live action clients and servers remain open.
 The generator limits fixed primitive arrays to 64 KiB total per schema.
 Typed codecs include `Time`, `Header`, `Image`, `LaserScan`, `Imu`,
 `JointState`, `TwistStamped`, `Odometry`, and `TFMessage`. `TimeSource` can

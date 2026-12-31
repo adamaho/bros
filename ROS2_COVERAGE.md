@@ -36,6 +36,28 @@ Multiple local endpoints still target a single remote participant. The
 [ament index](ament_index/) and [uncompressed MCAP reader](bag/mcap.blood)
 cover subsets of the corresponding tools.
 
+### Live simulator, recording and services at `659ff06`
+
+The [UDP Burger run](README.md#observe-the-simulator-from-stock-ros-2)
+used separate network-isolated containers for the stock observer and
+command publisher. Twenty stamped commands at 10 Hz and 0.1 m/s produced
+0.242 m of travel. The final linear and angular velocities were zero.
+The exact distance depends on command arrival times and the 500 ms timeout.
+
+Stock Lyrical recorded 2,411 samples from a ten-second run starting at rest.
+Both `ros2 bag info` and [the Blood CLI](cli/README.md) reported 473 `/odom`,
+472 each on `/clock`, `/imu`, `/joint_states` and `/tf`, 48 `/scan`, and
+one each on `/tf_static` and `/robot_description`. Both measured 9.440964506 s
+between the first and last log timestamps. Counts exclude startup before
+discovery. The [in-memory capture](README.md#burger-simulation-and-mcap-capture)
+also passed in the other direction: stock ROS read all 420 Blood-written
+messages, spanning simulation times 0.02 to 4.00 s.
+
+The [GetParameters example](README.md#exchange-a-parameter-service-request)
+read `use_sim_time=true` from a stock transform publisher. The stock CLI
+received the same value from the Blood server in a separate run. These
+checks cover one request and response per process with Fast DDS.
+
 ## Replacement gates
 
 All gates are open. The source ledger's scope column maps each repository to these gates. A package without specific evidence below has no demonstrated replacement behavior at the baseline.
