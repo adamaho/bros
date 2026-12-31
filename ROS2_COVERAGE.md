@@ -35,7 +35,10 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   used `MultiLoopback(0, 9, [])` to discover two late stock Lyrical readers.
   Each native recorder received the retained reliable, transient-local
   String before the live write. The publisher reported two matches, and each
-  bag contained one retained sample and one live sample.
+  bag contained one retained sample and one live sample. Playing each bag
+  separately through stock `ros2 bag play` and `ros2 topic echo --field data`
+  returned `offer-retained` followed by `offer-live`. The check used a
+  three-second playback delay and a reliable transient-local subscription.
 - **Local behavior:** The [liveliness example](examples/liveliness_loopback/README.md)
   checked a one-second manual-by-topic lease with one and two readers.
   Each reader observed an assertion without data, expiry, and recovery
