@@ -12,6 +12,27 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
 
 ## Progress since the baseline
 
+### Sensor data, mapping and recording
+
+- **Stock wire:** Blood exchanged `NavSatFix` and `BatteryState` in both
+  directions with Lyrical, including NaN measurements. The
+  [measurement tests](sensor_msgs/measurements_tests.blood) cover nine
+  sensor types. Of the 14 [standard scalar bindings](std_msgs/scalar_tests.blood),
+  `Bool`, `Empty`, `Float32`, `Int16`, `Int64` and `UInt64` were exercised
+  in both directions. All 14 discovery hashes matched the installed JSON.
+- **Local behavior:** The [occupancy mapper](mapping/README.md) takes a scan
+  and a supplied sensor pose. [Tests](mapping/occupancy_tests.blood) check
+  the room walls, the demo obstacle, unknown cells behind it, and hits on
+  the grid boundary. This step assumes the pose is known.
+- **Stock wire:** Stock Lyrical replayed a Blood recording of Burger `/clock`,
+  `/odom` and `/scan` after the simulator exited. Observers decoded stationary
+  odometry and a 360-beam scan. The [recorder](cli/README.md#record-selected-ros-topics)
+  requires an explicit topic list and a finite window. It can drop data when
+  a subscription queue fills. Its startup timeout and staggered first samples
+  have [separate local tests](cli/bag_record_tests.blood).
+
+### Early headless and loopback milestones
+
 At [`93be635`](https://github.com/adamaho/bros/tree/93be635), the
 [headless Burger example](examples/burger_sim/main.blood) runs entirely in
 Blood. Two nodes exchange all seven topic groups in the table below plus
