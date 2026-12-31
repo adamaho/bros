@@ -676,9 +676,13 @@ discovery. Subscriptions use volatile KeepLast depth 5, requesting reliable
 delivery unless a discovered publisher for the topic offers best effort.
 Queues may drop samples when the recorder cannot keep up.
 
-The recording window starts after discovery, subscription registration and
-opening the MCAP. The required `--duration` flag is a Blood extension that
-stops recording after a positive integer number of seconds, up to 60.
+After discovery, the recorder waits up to five seconds for the first sample
+on every selected topic. It writes those first samples immediately, then
+starts the recording window. A topic that disappears or stays quiet causes
+startup to fail and the incomplete output to be removed. Early samples can
+make the bag's timestamp span longer than the requested recording window.
+The required `--duration` flag is a Blood extension that stops recording
+after a positive integer number of seconds, up to 60.
 Filesystem writes and finalization can extend the command's wall time.
 Stock Lyrical's `-d` / `--max-bag-duration` splits and continues recording;
 Blood rejects those flags. `-o` / `--output` requires a new

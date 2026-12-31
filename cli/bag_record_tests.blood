@@ -66,3 +66,65 @@ test "bag record metadata separates topic entries and identifies the MCAP file" 
     assert metadata.contains("message_count: 3\n  compression_format: \"\"")
     assert metadata.contains("relative_file_paths:\n    - recording_0.mcap\n")
 }
+
+test "bag record times out if a discovered topic delivers nothing and removes the partial bag" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, bros.Transport.Memory } {
+        let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+        let configs = [
+            bros.EndpointConfig { topic: "/heard", type_name: "std_msgs/msg/String", qos },
+            bros.EndpointConfig { topic: "/silent", type_name: "std_msgs/msg/String", qos },
+        ]
+        let schemas = [record_schema("std_msgs/msg/String", "/heard")?]
+        let channels = [
+            bros.bag.writer.Channel { id: 1, schema_id: 1, topic: "/heard" },
+            bros.bag.writer.Channel { id: 2, schema_id: 1, topic: "/silent" },
+        ]
+        let heard = bros.Transport.advertise(configs[0])?
+        let _silent = bros.Transport.advertise(configs[1])?
+        let payload = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "first" })?
+        bros.Transport.publish(heard, payload)?
+        let timed_out = try {
+            write_recording_directory("/capture", configs, schemas, channels, 1_000_000_000)?
+            false
+        } catch {
+            BagError { message } => message.contains("waiting for first samples on /silent"),
+            _ => ?,
+        }
+        assert timed_out
+        assert std.sys.Clock.Test.reading() == 5_000_000_000
+        assert (try std.sys.Fs.stat("/capture")) is .Err(std.sys.IoError { kind: .NotFound, .. })
+    }
+}
+
+test "bag record preserves startup samples for every topic in a short capture" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, bros.Transport.Memory } {
+        let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(1) }
+        let configs = [
+            bros.EndpointConfig { topic: "/clock", type_name: "rosgraph_msgs/msg/Clock", qos },
+            bros.EndpointConfig { topic: "/chatter", type_name: "std_msgs/msg/String", qos },
+        ]
+        let schemas = [record_schema(configs[0].type_name, "/clock")?, record_schema(configs[1].type_name, "/chatter")?]
+        let channels = [
+            bros.bag.writer.Channel { id: 1, schema_id: 2, topic: "/clock" },
+            bros.bag.writer.Channel { id: 2, schema_id: 1, topic: "/chatter" },
+        ]
+        let clock = bros.Transport.advertise(configs[0])?
+        let chatter = bros.Transport.advertise(configs[1])?
+        let clock_payload = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
+            clock: bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 10 },
+        })?
+        let chatter_payload = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "first" })?
+        bros.Transport.publish(clock, clock_payload)?
+        bros.Transport.publish(chatter, chatter_payload)?
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        write_recording_directory("/capture", configs, schemas, channels, 1_000_000_000)?
+        assert std.sys.Clock.Test.reading() == 1_100_000_000
+        let bag = read_bag("/capture/recording_0.mcap")?
+        assert bag.messages.len() == 2
+        assert bag.messages[0].data == clock_payload
+        assert bag.messages[1].data == chatter_payload
+        assert bag.messages[0].log_time_ns == 100_000_000
+        assert bag.messages[0].publish_time_ns == 100_000_000
+        assert std.sys.Fs.read_text("/capture/metadata.yaml")?.contains("message_count: 2")
+    }
+}

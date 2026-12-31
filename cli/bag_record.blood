@@ -3,6 +3,7 @@ namespace bros_cli
 priv const RECORD_MAX_TOPICS: u64 = 16
 priv const RECORD_MAX_SECONDS: u64 = 60
 priv const RECORD_POLL_NS: u64 = 5_000_000
+priv const RECORD_STARTUP_SECONDS: u64 = 5
 priv const RECORD_FILE: str = "recording_0.mcap"
 priv const RECORD_OWNER: str = "rosbag2_recorder"
 
@@ -127,17 +128,23 @@ priv struct RecordSummary {
     end_ns: u64 = 0,
 }
 
-priv fn record_samples(mut writer: bros.bag.writer.Writer, subscriptions: [bros.SubscriptionId], duration_ns: u64)
+priv fn record_samples(mut writer: bros.bag.writer.Writer, subscriptions: [bros.SubscriptionId],
+    channels: [bros.bag.writer.Channel], duration_ns: u64)
     -> RecordSummary needs { bros.Transport, bros.bag.writer.Sink, std.sys.Clock }
-    fails { bros.TransportError, bros.bag.writer.Error } {
+    fails { bros.TransportError, bros.bag.writer.Error, BagError } {
     let summary = RecordSummary { counts: Vec.filled(subscriptions.len(), 0) }
     let timer = std.time.Timer.start()
-    while timer.elapsed_ns() < duration_ns {
+    let limit_ns = RECORD_STARTUP_SECONDS * 1_000_000_000
+    let waiting = subscriptions.len()
+    while timer.elapsed_ns() < limit_ns {
         let received = false
         for index in 0..subscriptions.len() {
-            if timer.elapsed_ns() >= duration_ns { break }
+            if timer.elapsed_ns() >= limit_ns { break }
+            // During startup, stream one sample per topic. The timed window
+            // begins only after every subscription has delivered data.
+            if waiting > 0 && summary.counts[index] > 0 { continue }
             let .Some(sample) = move bros.Transport.take_with_info(subscriptions[index])? else { continue }
-            if timer.elapsed_ns() >= duration_ns { break }
+            if timer.elapsed_ns() >= limit_ns { break }
             let log_time = std.num.max(std.time.wall_ns(), 0).to_u64()
             let source_time = sample.info.source_timestamp_ns
             let sequence = summary.counts[index] + 1
@@ -150,11 +157,26 @@ priv fn record_samples(mut writer: bros.bag.writer.Writer, subscriptions: [bros.
             summary.start_ns = std.num.min(summary.start_ns, log_time)
             summary.end_ns = std.num.max(summary.end_ns, log_time)
             received = true
+            if waiting > 0 {
+                waiting -= 1
+                if waiting == 0 {
+                    timer = std.time.Timer.start()
+                    limit_ns = duration_ns
+                    break
+                }
+            }
         }
         if !received {
-            let remaining = duration_ns.saturating_sub(timer.elapsed_ns())
+            let remaining = limit_ns.saturating_sub(timer.elapsed_ns())
             std.sys.Clock.sleep(std.time.nanos(std.num.min(RECORD_POLL_NS, remaining)))
         }
+    }
+    if waiting > 0 {
+        let missing: Vec<str> = []
+        for index in 0..channels.len() {
+            if summary.counts[index] == 0 { missing.push(channels[index].topic.clone()) }
+        }
+        fail BagError { message: "timed out after $RECORD_STARTUP_SECONDS seconds waiting for first samples on ${std.text.join(missing, ", ")}" }
     }
     summary
 }
@@ -166,7 +188,7 @@ priv fn close_record_subscriptions(subscriptions: [bros.SubscriptionId]) needs {
 priv fn record_mcap(path: str, configs: [bros.EndpointConfig], schemas: [bros.bag.writer.Schema],
     channels: [bros.bag.writer.Channel], duration_ns: u64) -> RecordSummary
     needs { bros.Transport, std.sys.Fs, std.sys.Clock }
-    fails { bros.TransportError, bros.bag.writer.Error, std.sys.IoError } {
+    fails { bros.TransportError, bros.bag.writer.Error, std.sys.IoError, BagError } {
     let subscriptions: Vec<bros.SubscriptionId> = []
     defer close_record_subscriptions(subscriptions)
     for config in configs {
@@ -183,7 +205,7 @@ priv fn record_mcap(path: str, configs: [bros.EndpointConfig], schemas: [bros.ba
                 ..bros.bag.writer.Limits.default()
             }
             let writer = bros.bag.writer.Writer.open(schemas, channels, limits)?
-            let summary = record_samples(mut writer, subscriptions, duration_ns)?
+            let summary = record_samples(mut writer, subscriptions, channels, duration_ns)?
             let _ = bros.bag.writer.Writer.finish(move writer)?
             summary
         }
@@ -258,21 +280,31 @@ priv fn record_bag(recording: BagRecording)
         if !(schemas.any { existing => existing.id == schema.id }) { schemas.push(move schema) }
         configs.push(move config)
     }
-    std.sys.Fs.create_dir_mode(recording.path, 0o755)?
-    errdefer std.sys.Fs.remove(recording.path) ?? ()
-    let mcap_path = std.path.join(recording.path, RECORD_FILE)
-    let summary = provide { bros.dds.MultiLoopback(domain, recording.options.local_slot, recording.options.peer_slots) } {
-        record_mcap(mcap_path, configs, schemas, channels, recording.duration_ns) catch {
-            bros.bag.writer.Error.FileLimit =>
-                fail BagError { message: "recording exceeded the 64 MiB MCAP file limit" },
-            bros.bag.writer.Error.MessageLimit =>
-                fail BagError { message: "recording received a CDR payload larger than 1 MiB" },
-            bros.bag.writer.Error.SinkFailure { cause } => fail cause,
-            _ => fail BagError { message: "cannot write recording MCAP" },
-        }
+    provide { bros.dds.MultiLoopback(domain, recording.options.local_slot, recording.options.peer_slots) } {
+        write_recording_directory(recording.path, configs, schemas, channels, recording.duration_ns)?
+    }
+}
+
+priv fn write_recording_directory(path: str, configs: [bros.EndpointConfig], schemas: [bros.bag.writer.Schema],
+    channels: [bros.bag.writer.Channel], duration_ns: u64)
+    needs { bros.Transport, std.sys.Fs, std.sys.Clock } fails { BagError, std.sys.IoError, bros.TransportError } {
+    std.sys.Fs.create_dir_mode(path, 0o755)?
+    errdefer std.sys.Fs.remove(path) ?? ()
+    let mcap_path = std.path.join(path, RECORD_FILE)
+    let summary = record_mcap(mcap_path, configs, schemas, channels, duration_ns) catch {
+        bros.bag.writer.Error.FileLimit =>
+            fail BagError { message: "recording exceeded the 64 MiB MCAP file limit" },
+        bros.bag.writer.Error.MessageLimit =>
+            fail BagError { message: "recording received a CDR payload larger than 1 MiB" },
+        bros.bag.writer.Error.SinkFailure { cause } => fail cause,
+        bros.bag.writer.Error.InvalidSchema { .. } | bros.bag.writer.Error.InvalidChannel { .. } |
+        bros.bag.writer.Error.UnknownChannel { .. } | bros.bag.writer.Error.FieldTooLong |
+        bros.bag.writer.Error.DefinitionLimit | bros.bag.writer.Error.Poisoned =>
+            fail BagError { message: "cannot write recording MCAP" },
+        _ => ?,
     }
     errdefer std.sys.Fs.remove(mcap_path) ?? ()
-    let metadata_path = std.path.join(recording.path, "metadata.yaml")
+    let metadata_path = std.path.join(path, "metadata.yaml")
     let fd = std.sys.Fs.open(metadata_path, .CreateNew)?
     errdefer std.sys.Fs.remove(metadata_path) ?? ()
     let written = try std.sys.Fs.write_all(fd, record_metadata(configs, summary))
