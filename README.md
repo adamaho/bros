@@ -62,7 +62,7 @@ test "two nodes exchange String on /chatter" {
 }
 ```
 
-### Live participant announcement
+### Live discovery probe
 
 The [one-shot probe](examples/discover_once/main.blood) listens on
 `127.0.0.1:7412` (DDS domain 0, participant slot 1). It is passive by default.
@@ -86,7 +86,7 @@ Inside the container, start stock ROS 2 Lyrical:
 ```sh
 unset ROS_STATIC_PEERS
 ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
-  ros2 topic pub /bros_spdp std_msgs/msg/String '{data: probe}' &
+  ros2 topic pub /chatter std_msgs/msg/String '{data: probe}' &
 ```
 
 Once the publisher prints `publishing #1`, run:
@@ -94,14 +94,21 @@ Once the publisher prints `publishing #1`, run:
 ```sh
 /discover-once           # negative control: times out
 /discover-once --active  # receives the publisher's SPDP announcement
+/discover-once --endpoints  # receives the publisher's SEDP announcement
 ```
+
+`--endpoints` adds the SEDP publications detector and waits up to five seconds
+for the slot-0 peer on `127.0.0.1:7410` to advertise a writer on DDS topic
+`rt/chatter` (ROS topic `/chatter`) with DDS type `std_msgs::msg::dds_::String_`
+(ROS type `std_msgs/msg/String`). It prints the writer GUID and both names on
+success. It sends discovery traffic only; it does not create a ROS subscription
+or exchange ROS messages. Start the publisher first in a fresh container so
+it occupies slot 0.
 
 With stock Lyrical Fast DDS 3.6.3 in this setup, passive timed out and active
 received an announcement while the same publisher was running. Active also
 timed out without a peer. Passive received an announcement when the publisher
-was instead started with `ROS_STATIC_PEERS=127.0.0.1`. This exercises SPDP
-participant discovery on loopback only; it does not establish endpoint
-matching or ROS message exchange.
+was instead started with `ROS_STATIC_PEERS=127.0.0.1`.
 
 ## Benchmarks
 

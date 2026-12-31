@@ -1,0 +1,80 @@
+namespace discover_once
+
+priv const TEST_LOCAL: [u8; 12] = [1; 12]
+priv const TEST_REMOTE: [u8; 12] = [2; 12]
+priv const TEST_WRITER: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 7, 3]
+priv const TEST_PARTICIPANT: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 1, 0xc1]
+
+test "endpoint probe selects only the loopback SPDP publications peer" {
+    let peer = bros.rtps.SpdpAnnouncement.udp_v4(TEST_PARTICIPANT, PUBLICATIONS_ANNOUNCER, 0, 0, LOOPBACK, 5000)?
+    let packet = bros.rtps.encode_spdp_packet(peer, 1)?
+    assert match_peer(packet, TEST_LOCAL, 7410)? is .Some(prefix) && prefix == TEST_REMOTE
+    assert match_peer(packet, TEST_LOCAL, 7412)?.is_none()
+    assert match_peer(packet, TEST_REMOTE, 7410)?.is_none()
+    peer.participant.metatraffic_unicast[0].address = [192, 0, 2, 1]
+    assert match_peer(bros.rtps.encode_spdp_packet(peer, 2)?, TEST_LOCAL, 7410)?.is_none()
+    peer.participant.metatraffic_unicast[0].address = LOOPBACK
+    peer.participant.builtin_endpoint_set = SPDP_ENDPOINTS
+    assert match_peer(bros.rtps.encode_spdp_packet(peer, 3)?, TEST_LOCAL, 7410)?.is_none()
+}
+
+priv fn test_header(prefix: [u8; 12]) -> [u8; 20] {
+    bros.rtps.encode_header(bros.rtps.Header { minor: 3, vendor_id: [0; 2], guid_prefix: prefix })
+}
+
+priv fn test_publication(topic_name: str, type_name: str, target: [u8; 12], sn: i64)
+    -> std.bytes.Bytes fails { std.Malformed, std.Overflow } {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(test_header(TEST_REMOTE))
+    packet.push_bytes([INFO_DST, 1, 12, 0])
+    packet.push_bytes(target)
+    let payload = bros.rtps.encode_sedp(bros.rtps.SedpEndpoint {
+        endpoint_guid: TEST_WRITER,
+        topic_name: topic_name.clone(),
+        type_name: type_name.clone(),
+        reliability: .Reliable,
+        durability: .Volatile,
+        unicast: [],
+    }, .Publication)?
+    packet.push_bytes(bros.rtps.encode_data(bros.rtps.Data {
+        reader_id: PUBLICATIONS_READER,
+        writer_id: PUBLICATIONS_WRITER,
+        writer_sn: sn,
+        inline_qos: .None,
+        payload,
+    }, true)?)
+    packet
+}
+
+test "endpoint probe requires the selected participant, destination, DDS topic and type" {
+    let reader = bros.rtps.ReaderState.new()
+    let packet = test_publication("rt/chatter", "std_msgs::msg::dds_::String_", TEST_LOCAL, 1)?
+    assert read_publications(mut reader, packet, TEST_LOCAL, [3; 12])?.endpoint.is_none()
+    assert read_publications(mut reader, packet, [3; 12], TEST_REMOTE)?.endpoint.is_none()
+    let wrong_topic = test_publication("rt/other", "std_msgs::msg::dds_::String_", TEST_LOCAL, 2)?
+    assert read_publications(mut reader, wrong_topic, TEST_LOCAL, TEST_REMOTE)?.endpoint.is_none()
+    let wrong_type = test_publication("rt/chatter", "std_msgs::msg::dds_::Int32_", TEST_LOCAL, 3)?
+    assert read_publications(mut reader, wrong_type, TEST_LOCAL, TEST_REMOTE)?.endpoint.is_none()
+
+    let traffic = read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?
+    assert traffic.endpoint is .Some(endpoint) && endpoint.endpoint_guid == TEST_WRITER
+    assert read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?.endpoint.is_none()
+}
+
+test "endpoint probe directs ACKNACK to the peer publications writer" {
+    let reader = bros.rtps.ReaderState.new()
+    let beat = std.bytes.Bytes.new()
+    beat.push_bytes(test_header(TEST_REMOTE))
+    // Undirected, non-final HEARTBEAT with retained history [1, 1].
+    beat.push_bytes(b"\x07\x01\x1c\0\0\0\0\0\0\0\x03\xc2\0\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0")
+    let traffic = read_publications(mut reader, beat, TEST_LOCAL, TEST_REMOTE)?
+    let .Some(ack) = traffic.ack else { fail std.Malformed { at: 0 } }
+    let packet = publication_ack(TEST_LOCAL, TEST_REMOTE, ack)
+    let message = bros.rtps.parse_message(packet)?
+    assert message.header.guid_prefix == TEST_LOCAL
+    assert message.next()? is .Some(dst) && dst.id == INFO_DST && std.bytes.eq(dst.body, TEST_REMOTE)
+    // Reader/writer IDs, base 1, one missing bit for sequence 1, count 1.
+    assert message.next()? is .Some(sub) && sub.id == bros.rtps.ACKNACK && sub.flags == 1
+        && std.bytes.eq(sub.body, b"\0\0\x03\xc7\0\0\x03\xc2\0\0\0\0\x01\0\0\0\x01\0\0\0\0\0\0\x80\x01\0\0\0")
+    assert message.next()?.is_none()
+}

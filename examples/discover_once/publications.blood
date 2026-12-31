@@ -1,0 +1,79 @@
+namespace discover_once
+
+priv const PUBLICATIONS_ANNOUNCER: u32 = 0x00000004
+priv const PUBLICATIONS_DETECTOR: u32 = 0x00000008
+priv const PUBLICATIONS_WRITER: [u8; 4] = [0, 0, 3, 0xc2]
+priv const PUBLICATIONS_READER: [u8; 4] = [0, 0, 3, 0xc7]
+priv const INFO_DST: u8 = 0x0e
+
+priv fn guid_prefix(guid: [u8; 16]) -> [u8; 12] {
+    [guid[0], guid[1], guid[2], guid[3], guid[4], guid[5],
+        guid[6], guid[7], guid[8], guid[9], guid[10], guid[11]]
+}
+
+priv fn match_peer(raw: [u8], local: [u8; 12], port: u16) -> Option<[u8; 12]> fails { std.Malformed } {
+    let message = bros.rtps.parse_message(raw)?
+    let remote = message.header.guid_prefix
+    if remote == local || remote == [0; 12] { return .None }
+    let participants = bros.rtps.decode_spdp_packet(raw)?
+    for participant in participants {
+        if guid_prefix(participant.participant_guid) != remote { continue }
+        if (participant.builtin_endpoint_set & PUBLICATIONS_ANNOUNCER) == 0 { continue }
+        for locator in participant.metatraffic_unicast {
+            if locator.address == LOOPBACK && locator.port == port { return .Some(remote) }
+        }
+    }
+    .None
+}
+
+priv struct PublicationTraffic {
+    ack: Option<bros.rtps.AckNack>
+    endpoint: Option<bros.rtps.SedpEndpoint>
+}
+
+priv fn read_publications(mut reader: bros.rtps.ReaderState, raw: [u8], local: [u8; 12], remote: [u8; 12])
+    -> PublicationTraffic fails { std.Malformed } {
+    let traffic = PublicationTraffic { ack: .None, endpoint: .None }
+    let message = bros.rtps.parse_message(raw)?
+    if message.header.guid_prefix != remote { return move traffic }
+
+    let addressed_to_us = true
+    let updated_reader = reader
+    while message.next()? is .Some(sub) {
+        if sub.id == INFO_DST {
+            if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
+            addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
+            continue
+        }
+        if !addressed_to_us { continue }
+        if sub.id == bros.rtps.HEARTBEAT {
+            let beat = bros.rtps.parse_heartbeat(sub)?
+            if beat.writer_id != PUBLICATIONS_WRITER { continue }
+            if beat.reader_id != PUBLICATIONS_READER && beat.reader_id != [0; 4] { continue }
+            let ack = updated_reader.on_heartbeat(beat, PUBLICATIONS_READER)?
+            if !beat.final_flag || !ack.final_flag { traffic.ack = .Some(ack) }
+            continue
+        }
+        let .Some(sample) = bros.rtps.decode_sedp_data(sub, remote)? else { continue }
+        if !(sample.kind is .Publication) || !updated_reader.deliver(sample.writer_sn) { continue }
+        if sample.endpoint.topic_name == "rt/chatter" && sample.endpoint.type_name == "std_msgs::msg::dds_::String_" {
+            let endpoint = sample.endpoint
+            traffic.endpoint = .Some(move endpoint)
+        }
+    }
+    reader = updated_reader
+    move traffic
+}
+
+priv fn publication_ack(local: [u8; 12], remote: [u8; 12], ack: bros.rtps.AckNack) -> Vec<u8> {
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(bros.rtps.encode_header(bros.rtps.Header {
+        minor: 3,
+        vendor_id: [0; 2],
+        guid_prefix: local,
+    }))
+    packet.push_bytes([INFO_DST, 1, 12, 0])
+    packet.push_bytes(remote)
+    packet.push_bytes(bros.rtps.encode_acknack(ack, true))
+    std.bytes.Bytes.into_vec(move packet)
+}
