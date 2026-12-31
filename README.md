@@ -448,6 +448,44 @@ it publishes status but does not send feedback. The loopback transport
 uses separate DDS participants for the endpoints and targets one local
 Fast DDS peer in domain 0, participant slot 0.
 
+### Read transforms from stock ROS
+
+Build the [TF listener](tools/tf2_echo/main.blood) and the
+[action client](examples/lookup_client/main.blood) from the workspace root:
+
+```sh
+mkdir -p .blood
+blood build tf2_echo.main -o .blood/tf2_echo
+blood build lookup_client.main -o .blood/lookup-client
+docker run --rm -it --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/tf2_echo:/tf2_echo:ro" \
+  -v "$PWD/.blood/lookup-client:/lookup-client:ro" ros:lyrical-ros-base bash
+```
+
+Inside the container, read the pose of `odom` in `map`:
+
+```sh
+ros2 run tf2_ros static_transform_publisher --x 1 --y 2 --z 3 \
+  --frame-id map --child-frame-id odom &
+/tf2_echo map odom --once
+```
+
+Expect translation `[1.000, 2.000, 3.000]` and an identity quaternion.
+Without `--once`, the listener prints at 1 Hz. To test action requests,
+start a fresh container with the same mounts and run:
+
+```sh
+ros2 run tf2_ros buffer_server &
+/lookup-client
+```
+
+The client checks an identity lookup and a missing frame (`LOOKUP_ERROR`).
+Queued cancellation is a separate `--cancel-test` probe. In isolated tests,
+stock `tf2_ros` 0.45.12 aborted on an `EXECUTING` to `CANCELED` transition,
+leaving the client to time out. Keep that probe confined to a disposable
+test server.
+
 ### Live discovery probe
 
 The [one-shot probe](examples/discover_once/main.blood) listens on
