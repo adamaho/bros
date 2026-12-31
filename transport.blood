@@ -1,12 +1,10 @@
 namespace bros
 
-/// A resolved ROS topic name, message type name and Keep Last QoS.
+/// A resolved ROS topic name, message type name and QoS profile.
 pub struct EndpointConfig {
     pub topic: str
     pub type_name: str
-    pub depth: u64
-    pub reliable: bool
-    pub transient_local: bool
+    pub qos: QoS
 }
 
 /// Provider-issued tokens. Use only with the transport that created them.
@@ -46,21 +44,22 @@ priv struct MemoryTransport {
     subscriptions: Map<u64, MemorySubscription>
 }
 
-priv fn validate_memory_endpoint(config: EndpointConfig) fails { TransportError } {
-    if config.depth == 0 { fail .InvalidDepth }
-    if config.transient_local { fail .UnsupportedDurability }
+priv fn validate_memory_endpoint(qos: QoS) fails { TransportError } {
+    if qos.durability is .TransientLocal { fail .UnsupportedDurability }
 }
 
 priv fn memory_publish(mut state: MemoryTransport, id: PublisherId, payload: [u8]) -> bool {
     let .Some(offered) = state.publishers.get_view(id.value) else { return false }
+    let offered_qos = offered.qos
     let subscriptions = state.subscriptions.values_view_mut()
     for sub in mut subscriptions {
         let requested = sub.config
+        let requested_qos = requested.qos
         if offered.topic == requested.topic && offered.type_name == requested.type_name &&
-            (offered.reliable || !requested.reliable) {
+            qos_check_compatible(offered_qos, requested_qos) {
             let copy: Vec<u8> = Vec.with_capacity(payload.len())
             copy.push_bytes(payload)
-            if sub.queue.len() == requested.depth {
+            if sub.queue.len() == requested_qos.depth {
                 let _ = sub.queue.pop_front()
             }
             sub.queue.push_back(move copy)
@@ -71,6 +70,7 @@ priv fn memory_publish(mut state: MemoryTransport, id: PublisherId, payload: [u8
 
 /// Fresh in-process state for each provide scope. Volatile endpoints only:
 /// publishing feeds current matching subscriptions and keeps no writer history.
+/// A KeepLast depth of zero uses the default depth for the reader queue.
 /// Reliability affects matching only; publishing never waits for a reader.
 pub layer Transport.Memory(): Transport {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = std.sync.Shared.new_mutex(MemoryTransport {
@@ -79,7 +79,7 @@ pub layer Transport.Memory(): Transport {
     })
 
     fn advertise(config: EndpointConfig) -> PublisherId fails { TransportError } {
-        validate_memory_endpoint(config)?
+        validate_memory_endpoint(config.qos)?
         let id = std.sync.next_unique_id()
         std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
             memory.publishers.insert(id, config.clone())
@@ -95,11 +95,15 @@ pub layer Transport.Memory(): Transport {
     }
 
     fn subscribe(config: EndpointConfig) -> SubscriptionId fails { TransportError } {
-        validate_memory_endpoint(config)?
+        validate_memory_endpoint(config.qos)?
         let id = std.sync.next_unique_id()
         std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
+            let reader_config = config.clone()
+            if reader_config.qos.depth == 0 {
+                reader_config.qos.depth = QoS.default().depth
+            }
             memory.subscriptions.insert(id, MemorySubscription {
-                config: config.clone(),
+                config: reader_config,
                 queue: std.VecDeque.new(),
             })
         })
@@ -131,21 +135,19 @@ pub layer Transport.Memory(): Transport {
     }
 }
 
-priv fn test_endpoint(topic: str, depth: u64, reliable: bool) -> EndpointConfig {
+priv fn test_endpoint(topic: str, qos: QoS) -> EndpointConfig {
     EndpointConfig {
         topic: topic.clone(),
         type_name: "std_msgs/msg/String",
-        depth,
-        reliable,
-        transient_local: false,
+        qos,
     }
 }
 
 test "transport keeps independent FIFO queues bounded by reader depth" {
     provide { Transport.Memory } {
-        let publisher = Transport.advertise(test_endpoint("/chatter", 1, true))?
-        let short = Transport.subscribe(test_endpoint("/chatter", 1, true))?
-        let long = Transport.subscribe(test_endpoint("/chatter", 2, true))?
+        let publisher = Transport.advertise(test_endpoint("/chatter", QoS.keep_last(1)))?
+        let short = Transport.subscribe(test_endpoint("/chatter", QoS.keep_last(1)))?
+        let long = Transport.subscribe(test_endpoint("/chatter", QoS.keep_last(2)))?
         let first: Vec<u8> = [0]
         let second: Vec<u8> = [128, 255]
         let third: Vec<u8> = []
@@ -162,12 +164,12 @@ test "transport keeps independent FIFO queues bounded by reader depth" {
 
 test "transport matches topic, type and offered/requested reliability" {
     provide { Transport.Memory } {
-        let reliable = Transport.advertise(test_endpoint("/chatter", 1, true))?
-        let best_effort = Transport.advertise(test_endpoint("/chatter", 1, false))?
-        let strict = Transport.subscribe(test_endpoint("/chatter", 2, true))?
-        let lenient = Transport.subscribe(test_endpoint("/chatter", 2, false))?
-        let other_topic = Transport.subscribe(test_endpoint("/other", 2, false))?
-        let config = test_endpoint("/chatter", 2, false)
+        let reliable = Transport.advertise(test_endpoint("/chatter", QoS.keep_last(1)))?
+        let best_effort = Transport.advertise(test_endpoint("/chatter", QoS.sensor_data()))?
+        let strict = Transport.subscribe(test_endpoint("/chatter", QoS.keep_last(2)))?
+        let lenient = Transport.subscribe(test_endpoint("/chatter", QoS.sensor_data()))?
+        let other_topic = Transport.subscribe(test_endpoint("/other", QoS.sensor_data()))?
+        let config = test_endpoint("/chatter", QoS.sensor_data())
         config.type_name = "std_msgs/msg/UInt8"
         let other_type = Transport.subscribe(config)?
         let first: Vec<u8> = [1]
@@ -185,7 +187,7 @@ test "transport matches topic, type and offered/requested reliability" {
 
 test "transport drops unread data on unsubscribe and never revives removed endpoints" {
     provide { Transport.Memory } {
-        let config = test_endpoint("/chatter", 1, true)
+        let config = test_endpoint("/chatter", QoS.keep_last(1))
         let publisher = Transport.advertise(config)?
         let sub = Transport.subscribe(config)?
         let sample: Vec<u8> = [3]
@@ -205,7 +207,7 @@ test "transport drops unread data on unsubscribe and never revives removed endpo
 }
 
 test "transport provider scopes have independent endpoint state" {
-    let config = test_endpoint("/chatter", 1, true)
+    let config = test_endpoint("/chatter", QoS.keep_last(1))
     let old = provide { Transport.Memory } {
         Transport.subscribe(config)?
     }
@@ -216,13 +218,27 @@ test "transport provider scopes have independent endpoint state" {
     }
 }
 
-test "memory transport rejects zero depth and transient local durability" {
+test "memory transport uses the default depth of ten for zero KeepLast depth" {
     provide { Transport.Memory } {
-        let config = test_endpoint("/chatter", 0, true)
-        assert (try Transport.advertise(config)) is .Err(TransportError.InvalidDepth)
-        assert (try Transport.subscribe(config)) is .Err(TransportError.InvalidDepth)
-        config.depth = 1
-        config.transient_local = true
+        let config = test_endpoint("/chatter", QoS.keep_last(0))
+        let publisher = Transport.advertise(config)?
+        let sub = Transport.subscribe(config)?
+        for i in 0..11 {
+            let sample: Vec<u8> = [i.to_u8()]
+            Transport.publish(publisher, sample)?
+        }
+        for i in 1..11 {
+            let sample: Vec<u8> = [i.to_u8()]
+            assert Transport.take(sub)? == .Some(sample)
+        }
+        assert Transport.take(sub)?.is_none()
+    }
+}
+
+test "memory transport rejects transient local durability" {
+    provide { Transport.Memory } {
+        let qos = QoS { durability: .TransientLocal, ..QoS.keep_last(1) }
+        let config = test_endpoint("/chatter", qos)
         assert (try Transport.advertise(config)) is .Err(TransportError.UnsupportedDurability)
         assert (try Transport.subscribe(config)) is .Err(TransportError.UnsupportedDurability)
     }
