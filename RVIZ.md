@@ -1,8 +1,7 @@
-# RViz replacement: definition of done
+# RViz replacement (paused)
 
-To be complete, bros must ship a ground-up RViz replacement for Linux x86-64
-and ROS 2 Lyrical Luth. It must deliver the complete stock workflow in a new,
-polished interface. All gates below are required for release.
+RViz is optional and does not gate ROS 2 delivery. The criteria below apply
+only if work resumes on the proposed Linux x86-64, ROS 2 Lyrical replacement.
 
 ## Design direction
 

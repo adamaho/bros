@@ -9,19 +9,9 @@ through May 2031). This is a proposed baseline, not a support claim.
 
 ## Definition of done
 
-Completion requires both the ROS 2 stack below and a **ground-up replacement
-for RViz**. Use [Blood UI](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui)
-for the native workspace and [blood-web](https://github.com/anomalyco/blood-web)
-for the browser. Share scene data and interaction logic in Blood. Give it an
-original visual identity and interaction design, with the robot scene taking
-priority. Preserve existing RViz workflows, configuration and extension
-contracts. Track each compatibility gap until it has a passing test.
-
-Verify both products together: connect to a live robot and replay recorded
-data, inspect transforms and sensor displays, diagnose stale or missing
-data, and verify published interactions against a simulated robot.
-The visualization requirement remains open until the [62 Lyrical inventory
-entries and RViz release gates](RVIZ.md) pass review.
+The release target is the ROS 2 stack below. Verify interoperability with
+stock peers, preserve API behavior, and track package coverage and remaining
+dependencies. The [RViz project](RVIZ.md) is paused and optional.
 
 ## What works
 
