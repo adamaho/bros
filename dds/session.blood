@@ -38,13 +38,15 @@ pub struct Session {
     priv publisher: bool
     priv service_direction: Option<ServiceDirection>
     priv deadline: bros.DeadlineCounter
-    priv incompatible_qos: bros.IncompatibleQoSCounter
+    priv topic_events: TopicEvents
     priv peer: Peer
     priv inbox: Inbox
     priv reliable_inbox: ReliableInbox
     priv writer: Option<SessionWriter>
     priv graph: Option<GraphWriter>
     priv last_peer_spdp: Option<u64>
+    priv last_peer_prefix: Option<[u8; 12]>
+    priv retired_prefixes: Vec<[u8; 12]>
     priv next_spdp: u64
     priv next_sedp: u64
     priv spdp_sn: i64
@@ -132,10 +134,11 @@ priv fn new_session(local: [u8; 12], domain: u32, slot: u64, peer_slot: u64, con
         local, entity, domain, slot, user_port: ports.user, peer_meta: std.sys.SocketAddr.localhost(peer_ports.discovery),
         config: config.clone(), publisher, service_direction, peer,
         deadline: bros.DeadlineCounter.new(if service_direction.is_none() { config.qos.deadline_ns } else { .None }),
-        incompatible_qos: bros.IncompatibleQoSCounter.new(),
+        topic_events: TopicEvents {},
         inbox: Inbox.new_with_reader_id(depth, config.type_name, reader_id),
         reliable_inbox: move reliable_inbox, writer: move writer, graph: .None,
-        last_peer_spdp: .None, next_spdp: 0, next_sedp: 0, spdp_sn: 0, sedp_count: 0, user_sn: 0,
+        last_peer_spdp: .None, last_peer_prefix: .None, retired_prefixes: [],
+        next_spdp: 0, next_sedp: 0, spdp_sn: 0, sedp_count: 0, user_sn: 0,
         next_graph_sedp: 0, graph_sedp_count: 0, next_best_effort: (0, 0),
         bytes: std.bytes.Bytes.new(),
     }
@@ -418,18 +421,27 @@ priv fn contains_spdp(raw: [u8]) -> bool fails { std.Malformed } {
 priv fn observe_meta(mut session: Session, now: u64) -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>)
     fails { std.Malformed, std.Overflow } {
     let previous = session.peer.remote()
+    if !session.retired_prefixes.is_empty() {
+        let prefix = bros.rtps.parse_message(session.bytes)?.header.guid_prefix
+        if session.retired_prefixes.contains(prefix) { return (.None, []) }
+    }
     let refresh = false
     if previous.is_some() && contains_spdp(session.bytes)? {
         // A fresh Peer can become matched only if this datagram contains an
         // accepted SPDP announcement. Keep the active SEDP state on refresh.
         let candidate = new_session_peer(session.local, session.peer_meta.port(), session.config, session.publisher,
             session.service_direction)?
-        let counter = session.incompatible_qos
-        let (reply, _) = observe_topic_peer(mut candidate, session.bytes, mut counter)?
-        if candidate.remote().is_some() {
-            if candidate.remote() != previous {
+        let events = session.topic_events
+        let (reply, _) = observe_topic_peer(mut candidate, session.bytes, mut events)?
+        if candidate.remote() is .Some(prefix) {
+            if previous != .Some(prefix) {
+                if session.peer.track_topic_events {
+                    if session.retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT { return (.None, []) }
+                    disconnect_peer_matches(mut events, topic_match_count(session.peer))
+                }
+                remember_session_peer(mut session, prefix)
                 session.peer = move candidate
-                session.incompatible_qos = counter
+                session.topic_events = events
                 session.last_peer_spdp = .Some(now)
                 session.next_spdp = 0
                 session.next_sedp = 0
@@ -441,16 +453,25 @@ priv fn observe_meta(mut session: Session, now: u64) -> (Option<bros.rtps.AckNac
         }
     }
 
-    let counter = session.incompatible_qos
-    let (reply, retired) = observe_topic_peer(mut session.peer, session.bytes, mut counter)?
-    session.incompatible_qos = counter
-    if previous.is_none() && session.peer.remote().is_some() {
+    let events = session.topic_events
+    let (reply, retired) = observe_topic_peer(mut session.peer, session.bytes, mut events)?
+    session.topic_events = events
+    if previous.is_none() && session.peer.remote() is .Some(prefix) {
+        remember_session_peer(mut session, prefix)
         session.last_peer_spdp = .Some(now)
         session.next_spdp = 0
     } else if refresh {
         session.last_peer_spdp = .Some(now)
     }
     (reply, move retired)
+}
+
+priv fn remember_session_peer(mut session: Session, prefix: [u8; 12]) {
+    if !session.peer.track_topic_events { return }
+    if session.last_peer_prefix is .Some(retired) && retired != prefix {
+        remember_retired_prefix(mut session.retired_prefixes, retired)
+    }
+    session.last_peer_prefix = .Some(prefix)
 }
 
 priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12]>, retired: Vec<[u8; 16]>) {
@@ -484,8 +505,11 @@ priv fn pump(mut session: Session, meta: std.os.Fd, user: std.os.Fd)
     defer { session.graph = move graph }
     if session.last_peer_spdp is .Some(last) && now.saturating_sub(last) >= PEER_IDLE_NS {
         let previous = session.peer.remote()
-        session.peer = new_session_peer(session.local, session.peer_meta.port(), session.config, session.publisher,
+        let fresh = new_session_peer(session.local, session.peer_meta.port(), session.config, session.publisher,
             session.service_direction)?
+        let count = topic_match_count(session.peer)
+        disconnect_peer_matches(mut session.topic_events, count)
+        session.peer = move fresh
         reconcile_session_matches(mut session, previous, [])
         session.last_peer_spdp = .None
         session.next_sedp = 0

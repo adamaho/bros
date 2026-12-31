@@ -41,6 +41,12 @@ priv enum EndpointChange { Accepted, Retired, AtCapacity }
 @derive(Copy)
 priv struct TopicDiscoveryCapacity { subscriptions: bool }
 
+@derive(Copy)
+priv struct TopicEvents {
+    incompatible: bros.IncompatibleQoSCounter = bros.IncompatibleQoSCounter.new()
+    matched: bros.MatchedCounter = bros.MatchedCounter.new()
+}
+
 /// Discovery state for one local endpoint and one direct loopback participant.
 pub struct Peer {
     priv local: [u8; 12]
@@ -50,7 +56,7 @@ pub struct Peer {
     priv qos: bros.QoS
     priv publisher: bool
     priv metadata: GraphMetadata
-    priv track_incompatible_qos: bool
+    priv track_topic_events: bool
     priv remote_prefix: Option<[u8; 12]>
     priv last_spdp_sn: i64
     priv default_unicast: Vec<bros.rtps.Udpv4Locator>
@@ -68,7 +74,7 @@ pub fn Peer.new(local: [u8; 12], peer_port: u16, config: bros.EndpointConfig, pu
     if topic.len() > DDS_NAME_MAX { fail std.Overflow {} }
     let type_name = type_to_dds(config.type_name)?
     let peer = peer_with_names(local, peer_port, config.qos, publisher, move topic, move type_name)
-    peer.track_incompatible_qos = true
+    peer.track_topic_events = true
     move peer
 }
 
@@ -90,7 +96,7 @@ priv fn peer_with_names(local: [u8; 12], peer_port: u16, qos: bros.QoS, publishe
         qos,
         publisher,
         metadata: .Nodes,
-        track_incompatible_qos: false,
+        track_topic_events: false,
         remote_prefix: .None,
         last_spdp_sn: 0,
         default_unicast: [],
@@ -129,6 +135,14 @@ pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] {
     if peer.requires_endpoint_route() { peer.routable_endpoints.view_of() } else { peer.matches.endpoints.view_of() }
 }
 
+priv fn topic_match_count(peer: Peer) -> u64 {
+    if peer.track_topic_events { peer.matches.endpoints.len() } else { 0 }
+}
+
+priv fn disconnect_peer_matches(mut events: TopicEvents, count: u64) {
+    for _ in 0..count { events.matched.disconnect() }
+}
+
 priv fn Peer.requires_endpoint_route(peer: Peer) -> bool {
     (peer.metadata is .Nodes && (peer.publisher || peer.qos.reliability is .Reliable))
         || (joins_node_endpoints(peer.metadata) && !peer.publisher)
@@ -144,13 +158,14 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
 /// Report committed match retirements, including same-GUID QoS replacements.
 pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed } {
-    let counter = bros.IncompatibleQoSCounter.new()
-    observe_topic_peer(mut peer, raw, mut counter)?
+    let events = TopicEvents {}
+    for _ in 0..topic_match_count(peer) { events.matched.connect() }
+    observe_topic_peer(mut peer, raw, mut events)?
 }
 
-priv fn observe_topic_peer(mut peer: Peer, raw: [u8], mut counter: bros.IncompatibleQoSCounter)
+priv fn observe_topic_peer(mut peer: Peer, raw: [u8], mut events: TopicEvents)
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed } {
-    let (reply, retired, _) = observe_peer_changes(mut peer, raw, mut counter) catch {
+    let (reply, retired, _) = observe_peer_changes(mut peer, raw, mut events) catch {
         TopicDiscoveryCapacity { .. } => fail std.Malformed { at: 0 },
         _ => ?,
     }
@@ -159,15 +174,15 @@ priv fn observe_topic_peer(mut peer: Peer, raw: [u8], mut counter: bros.Incompat
 
 priv fn observe_peer(mut peer: Peer, raw: [u8])
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>, bool) fails { std.Malformed, TopicDiscoveryCapacity } {
-    let counter = bros.IncompatibleQoSCounter.new()
-    observe_peer_changes(mut peer, raw, mut counter)?
+    let events = TopicEvents {}
+    observe_peer_changes(mut peer, raw, mut events)?
 }
 
-priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut counter: bros.IncompatibleQoSCounter)
+priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut events: TopicEvents)
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>, bool) fails { std.Malformed, TopicDiscoveryCapacity } {
-    // At most one new incompatible GUID per DATA submessage. A UDP-sized
+    // At most one new topic GUID per DATA submessage. A UDP-sized
     // packet bounds staging even if announcements precede their disposals.
-    if peer.track_incompatible_qos && raw.len() > SESSION_MAX_DATAGRAM { fail std.Malformed { at: SESSION_MAX_DATAGRAM } }
+    if peer.track_topic_events && raw.len() > SESSION_MAX_DATAGRAM { fail std.Malformed { at: SESSION_MAX_DATAGRAM } }
     let message = bros.rtps.parse_message(raw)?
     let source = message.header.guid_prefix
     if source == peer.local || source == [0; 12] { return (.None, [], false) }
@@ -186,7 +201,7 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut counter: bros.Incomp
     let announcement = peer.announcement
     let matches: Option<PeerMatches> = .None
     let retired: Vec<[u8; 16]> = []
-    let status = counter
+    let status = events
     let from_peer = true
     let destination: [u8; 12] = [0; 12]
     let reply_allowed = false
@@ -262,7 +277,8 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut counter: bros.Incomp
         }
     }
 
-    if matches is .Some(updated) && updated.incompatible.len() > SHARED_REMOTE_LIVE_LIMIT {
+    if peer.track_topic_events && matches is .Some(updated)
+        && (updated.endpoints.len() > SHARED_REMOTE_LIVE_LIMIT || updated.incompatible.len() > SHARED_REMOTE_LIVE_LIMIT) {
         fail TopicDiscoveryCapacity { subscriptions: peer.publisher }
     }
     let reply: Option<bros.rtps.AckNack> = .None
@@ -278,7 +294,7 @@ priv fn observe_peer_changes(mut peer: Peer, raw: [u8], mut counter: bros.Incomp
     if refresh_routes {
         peer.routable_endpoints = resolve_endpoint_routes(peer.matches.endpoints, peer.default_unicast, peer.metadata)
     }
-    counter = status
+    events = status
     (reply, move retired, changed)
 }
 
@@ -341,7 +357,7 @@ priv fn matching_endpoint(
     } else {
         bros.qos_incompatible_policy(remote_qos, peer.qos)
     }
-    if policy.is_some() { return (.None, if peer.track_incompatible_qos { policy } else { .None }) }
+    if policy.is_some() { return (.None, if peer.track_topic_events { policy } else { .None }) }
     if peer.requires_endpoint_route() && (!endpoint.unicast.is_empty() || has_endpoint_locators(sub)?) {
         endpoint.unicast.retain { locator => locator.address == PEER_LOOPBACK }
         if endpoint.unicast.is_empty() { return (.None, .None) }
@@ -364,7 +380,7 @@ priv fn has_endpoint_locators(sub: bros.rtps.Submessage) -> bool fails { std.Mal
     false
 }
 
-priv fn apply_sedp_change(peer: Peer, mut matches: PeerMatches, mut counter: bros.IncompatibleQoSCounter,
+priv fn apply_sedp_change(peer: Peer, mut matches: PeerMatches, mut events: TopicEvents,
     sub: bros.rtps.Submessage, move sample: bros.rtps.SedpChange, base: u64)
     -> ([u8; 16], EndpointChange) fails { std.Malformed } {
     let sn = sample.writer_sn
@@ -376,19 +392,19 @@ priv fn apply_sedp_change(peer: Peer, mut matches: PeerMatches, mut counter: bro
         },
         .Retired { guid } => (guid, .None, .None),
     }
-    let change = apply_endpoint_change(mut matches, mut counter, guid, move endpoint, policy, sn, base, peer.metadata)
+    let change = apply_endpoint_change(peer, mut matches, mut events, guid, move endpoint, policy, sn, base)
     (guid, change)
 }
 
 priv fn apply_endpoint_change(
+    peer: Peer,
     mut matches: PeerMatches,
-    mut counter: bros.IncompatibleQoSCounter,
+    mut events: TopicEvents,
     guid: [u8; 16],
     move endpoint: Option<bros.rtps.SedpEndpoint>,
     policy: Option<bros.QoSPolicyKind>,
     sn: i64,
     base: u64,
-    metadata: GraphMetadata,
 ) -> EndpointChange {
     // A newly filled sequence hole can move the base past a newer change.
     // Check ordering before dropping records no longer needed by the window.
@@ -398,13 +414,15 @@ priv fn apply_endpoint_change(
     matches.out_of_order.retain { observed => observed.guid != guid && observed.sn.to_u64() >= base }
     if sn.to_u64() >= base { matches.out_of_order.push(PeerEndpointSequence { guid, sn }) }
 
-    update_incompatible_peer(mut matches.incompatible, mut counter, guid, policy)
-    let .Some(alive) = move endpoint else {
-        let before = matches.endpoints.len()
-        matches.endpoints.retain { matched => matched.endpoint_guid != guid }
-        return if matches.endpoints.len() != before { .Retired } else { .Accepted }
-    }
+    update_incompatible_peer(mut matches.incompatible, mut events.incompatible, guid, policy)
     let existing = matches.endpoints.find_index { matched => matched.endpoint_guid == guid }
+    let .Some(alive) = move endpoint else {
+        let .Some(i) = existing else { return .Accepted }
+        let _ = matches.endpoints.try_remove(i)
+        if peer.track_topic_events { events.matched.disconnect() }
+        return .Retired
+    }
+    let metadata = peer.metadata
     let graph = alive.topic_name == GRAPH_TOPIC
     let joined = joins_node_endpoints(metadata)
     let changes_group = if existing is .Some(i) {
@@ -428,11 +446,12 @@ priv fn apply_endpoint_change(
         matches.endpoints[i] = move alive
         return if changes_group || reliability_changed || durability_changed { .Retired } else { .Accepted }
     }
-    if !joined {
+    if !joined && !peer.track_topic_events {
         let limit = if metadata is .Nodes { PEER_MAX_ENDPOINTS } else { PEER_MAX_TOPIC_ENDPOINTS }
         if matches.endpoints.len() >= limit { return .AtCapacity }
     }
     matches.endpoints.push(move alive)
+    if peer.track_topic_events { events.matched.connect() }
     .Accepted
 }
 

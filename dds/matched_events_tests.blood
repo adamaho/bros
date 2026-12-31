@@ -1,0 +1,212 @@
+namespace bros.dds
+
+priv fn matched_status(total: u64, added: u64, current: u64, delta: i32) -> Option<bros.MatchedStatus> {
+    .Some(bros.MatchedStatus {
+        total_count: total, total_count_change: added, current_count: current, current_count_change: delta,
+    })
+}
+
+priv fn check_dds_matched_events(domain: u32, local_slots: [u64])
+    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.MatchedEvents }
+    fails { bros.TransportError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let socket = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    let best_effort = match_config()
+    let reliable = best_effort.clone()
+    reliable.qos.reliability = .Reliable
+    let publisher = bros.Transport.advertise(best_effort)?
+    let subscriber = bros.Transport.subscribe(reliable)?
+    let ports = bros.addressing.unicast_ports(domain.to_u64(), 3)?
+    let sedp = SharedSedp.new(MATCH_REMOTE, ports.user)?
+    let writer: [u8; 4] = [0, 0, 1, 3]
+    let reader: [u8; 4] = [0, 0, 1, 4]
+    let initial = std.bytes.Bytes.new()
+    initial.push_bytes(sedp.participant_packet(domain, 3, 1)?)
+    initial.push_bytes(sedp.announce(writer, reliable)?.wire)
+    initial.push_bytes(sedp.announce(reader, best_effort)?.wire)
+    initial.push_bytes(sedp.announce([0, 0, 5, 3], best_effort)?.wire)
+    initial.push_bytes(sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?.wire)
+    initial.push_bytes(sedp.announce_named([0, 0, 4, 3], reliable.qos,
+        "rr/robot/angleReply", "example_interfaces::srv::dds_::Trigger_Response_")?.wire)
+    let unrelated = reliable.clone()
+    unrelated.type_name = "std_msgs/msg/UInt8"
+    initial.push_bytes(sedp.announce([0, 0, 3, 3], unrelated)?.wire)
+    send_qos_meta(socket, domain, local_slots, initial)?
+    assert bros.MatchedEvents.take_publication_matched(publisher)?.is_none()
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(1, 1, 1, 1)
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(1, 1, 1, 1)
+
+    let compatible_update = reliable.clone()
+    compatible_update.qos.durability = .TransientLocal
+    let repeated = match_packet(MATCH_REMOTE)
+    repeated.push_bytes(sedp.announce(writer, compatible_update)?.wire)
+    repeated.push_bytes(sedp.announce(reader, best_effort)?.wire)
+    send_qos_meta(socket, domain, local_slots, initial)?
+    send_qos_meta(socket, domain, local_slots, repeated)?
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_publication_matched(publisher)?.is_none()
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
+
+    let changed = match_packet(MATCH_REMOTE)
+    changed.push_bytes(sedp.announce(writer, best_effort)?.wire)
+    changed.push_bytes(sedp.announce(reader, reliable)?.wire)
+    send_qos_meta(socket, domain, local_slots, changed)?
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(1, 0, 0, -1)
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(1, 0, 0, -1)
+
+    let rematched = match_packet(MATCH_REMOTE)
+    rematched.push_bytes(sedp.announce(writer, reliable)?.wire)
+    rematched.push_bytes(sedp.announce(reader, best_effort)?.wire)
+    rematched.push_bytes(sedp.dispose(writer)?.wire)
+    rematched.push_bytes(sedp.announce(writer, reliable)?.wire)
+    rematched.push_bytes(sedp.dispose(reader)?.wire)
+    send_qos_meta(socket, domain, local_slots, rematched)?
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(2, 1, 0, 0)
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(3, 2, 1, 1)
+
+    let replacement = SharedSedp.new(MATCH_OTHER, ports.user)?
+    let next = std.bytes.Bytes.new()
+    next.push_bytes(replacement.participant_packet(domain, 3, 1)?)
+    next.push_bytes(replacement.announce(writer, reliable)?.wire)
+    next.push_bytes(replacement.announce(reader, best_effort)?.wire)
+    send_qos_meta(socket, domain, local_slots, next)?
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(3, 1, 1, 1)
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(4, 1, 1, 0)
+    send_qos_meta(socket, domain, local_slots, initial)?
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_publication_matched(publisher)?.is_none()
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
+
+    std.sys.Clock.Test.advance(std.time.Duration { ns: PEER_IDLE_NS.to_i64() })
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(3, 0, 0, -1)
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(4, 0, 0, -1)
+    send_qos_meta(socket, domain, local_slots, next)?
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(4, 1, 1, 1)
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(5, 1, 1, 1)
+
+    bros.Transport.unadvertise(publisher)?
+    bros.Transport.unsubscribe(subscriber)?
+    assert (try bros.MatchedEvents.take_publication_matched(publisher)) is .Err(bros.TransportError.UnknownPublisher)
+    assert (try bros.MatchedEvents.take_subscription_matched(subscriber)) is .Err(bros.TransportError.UnknownSubscription)
+}
+
+test "DDS Loopback matched events follow remote endpoint discovery" {
+    let domain: u32 = 175
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, Loopback(domain, 0, 3) } {
+        check_dds_matched_events(domain, [0, 1])?
+    }
+}
+
+test "DDS SharedLoopback matched events follow remote endpoint discovery" {
+    let domain: u32 = 176
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, SharedLoopback(domain, 0, 3) } {
+        check_dds_matched_events(domain, [0])?
+    }
+}
+
+test "DDS MultiLoopback matched events follow remote endpoint discovery" {
+    let domain: u32 = 177
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, MultiLoopback(domain, 0, [3, 4]) } {
+        check_dds_matched_events(domain, [0])?
+    }
+}
+
+priv fn check_late_dds_matches(domain: u32, peers: [([u8; 12], u64)])
+    needs { std.sys.Net, std.sys.Clock.TestControl, bros.Transport, bros.MatchedEvents }
+    fails { bros.TransportError, std.sys.IoError, std.Malformed, std.Overflow } {
+    let socket = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+    defer std.sys.Net.close_quiet(move socket)
+    let config = match_config()
+    let writer: [u8; 4] = [0, 0, 1, 3]
+    for (prefix, slot) in peers {
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), slot)?
+        let sedp = SharedSedp.new(prefix, ports.user)?
+        let packet = std.bytes.Bytes.new()
+        packet.push_bytes(sedp.participant_packet(domain, slot, 1)?)
+        packet.push_bytes(sedp.announce(writer, config)?.wire)
+        packet.push_bytes(sedp.announce([0, 0, 1, 4], config)?.wire)
+        packet.push_bytes(sedp.announce([0, 0, 2, 3], config)?.wire)
+        packet.push_bytes(sedp.dispose([0, 0, 2, 3])?.wire)
+        send_qos_meta(socket, domain, [0], packet)?
+    }
+    bros.Transport.poll()?
+    let subscriber = bros.Transport.subscribe(config)?
+    let publisher = bros.Transport.advertise(config)?
+    let count = peers.len()
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? == matched_status(count, count, count, count.to_i32())
+    assert bros.MatchedEvents.take_publication_matched(publisher)? == matched_status(count, count, count, count.to_i32())
+    std.sys.Clock.Test.advance(std.time.Duration { ns: PEER_IDLE_NS.to_i64() / 2 })
+    let (prefix, slot) = peers[0]
+    let ports = bros.addressing.unicast_ports(domain.to_u64(), slot)?
+    let sedp = SharedSedp.new(prefix, ports.user)?
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(sedp.participant_packet(domain, slot, 2)?)
+    packet.push_bytes(sedp.announce(writer, config)?.wire)
+    send_qos_meta(socket, domain, [0], packet)?
+    bros.Transport.poll()?
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)?.is_none()
+    assert bros.MatchedEvents.take_publication_matched(publisher)?.is_none()
+    std.sys.Clock.Test.advance(std.time.Duration { ns: PEER_IDLE_NS.to_i64() / 2 })
+    bros.Transport.poll()?
+    let expected: Option<bros.MatchedStatus> = if count == 1 { .None } else { matched_status(count, 0, 1, -1) }
+    assert bros.MatchedEvents.take_subscription_matched(subscriber)? == expected
+    assert bros.MatchedEvents.take_publication_matched(publisher)? == expected
+}
+
+test "DDS SharedLoopback matched events seed late registration from live endpoints" {
+    let domain: u32 = 178
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, SharedLoopback(domain, 0, 3) } {
+        check_late_dds_matches(domain, [(MATCH_REMOTE, 3)])?
+    }
+}
+
+test "DDS MultiLoopback matched events seed and expire each peer independently" {
+    let domain: u32 = 179
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed, MultiLoopback(domain, 0, [3, 4]) } {
+        check_late_dds_matches(domain, [(MATCH_REMOTE, 3), (MATCH_OTHER, 4)])?
+    }
+}
+
+test "DDS matched events commit only well-formed discovery within the live bound" {
+    let config = match_config()
+    let peer = Peer.new(MATCH_LOCAL, MATCH_PORT, config, false)?
+    let events = TopicEvents {}
+    let _ = observe_topic_peer(mut peer, match_spdp(MATCH_REMOTE, 0x24, MATCH_LOOPBACK, MATCH_PORT)?, mut events)?
+    let malformed = match_packet(MATCH_REMOTE)
+    malformed.push_bytes(match_sedp(match_endpoint([0, 0, 1, 3]), true, [0; 4], 1)?)
+    malformed.push_bytes([bros.rtps.DATA, 5, 40, 0])
+    assert (try observe_topic_peer(mut peer, malformed, mut events)).is_err()
+    assert events.matched.take().is_none()
+
+    let count = SHARED_REMOTE_LIVE_LIMIT
+    let sedp = SharedSedp.new(MATCH_REMOTE, MATCH_PORT)?
+    let initial = match_packet(MATCH_REMOTE)
+    for i in 1..=count {
+        initial.push_bytes(sedp.announce([0, 0, i.to_u8(), 3], config)?.wire)
+    }
+    let _ = observe_topic_peer(mut peer, initial, mut events)?
+    assert events.matched.take() == matched_status(count, count, count, count.to_i32())
+    let packet = match_packet(MATCH_REMOTE)
+    packet.push_bytes(sedp.announce([0, 0, (count + 1).to_u8(), 3], config)?.wire)
+    assert (try observe_topic_peer(mut peer, packet, mut events)).is_err()
+    assert events.matched.take().is_none()
+    packet.push_bytes(sedp.dispose([0, 0, 1, 3])?.wire)
+    let _ = observe_topic_peer(mut peer, packet, mut events)?
+    assert events.matched.take() == matched_status(count + 1, 1, count, 0)
+
+    let retired: [u8; 4] = [0, 0, 1, 3]
+    let late = sedp.announce(retired, config)?
+    let reordered = match_packet(MATCH_REMOTE)
+    reordered.push_bytes(sedp.dispose(retired)?.wire)
+    reordered.push_bytes(late.wire)
+    let _ = observe_topic_peer(mut peer, reordered, mut events)?
+    assert events.matched.take().is_none()
+}

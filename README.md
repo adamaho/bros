@@ -557,6 +557,39 @@ alongside a reliable String subscription. Both use `/incompatible_qos_probe`
 on domain 0. Use a fresh network-isolated container for each direction.
 
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
+`dds.MultiLoopback` provide `MatchedEvents`. Call
+`publisher.take_publication_matched()` or `subscription.take_subscription_matched()`
+to read the lifetime and current counts and clear both changes. Every new
+compatible endpoint match, including a rematch, increments the lifetime count.
+Disposal, incompatibility, participant replacement and participant expiry lower
+the current count. A disconnect and a new match can cancel out in
+`current_count_change` while still increasing `total_count_change`.
+
+Call `Transport.poll()` to process DDS discovery before taking statuses. Shared
+and multi-peer transports also seed newly registered endpoints from the live
+discovery cache. Repeated SEDP announcements of a still-compatible GUID do not
+count again, even when its compatible QoS changes.
+
+The [matched probe](examples/typed_loopback/matched_probe.blood) verifies one
+match followed by one disconnect with a stock peer. Build it with
+`blood build typed_loopback.matched_probe.main -o .blood/matched-probe`.
+In a fresh stock Lyrical `--network none` container (domain 0, Fast DDS),
+mount the binary at `/matched-probe`. Run the probe as a subscription:
+
+```sh
+timeout -s INT 7s ros2 topic pub -r 10 --qos-reliability reliable \
+  /matched_probe std_msgs/msg/String '{data: "hello from ROS"}' &
+/matched-probe shared subscription
+```
+
+For the other direction, run `/matched-probe shared publisher` alongside
+`timeout -s INT 7s ros2 topic echo --no-daemon --qos-reliability reliable /matched_probe std_msgs/msg/String`.
+Use `loopback` or `multi` instead of `shared` to select those providers. Expect
+`total=1 added=1 current=1 delta=1` followed by
+`total=1 added=0 current=0 delta=-1`. All three providers reported these events
+in both directions against stock Lyrical with Fast DDS 3.6.3.
+
+`Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `DeadlineEvents`. Call
 `publisher.take_offered_deadline_missed()` or
 `subscription.take_requested_deadline_missed()` in the same provider scope.

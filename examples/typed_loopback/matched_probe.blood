@@ -1,0 +1,77 @@
+namespace typed_loopback.matched_probe
+
+priv fn probe(publish: bool)
+    needs { bros.Transport, bros.MatchedEvents, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.sys.IoError } {
+    let node = bros.Node.new("matched_probe", "/")?
+    let topic = "/matched_probe"
+    let qos = bros.QoS.default()
+    let publisher: Option<bros.Publisher<bros.std_msgs.msg.String>> = if publish {
+        .Some(node.create_publisher<bros.std_msgs.msg.String>(topic, qos)?)
+    } else { .None }
+    defer { if publisher is .Some(endpoint) { endpoint.destroy()? } }
+    let subscription: Option<bros.Subscription<bros.std_msgs.msg.String>> = if publish { .None } else {
+        .Some(node.create_subscription<bros.std_msgs.msg.String>(topic, qos)?)
+    }
+    defer { if subscription is .Some(endpoint) { endpoint.destroy()? } }
+
+    let timer = std.time.Timer.start()
+    let connected = false
+    while timer.elapsed_ms() < 20_000 {
+        bros.Transport.poll()?
+        let status: Option<bros.MatchedStatus> = if publisher is .Some(endpoint) {
+            endpoint.take_publication_matched()?
+        } else if subscription is .Some(endpoint) {
+            endpoint.take_subscription_matched()?
+        } else { .None }
+        if status is .Some(event) {
+            let total = event.total_count
+            let added = event.total_count_change
+            let current = event.current_count
+            let delta = event.current_count_change
+            std.sys.Stdio.write_out("total=$total added=$added current=$current delta=$delta\n")?
+            if !connected && total == 1 && added == 1 && current == 1 && delta == 1 {
+                connected = true
+            } else if connected && total == 1 && added == 0 && current == 0 && delta == -1 {
+                return
+            } else {
+                fail bros.TransportError.Backend { message: "unexpected matched status" }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: topic }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.len() != 2 || (args[1] != "publisher" && args[1] != "subscription") {
+            std.sys.Stdio.eprintln("Usage: matched-probe (loopback|shared|multi) (publisher|subscription)")
+            return 2
+        }
+        let publish = args[1] == "publisher"
+        try {
+            match args[0] {
+                "loopback" => provide { bros.dds.Loopback(0, 1, 0) } { probe(publish)? },
+                "shared" => provide { bros.dds.SharedLoopback(0, 1, 0) } { probe(publish)? },
+                "multi" => provide { bros.dds.MultiLoopback(0, 1, [0, 2]) } { probe(publish)? },
+                _ => return 2,
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("${kind.message()} ($path)")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("matched-probe: could not create or inspect the endpoint")
+                1
+            },
+        }
+    }
+}
