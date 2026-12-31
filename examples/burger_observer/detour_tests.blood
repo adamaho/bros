@@ -1,0 +1,100 @@
+namespace burger_observer
+
+test "detour observer verifies wheel motion and a clear 200 ms stop at the goal" {
+    let telemetry = new_telemetry()
+    let detour = new_detour_verification()?
+    let wheels = new_wheel_verification()?
+    let drive = bros.sim.Drive.new()
+    let ns: i64 = 0
+    // Drive below the cell and return to y=0 after passing it.
+    let turn = std.f64.HALF_PI / 0.6
+    let commands: [(u64, f64, f64); 9] = [
+        (2, 0.0, 0.0), (30, 0.0, -turn), (40, 0.2, 0.0), (30, 0.0, turn),
+        (125, 0.2, 0.0), (30, 0.0, turn), (40, 0.2, 0.0), (30, 0.0, -turn), (11, 0.0, 0.0),
+    ]
+    for (count, linear, angular) in commands {
+        for _ in 0..count {
+            assert !detour_complete(detour)
+            drive.step_with_obstacles(linear, angular, [detour.obstacle])?
+            ns += STEP_NS
+            let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+            let odom = drive.odometry(stamp)
+            record_odom(mut telemetry, odom)?
+            record_detour(mut detour, telemetry.last[ODOM], odom)?
+            record_wheel_reference(mut wheels, ns, odom)?
+            record_wheel_joints(mut wheels, ns, drive.joint_state(stamp))?
+        }
+    }
+    assert detour_complete(detour)
+    assert wheel_verification_complete(wheels, telemetry.stopped_since)
+}
+
+test "detour observer rejects driving straight through the obstacle footprint" {
+    let detour = new_detour_verification()?
+    let drive = bros.sim.Drive.new()
+    let obstacle = detour.obstacle
+    let rejected = false
+    for tick in 1..=126 {
+        let ns = tick.to_i64() * STEP_NS
+        let stamp = bros.builtin_interfaces.msg.Time.from_ns(ns)?
+        if tick > 1 { drive.step(0.2, 0.0, STEP_NS.to_u64())? }
+        if (try record_detour(mut detour, ns, drive.odometry(stamp))) is .Err(.Invalid { .. }) {
+            assert drive.x > 0.0 && drive.x < obstacle.left
+            rejected = true
+            break
+        }
+    }
+    assert rejected
+}
+
+test "detour observer rejects motion across a missing odometry sample" {
+    let detour = new_detour_verification()?
+    let drive = bros.sim.Drive.new()
+    record_detour(mut detour, STEP_NS, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(STEP_NS)?))?
+    // Losing idle ticks prior to motion is allowed if the measured pose stays put.
+    let idle = 3 * STEP_NS
+    record_detour(mut detour, idle, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(idle)?))?
+    drive.step(0.2, 0.0, STEP_NS.to_u64())?
+    let moving = 4 * STEP_NS
+    record_detour(mut detour, moving, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(moving)?))?
+    drive.step(0.2, 0.0, STEP_NS.to_u64())?
+    drive.step(0.2, 0.0, STEP_NS.to_u64())?
+    let gap = 6 * STEP_NS
+    assert (try record_detour(mut detour, gap, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(gap)?))) is .Err(.Invalid { .. })
+}
+
+test "detour observer rejects non-origin starts and invalid odometry poses" {
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(STEP_NS)?
+    let drive = bros.sim.Drive.new()
+    for change in 0..5 {
+        let detour = new_detour_verification()?
+        let odom = drive.odometry(stamp)
+        match change {
+            0 => odom.pose.pose.position.x = 0.016,
+            1 => odom.pose.pose.position.y = std.f64.NAN,
+            2 => odom.pose.pose.orientation.w = 0.0,
+            3 => odom.pose.pose.orientation.z = std.f64.INFINITY,
+            _ => odom.pose.pose.orientation.w = 2.0,
+        }
+        assert (try record_detour(mut detour, STEP_NS, odom)) is .Err(.Invalid { .. })
+    }
+}
+
+test "detour observer rejects early stops and stops outside the goal yaw tolerance" {
+    let detour = new_detour_verification()?
+    let drive = bros.sim.Drive.new()
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(STEP_NS)?
+    record_detour(mut detour, STEP_NS, drive.odometry(stamp))?
+    drive.step(0.2, 0.0, STEP_NS.to_u64())?
+    let moving = 2 * STEP_NS
+    record_detour(mut detour, moving, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(moving)?))?
+    drive.step(0.0, 0.0, STEP_NS.to_u64())?
+    let stopped = 3 * STEP_NS
+    assert (try record_detour(mut detour, stopped, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(stopped)?))) is .Err(.Invalid { .. })
+
+    // Isolate the final stop check with a preceding valid moving sample at the goal.
+    drive.x = 0.50
+    drive.yaw = 0.06
+    detour.previous = .Some(DetourSample { ns: moving, position: drive.odometry(stamp).pose.pose.position, yaw: drive.yaw })
+    assert (try record_detour(mut detour, stopped, drive.odometry(bros.builtin_interfaces.msg.Time.from_ns(stopped)?))) is .Err(.Invalid { .. })
+}

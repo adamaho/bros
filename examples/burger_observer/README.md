@@ -24,6 +24,15 @@ realigns after a gap in joint stamps, since the published twist describes
 a single tick. This mode requires verified motion and a verified stopped
 sample at least 200 ms into the zero-twist interval.
 
+Pass `--verify-detour` with `burger_udp --multi-peer --obstacle` and a
+detour follower. This includes the wheel checks. The first `/odom` pose
+must be within 0.015 m of the origin. During the run, consecutive 20 ms
+odometry samples must show the Burger footprint clearing obstacle cell
+(45, 41); a missing sample after motion begins fails verification.
+After motion, zero twist is accepted only within 0.015 m of (0.50, 0)
+and 0.05 rad of yaw zero. The observer requires 200 ms of consecutive
+stopped samples there.
+
 From the workspace root on Linux:
 
 ```sh

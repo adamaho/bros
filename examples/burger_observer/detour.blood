@@ -1,0 +1,89 @@
+namespace burger_observer
+
+priv const DETOUR_POSITION_TOLERANCE: f64 = 0.015
+priv const DETOUR_YAW_TOLERANCE: f64 = 0.05
+priv const DETOUR_STEP_TOLERANCE: f64 = 0.000_000_001
+
+@derive(Copy)
+priv struct DetourSample {
+    ns: i64,
+    position: bros.geometry_msgs.msg.Point,
+    yaw: f64,
+}
+
+priv struct DetourVerification {
+    obstacle: bros.sim.RoomObstacle,
+    previous: Option<DetourSample>,
+    saw_motion: bool,
+    stopped_since: i64,
+}
+
+priv fn new_detour_verification() -> DetourVerification fails { TelemetryError } {
+    let grid = bros.sim.room_map(bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 })
+    let obstacle = bros.sim.RoomObstacle.add_cell(mut grid, 45, 41) catch {
+        _ => fail .Invalid { topic: "/odom", detail: "cannot locate simulator obstacle cell (45, 41)" },
+    }
+    DetourVerification { obstacle, previous: .None, saw_motion: false, stopped_since: 0 }
+}
+
+// The caller has validated the frame, twist and stamp with record_odom.
+priv fn record_detour(mut detour: DetourVerification, ns: i64, odom: bros.nav_msgs.msg.Odometry)
+    fails { TelemetryError } {
+    let position = odom.pose.pose.position
+    let q = odom.pose.pose.orientation
+    if !position.x.is_finite() || !position.y.is_finite() || position.z != 0.0 ||
+        q.x != 0.0 || q.y != 0.0 || !((std.f64.hypot(q.z, q.w) - 1.0).abs() <= DETOUR_STEP_TOLERANCE) {
+        fail .Invalid { topic: "/odom", detail: "invalid planar detour pose at $ns ns" }
+    }
+    // Both signs of the quaternion give the same heading in [-π, π].
+    let yaw = std.f64.atan2(2.0 * q.w * q.z, q.w * q.w - q.z * q.z)
+    let linear = odom.twist.twist.linear.x
+    let angular = odom.twist.twist.angular.z
+    if linear.abs() > 0.22 || angular.abs() > 2.84 {
+        fail .Invalid { topic: "/odom", detail: "detour twist exceeds Burger limits at $ns ns" }
+    }
+    let moving = linear != 0.0 || angular != 0.0
+
+    if detour.previous is .Some(previous) {
+        if (detour.saw_motion || moving) && ns - previous.ns != STEP_NS {
+            fail .Invalid { topic: "/odom", detail: "detour sample gap from ${previous.ns} to $ns ns" }
+        }
+        if !detour.obstacle.segment_clear(previous.position, position) {
+            fail .Invalid { topic: "/odom", detail: "Burger footprint intersects obstacle cell (45, 41) at $ns ns" }
+        }
+        // Replay just this tick from the previous measured pose. The simulator
+        // checks the swept arc as well as the chord and zeros blocked translation.
+        let drive = bros.sim.Drive.new()
+        drive.x = previous.position.x
+        drive.y = previous.position.y
+        drive.yaw = previous.yaw
+        drive.step_with_obstacles(linear, angular, [detour.obstacle]) catch {
+            _ => fail .Invalid { topic: "/odom", detail: "invalid Burger detour step at $ns ns" },
+        }
+        let predicted = drive.odometry(odom.header.stamp)
+        let turn_error = yaw - drive.yaw
+        if predicted.twist.twist.linear.x != linear ||
+            std.f64.hypot(position.x - drive.x, position.y - drive.y) > DETOUR_STEP_TOLERANCE ||
+            std.f64.atan2(turn_error.sin(), turn_error.cos()).abs() > DETOUR_STEP_TOLERANCE {
+            fail .Invalid { topic: "/odom", detail: "odometry does not match a clear Burger step at $ns ns" }
+        }
+    } else if std.f64.hypot(position.x, position.y) > DETOUR_POSITION_TOLERANCE {
+        fail .Invalid { topic: "/odom", detail: "detour did not start within 0.015 m of the origin" }
+    }
+
+    if moving {
+        detour.saw_motion = true
+        detour.stopped_since = 0
+    } else if detour.saw_motion {
+        if std.f64.hypot(position.x - 0.50, position.y) > DETOUR_POSITION_TOLERANCE || yaw.abs() > DETOUR_YAW_TOLERANCE {
+            fail .Invalid { topic: "/odom", detail: "detour stopped before reaching the goal pose at $ns ns" }
+        }
+        if detour.stopped_since == 0 { detour.stopped_since = ns }
+    }
+    detour.previous = .Some(DetourSample { ns, position, yaw })
+}
+
+priv fn detour_complete(detour: DetourVerification) -> bool {
+    let .Some(last) = detour.previous else { return false }
+    detour.stopped_since > 0 && last.ns - detour.stopped_since >= STOP_NS
+}

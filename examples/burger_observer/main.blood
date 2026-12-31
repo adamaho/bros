@@ -2,7 +2,7 @@ namespace burger_observer
 
 priv const TIMEOUT_NS: u64 = 12_000_000_000
 
-priv fn observe(verify_wheels: bool) -> bool needs { bros.Transport, bros.SubscriptionReadiness, std.sys.Clock, std.sys.Stdio }
+priv fn observe(verify_wheels: bool, verify_detour: bool) -> bool needs { bros.Transport, bros.SubscriptionReadiness, std.sys.Clock, std.sys.Stdio }
     fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, TelemetryError,
         bros.RosArgumentError, bros.ContextError, bros.WaitSetError, std.Overflow } {
     let context = bros.Context.init([])?
@@ -28,7 +28,8 @@ priv fn observe(verify_wheels: bool) -> bool needs { bros.Transport, bros.Subscr
     let ids = [clock.wait_id(), odom.wait_id(), scan.wait_id(), tf.wait_id(), imu.wait_id(), joints.wait_id()]
     let steady = bros.time.Clock.new(.Steady)
     let state = new_telemetry()
-    let wheels: Option<WheelVerification> = if verify_wheels { .Some(new_wheel_verification()?) } else { .None }
+    let wheels: Option<WheelVerification> = if verify_wheels || verify_detour { .Some(new_wheel_verification()?) } else { .None }
+    let detour: Option<DetourVerification> = if verify_detour { .Some(new_detour_verification()?) } else { .None }
     let timer = std.time.Timer.start()
     while timer.elapsed_ns() < TIMEOUT_NS {
         let remaining = TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
@@ -37,6 +38,10 @@ priv fn observe(verify_wheels: bool) -> bool needs { bros.Transport, bros.Subscr
         if active.contains(CLOCK) && clock.take()? is .Some(message) { let _ = record_stamp(mut state, CLOCK, message.clock)? }
         if active.contains(ODOM) && odom.take()? is .Some(message) {
             record_odom(mut state, message)?
+            if move detour.take() is .Some(verification) {
+                record_detour(mut verification, state.last[ODOM], message)?
+                detour = .Some(move verification)
+            }
             if move wheels.take() is .Some(verification) {
                 record_wheel_reference(mut verification, state.last[ODOM], message)?
                 wheels = .Some(move verification)
@@ -66,9 +71,13 @@ priv fn observe(verify_wheels: bool) -> bool needs { bros.Transport, bros.Subscr
         }
         // A final readiness scan can finish after the wait timeout.
         if complete(state) && timer.elapsed_ns() < TIMEOUT_NS {
+            if detour is .Some(verification) && !detour_complete(verification) { continue }
             if wheels is .Some(verification) {
                 if !wheel_verification_complete(verification, state.stopped_since) { continue }
                 std.sys.Stdio.write_out("Burger observer: verified wheel-derived pose and twist at ${verification.compared} matching /odom stamps, including motion and stop\n")?
+            }
+            if verify_detour {
+                std.sys.Stdio.write_out("Burger observer: verified 20 ms /odom clearance past obstacle cell (45, 41) and 200 ms stopped at the detour goal\n")?
             }
             std.sys.Stdio.write_out("Burger observer: six advancing streams shared stamp ${state.shared_stamp} ns; valid 360-beam scan and 200 ms of clock ticks during zero odometry twist after motion\n")?
             return true
@@ -89,13 +98,14 @@ pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
         let args = std.os.args()
         let verify_wheels = args.len() == 1 && args[0] == "--verify-wheels"
-        if !args.is_empty() && !verify_wheels {
-            std.sys.Stdio.eprintln("Usage: burger_observer [--verify-wheels] (isolated Burger simulator only)")
+        let verify_detour = args.len() == 1 && args[0] == "--verify-detour"
+        if !args.is_empty() && !verify_wheels && !verify_detour {
+            std.sys.Stdio.eprintln("Usage: burger_observer [--verify-wheels | --verify-detour] (isolated Burger simulator only)")
             return 2
         }
         try {
             provide { bros.dds.SharedLoopback(0, 2, 1) } {
-                if observe(verify_wheels)? { 0 } else { 1 }
+                if observe(verify_wheels, verify_detour)? { 0 } else { 1 }
             }
         } catch {
             bros.TransportError.Backend { message } => {
