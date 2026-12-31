@@ -793,13 +793,19 @@ the current count. A disconnect and a new match can cancel out in
 `current_count_change` while still increasing `total_count_change`.
 A take returns `None` when there are no new events.
 
+`subscription.publisher_count()` reads the current number of compatible
+publishers without polling or clearing changes. It uses `SubscriptionMatches`,
+available on all three DDS transports and both memory transports. A writer
+whose liveliness lease expires still counts until it unmatches.
+
 Call `Transport.poll()` to process DDS discovery before taking statuses. Shared
 and multi-peer transports also seed newly registered endpoints from the live
 discovery cache. Repeated SEDP announcements of a still-compatible GUID do not
 count again, even when its compatible QoS changes.
 
 The [matched probe](examples/typed_loopback/matched_probe.blood) verifies one
-match followed by one disconnect with a stock peer. Build it with
+match followed by one disconnect with a stock peer. In subscription mode it
+also checks the publisher count before taking each match event. Build it with
 `blood build typed_loopback.matched_probe.main -o .blood/matched-probe`.
 In a fresh stock Lyrical `--network none` container (domain 0, Fast DDS),
 mount the binary at `/matched-probe`. Run the probe as a subscription:
