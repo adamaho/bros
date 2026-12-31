@@ -9,8 +9,7 @@ priv struct GraphListOptions {
     spin_ns: u64,
     include_hidden: bool,
     show_types: bool,
-    count_services: bool,
-    count_actions: bool,
+    count: bool,
     peer_slots: Vec<u64>,
     local_slot: u64,
 }
@@ -36,10 +35,9 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
     let local_slot: Option<u64> = .None
     let include_hidden = false
     let show_types = false
-    let count_actions = false
-    let count_services = false
     let operand: Option<str> = .None
     let takes_operand = kind == .ServiceType || kind == .ServiceFind
+    let count = false
     let at: u64 = 0
     while at < args.len() {
         let flag = args[at]
@@ -49,9 +47,12 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
             "--include-hidden-topics" if kind == .Topic && !include_hidden => include_hidden = true,
             "--include-hidden-services" if (kind == .Service || kind == .ServiceType ||
                 kind == .ServiceFind) && !include_hidden => include_hidden = true,
-            "-c" | "--count-services" if kind == .ServiceFind && !count_services => count_services = true,
             "-t" | "--show-types" if (kind == .Topic || kind == .Service || kind == .Action) && !show_types => show_types = true,
-            "-c" | "--count-actions" if kind == .Action && !count_actions => count_actions = true,
+            "-c" if kind != .TopicQuery && kind != .ServiceType && !count => count = true,
+            "--count-topics" if kind == .Topic && !count => count = true,
+            "--count-services" if (kind == .Service || kind == .ServiceFind) && !count => count = true,
+            "--count-actions" if kind == .Action && !count => count = true,
+            "--count-nodes" if kind == .Node && !count => count = true,
             "--spin-time" if spin_ns.is_none() => {
                 let error = UsageError { message: "--spin-time requires seconds from 0 to ${MAX_GRAPH_SPIN_SECONDS}" }
                 if at == args.len() { fail error }
@@ -91,7 +92,7 @@ priv fn parse_graph_args(args: [str], kind: GraphListKind) -> (GraphListOptions,
         while peer_slots.contains(slot) { slot += 1 }
         slot
     }
-    (GraphListOptions { spin_ns: spin_ns ?? DEFAULT_GRAPH_SPIN_NS, include_hidden, show_types, count_services, count_actions,
+    (GraphListOptions { spin_ns: spin_ns ?? DEFAULT_GRAPH_SPIN_NS, include_hidden, show_types, count,
         peer_slots: move peer_slots, local_slot: local }, operand)
 }
 
@@ -147,13 +148,14 @@ priv fn discover_graph_endpoints(domain: u32, options: GraphListOptions, service
     reader.topic_endpoints()
 }
 
-priv fn format_graph_names_and_types(entries: Map<str, Vec<str>>, show_types: bool) -> str {
+priv fn format_graph_names_and_types(entries: Map<str, Vec<str>>, options: GraphListOptions) -> str {
+    if options.count { return "${entries.len()}\n" }
     let names = entries.keys_view().to_vec()
     names.sort()
     let output = ""
     for name in names {
         output.push(name)
-        if show_types {
+        if options.show_types {
             let types = entries.get(name) ?? []
             types.sort()
             output.push(" [${std.text.join(types, ", ")}]")
@@ -168,7 +170,15 @@ priv fn node_command(args: [str])
     fails { UsageError, bros.TransportError, std.sys.IoError } {
     let options = parse_node_list(args)?
     let domain = graph_list_domain(std.sys.Env.var("ROS_DOMAIN_ID"), options)?
-    let names = discover_node_names(domain, options)?
+    write_node_list(discover_node_names(domain, options)?, options)?
+}
+
+priv fn write_node_list(names: Vec<str>, options: GraphListOptions)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if options.count {
+        std.sys.Stdio.write_out("${names.len()}\n")?
+        return
+    }
     if names.is_empty() { return }
     for at in 1..names.len() {
         if names[at - 1] == names[at] {

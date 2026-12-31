@@ -78,13 +78,16 @@ wait "$reader"
 topics that have only subscribers. It prints one fully qualified topic name
 per line in lexical order. `-t` (`--show-types`) appends the sorted distinct
 types in brackets, for example `/odom [nav_msgs/msg/Odometry]`.
+`-c` (`--count-topics`) prints only the number of distinct visible topic
+names, even with `-t`.
 `--include-hidden-topics` includes topics with any component starting with
 `_`. DDS built-in topics, ROS graph announcements, and service request and
 reply channels are excluded.
 
 The command uses the same loopback discovery window and `ROS_DOMAIN_ID`,
 `--spin-time`, `--peer-slot`, and `--local-slot` settings as [node list](#list-nodes).
-Start the peers first. An empty result prints nothing and exits 0.
+Start the peers first. An empty result prints nothing in list mode or `0`
+in count mode and exits 0.
 Invalid arguments exit 2; transport and output errors exit 1.
 If a participant advertises more than 256 topic publications or more than
 256 topic subscriptions at once, the command reports the limit and exits 1.
@@ -151,7 +154,8 @@ geometry_msgs/msg/TwistStamped
 
 `service list` prints discovered service names in lexical order. `-t`
 (`--show-types`) appends the sorted distinct ROS types, for example
-`/map [nav_msgs/srv/GetMap]`.
+`/map [nav_msgs/srv/GetMap]`. `-c` (`--count-services`) prints only the
+number of distinct visible service names, even with `-t`.
 
 `service type NAME` matches a fully qualified service name and prints its
 distinct types in lexical order, one per line. It exits silently with status 1
@@ -224,10 +228,14 @@ mode and print `1` in count mode.
 (`-a`) includes hidden nodes whose basename starts with `_`. An underscore
 at the start of a namespace component alone does not hide a node. Duplicate
 names are printed once per advertised node and produce a warning on stderr.
+`-c` (`--count-nodes`) prints only the number of visible nodes. It counts
+each advertised node, including those that share a name, without the
+duplicate-name warning.
 
 `--spin-time` is the discovery window in seconds (default `5`, range
 `0`–`10`, fractions accepted). Zero performs one poll without waiting.
-If no visible nodes are discovered, the command exits 0 with no output.
+If no visible nodes are discovered, the command prints nothing in list mode
+or `0` in count mode and exits 0.
 Invalid arguments exit 2; transport and output errors exit 1.
 
 This is direct UDPv4 loopback discovery in `ROS_DOMAIN_ID`. Repeat
