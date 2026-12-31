@@ -15,6 +15,8 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic echo /cmd_vel geometry_msgs/msg/TwistStamped --once --field twist.angular.z
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --no-arr --peer-slot 1
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --field 'ranges.[0]' --peer-slot 1
+.blood/bros topic echo /map --discover-peers --once --field info.width
+.blood/bros topic echo /map --discover-peers --once --field 'data.[3407]' --local-slot 10
 .blood/bros topic echo /clock rosgraph_msgs/msg/Clock --once --field clock.nanosec --peer-slot 1
 .blood/bros topic echo /joint_states sensor_msgs/msg/JointState --once --field 'position.[0]' --peer-slot 1
 .blood/bros topic echo /joint_states sensor_msgs/msg/JointState --once --no-arr --peer-slot 1
@@ -24,7 +26,7 @@ blood build bros_cli.main -o .blood/bros
 Both commands accept
 `std_msgs/msg/String`, `geometry_msgs/msg/Twist`, and
 `geometry_msgs/msg/TwistStamped`. `echo` also accepts
-`nav_msgs/msg/Odometry`, `sensor_msgs/msg/LaserScan`,
+`nav_msgs/msg/Odometry`, `nav_msgs/msg/OccupancyGrid`, `sensor_msgs/msg/LaserScan`,
 `rosgraph_msgs/msg/Clock`, `sensor_msgs/msg/JointState`, and the
 [standard scalar messages](#publish-standard-scalar-messages). `pub` also
 accepts these scalars and requires a
