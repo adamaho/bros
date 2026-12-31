@@ -577,3 +577,25 @@ Coverage uses the unknown cells after the first scan. IoU compares each
 run against a replay of its own scans at true poses, so higher free-cell IoU
 can coexist with lower coverage. All 144 runs ended at zero twist without
 a collision veto or drive error. We kept the existing controller.
+
+### Rejected experiment: correcting each pose against the first scan
+
+We replayed ten exploration recordings twice, with identical scans and
+odometry. One replay integrated scans at the odometry poses. The other used
+`bros.localization.refine` against a frozen copy of the first scan's grid,
+with the surveyed spawn pad added only to that reference. It carried each
+accepted correction forward using relative odometry. Both replays used
+simulator poses only for scoring. The corrections never steered the robot.
+
+For each of the two obstacle placements above, we recorded one clean run
+and four noisy runs using the held-out encoder error pairs, stationary
+seed 101 and motion seed 541. Position RMS error increased in **all ten**
+replays. Occupied-cell IoU fell in eight. Even with clean odometry, the
+matcher introduced 15.2 mm RMS position error on the original layout and
+21.5 mm on the shifted layout. Occupied-cell IoU fell from 1.000 to 0.623
+and 0.333 respectively.
+
+Yaw RMS error improved in all four noisy shifted runs, but only two of
+those runs improved occupied-cell IoU. We kept full-pose correction out
+of the controller. The shifted clean capture ended with `NoGrowth`; all
+ten captures stopped at zero twist.
