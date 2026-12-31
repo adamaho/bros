@@ -1,0 +1,102 @@
+namespace bros.tf
+
+@derive(Copy)
+pub enum TransformError {
+    InvalidRotation,
+}
+
+/// The pose of a child frame in its parent frame, as in ROS TransformStamped.
+/// Maps child coordinates to parent coordinates: p_parent = R * p_child + t.
+/// Translation and point arithmetic use ordinary f64 operations without
+/// finiteness or overflow checks. Frame names and timestamps live outside this type.
+@derive(Copy)
+pub struct Transform {
+    priv translation: [f64; 3],
+    priv rotation: [f64; 4],
+}
+
+/// Takes the child origin in parent coordinates and the ROS quaternion [x, y, z, w].
+/// Uses tf2's strict |squared norm - 1| < 0.01 check, then normalizes the rotation.
+pub fn Transform.new(translation: [f64; 3], rotation_xyzw: [f64; 4]) -> Transform
+    fails { TransformError } {
+    let squared_norm = quaternion_squared_norm(rotation_xyzw)
+    if !((squared_norm - 1.0).abs() < 0.01) {
+        fail .InvalidRotation
+    }
+    Transform { translation: translation, rotation: unit_quaternion(rotation_xyzw, squared_norm) }
+}
+
+/// The child origin in parent coordinates.
+pub fn Transform.translation(transform: Transform) -> [f64; 3] {
+    transform.translation
+}
+
+/// The normalized rotation in ROS [x, y, z, w] order.
+pub fn Transform.rotation_xyzw(transform: Transform) -> [f64; 4] {
+    transform.rotation
+}
+
+/// Maps a point from the child frame into the parent frame.
+pub fn Transform.apply_point(transform: Transform, point_child: [f64; 3]) -> [f64; 3] {
+    let rotated = rotate(transform.rotation, point_child)
+    let t = transform.translation
+    [rotated[0] + t[0], rotated[1] + t[1], rotated[2] + t[2]]
+}
+
+/// Maps parent coordinates back to child coordinates.
+pub fn Transform.inverse(transform: Transform) -> Transform {
+    let q = transform.rotation
+    let t = transform.translation
+    let conjugate: [f64; 4] = [-q[0], -q[1], -q[2], q[3]]
+    Transform {
+        translation: rotate(conjugate, [-t[0], -t[1], -t[2]]),
+        rotation: conjugate,
+    }
+}
+
+/// Composes T_parent_from_middle * T_middle_from_child, applying the right
+/// transform first. The caller supplies transforms that share the middle frame.
+pub fn Transform.compose(parent_from_middle: Transform, middle_from_child: Transform) -> Transform {
+    let a = parent_from_middle.rotation
+    let b = middle_from_child.rotation
+    let product: [f64; 4] = [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+    Transform {
+        translation: parent_from_middle.apply_point(middle_from_child.translation),
+        rotation: unit_quaternion(product, quaternion_squared_norm(product)),
+    }
+}
+
+priv fn quaternion_squared_norm(q: [f64; 4]) -> f64 {
+    q[3] * q[3] + q[0] * q[0] + q[1] * q[1] + q[2] * q[2]
+}
+
+priv fn unit_quaternion(q: [f64; 4], squared_norm: f64) -> [f64; 4] {
+    let norm = squared_norm.sqrt()
+    [q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm]
+}
+
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn rotate(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    // For a unit quaternion (u, w), q * (v, 0) * conjugate(q) reduces to
+    // v + 2 * (w * (u × v) + u × (u × v)).
+    let u: [f64; 3] = [q[0], q[1], q[2]]
+    let uv = cross(u, v)
+    let uuv = cross(u, uv)
+    [
+        v[0] + 2.0 * (q[3] * uv[0] + uuv[0]),
+        v[1] + 2.0 * (q[3] * uv[1] + uuv[1]),
+        v[2] + 2.0 * (q[3] * uv[2] + uuv[2]),
+    ]
+}
