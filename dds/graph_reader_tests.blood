@@ -367,7 +367,7 @@ test "DDS joined graph discovery keeps topic and reliable graph traffic on one p
     }
 }
 
-test "DDS joined graph discovery reserves writer capacity for snapshots after the topic limit" {
+test "DDS joined graph discovery joins topics and service readers through retirement and lease expiry" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let domain: u32 = 203
         let remote = GRAPH_TEST_LOCAL
@@ -375,7 +375,72 @@ test "DDS joined graph discovery reserves writer capacity for snapshots after th
         let fd = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.discovery))?
         defer std.sys.Net.close_quiet(move fd)
         let cache = bros.graph.Cache.new()
-        let reader = GraphReader.open_node_topics(domain, 1, [0])?
+        let reader = GraphReader.open_node_endpoints(domain, 1, [0])?
+        defer reader.close(mut cache)
+        let local = reader.local
+        let meta = std.sys.SocketAddr.localhost(reader.slots.local.discovery)
+        let user = std.sys.SocketAddr.localhost(reader.slots.local.user)
+        let sedp = SharedSedp.new(remote, peer_ports.user)?
+        let request_id: [u8; 4] = [0, 0, 3, 4]
+        let reply_id: [u8; 4] = [0, 0, 4, 4]
+        let request_gid = bros.rmw_dds_common.msg.Gid { data: packet_guid(remote, request_id) }
+        let reply_gid = bros.rmw_dds_common.msg.Gid { data: packet_guid(remote, reply_id) }
+        let names = service_to_dds("/reset", "std_srvs/srv/Trigger")?
+        let request = sedp.announce_named(request_id, GRAPH_QOS, names.request.topic_name.clone(), names.request.type_name.clone())?
+        let reply = sedp.announce_named(reply_id, GRAPH_QOS, names.response.topic_name.clone(), names.response.type_name.clone())?
+        let topic = sedp.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rt/data", "std_msgs::msg::dds_::String_")?
+        let graph = sedp.announce_named(GRAPH_WRITER_ID, GRAPH_QOS, GRAPH_TOPIC.clone(), GRAPH_TYPE.clone())?
+        bros.udp.send(fd, meta, sedp.participant_packet(domain, 0, 1)?)?
+        for packet in sedp.packets(local, [graph, topic, request], .None, .None, 8192)? {
+            bros.udp.send(fd, meta, packet)?
+        }
+        let snapshot = graph_test_snapshot("endpoint_node")
+        snapshot.node_entities_info_seq[0].reader_gid_seq = [request_gid, reply_gid]
+        bros.udp.send(fd, user, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 1, snapshot.encode()?)?)?
+        reader.poll(mut cache)?
+        assert cache.publishers("endpoint_node", "/robot")[0].topic_name == "/data"
+        let servers = cache.service_servers("endpoint_node", "/robot")
+        assert servers.len() == 1 && servers[0].gid.data == request_gid.data
+        assert servers[0].topic_name == "/reset" && servers[0].type_name == "std_srvs/srv/Trigger"
+        assert cache.service_clients("endpoint_node", "/robot").is_empty()
+
+        let retired = sedp.dispose(request_id)?
+        for packet in sedp.packets(local, [reply, retired], .None, .None, 8192)? {
+            bros.udp.send(fd, meta, packet)?
+        }
+        reader.poll(mut cache)?
+        assert cache.service_servers("endpoint_node", "/robot").is_empty()
+        let clients = cache.service_clients("endpoint_node", "/robot")
+        assert clients.len() == 1 && clients[0].gid.data == reply_gid.data
+        assert clients[0].topic_name == "/reset" && clients[0].type_name == "std_srvs/srv/Trigger"
+        assert cache.subscriptions("endpoint_node", "/robot").is_empty()
+
+        let graph_retired = sedp.dispose(GRAPH_WRITER_ID)?
+        for packet in sedp.packets(local, [graph_retired], .None, .None, 8192)? {
+            bros.udp.send(fd, meta, packet)?
+        }
+        reader.poll(mut cache)?
+        assert cache.nodes().is_empty() && reader.topic_endpoints().len() == 2
+        assert cache.service_clients("endpoint_node", "/robot").is_empty()
+
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        reader.poll(mut cache)?
+        assert reader.topic_endpoints().is_empty()
+        cache.update_participant(snapshot)?
+        assert cache.service_clients("endpoint_node", "/robot").is_empty()
+        assert cache.publishers("endpoint_node", "/robot").is_empty()
+    }
+}
+
+test "DDS joined graph discovery reserves writer capacity for snapshots after the endpoint limit" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let domain: u32 = 203
+        let remote = GRAPH_TEST_LOCAL
+        let peer_ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+        let fd = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.discovery))?
+        defer std.sys.Net.close_quiet(move fd)
+        let cache = bros.graph.Cache.new()
+        let reader = GraphReader.open_node_endpoints(domain, 1, [0])?
         defer reader.close(mut cache)
         let local = reader.local
         let meta = std.sys.SocketAddr.localhost(reader.slots.local.discovery)
@@ -386,12 +451,14 @@ test "DDS joined graph discovery reserves writer capacity for snapshots after th
         let _ = session_test_datagram(fd)?
         let _ = session_test_datagram(fd)?
 
-        let topics: Vec<SedpSample> = []
-        for key in 1..=PEER_MAX_TOPIC_ENDPOINTS + 1 {
+        let endpoints: Vec<SedpSample> = [
+            sedp.announce_named(SAMPLE_WRITER_ID, GRAPH_QOS, "rr/resetReply", "std_srvs::srv::dds_::Trigger_Response_")?,
+        ]
+        for key in 1..=PEER_MAX_TOPIC_ENDPOINTS {
             let id: [u8; 4] = [1, (key / 256).to_u8(), (key % 256).to_u8(), 3]
-            topics.push(sedp.announce_named(id, GRAPH_QOS, "rt/topic$key", "std_msgs::msg::dds_::String_")?)
+            endpoints.push(sedp.announce_named(id, GRAPH_QOS, "rt/topic$key", "std_msgs::msg::dds_::String_")?)
         }
-        for packet in sedp.packets(local, topics, .None, .None, 8192)? {
+        for packet in sedp.packets(local, endpoints, .None, .None, 8192)? {
             bros.udp.send(fd, meta, packet)?
             reader.poll(mut cache)?
         }

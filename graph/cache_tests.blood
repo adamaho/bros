@@ -128,16 +128,51 @@ test "graph snapshot replacement, endpoint retirement and participant removal ar
     assert cache.publishers("original", "/").is_empty()
 }
 
-test "graph omits service endpoints and unsupported DDS types" {
+test "graph joins service readers by GID without counting service writers as topics" {
     let cache = Cache.new()
     let writer = fixture_gid(1, 2, 3)
-    cache.update_participant(fixture_snapshot(1, [fixture_node("server", "/", [], [writer])]))?
+    let request = fixture_gid(1, 2, 4)
+    let reply = fixture_gid(1, 3, 4)
+    let misplaced = fixture_gid(1, 4, 4)
+    let foreign = fixture_gid(2, 2, 4)
+    let request_type = "example::srv::dds_::Echo_Request_"
+    let reply_type = "example::srv::dds_::Echo_Response_"
+    let snapshot = fixture_snapshot(1, [
+        fixture_node("node", "/robot", [request, request, reply, foreign], [writer, misplaced]),
+        fixture_node("node", "/robot", [reply], []),
+        fixture_node("node", "/", [misplaced], []),
+    ])
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/topics", "std_msgs::msg::dds_::String_"))?
-    assert cache.publishers("server", "/").len() == 1
-    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rq/serviceRequest", "example::srv::dds_::Echo_Request_"))?
-    assert cache.publishers("server", "/").is_empty()
+    cache.update_endpoint(.Subscription, fixture_endpoint(request, "rq/serviceRequest", request_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(reply, "rr/serviceReply", reply_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(misplaced, "rq/serviceRequest", request_type))?
+    cache.update_endpoint(.Subscription, fixture_endpoint(foreign, "rq/serviceRequest", request_type))?
+    assert cache.service_servers("node", "/robot").is_empty()
+
+    cache.update_participant(snapshot)?
+    let servers = cache.service_servers("node", "/robot")
+    let clients = cache.service_clients("node", "/robot")
+    assert servers.len() == 1 && servers[0].gid.data == request.data
+    assert clients.len() == 1 && clients[0].gid.data == reply.data
+    assert servers[0].topic_name == "/service" && servers[0].type_name == "example/srv/Echo"
+    assert clients[0].topic_name == "/service" && clients[0].type_name == "example/srv/Echo"
+    assert cache.service_servers("node", "/")[0].gid.data == misplaced.data
+    assert cache.subscriptions("node", "/robot").is_empty()
+    assert cache.publishers("node", "/robot").len() == 1
+
+    cache.update_endpoint(.Publication, fixture_endpoint(writer, "rq/serviceRequest", request_type))?
+    assert cache.publishers("node", "/robot").is_empty()
+    assert cache.service_clients("node", "/robot").len() == 1
+    cache.update_endpoint(.Subscription, fixture_endpoint(request, "rr/serviceReply", request_type))?
+    assert cache.service_servers("node", "/robot").is_empty()
+    cache.update_endpoint(.Subscription, fixture_endpoint(reply, "rq/replacementRequest", request_type))?
+    assert cache.service_clients("node", "/robot").is_empty()
+    assert cache.service_servers("node", "/robot")[0].topic_name == "/replacement"
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/topics", "CustomDDS"))?
-    assert cache.publishers("server", "/").is_empty()
+    assert cache.publishers("node", "/robot").is_empty()
+    cache.remove_participant(snapshot.gid)
+    cache.update_participant(snapshot)?
+    assert cache.service_servers("node", "/robot").is_empty()
 }
 
 test "graph rejects oversized snapshots without replacing valid state" {
@@ -185,7 +220,22 @@ test "graph bounds participant and endpoint counts and can reuse freed records" 
     cache.update_endpoint(.Publication, fixture_endpoint(first, "rt/updated", "std_msgs::msg::dds_::String_"))?
     assert cache.publishers("node", "/")[0].topic_name == "/updated"
 
-    cache.remove_participant(fixture_gid(1, 1, 0xc1))
+    let participant = fixture_gid(1, 1, 0xc1)
+    let service_reader = fixture_gid(1, 0, 4)
+    cache.update_participant(fixture_snapshot(1, [fixture_node("node", "/", [service_reader], [first])]))?
+    let subscriptions = [fixture_endpoint(service_reader, "rq/echoRequest", "example::srv::dds_::Echo_Request_")]
+    let publications: Vec<bros.rtps.SedpEndpoint> = []
+    for id in 0..256 {
+        publications.push(fixture_endpoint(fixture_gid(1, id.to_u8(), 3), "rt/replacement", "std_msgs::msg::dds_::String_"))
+    }
+    assert (try cache.replace_participant_endpoints(participant, publications, subscriptions)).is_err()
+    assert cache.publishers("node", "/")[0].topic_name == "/updated"
+    assert cache.service_servers("node", "/").is_empty()
+    cache.replace_participant_endpoints(participant, [], subscriptions)?
+    assert cache.publishers("node", "/").is_empty()
+    assert cache.service_servers("node", "/")[0].gid.data == service_reader.data
+
+    cache.remove_participant(participant)
     cache.update_participant(extra)?
     cache.update_endpoint(.Publication, extra_endpoint)?
     cache.update_participant(fixture_snapshot(extra.gid.data[0], [fixture_node("extra", "/", [], [extra_writer])]))?

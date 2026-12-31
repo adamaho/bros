@@ -3,7 +3,7 @@ namespace bros.dds
 priv const GRAPH_READER_ID: [u8; 4] = [0, 0, 2, 4]
 
 @derive(Copy)
-priv enum GraphMetadata { Nodes, Topics, Services, NodeTopics }
+priv enum GraphMetadata { Nodes, Topics, Services, NodeTopics, NodeEndpoints }
 
 priv struct GraphReaderPeer {
     meta: std.sys.SocketAddr
@@ -18,7 +18,7 @@ priv struct GraphReaderPeer {
     next_sedp: u64
     sedp_count: u32
     ack_count: u32
-    topics_dirty: bool
+    endpoints_dirty: bool
 }
 
 /// A ROS graph observer with one DDS participant and one loopback socket pair.
@@ -64,6 +64,14 @@ pub fn GraphReader.open_node_topics(domain: u32, slot: u64, peer_slots: [u64]) -
     open_graph_reader(domain, slot, peer_slots, .NodeTopics)?
 }
 
+/// Join reliable node snapshots with topic and service metadata in the cache
+/// passed to `poll`. Keep at most 256 combined topic and service endpoints per
+/// direction and peer, separately from the reliable graph writers.
+pub fn GraphReader.open_node_endpoints(domain: u32, slot: u64, peer_slots: [u64]) -> GraphReader from {}
+    needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    open_graph_reader(domain, slot, peer_slots, .NodeEndpoints)?
+}
+
 /// Observe service endpoints without counting unrelated topics against capacity.
 pub fn GraphReader.open_services(domain: u32, slot: u64, peer_slots: [u64]) -> GraphReader from {}
     needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
@@ -84,7 +92,7 @@ priv fn open_graph_reader(domain: u32, slot: u64, peer_slots: [u64], metadata: G
             subscriptions: if metadata is .Nodes { .None } else { .Some(graph_reader_cursor(local, port, metadata, true)) },
             inbox: ReliableInbox.new_with_reader_id(GRAPH_QOS.depth, GRAPH_TYPE, GRAPH_READER_ID),
             snapshot_writer: .None, last_prefix: .None, retired_prefixes: [],
-            last_spdp: .None, next_spdp: 0, next_sedp: 0, sedp_count: 0, ack_count: 0, topics_dirty: false,
+            last_spdp: .None, next_spdp: 0, next_sedp: 0, sedp_count: 0, ack_count: 0, endpoints_dirty: false,
         })
     }
     let sockets = bind_loopback_primary(slots.local)?
@@ -118,10 +126,10 @@ pub fn GraphReader.poll(mut reader: GraphReader, mut cache: bros.graph.Cache)
             fail .Backend { message: "DDS $kind discovery capacity exhausted: more than $PEER_MAX_TOPIC_ENDPOINTS $kind $direction from one participant" }
         },
     }
-    if reader.metadata is .NodeTopics {
+    if joins_node_endpoints(reader.metadata) {
         let capacity_exhausted = false
         for peer in mut reader.peers {
-            if !peer.topics_dirty { continue }
+            if !peer.endpoints_dirty { continue }
             let .Some(prefix) = graph_reader_prefix(peer) else { continue }
             let publications = peer.discovery.matches.endpoints.view_of()
             let subscriptions = if peer.subscriptions is .Some(cursor) { cursor.endpoints() } else { [] }
@@ -131,14 +139,14 @@ pub fn GraphReader.poll(mut reader: GraphReader, mut cache: bros.graph.Cache)
                     continue
                 },
             }
-            peer.topics_dirty = false
+            peer.endpoints_dirty = false
         }
         if capacity_exhausted { fail .Backend { message: "DDS graph cache endpoint capacity exhausted" } }
     }
 }
 
 /// Remote DDS topic endpoints for the selected mode, including request and
-/// reply topics only when the reader was opened with `open_services`.
+/// reply topics in `open_services` and `open_node_endpoints` modes.
 pub fn GraphReader.topic_endpoints(reader: GraphReader) -> Vec<bros.rtps.SedpEndpoint> {
     let endpoints: Vec<bros.rtps.SedpEndpoint> = []
     if reader.metadata is .Nodes { return endpoints }
@@ -154,7 +162,11 @@ pub fn GraphReader.topic_endpoints(reader: GraphReader) -> Vec<bros.rtps.SedpEnd
 }
 
 priv fn reads_node_snapshots(metadata: GraphMetadata) -> bool {
-    metadata is .Nodes || metadata is .NodeTopics
+    metadata is .Nodes || joins_node_endpoints(metadata)
+}
+
+priv fn joins_node_endpoints(metadata: GraphMetadata) -> bool {
+    metadata is .NodeTopics || metadata is .NodeEndpoints
 }
 
 priv fn graph_reader_cursor(local: [u8; 12], peer_port: u16, metadata: GraphMetadata, publisher: bool) -> Peer {
@@ -251,7 +263,7 @@ priv fn clear_graph_reader_peer(mut peer: GraphReaderPeer, mut cache: bros.graph
     peer.snapshot_writer = .None
     peer.next_spdp = 0
     peer.next_sedp = 0
-    peer.topics_dirty = false
+    peer.endpoints_dirty = false
 }
 
 priv fn fresh_graph_reader_cursors(peer: GraphReaderPeer) -> (Peer, Option<Peer>) {
@@ -299,7 +311,7 @@ priv fn observe_graph_reader_meta(mut peer: GraphReaderPeer, prefix: [u8; 12], r
     let previous = graph_reader_prefix(peer)
     let last_sn = graph_reader_spdp_sn(peer)
     let refresh = false
-    let (replies, retired, topics_changed) = if peer.last_prefix != .Some(prefix) {
+    let (replies, retired, endpoints_changed) = if peer.last_prefix != .Some(prefix) {
         if previous.is_some() && peer.retired_prefixes.len() == SHARED_RETIRED_PREFIX_LIMIT { return [.None; 2] }
         let (candidate, subscriptions) = fresh_graph_reader_cursors(peer)
         let observed = observe_graph_reader_cursors(mut candidate, mut subscriptions, raw)?
@@ -333,7 +345,7 @@ priv fn observe_graph_reader_meta(mut peer: GraphReaderPeer, prefix: [u8; 12], r
     if reads_node_snapshots(peer.discovery.metadata) {
         reconcile_graph_reader_writers(mut peer, retired, graph_participant_gid(prefix), mut cache)
     }
-    if topics_changed && peer.discovery.metadata is .NodeTopics { peer.topics_dirty = true }
+    if endpoints_changed && joins_node_endpoints(peer.discovery.metadata) { peer.endpoints_dirty = true }
     for index in 0..replies.len() {
         if replies[index] is .Some(ack) {
             peer.ack_count = next_sedp_count(peer.ack_count)

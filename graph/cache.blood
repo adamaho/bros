@@ -19,8 +19,11 @@ pub struct EndpointInfo {
     pub type_name: str
 }
 
+@derive(Copy, Eq)
+priv enum EndpointRole { Publisher, Subscription, ServiceServer, ServiceClient }
+
 priv struct MatchedEndpoint {
-    kind: bros.rtps.SedpKind
+    role: EndpointRole
     info: EndpointInfo
 }
 
@@ -74,8 +77,8 @@ pub fn Cache.remove_participant(mut cache: Cache, participant: bros.rmw_dds_comm
     cache.endpoints.retain { matched => matched.info.gid.data[..12] != guid[..12] }
 }
 
-/// Insert or replace matched metadata. Non-ROS topics and unsupported DDS types
-/// do not contribute to the graph. Locators and QoS are not retained.
+/// Insert or replace matched metadata for ROS topics and service readers.
+/// Locators and QoS are not retained.
 pub fn Cache.update_endpoint(mut cache: Cache, kind: bros.rtps.SedpKind, endpoint: bros.rtps.SedpEndpoint)
     fails { std.Overflow } {
     let guid = endpoint.endpoint_guid
@@ -92,7 +95,7 @@ pub fn Cache.update_endpoint(mut cache: Cache, kind: bros.rtps.SedpKind, endpoin
     }
 }
 
-/// Replace the supported topic metadata for one participant without changing its nodes.
+/// Replace the supported endpoint metadata for one participant without changing its nodes.
 /// Supply the current SEDP matches, with one entry per endpoint GID.
 /// An oversized replacement leaves the previous metadata intact.
 pub fn Cache.replace_participant_endpoints(mut cache: Cache, participant: bros.rmw_dds_common.msg.Gid,
@@ -114,18 +117,23 @@ pub fn Cache.replace_participant_endpoints(mut cache: Cache, participant: bros.r
 }
 
 priv fn matched_endpoint(kind: bros.rtps.SedpKind, endpoint: bros.rtps.SedpEndpoint) -> Option<MatchedEndpoint> {
-    let guid = endpoint.endpoint_guid
+    let gid = bros.rmw_dds_common.msg.Gid { data: endpoint.endpoint_guid }
     let topic: Option<str> = try bros.dds.topic_from_dds(endpoint.topic_name)
-    let message_type: Option<str> = try bros.dds.type_from_dds(endpoint.type_name)
-    let .Some(topic_name) = move topic else { return .None }
-    let .Some(type_name) = move message_type else { return .None }
+    if move topic is .Some(topic_name) {
+        let message_type: Option<str> = try bros.dds.type_from_dds(endpoint.type_name)
+        let .Some(type_name) = move message_type else { return .None }
+        return .Some(MatchedEndpoint {
+            role: if kind is .Publication { .Publisher } else { .Subscription },
+            info: EndpointInfo { gid, topic_name: move topic_name, type_name: move type_name },
+        })
+    }
+    if kind is .Publication { return .None }
+    let service: Option<bros.dds.ParsedServiceEndpoint> = try bros.dds.service_from_dds(endpoint.topic_name, endpoint.type_name)
+    let .Some(parsed) = move service else { return .None }
+    let bros.dds.ParsedServiceEndpoint { service_name, service_type, direction } = move parsed
     .Some(MatchedEndpoint {
-        kind,
-        info: EndpointInfo {
-            gid: bros.rmw_dds_common.msg.Gid { data: guid },
-            topic_name: move topic_name,
-            type_name: move type_name,
-        },
+        role: if direction is .Request { .ServiceServer } else { .ServiceClient },
+        info: EndpointInfo { gid, topic_name: move service_name, type_name: move service_type },
     })
 }
 
@@ -150,7 +158,7 @@ pub fn Cache.nodes(cache: Cache) -> Vec<NodeInfo> {
 
 /// Matched writers for all nodes with this exact name and namespace, once per GID.
 pub fn Cache.publishers(cache: Cache, name: str, node_namespace: str) -> Vec<EndpointInfo> {
-    endpoints_by_node(cache, name, node_namespace, .Publication)
+    endpoints_by_node(cache, name, node_namespace, .Publisher)
 }
 
 /// Matched readers for all nodes with this exact name and namespace, once per GID.
@@ -158,10 +166,22 @@ pub fn Cache.subscriptions(cache: Cache, name: str, node_namespace: str) -> Vec<
     endpoints_by_node(cache, name, node_namespace, .Subscription)
 }
 
-priv fn endpoints_by_node(cache: Cache, name: str, node_namespace: str, kind: bros.rtps.SedpKind) -> Vec<EndpointInfo> {
+/// Matched request readers for this node, once per GID. `topic_name` and
+/// `type_name` hold the ROS service name and type.
+pub fn Cache.service_servers(cache: Cache, name: str, node_namespace: str) -> Vec<EndpointInfo> {
+    endpoints_by_node(cache, name, node_namespace, .ServiceServer)
+}
+
+/// Matched response readers for this node, once per GID. `topic_name` and
+/// `type_name` hold the ROS service name and type.
+pub fn Cache.service_clients(cache: Cache, name: str, node_namespace: str) -> Vec<EndpointInfo> {
+    endpoints_by_node(cache, name, node_namespace, .ServiceClient)
+}
+
+priv fn endpoints_by_node(cache: Cache, name: str, node_namespace: str, role: EndpointRole) -> Vec<EndpointInfo> {
     let endpoints: Vec<EndpointInfo> = []
     for matched in cache.endpoints {
-        if (matched.kind is .Publication) != (kind is .Publication) { continue }
+        if matched.role != role { continue }
         if (cache.participants.any { snapshot => snapshot_has_endpoint(snapshot, name, node_namespace, matched) }) {
             endpoints.push(matched.info.clone())
         }
@@ -176,7 +196,7 @@ priv fn snapshot_has_endpoint(
     if snapshot.gid.data[..12] != guid[..12] { return false }
     for node in snapshot.node_entities_info_seq {
         if node.node_name != name || node.node_namespace != node_namespace { continue }
-        let gids = if matched.kind is .Publication { node.writer_gid_seq.view_of() } else { node.reader_gid_seq.view_of() }
+        let gids = if matched.role is .Publisher { node.writer_gid_seq.view_of() } else { node.reader_gid_seq.view_of() }
         for gid in gids {
             if gid.data == guid { return true }
         }
