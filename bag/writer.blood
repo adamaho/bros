@@ -8,6 +8,11 @@ priv const QOS_VALUE: str = "[]"
 priv const RECORD_HEADER_BYTES: u64 = 9
 priv const MESSAGE_HEADER_FIELDS_BYTES: u64 = 22
 priv const MESSAGE_HEADER_BYTES: u64 = RECORD_HEADER_BYTES + MESSAGE_HEADER_FIELDS_BYTES
+priv const CHUNK_HEADER_BYTES: u64 = RECORD_HEADER_BYTES + 40
+priv const MESSAGE_INDEX_HEADER_BYTES: u64 = RECORD_HEADER_BYTES + 6
+priv const MESSAGE_INDEX_ENTRY_BYTES: u64 = 16
+priv const CHUNK_INDEX_FIXED_BYTES: u64 = RECORD_HEADER_BYTES + 64
+priv const CHUNK_INDEX_ENTRY_BYTES: u64 = 10
 // DataEnd, Statistics (before the channel counts), Footer and trailing magic.
 priv const TRAILER_BYTES: u64 = 13 + 55 + 29 + 8
 
@@ -71,19 +76,48 @@ pub struct Writer {
     priv schema_count: u16,
     priv counts: Map<u16, u64>,
     priv max_message_bytes: u64,
-    priv data_limit: u64,
-    priv trailer_bytes: u64,
+    priv max_file_bytes: u64,
+    // Complete file size if finished now, including all pending data and indexes.
+    priv file_size: u64,
     priv offset: u64,
     priv message_count: u64,
     priv start_time: u64,
     priv end_time: u64,
     priv poisoned: bool,
+    priv index: Index,
+}
+
+priv struct Index {
+    priv max_chunk_bytes: u64,
+    priv records: std.bytes.Bytes,
+    priv message_indexes: Map<u16, std.bytes.Bytes>,
+    priv summary: std.bytes.Bytes,
+    priv chunk_count: u32,
+    priv start_time: u64,
+    priv end_time: u64,
 }
 
 /// Start a standalone, uncompressed ROS 2 MCAP file at offset zero of Sink.
 /// Schemas and channels are validated before writing and fixed for the file.
 /// Use the same sink for every operation on this writer, with no interleaved writes.
 pub fn Writer.open(schemas: [Schema], channels: [Channel], limits: Limits) -> Writer
+    needs { Sink } fails { Error } {
+    open(schemas, channels, limits, 0)?
+}
+
+/// Start an indexed MCAP file. The chunk limit counts complete encoded Message
+/// records (31 bytes of framing each plus CDR); use 31 through u32.MAX bytes.
+/// Messages stay in append order on disk. Indexes allow readers to seek and
+/// play in receive (log) timestamp order.
+pub fn Writer.open_indexed(schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_bytes: u64) -> Writer
+    needs { Sink } fails { Error } {
+    if max_chunk_bytes < MESSAGE_HEADER_BYTES { fail .MessageLimit }
+    // This bound also keeps each channel's encoded index entries within u32.
+    if max_chunk_bytes > std.u32.MAX.to_u64() { fail .FieldTooLong }
+    open(schemas, channels, limits, max_chunk_bytes)?
+}
+
+priv fn open(schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_bytes: u64) -> Writer
     needs { Sink } fails { Error } {
     let schema_ids = Set.new<u16>()
     let definition_bytes: u64 = 0
@@ -121,26 +155,40 @@ pub fn Writer.open(schemas: [Schema], channels: [Channel], limits: Limits) -> Wr
     let definitions = std.bytes.Bytes.with_capacity(definition_bytes)
     for schema in schemas { write_schema(mut definitions, schema) }
     for channel in channels { write_channel(mut definitions, channel) }
+    let max_message_bytes = if max_chunk_bytes == 0 {
+        limits.max_message_bytes
+    } else {
+        std.num.min(limits.max_message_bytes, max_chunk_bytes - MESSAGE_HEADER_BYTES)
+    }
     emit(prefix)?
     if !definitions.is_empty() { emit(definitions)? }
     Writer {
         definitions,
         schema_count: schema_ids.len().to_u16(),
         counts,
-        max_message_bytes: limits.max_message_bytes,
-        data_limit: limits.max_file_bytes - trailer_bytes,
-        trailer_bytes,
+        max_message_bytes,
+        max_file_bytes: limits.max_file_bytes,
+        file_size: offset + trailer_bytes,
         offset,
         message_count: 0,
         start_time: std.u64.MAX,
         end_time: 0,
         poisoned: false,
+        index: Index {
+            max_chunk_bytes,
+            records: std.bytes.Bytes.new(),
+            message_indexes: Map.new(),
+            summary: std.bytes.Bytes.new(),
+            chunk_count: 0,
+            start_time: std.u64.MAX,
+            end_time: 0,
+        },
     }
 }
 
-/// Append pre-serialized CDR in call order, without retaining or copying the
-/// payload. Rejected inputs do not change the file. If the sink fails, discard
-/// its output; the writer will reject subsequent calls.
+/// Append pre-serialized CDR in call order. The unchunked writer does not copy
+/// payloads; the indexed writer buffers one chunk. Rejected inputs do not
+/// change the file. If the sink fails, discard its output.
 pub fn Writer.append(mut writer: Writer, message: bros.bag.mcap.Message)
     needs { Sink } fails { Error } {
     if writer.poisoned { fail .Poisoned }
@@ -148,34 +196,126 @@ pub fn Writer.append(mut writer: Writer, message: bros.bag.mcap.Message)
         fail .UnknownChannel { id: message.channel_id }
     }
     if message.data.len() > writer.max_message_bytes { fail .MessageLimit }
-    let remaining = writer.data_limit - writer.offset
+    let remaining = writer.max_file_bytes - writer.file_size
     if remaining < MESSAGE_HEADER_BYTES || message.data.len() > remaining - MESSAGE_HEADER_BYTES {
         fail .FileLimit
     }
 
-    let header = std.bytes.Bytes.with_capacity(MESSAGE_HEADER_BYTES)
-    header.push_byte(0x05)
-    header.push_u64_le(MESSAGE_HEADER_FIELDS_BYTES + message.data.len())
-    header.push_u16_le(message.channel_id)
-    header.push_u32_le(message.sequence)
-    header.push_u64_le(message.log_time_ns)
-    header.push_u64_le(message.publish_time_ns)
-    writer.poisoned = true
-    emit(header)?
-    if !message.data.is_empty() { emit(message.data)? }
-    writer.poisoned = false
-    writer.offset += MESSAGE_HEADER_BYTES + message.data.len()
+    let size = MESSAGE_HEADER_BYTES + message.data.len()
+    if writer.index.max_chunk_bytes == 0 {
+        let header = std.bytes.Bytes.with_capacity(MESSAGE_HEADER_BYTES)
+        write_message_header(mut header, message)
+        writer.poisoned = true
+        emit(header)?
+        if !message.data.is_empty() { emit(message.data)? }
+        writer.poisoned = false
+        writer.offset += size
+        writer.file_size += size
+    } else {
+        append_indexed(mut writer, message, size, remaining)?
+    }
     writer.counts.insert(message.channel_id, count + 1)
     writer.message_count += 1
     writer.start_time = std.num.min(writer.start_time, message.log_time_ns)
     writer.end_time = std.num.max(writer.end_time, message.log_time_ns)
 }
 
+priv fn write_message_header(mut out: std.bytes.Bytes, message: bros.bag.mcap.Message) {
+    out.push_byte(0x05)
+    out.push_u64_le(MESSAGE_HEADER_FIELDS_BYTES + message.data.len())
+    out.push_u16_le(message.channel_id)
+    out.push_u32_le(message.sequence)
+    out.push_u64_le(message.log_time_ns)
+    out.push_u64_le(message.publish_time_ns)
+}
+
+priv fn append_indexed(mut writer: Writer, message: bros.bag.mcap.Message, size: u64, remaining: u64)
+    needs { Sink } fails { Error } {
+    let pending = writer.index.records.len()
+    let new_chunk = pending == 0 || size > writer.index.max_chunk_bytes - pending
+    let new_channel = new_chunk || !writer.index.message_indexes.contains(message.channel_id)
+    let extra = MESSAGE_INDEX_ENTRY_BYTES
+        + (if new_channel { MESSAGE_INDEX_HEADER_BYTES + CHUNK_INDEX_ENTRY_BYTES } else { 0 })
+        + (if new_chunk { CHUNK_HEADER_BYTES + CHUNK_INDEX_FIXED_BYTES } else { 0 })
+    if extra > remaining - size || (new_chunk && writer.index.chunk_count == std.u32.MAX) {
+        fail .FileLimit
+    }
+    // Only flush after verifying the next message and all its index overhead.
+    if new_chunk {
+        flush_chunk(mut writer)?
+        writer.index.chunk_count += 1
+    }
+    let index = writer.index.message_indexes.ensure(message.channel_id, std.bytes.Bytes.new())
+    let offset = writer.index.records.len()
+    writer.index.message_indexes.with_value_mut(index, |mut entries: std.bytes.Bytes| {
+        entries.push_u64_le(message.log_time_ns)
+        entries.push_u64_le(offset)
+    })
+    write_message_header(mut writer.index.records, message)
+    writer.index.records.push_bytes(message.data)
+    writer.index.start_time = std.num.min(writer.index.start_time, message.log_time_ns)
+    writer.index.end_time = std.num.max(writer.index.end_time, message.log_time_ns)
+    writer.file_size += size + extra
+}
+
+priv fn flush_chunk(mut writer: Writer) needs { Sink } fails { Error } {
+    let size = writer.index.records.len()
+    if size == 0 { return }
+    let out = std.bytes.Bytes.with_capacity(CHUNK_HEADER_BYTES)
+    out.push_byte(0x06)
+    out.push_u64_le(CHUNK_HEADER_BYTES - RECORD_HEADER_BYTES + size)
+    out.push_u64_le(writer.index.start_time)
+    out.push_u64_le(writer.index.end_time)
+    out.push_u64_le(size)
+    out.push_u32_le(0) // No chunk CRC.
+    write_string(mut out, "") // No compression.
+    out.push_u64_le(size)
+    writer.poisoned = true
+    emit(out)?
+    emit(writer.index.records)?
+
+    let chunk_length = CHUNK_HEADER_BYTES + size
+    let index_start = writer.offset + chunk_length
+    let offset = index_start
+    let summary = start_record(mut writer.index.summary, 0x08)
+    writer.index.summary.push_u64_le(writer.index.start_time)
+    writer.index.summary.push_u64_le(writer.index.end_time)
+    writer.index.summary.push_u64_le(writer.offset)
+    writer.index.summary.push_u64_le(chunk_length)
+    writer.index.summary.push_u32_le((writer.index.message_indexes.len() * CHUNK_INDEX_ENTRY_BYTES).to_u32())
+    for i in 0..writer.index.message_indexes.len() {
+        let channel = writer.index.message_indexes.keys_view()[i]
+        let entries = writer.index.message_indexes.values_view()[i]
+        out.clear()
+        out.push_byte(0x07)
+        out.push_u64_le(MESSAGE_INDEX_HEADER_BYTES - RECORD_HEADER_BYTES + entries.len())
+        out.push_u16_le(channel)
+        out.push_u32_le(entries.len().to_u32())
+        emit(out)?
+        emit(entries)?
+        writer.index.summary.push_u16_le(channel)
+        writer.index.summary.push_u64_le(offset)
+        offset += out.len() + entries.len()
+    }
+    writer.index.summary.push_u64_le(offset - index_start)
+    write_string(mut writer.index.summary, "")
+    writer.index.summary.push_u64_le(size)
+    writer.index.summary.push_u64_le(size)
+    end_record(mut writer.index.summary, summary)
+
+    writer.offset = offset
+    writer.index.records.clear()
+    writer.index.message_indexes.clear()
+    writer.index.start_time = std.u64.MAX
+    writer.index.end_time = 0
+    writer.poisoned = false
+}
+
 /// Finish a file and return its size. The sink owner handles flush and close.
-/// The summary repeats definitions and includes statistics. Playback scans in
-/// file order; the writer emits no chunks, indexes or CRCs.
+/// The summary repeats definitions and includes statistics and any chunk indexes.
 pub fn Writer.finish(move writer: Writer) -> u64 needs { Sink } fails { Error } {
     if writer.poisoned { fail .Poisoned }
+    flush_chunk(mut writer)?
     let out = std.bytes.Bytes.new()
     let data_end = start_record(mut out, 0x0f)
     out.push_u32_le(0) // No data section CRC.
@@ -190,7 +330,7 @@ pub fn Writer.finish(move writer: Writer) -> u64 needs { Sink } fails { Error } 
     out.push_u32_le(writer.counts.len().to_u32())
     out.push_u32_le(0) // Attachments.
     out.push_u32_le(0) // Metadata records.
-    out.push_u32_le(0) // Chunks.
+    out.push_u32_le(writer.index.chunk_count)
     out.push_u64_le(if writer.message_count == 0 { 0 } else { writer.start_time })
     out.push_u64_le(writer.end_time)
     out.push_u32_le((writer.counts.len() * 10).to_u32())
@@ -199,6 +339,11 @@ pub fn Writer.finish(move writer: Writer) -> u64 needs { Sink } fails { Error } 
         out.push_u64_le(count)
     }
     end_record(mut out, statistics)
+    if !writer.index.summary.is_empty() {
+        emit(out)?
+        emit(writer.index.summary)?
+        out.clear()
+    }
 
     let footer = start_record(mut out, 0x02)
     out.push_u64_le(summary_start)
@@ -207,7 +352,7 @@ pub fn Writer.finish(move writer: Writer) -> u64 needs { Sink } fails { Error } 
     end_record(mut out, footer)
     out.push_bytes(MAGIC)
     emit(out)?
-    writer.offset + writer.trailer_bytes
+    writer.file_size
 }
 
 priv fn emit(bytes: [u8]) needs { Sink } fails { Error } {

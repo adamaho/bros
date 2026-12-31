@@ -182,3 +182,127 @@ test "MCAP streaming writer stops after a partial write in a payload or the trai
         assert PartialOutput.bytes().view_of() == complete.view_of()[..trailer_limit]
     }
 }
+
+test "MCAP indexed writer emits bounded chunks and both index kinds without reordering messages" {
+    let schemas = [string_schema()]
+    let channels = [
+        Channel { id: 24, schema_id: 11, topic: "/mcap_string" },
+        Channel { id: 30, schema_id: 11, topic: "/other" },
+    ]
+    let data = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "indexed" })?
+    let first = bros.bag.mcap.Message {
+        channel_id: 24, sequence: 1, log_time_ns: 300, publish_time_ns: 80, data,
+    }
+    let messages = [
+        first.clone(),
+        bros.bag.mcap.Message { channel_id: 30, log_time_ns: 100, ..first.clone() },
+        bros.bag.mcap.Message { sequence: 2, log_time_ns: 125, ..first.clone() },
+        bros.bag.mcap.Message { sequence: 3, log_time_ns: 150, ..first.clone() },
+    ]
+    let msg_bytes = 31 + first.data.len()
+    provide { MemorySink } {
+        let writer = Writer.open_indexed(schemas, channels, Limits.default(), 3 * msg_bytes)?
+        let definitions_size = writer.definitions.len()
+        for message in messages { writer.append(message)? }
+        let size = Writer.finish(move writer)?
+        let bytes = MemoryOutput.take()
+        assert bytes.len() == size
+        let bag = bros.bag.mcap.read(bytes)?
+        assert bag.messages.len() == 4
+        for i in 0..messages.len() {
+            assert bag.messages[i].channel_id == messages[i].channel_id
+            assert bag.messages[i].sequence == messages[i].sequence
+            assert bag.messages[i].log_time_ns == messages[i].log_time_ns
+            assert bag.messages[i].publish_time_ns == messages[i].publish_time_ns
+            assert bros.std_msgs.msg.String.decode(bag.messages[i].data)?.data == "indexed"
+        }
+
+        let footer = bytes.len() - 37
+        let summary = std.bytes.load_u64_le(bytes, footer + 9)
+        let statistics = summary + definitions_size
+        assert bytes[statistics] == 0x0b
+        assert std.bytes.load_u32_le(bytes, statistics + 31) == 2
+        let chunk_index = statistics + 75
+        assert bytes[chunk_index] == 0x08
+        let chunk = std.bytes.load_u64_le(bytes, chunk_index + 25)
+        assert bytes[chunk] == 0x06
+        assert std.bytes.load_u64_le(bytes, chunk + 25) == 3 * msg_bytes
+        let message_index = chunk + 49 + 3 * msg_bytes
+        assert bytes[message_index] == 0x07
+        assert std.bytes.load_u16_le(bytes, message_index + 9) == 24
+        assert std.bytes.load_u32_le(bytes, message_index + 11) == 32
+        assert bytes[message_index + 47] == 0x07
+        let next_index = chunk_index + 93
+        assert bytes[next_index] == 0x08
+        let next_chunk = std.bytes.load_u64_le(bytes, next_index + 25)
+        assert next_chunk == message_index + 47 + 31
+        assert std.bytes.load_u64_le(bytes, next_chunk + 25) == msg_bytes
+        assert next_index + 83 == footer
+    }
+}
+
+test "MCAP indexed writer reserves pending chunks and indexes before accepting messages" {
+    let schemas = [string_schema()]
+    let channels = [
+        Channel { id: 24, schema_id: 11, topic: "/mcap_string" },
+        Channel { id: 30, schema_id: 11, topic: "/other" },
+    ]
+    let first = bros.bag.mcap.Message { channel_id: 24, sequence: 1, log_time_ns: 30, publish_time_ns: 10, data: [] }
+    let unchunked_empty = write(schemas, channels, [])?
+    let first_size = unchunked_empty.len() + 49 + 31 + 31 + 83
+    let same_channel_size = first_size + 31 + 16
+    let limits = Limits { max_file_bytes: same_channel_size, max_message_bytes: 1, ..Limits.default() }
+    provide { MemorySink } {
+        assert (try Writer.open_indexed(schemas, channels, limits, 30)) is .Err(Error.MessageLimit)
+        assert (try Writer.open_indexed(schemas, channels, limits, std.u32.MAX.to_u64() + 1)) is .Err(Error.FieldTooLong)
+        assert (try Writer.open_indexed(schemas, channels, Limits { max_definition_bytes: 1, ..limits }, 31))
+            is .Err(Error.DefinitionLimit)
+        assert MemoryOutput.take().is_empty()
+
+        let writer = Writer.open_indexed(schemas, channels, limits, 62)?
+        writer.append(first)?
+        assert (try writer.append(bros.bag.mcap.Message { channel_id: 30, ..first.clone() })) is .Err(Error.FileLimit)
+        writer.append(first)?
+        assert (try writer.append(first)) is .Err(Error.FileLimit)
+        assert Writer.finish(move writer)? == same_channel_size
+        let bytes = MemoryOutput.take()
+        assert bytes.len() == same_channel_size
+        assert bros.bag.mcap.read(bytes)?.messages.len() == 2
+
+        let writer = Writer.open_indexed(schemas, channels, Limits { max_file_bytes: first_size - 1, ..limits }, 31)?
+        assert (try writer.append(bros.bag.mcap.Message { channel_id: 2, ..first.clone() }))
+            is .Err(Error.UnknownChannel { id: 2 })
+        assert (try writer.append(bros.bag.mcap.Message { data: [0, 0], ..first.clone() })) is .Err(Error.MessageLimit)
+        assert (try writer.append(bros.bag.mcap.Message { data: [0], ..first.clone() })) is .Err(Error.MessageLimit)
+        assert (try writer.append(first)) is .Err(Error.FileLimit)
+        assert Writer.finish(move writer)? == unchunked_empty.len()
+        assert MemoryOutput.take() == unchunked_empty
+    }
+}
+
+test "MCAP indexed writer leaves its pending chunk intact on rejection and poisons on partial index writes" {
+    let schemas = [string_schema()]
+    let channels = [Channel { id: 24, schema_id: 11, topic: "/mcap_string" }]
+    let message = bros.bag.mcap.Message { channel_id: 24, sequence: 1, log_time_ns: 20, publish_time_ns: 15, data: [] }
+    let empty = write(schemas, channels, [])?
+    let prefix_size = std.bytes.load_u64_le(empty, empty.len() - 37 + 9) - 13
+    let index_limit = prefix_size + 49 + 31 + 15 + 1
+    provide { FailOnceAfter(index_limit) } {
+        let writer = Writer.open_indexed(schemas, channels, Limits.default(), 31)?
+        writer.append(message)?
+        assert PartialOutput.bytes().len() == prefix_size
+        assert (try writer.append(message)) is .Err(Error.SinkFailure { cause }) && cause.kind is .BrokenPipe
+        assert (try writer.append(message)) is .Err(Error.Poisoned)
+        assert (try Writer.finish(move writer)) is .Err(Error.Poisoned)
+        assert PartialOutput.bytes().len() == index_limit
+    }
+    let limits = Limits { max_file_bytes: empty.len() + 49 + 31 + 31 + 83, ..Limits.default() }
+    provide { FailOnceAfter(index_limit) } {
+        let writer = Writer.open_indexed(schemas, channels, limits, 31)?
+        writer.append(message)?
+        assert (try writer.append(message)) is .Err(Error.FileLimit)
+        assert PartialOutput.bytes().len() == prefix_size
+        assert (try Writer.finish(move writer)) is .Err(Error.SinkFailure { cause }) && cause.kind is .BrokenPipe
+        assert PartialOutput.bytes().len() == index_limit
+    }
+}

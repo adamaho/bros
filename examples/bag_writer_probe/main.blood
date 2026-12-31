@@ -1,6 +1,6 @@
 namespace bag_writer_probe
 
-pub fn main() fails { bros.bag.writer.Error, std.Malformed, std.Overflow } {
+pub fn main() fails { bros.bag.writer.Error, bros.NameError, bros.TransportError, std.sys.IoError, std.Malformed, std.Overflow } {
     let schemas = [
         bros.bag.writer.Schema { id: 1, name: bros.std_msgs.msg.String.type_name(), definition: "string data\n" },
         bros.bag.ros2msg.clock(2),
@@ -10,19 +10,63 @@ pub fn main() fails { bros.bag.writer.Error, std.Malformed, std.Overflow } {
         bros.bag.writer.Channel { id: 2, schema_id: 2, topic: "/clock" },
     ]
     provide { std.sys.Host } {
+        let mode = std.sys.Env.arg(0)
+        if mode == .Some("--observe") {
+            provide { bros.dds.MultiLoopback(0, 1, [0, 2]) } {
+                observe()?
+            }
+            return
+        }
         provide { bros.bag.writer.Sink.Stdout } {
-            let writer = bros.bag.writer.Writer.open(schemas, channels, bros.bag.writer.Limits.default())?
-            let text = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "blood mcap" })?
-            writer.append(bros.bag.mcap.Message {
-                channel_id: 1, sequence: 1, log_time_ns: 1_000_000_000, publish_time_ns: 999_000_000, data: text,
-            })?
+            let indexed = mode == .Some("--indexed")
+            let limits = bros.bag.writer.Limits.default()
+            let writer = if indexed {
+                bros.bag.writer.Writer.open_indexed(schemas, channels, limits, 100)?
+            } else {
+                bros.bag.writer.Writer.open(schemas, channels, limits)?
+            }
+            if indexed {
+                append_string(mut writer, 1, 3_000_000_000, 1_000_000_000, "late")?
+            } else {
+                append_string(mut writer, 1, 1_000_000_000, 999_000_000, "blood mcap")?
+            }
             let clock = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
                 clock: bros.builtin_interfaces.msg.Time { sec: 42, nanosec: 123_000_000 },
             })?
             writer.append(bros.bag.mcap.Message {
                 channel_id: 2, sequence: 1, log_time_ns: 1_500_000_000, publish_time_ns: 1_499_000_000, data: clock,
             })?
+            if indexed {
+                append_string(mut writer, 2, 2_000_000_000, 1_750_000_000, "early")?
+                append_string(mut writer, 3, 2_500_000_000, 2_250_000_000, "middle")?
+            }
             let _size = bros.bag.writer.Writer.finish(move writer)?
         }
     }
+}
+
+priv fn append_string(mut writer: bros.bag.writer.Writer, sequence: u32, received: u64, sent: u64, text: str)
+    needs { bros.bag.writer.Sink } fails { bros.bag.writer.Error, std.Malformed, std.Overflow } {
+    let data = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: text.clone() })?
+    writer.append(bros.bag.mcap.Message {
+        channel_id: 1, sequence, log_time_ns: received, publish_time_ns: sent, data,
+    })?
+}
+
+priv fn observe() needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.sys.IoError, std.Malformed } {
+    let node = bros.Node.new("bag_writer_probe_observer", "/")?
+    let sub = node.create_subscription<bros.std_msgs.msg.String>("/mcap_string", bros.QoS.default())?
+    defer sub.destroy()?
+    let timer = std.time.Timer.start()
+    let received: u64 = 0
+    while received < 3 && timer.elapsed_ms() < 15_000 {
+        if sub.take()? is .Some(sample) {
+            std.sys.Stdio.write_out(std.bytes.of_str("${sample.data}\n"))?
+            received += 1
+        } else {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    if received < 3 { fail std.sys.io(.TimedOut, "/mcap_string") }
 }

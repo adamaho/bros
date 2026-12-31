@@ -12,8 +12,8 @@
    the ROS topic name.
 3. Append each `bros.bag.mcap.Message` with its channel ID, timestamps in
    nanoseconds, and serialized CDR (including encapsulation). Messages are
-   emitted in append order. The writer retains definitions and statistics,
-   not the payloads.
+   emitted in append order. `Writer.open` retains definitions and statistics
+   without buffering the payloads.
 4. Call `Writer.finish(move writer)` to write the trailer and return the
    complete byte count. The sink owner handles any flush or close. Discard the
    partial file on `Error.SinkFailure`, which includes the underlying I/O error.
@@ -27,6 +27,20 @@ leaves the writer usable. For callers who already have all messages in memory,
 The ROS 2 profile uses `ros2msg` schemas, `cdr` channels, and an empty offered
 QoS sequence. The file includes a summary with schema and channel definitions
 and per-channel counts. Playback scans uncompressed records in file order.
+
+## Indexed playback
+
+Use `Writer.open_indexed(schemas, channels, limits, max_chunk_bytes)` with the
+same sink, `append`, and `finish` calls. This writes uncompressed chunks in
+append order and adds Message Index and Chunk Index records, so stock ROS 2
+can play the messages in receive (`log_time_ns`) order.
+
+Set `max_chunk_bytes` to a value from 31 through `u32.MAX`. It counts the
+31-byte MCAP Message framing plus the CDR bytes of each message in the
+chunk. The writer starts a new chunk before exceeding the bound and returns
+`Error.MessageLimit` if a single encoded Message cannot fit. It buffers one
+chunk and its message indexes, plus the chunk indexes for the summary.
+`max_file_bytes` includes all pending chunks and indexes.
 
 ## Check stock Lyrical interoperability
 
@@ -61,3 +75,28 @@ docker run --rm --init --pull never --network none \
 
 `ros2 bag info` should report two messages, one on `/mcap_string`
 (`std_msgs/msg/String`) and one on `/clock` (`rosgraph_msgs/msg/Clock`).
+
+To check receive order across chunks, generate the indexed variant and use
+the same Blood probe as a subscriber:
+
+```sh
+.blood/bag-writer-probe --indexed > .blood/writer-probe-indexed.mcap
+docker run --rm --init --pull never --network none \
+  -v "$PWD/.blood/writer-probe-indexed.mcap:/probe.mcap:ro" \
+  -v "$PWD/.blood/bag-writer-probe:/probe:ro" \
+  ros:lyrical-ros-base bash -ec '
+    set -o pipefail
+    export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+    ros2 bag info /probe.mcap 2>&1 | tee /tmp/info
+    grep -Eq "^Messages:[[:space:]]+4$" /tmp/info
+    grep -Fq "Topic: /mcap_string | Type: std_msgs/msg/String | Count: 3" /tmp/info
+    grep -Fq "Topic: /clock | Type: rosgraph_msgs/msg/Clock | Count: 1" /tmp/info
+    /probe --observe >/tmp/received &
+    observer_pid=$!
+    ros2 bag play /probe.mcap --message-order received --delay 3 \
+      --disable-keyboard-controls --progress-bar-update-rate 0 2>&1 | tee /tmp/play
+    wait "$observer_pid"
+    if grep -qi "no message index" /tmp/info /tmp/play; then exit 1; fi
+    diff -u <(printf "early\nmiddle\nlate\n") /tmp/received
+  '
+```
