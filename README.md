@@ -25,7 +25,9 @@ Use `Context.init_with_files` with an injected `std.sys.Fs` to load
 `--params-file` at initialization. The YAML reader supports exact node
 selectors and requires quotes around string values.
 The memory transport supports volatile queues, transient-local KeepLast replay and
-reliability matching.
+reliability matching. Use `bros.Transport.TimedMemory()` with an injected
+`std.sys.Clock` to expire queued and retained samples by publisher lifespan.
+The clock-free `Memory()` layer ignores lifespan.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
 on the transport that created them. `bros.dds.Loopback` connects the same
 typed `Node` API to a single local RTPS peer over UDP. For several remote
@@ -101,6 +103,14 @@ The [controller](examples/burger_square/main.blood) reads odometry and
 sends stamped velocity commands to a second in-memory node. It drives
 four 0.5 m sides, turns 90° at each corner, then checks that the robot
 has stopped at its starting pose. Missing feedback triggers a stop.
+
+### Drive the simulator over DDS without ROS
+
+The [odometry drive example](examples/burger_drive/README.md) runs the
+controller and simulator as separate Blood processes in an isolated Ubuntu
+container. The controller defaults to a dry run. With `--simulate`, it
+waits for advancing `/clock` and `/odom`, then drives 0.30 m at up to
+0.10 m/s. Run it only in the documented network-isolated simulation.
 
 ### Observe the simulator from stock ROS 2
 
@@ -382,6 +392,29 @@ The [UDP tests](services/loopback_tests.blood) exercise out-of-order
 responses and cancellation. Cancelling a pending call discards its reply
 locally; the server may still process the request. Keep polling both sides
 to advance discovery and repairs.
+
+### Observe a retained log message
+
+The [rosout example](examples/rosout/main.blood) publishes one INFO record,
+then polls for 15 seconds. The publisher offers reliable, transient-local
+KeepLast(1000) with a ten-second lifespan.
+
+```sh
+mkdir -p .blood
+blood build rosout.main -o .blood/rosout
+docker run --init --rm --network none -e ROS_DOMAIN_ID=0 \
+  -e RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  -v "$PWD/.blood/rosout:/logger:ro" ros:lyrical-ros-base bash -ec '
+    /logger &
+    sleep 2
+    ros2 topic echo --no-daemon --once --timeout 4 --qos-reliability reliable \
+      --qos-durability transient_local /rosout rcl_interfaces/msg/Log
+  '
+```
+
+Look for `Hello from Blood`. The DDS writer expires retained samples on
+publish and poll. A Blood DDS reader can still return an already queued
+sample after its lifespan; use `TimedMemory` for deterministic queue expiry.
 
 ### Exchange a parameter service request
 
