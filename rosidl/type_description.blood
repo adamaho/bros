@@ -7,6 +7,11 @@ pub enum TypeDescriptionError {
     CyclicDependency { type_name: str },
 }
 
+priv enum DescriptionVisit {
+    Enter { type_name: str },
+    Exit { type_name: str },
+}
+
 /// Compute the REP-2011 RIHS01 identifier for a `parse_message` schema.
 /// Supply all transitive `.msg` dependencies with unique names. Only reachable
 /// schemas contribute to the hash. Service and action payloads and recursive
@@ -23,10 +28,7 @@ pub fn message_type_hash(message: Message, dependencies: [Message]) -> str
         indices.insert(move type_name, index)
     }
 
-    let visited: Map<str, bool> = Map.new()
-    visit_description(message, root_name, dependencies, indices, mut visited)?
-    let _ = visited.remove(root_name)
-    let references = visited.keys_view().to_vec()
+    let references = description_references(message, root_name, dependencies, indices)?
     references.sort()
 
     // Match rosidl_generator_type_description's JSON key order and separators.
@@ -58,27 +60,47 @@ priv fn description_dependency(type_name: str, dependencies: [Message], indices:
     dependencies[index]
 }
 
-priv fn visit_description(message: Message, type_name: str, dependencies: [Message],
-    indices: Map<str, u64>, mut visited: Map<str, bool>) fails { TypeDescriptionError } {
+priv fn description_references(message: Message, root_name: str, dependencies: [Message],
+    indices: Map<str, u64>) -> Vec<str> fails { TypeDescriptionError } {
+    let pending: Vec<DescriptionVisit> = []
+    queue_description(message, root_name, mut pending)?
+    // A visited entry is false while on the DFS path and true once complete.
+    let visited: Map<str, bool> = Map.new()
+    visited.insert(root_name.clone(), false)
+    loop {
+        let next = pending.pop() catch { NotFound {} => break }
+        match move next {
+            .Enter { type_name } => {
+                if visited.lookup(type_name) is .Some(complete) {
+                    if !complete {
+                        fail .CyclicDependency { type_name: move type_name }
+                    }
+                } else {
+                    let dependency = description_dependency(type_name, dependencies, indices)?
+                    queue_description(dependency, type_name, mut pending)?
+                    visited.insert(move type_name, false)
+                }
+            },
+            .Exit { type_name } => visited.insert(move type_name, true),
+        }
+    }
+    let _ = visited.remove(root_name)
+    visited.keys_view().to_vec()
+}
+
+priv fn queue_description(message: Message, type_name: str, mut pending: Vec<DescriptionVisit>)
+    fails { TypeDescriptionError } {
     if message.kind is .Payload || type_name.len() > 255 {
         fail .UnsupportedType { type_name: type_name.clone() }
     }
-    // A visited entry is false while on the traversal stack and true once complete.
-    visited.insert(type_name.clone(), false)
-    for field in message.fields() {
-        if field.element is .Nested { name } {
-            let nested = description_type_name(name)
-            if visited.lookup(nested) is .Some(complete) {
-                if !complete {
-                    fail .CyclicDependency { type_name: move nested }
-                }
-            } else {
-                let dependency = description_dependency(nested, dependencies, indices)?
-                visit_description(dependency, nested, dependencies, indices, mut visited)?
-            }
+    pending.push(.Exit { type_name: type_name.clone() })
+    // Push in reverse so missing/cyclic dependencies are reported in field order.
+    let fields = message.fields()
+    for offset in 0..fields.len() {
+        if fields[fields.len() - 1 - offset].element is .Nested { name } {
+            pending.push(.Enter { type_name: description_type_name(name) })
         }
     }
-    visited.insert(type_name.clone(), true)
 }
 
 priv fn append_individual_description(mut json: std.bytes.Bytes, message: Message, type_name: str) {

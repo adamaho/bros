@@ -83,3 +83,52 @@ test "RIHS01 rejects service and action payload schemas" {
         assert rejected
     }
 }
+
+test "RIHS01 enforces the 255-byte full type name limit" {
+    let package_name = std.text.repeat("p", 128)
+    let fits = "T${std.text.repeat("n", 121)}"
+    let exceeds = "${fits}n"
+    let at_limit = parse_message(package_name, fits, "uint8 data")?
+    let too_long = parse_message(package_name, exceeds, "uint8 data")?
+    let root = parse_message("test_msgs", "Root", "$package_name/$fits child")?
+    let invalid_root = parse_message("test_msgs", "Root", "$package_name/$exceeds child")?
+    assert message_type_hash(at_limit, [])?.starts_with("RIHS01_")
+    assert message_type_hash(root, [at_limit])?.starts_with("RIHS01_")
+    for type_name in [rejected_description_name(too_long, [])?,
+        rejected_description_name(invalid_root, [too_long])?] {
+        assert type_name.len() == 256
+        assert type_name == "$package_name/msg/$exceeds"
+    }
+}
+
+priv fn rejected_description_name(message: Message, dependencies: [Message]) -> str
+    fails { TypeDescriptionError } {
+    try {
+        let _ = message_type_hash(message, dependencies)?
+        ""
+    } catch {
+        TypeDescriptionError.UnsupportedType { type_name } => type_name.clone(),
+        _ => ?,
+    }
+}
+
+test "RIHS01 traverses a deep chain of message dependencies" {
+    let depth: u64 = 8192
+    let root = parse_message("test_msgs", "Root", "Link1 next")?
+    let dependencies: Vec<Message> = []
+    for index in 1..depth {
+        dependencies.push(parse_message("test_msgs", "Link$index", "Link${index + 1} next")?)
+    }
+    let missing = try {
+        let _ = message_type_hash(root, dependencies)?
+        ""
+    } catch {
+        TypeDescriptionError.MissingDependency { type_name } => type_name,
+        _ => ?,
+    }
+    assert missing == "test_msgs/msg/Link$depth"
+
+    dependencies.push(parse_message("test_msgs", "Link$depth", "uint8 data")?)
+    let hash = message_type_hash(root, dependencies)?
+    assert hash.starts_with("RIHS01_") && hash.len() == 71
+}
