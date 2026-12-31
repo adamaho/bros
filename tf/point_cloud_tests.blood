@@ -161,16 +161,15 @@ test "point cloud transform validates strides, length, and coordinates before ac
     cloud.fields[2].name = "z"
     cloud.fields.push(test_cloud_field("intensity", 0))
     assert (try point_cloud_layout(cloud)) is .Err(.OverlappingField { .. })
-    cloud.fields[3] = test_cloud_field("normal_y", 12)
+    cloud.fields[3] = test_cloud_field("normal_x", 12)
     cloud.point_step = 16
     cloud.row_step = 16
     cloud.data = Vec.filled(16, 0)
     assert (try point_cloud_layout(cloud)) is .Err(.IncompleteNormals)
 }
 
-test "point cloud transform accepts an empty cloud and retains non-finite points in a non-dense cloud" {
+test "point cloud transform accepts empty clouds and follows Lyrical identity lookup and infinity arithmetic" {
     let buffer = Buffer.new()
-    buffer.register_frame("sensor")?
     let empty = test_xyz_cloud()
     empty.width = 0
     empty.height = std.u32.MAX
@@ -178,12 +177,57 @@ test "point cloud transform accepts an empty cloud and retains non-finite points
     empty.data.clear()
     let result = buffer.transform_point_cloud("sensor", empty)?
     assert result.width == 0 && result.data.is_empty()
+    assert result.header.frame_id == "sensor" && result.header.stamp.to_ns()? == 0
+
     let input = test_xyz_cloud()
     let data = std.bytes.Bytes.new()
-    data.push_u32_le(std.f32.NAN.to_bits())
+    data.push_u32_le(std.f32.INFINITY.to_bits())
     data.push_u64_le(0)
     input.data = std.bytes.Bytes.into_vec(move data)
+    input.header.stamp.nanosec = 7
     let result = buffer.transform_point_cloud("sensor", input)?
     assert !result.is_dense && result.width == 1
-    assert std.f32.from_bits(std.bytes.load_u32_le(result.data, 0)).is_nan()
+    assert result.header.stamp.to_ns()? == 7
+    assert std.f32.from_bits(std.bytes.load_u32_le(result.data, 0)) == std.f32.INFINITY
+    assert std.f32.from_bits(std.bytes.load_u32_le(result.data, 4)).is_nan()
+    assert std.f32.from_bits(std.bytes.load_u32_le(result.data, 8)).is_nan()
+
+    let pose = Transform.new([5.0, 6.0, 7.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_dynamic("map", "sensor", 20, pose)?
+    buffer.set_transform_dynamic("map", "sensor", 30, pose)?
+    empty.header.stamp.nanosec = 0
+    let latest = buffer.transform_point_cloud("sensor", empty)?
+    assert latest.header.stamp.to_ns()? == 30
+}
+
+test "point cloud transform narrows both quaternion and translation before the float32 affine transform" {
+    let buffer = Buffer.new()
+    let half = std.f64.sqrt(0.5)
+    let pose = Transform.new([0.0, 0.0, 16_777_217.0], [0.0, 0.0, half, half])?
+    buffer.set_transform_static("map", "sensor", pose)?
+    let cloud = test_xyz_cloud()
+    let data = std.bytes.Bytes.new()
+    data.push_u32_le(0x3f80_0000)
+    data.push_u32_le(0)
+    data.push_u32_le(0x3f80_0000)
+    cloud.data = std.bytes.Bytes.into_vec(move data)
+    let transformed = buffer.transform_point_cloud("map", cloud)?
+    assert std.bytes.load_u32_le(transformed.data, 0) == 0x3380_0000
+    assert std.bytes.load_u32_le(transformed.data, 4) == 0x3f7f_ffff
+    assert std.f32.from_bits(std.bytes.load_u32_le(transformed.data, 8)) == 16_777_216.0
+}
+
+test "point cloud transform copies isolated normal_y as an auxiliary field" {
+    let buffer = Buffer.new()
+    let half = std.f64.sqrt(0.5)
+    let pose = Transform.new([1.0, 2.0, 3.0], [0.0, 0.0, half, half])?
+    buffer.set_transform_static("map", "sensor", pose)?
+    let cloud = test_xyz_cloud()
+    cloud.point_step = 16
+    cloud.row_step = 19
+    cloud.fields.push(test_cloud_field("normal_y", 12))
+    cloud.data = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x43, 0x21, 0xa5, 0x7f, 0xda, 0xba, 0x01]
+    let transformed = buffer.transform_point_cloud("map", cloud)?
+    assert std.f32.from_bits(std.bytes.load_u32_le(transformed.data, 4)) == 2.0
+    assert transformed.data[12..19] == cloud.data[12..19]
 }

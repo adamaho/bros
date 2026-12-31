@@ -18,32 +18,34 @@ priv struct CloudComponent {
 
 /// Transforms XYZ and rotates normals, following tf2_sensor_msgs. Accepts scalar
 /// FLOAT32 or FLOAT64 components in either byte order. Other fields and padding
-/// are copied. Zero requests the latest common time; the output header uses
-/// the resolved time (zero for a timeless path).
+/// are copied. As in Lyrical, `normal_x` marks a normal triplet, and FLOAT32
+/// triplets use single-precision affine arithmetic. Zero requests the latest
+/// transform; the output header carries the resolved stamp.
 pub fn Buffer.transform_point_cloud(buffer: Buffer, target_frame: str, input: bros.sensor_msgs.msg.PointCloud2)
     -> bros.sensor_msgs.msg.PointCloud2
     fails { BufferError, bros.builtin_interfaces.msg.NanosecondsError, std.Overflow, PointCloudLayoutError } {
-    let requested = input.header.stamp.to_ns()?
-    let (pose, stamp) = if requested == 0 {
-        let latest = buffer.lookup_transform_latest(target_frame, input.header.frame_id)?
-        (latest.transform, bros.builtin_interfaces.msg.Time.from_ns(latest.stamp_ns ?? 0)?)
-    } else {
-        (buffer.lookup_transform_at(target_frame, input.header.frame_id, requested)?, input.header.stamp)
-    }
+    let (pose, header) = lookup_geometry_transform(buffer, target_frame, input.header)?
     let (xyz, normals) = point_cloud_layout(input)?
     let output = input.clone()
-    output.header = bros.std_msgs.msg.Header { frame_id: target_frame.clone(), stamp }
+    output.header = move header
     if input.width == 0 || input.height == 0 { return move output }
 
+    let rotation = cloud_rotation_f32(pose.rotation_xyzw())
+    let t = pose.translation()
+    let translation: [f32; 3] = [t[0].to_f32(), t[1].to_f32(), t[2].to_f32()]
+    let xyz_f32 = cloud_vector_is_f32(xyz)
     let bytes = output.data.items.slice_mut(0, output.data.len())
     for row in 0..input.height.to_u64() {
         for column in 0..input.width.to_u64() {
             let at = row * input.row_step.to_u64() + column * input.point_step.to_u64()
             let point = read_cloud_vector(input.data, at, xyz, input.is_bigendian)
-            write_cloud_vector(mut bytes, at, xyz, input.is_bigendian, pose.apply_point(point))
+            let transformed = if xyz_f32 { apply_cloud_affine_f32(rotation, translation, point) }
+                else { pose.apply_point(point) }
+            write_cloud_vector(mut bytes, at, xyz, input.is_bigendian, transformed)
             if normals is .Some(components) {
                 let normal = read_cloud_vector(input.data, at, components, input.is_bigendian)
-                let rotated = rotate(pose.rotation_xyzw(), normal)
+                let rotated = if cloud_vector_is_f32(components) { apply_cloud_affine_f32(rotation, [0.0; 3], normal) }
+                    else { rotate(pose.rotation_xyzw(), normal) }
                 write_cloud_vector(mut bytes, at, components, input.is_bigendian, rotated)
             }
         }
@@ -59,6 +61,7 @@ priv fn point_cloud_layout(input: bros.sensor_msgs.msg.PointCloud2)
     if input.width.to_u64() * point_step > row_step { fail .RowTooShort }
     if input.height.to_u64() * row_step != input.data.len() { fail .DataSizeMismatch }
 
+    let has_normals = input.fields.any { field => field.name == "normal_x" }
     let components: [Option<CloudComponent>; 6] = [.None; 6]
     for index in 0..input.fields.len() {
         let field = input.fields[index]
@@ -67,7 +70,7 @@ priv fn point_cloud_layout(input: bros.sensor_msgs.msg.PointCloud2)
         if size == 0 || field.count == 0 || offset + size * field.count.to_u64() > point_step {
             fail .InvalidField { index }
         }
-        if cloud_component_index(field.name) is .Some(axis) {
+        if cloud_component_index(field.name, has_normals) is .Some(axis) {
             if components[axis].is_some() || field.count != 1 ||
                 (field.datatype != bros.sensor_msgs.msg.POINT_FIELD_FLOAT32 &&
                  field.datatype != bros.sensor_msgs.msg.POINT_FIELD_FLOAT64) {
@@ -82,7 +85,7 @@ priv fn point_cloud_layout(input: bros.sensor_msgs.msg.PointCloud2)
         let field = input.fields[index]
         let start = field.offset.to_u64()
         let end = start + point_field_size(field.datatype) * field.count.to_u64()
-        let field_axis = cloud_component_index(field.name)
+        let field_axis = cloud_component_index(field.name, has_normals)
         for axis in 0..6 {
             if field_axis == .Some(axis) { continue }
             if components[axis] is .Some(component) {
@@ -104,16 +107,61 @@ priv fn point_cloud_layout(input: bros.sensor_msgs.msg.PointCloud2)
     ([x, y, z], normals)
 }
 
-priv fn cloud_component_index(name: str) -> Option<u64> {
+priv fn cloud_component_index(name: str, has_normals: bool) -> Option<u64> {
     match name {
         "x" => .Some(0),
         "y" => .Some(1),
         "z" => .Some(2),
         "normal_x" => .Some(3),
-        "normal_y" => .Some(4),
-        "normal_z" => .Some(5),
+        "normal_y" if has_normals => .Some(4),
+        "normal_z" if has_normals => .Some(5),
         _ => .None,
     }
+}
+
+priv fn cloud_vector_is_f32(components: [CloudComponent; 3]) -> bool {
+    components[0].size == 4 && components[1].size == 4 && components[2].size == 4
+}
+
+priv fn cloud_rotation_f32(q: [f64; 4]) -> [f32; 9] {
+    // Eigen::Quaternion<float>::toRotationMatrix expands the narrowed
+    // quaternion directly, without renormalizing it in single precision.
+    let x = q[0].to_f32()
+    let y = q[1].to_f32()
+    let z = q[2].to_f32()
+    let w = q[3].to_f32()
+    let tx = 2.0 * x
+    let ty = 2.0 * y
+    let tz = 2.0 * z
+    let xx = tx * x
+    let xy = ty * x
+    let xz = tz * x
+    let yy = ty * y
+    let yz = tz * y
+    let zz = tz * z
+    let wx = tx * w
+    let wy = ty * w
+    let wz = tz * w
+    [
+        1.0 - (yy + zz), xy - wz, xz + wy,
+        xy + wz, 1.0 - (xx + zz), yz - wx,
+        xz - wy, yz + wx, 1.0 - (xx + yy),
+    ]
+}
+
+priv fn apply_cloud_affine_f32(rotation: [f32; 9], translation: [f32; 3], value: [f64; 3]) -> [f64; 3] {
+    // Multiply the affine matrix by [x, y, z, 1], including zero coefficients:
+    // an infinity along one axis can produce NaNs on the other axes.
+    let x = value[0].to_f32()
+    let y = value[1].to_f32()
+    let z = value[2].to_f32()
+    let result: [f64; 3] = [0.0; 3]
+    for row in 0..3 {
+        let at = row * 3
+        let component = rotation[at] * x + rotation[at + 1] * y + rotation[at + 2] * z + translation[row]
+        result[row] = component.to_f64()
+    }
+    result
 }
 
 priv fn point_field_size(datatype: u8) -> u64 {
