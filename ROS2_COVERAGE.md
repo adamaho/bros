@@ -462,6 +462,12 @@ dependencies, including the floating-point defaults in `Quaternion.msg`.
 The [action fixture](rosidl/type_description_tests.blood) checks all 13
 identifiers, including the generated services and their envelopes.
 
+The [rosbag2 interface fixtures](rosbag2_interfaces/type_hash_tests.blood)
+check the four message hashes and the service, request, response and event
+hashes for all 17 services against stock Lyrical `rosbag2_interfaces` 0.33.5.
+The [bag service client](examples/rosbag2_client/README.md) exercises the
+stock player and recorder in isolated Docker containers.
+
 ### Installed package discovery
 
 In an isolated `ros:lyrical-ros-base` container, `bros pkg list` and

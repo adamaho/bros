@@ -1,0 +1,54 @@
+namespace rosbag2_client
+
+priv fn probe_recorder() needs { bros.Transport, bros.MatchedEvents, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, std.Overflow, std.Malformed, std.sys.IoError, ProbeError } {
+    let topic = "/events/write_split"
+    let node = bros.Node.new("rosbag2_client", "/")?
+    let subscription = node.create_subscription<bros.rosbag2_interfaces.msg.WriteSplitEvent>(topic, bros.QoS.default())?
+    defer subscription.destroy()?
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < WAIT_NS {
+        bros.Transport.poll()?
+        if subscription.take_subscription_matched()? is .Some(status) && status.current_count > 0 {
+            split_bag()?
+            check_split_event(subscription)?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail ProbeError { message: "$topic: discovery timed out" }
+}
+
+priv fn split_bag() needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { bros.TransportError, bros.services.Error, std.Overflow, std.Malformed, ProbeError } {
+    let request = bros.rosbag2_interfaces.srv.SplitBagfileRequest {
+        split_time: bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 },
+        split_mode: bros.rosbag2_interfaces.srv.SplitBagfileRequest.SPLIT_MODE_NODE_TIME,
+        tracking_topic_name: "",
+    }
+    let payload = call(1, "/rosbag2_recorder/split_bagfile", "SplitBagfile", request.encode()?)?
+    let reply = bros.rosbag2_interfaces.srv.SplitBagfileResponse.decode(payload)?
+    if reply.return_code != bros.rosbag2_interfaces.srv.SplitBagfileResponse.RETURN_CODE_SUCCESS {
+        fail ProbeError { message: "split_bagfile failed: ${reply.error_string}" }
+    }
+}
+
+priv fn check_split_event(subscription: bros.Subscription<bros.rosbag2_interfaces.msg.WriteSplitEvent>)
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.TransportError, std.Malformed, std.sys.IoError, ProbeError } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < WAIT_NS {
+        if subscription.take()? is .Some(event) {
+            if event.node_name != "/rosbag2_recorder" ||
+                !event.closed_file.starts_with("/tmp/recording/0_") ||
+                !event.opened_file.starts_with("/tmp/recording/1_") ||
+                !event.closed_file.ends_with(".mcap") || !event.opened_file.ends_with(".mcap") {
+                fail ProbeError { message: "unexpected split event from ${event.node_name}: ${event.closed_file} -> ${event.opened_file}" }
+            }
+            std.sys.Stdio.write_out("Stock rosbag2 recorder split ${event.closed_file} -> ${event.opened_file}\n")?
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail ProbeError { message: "/events/write_split: no split event received" }
+}
