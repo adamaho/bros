@@ -118,3 +118,78 @@ test "SEDP reader requests and resolves the largest sequence without arithmetic 
     assert std.bytes.load_u32_be(ack, 16) == 0xffffffff
     assert std.bytes.load_u32_be(ack, 20) == 0
 }
+
+test "SEDP reader combines GAP and DATA without acknowledging bitmap holes" {
+    let state = ReaderState.new()
+    let body: [u8; 32] = [
+        0, 0, 0, 0, 0, 0, 3, 0xc2,
+        0, 0, 0, 0, 0, 0, 0, 2,
+        0, 0, 0, 0, 0, 0, 0, 4,
+        0, 0, 0, 3, 0xbf, 0xff, 0xff, 0xff,
+    ]
+    assert state.deliver(3)
+    assert state.deliver(7)
+    let gap = parse_gap(Submessage { id: GAP, flags: 0, body })?
+    state.on_gap(gap)
+    assert !state.deliver(2) && !state.deliver(4) && !state.deliver(6)
+    let beat = reader_heartbeat(1, 8)
+    let request = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert std.bytes.load_u32_be(request, 16) == 1
+    assert std.bytes.load_u32_be(request, 20) == 8
+    assert std.bytes.load_u32_be(request, 24) == 0x89000000
+
+    assert state.deliver(1)
+    state.on_gap(gap)
+    let partial = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert std.bytes.load_u32_be(partial, 16) == 5
+    assert std.bytes.load_u32_be(partial, 24) == 0x90000000
+    assert state.deliver(5) && state.deliver(8)
+    let ack = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert ack[1] == 2 && std.bytes.load_u32_be(ack, 16) == 9
+    assert std.bytes.load_u32_be(ack, 20) == 0
+    assert std.bytes.load_u32_be(ack, 24) == 3
+}
+
+test "SEDP reader skips huge GAP runs in bounded time without skipping a preceding hole" {
+    let state = ReaderState.new()
+    let last = std.i64.MAX
+    let beat = reader_heartbeat(1, last)
+    let body: [u8; 32] = [
+        0, 0, 0, 0, 0, 0, 3, 0xc2,
+        0, 0, 0, 0, 0, 0, 0, 2,
+        0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0, 0, 0, 1, 0x80, 0, 0, 0,
+    ]
+    let gap = parse_gap(Submessage { id: GAP, flags: 0, body })?
+    state.on_gap(gap)
+    let request = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert std.bytes.load_u32_be(request, 16) == 1
+    assert std.bytes.load_u32_be(request, 20) == 1
+    assert std.bytes.load_u32_be(request, 24) == 0x80000000
+    assert state.deliver(1)
+    state.on_gap(gap)
+    assert !state.deliver(last)
+    let ack = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert ack[1] == 2
+    assert std.bytes.load_u32_be(ack, 12) == 0x7fffffff
+    assert std.bytes.load_u32_be(ack, 16) == 0xffffffff
+    assert std.bytes.load_u32_be(ack, 20) == 0
+}
+
+test "SEDP reader leaves an empty GAP unchanged and applies a bitmap-only GAP" {
+    let state = ReaderState.new()
+    let body: [u8; 32] = [
+        0, 0, 0, 0, 0, 0, 3, 0xc2,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0x80, 0, 0, 0,
+    ]
+    state.on_gap(parse_gap(Submessage { id: GAP, flags: 0, body: body[..28] })?)
+    let beat = reader_heartbeat(1, 1)
+    let request = state.on_heartbeat(beat, TEST_READER_ID)?
+    assert !request.final_flag
+    body[27] = 1
+    state.on_gap(parse_gap(Submessage { id: GAP, flags: 0, body })?)
+    let ack = encode_acknack(state.on_heartbeat(beat, TEST_READER_ID)?, false)
+    assert ack[1] == 2 && std.bytes.load_u32_be(ack, 16) == 2
+}

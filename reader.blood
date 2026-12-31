@@ -10,12 +10,12 @@ pub struct ReaderState {
     priv base: u64,
     priv last_sn: u64,
     // Circular bitmap keyed by absolute sequence number modulo READER_WINDOW.
-    priv delivered: [u64; 4],
+    priv resolved: [u64; 4],
     priv ack_count: u32,
 }
 
 pub fn ReaderState.new() -> ReaderState {
-    ReaderState { base: 1, last_sn: 0, delivered: [0; 4], ack_count: 0 }
+    ReaderState { base: 1, last_sn: 0, resolved: [0; 4], ack_count: 0 }
 }
 
 /// Records DATA and returns true on its first acceptance, even out of order.
@@ -23,13 +23,26 @@ pub fn ReaderState.new() -> ReaderState {
 /// beyond the window must be retried once the window advances.
 pub fn ReaderState.deliver(mut state: ReaderState, sn: i64) -> bool {
     if sn <= 0 { return false }
-    let sequence = sn.to_u64()
-    if sequence < state.base || sequence - state.base >= READER_WINDOW { return false }
-    if is_delivered(state, sequence) { return false }
-    let word = delivery_word(sequence)
-    state.delivered[word] = state.delivered[word] | delivery_bit(sequence)
-    advance_delivered(mut state)
-    true
+    resolve(mut state, sn.to_u64())
+}
+
+/// Resolves irrelevant sequence numbers from a matched writer. A run that
+/// covers the unresolved base can advance past the window in one jump.
+/// Other changes beyond the window, like out-of-window DATA, need a retry.
+pub fn ReaderState.on_gap(mut state: ReaderState, gap: Gap) {
+    let start = gap.start.to_u64()
+    let end = gap.list.base.to_u64()
+    if start <= state.base {
+        advance_to(mut state, end)
+    } else {
+        let window_end = std.num.min(end, state.base + READER_WINDOW)
+        for sn in start..std.num.max(start, window_end) {
+            resolve(mut state, sn)
+        }
+    }
+    for offset in 0..gap.list.num_bits.to_u64() {
+        if gap_bit(gap.list, offset) { resolve(mut state, end + offset) }
+    }
 }
 
 /// Applies writer history bounds and builds an ACKNACK for encode_acknack.
@@ -38,24 +51,33 @@ pub fn ReaderState.deliver(mut state: ReaderState, sn: i64) -> bool {
 /// reply to a final HEARTBEAT.
 pub fn ReaderState.on_heartbeat(mut state: ReaderState, beat: Heartbeat, reader_id: [u8; 4])
     -> AckNack fails { std.Malformed } {
-    if beat.first_sn <= 0 { fail std.Malformed { at: 8 } }
-    if beat.last_sn < beat.first_sn - 1 { fail std.Malformed { at: 16 } }
-    let first = beat.first_sn.to_u64()
-    if first > state.base {
-        let clear_end = std.num.min(first, state.base + READER_WINDOW)
-        for sn in state.base..clear_end {
-            clear_delivery(mut state, sn)
-        }
-        state.base = first
-        advance_delivered(mut state)
-    }
-    state.last_sn = std.num.max(state.last_sn, beat.last_sn.to_u64())
+    state.observe_heartbeat(beat)?
+    let sn_state = reader_sn_state(state)?
+    issue_acknack(mut state, reader_id, beat.writer_id, sn_state)
+}
 
+/// Applies a matched HEARTBEAT's history bounds before handling later submessages.
+pub fn ReaderState.observe_heartbeat(mut state: ReaderState, beat: Heartbeat) fails { std.Malformed } {
+    validate_heartbeat_range(beat.first_sn, beat.last_sn)?
+    advance_to(mut state, beat.first_sn.to_u64())
+    state.last_sn = std.num.max(state.last_sn, beat.last_sn.to_u64())
+}
+
+/// Builds one reply after processing the message. Pass required when any matched
+/// HEARTBEAT was non-final; an advisory HEARTBEAT gets a reply only for missing DATA.
+pub fn ReaderState.heartbeat_reply(mut state: ReaderState, reader_id: [u8; 4], writer_id: [u8; 4], required: bool)
+    -> Option<AckNack> fails { std.Malformed } {
+    let sn_state = reader_sn_state(state)?
+    if !required && sn_state.num_bits() == 0 { return .None }
+    .Some(issue_acknack(mut state, reader_id, writer_id, sn_state))
+}
+
+priv fn reader_sn_state(state: ReaderState) -> SequenceNumberSet fails { std.Malformed } {
     let missing: [i64; 256] = [0; 256]
     let count: u64 = 0
     let end = std.num.min(state.last_sn + 1, state.base + READER_WINDOW)
     for sn in state.base..std.num.max(state.base, end) {
-        if !is_delivered(state, sn) {
+        if !is_resolved(state, sn) {
             missing[count] = sn.to_i64()
             count += 1
         }
@@ -63,33 +85,56 @@ pub fn ReaderState.on_heartbeat(mut state: ReaderState, beat: Heartbeat, reader_
     // There is no wire representation for a cumulative base of i64.MAX + 1.
     // Send the largest valid base with no missing bits when MAX is resolved.
     let base = std.num.min(state.base, std.i64.MAX.to_u64()).to_i64()
-    let reader_sn_state = SequenceNumberSet.new(base, missing[..count])?
+    SequenceNumberSet.new(base, missing[..count])?
+}
+
+priv fn issue_acknack(mut state: ReaderState, reader_id: [u8; 4], writer_id: [u8; 4], sn_state: SequenceNumberSet)
+    -> AckNack {
     state.ack_count = if state.ack_count == std.u32.MAX { 0 } else { state.ack_count + 1 }
     AckNack {
         reader_id,
-        writer_id: beat.writer_id,
-        reader_sn_state,
+        writer_id,
+        reader_sn_state: sn_state,
         count: state.ack_count.to_i32(),
-        final_flag: count == 0,
+        final_flag: sn_state.num_bits() == 0,
     }
 }
 
-priv fn delivery_word(sn: u64) -> u64 { (sn % READER_WINDOW) / 64 }
+priv fn resolution_word(sn: u64) -> u64 { (sn % READER_WINDOW) / 64 }
 
-priv fn delivery_bit(sn: u64) -> u64 { 1 << (sn % 64) }
+priv fn resolution_bit(sn: u64) -> u64 { 1 << (sn % 64) }
 
-priv fn is_delivered(state: ReaderState, sn: u64) -> bool {
-    (state.delivered[delivery_word(sn)] & delivery_bit(sn)) != 0
+priv fn is_resolved(state: ReaderState, sn: u64) -> bool {
+    (state.resolved[resolution_word(sn)] & resolution_bit(sn)) != 0
 }
 
-priv fn clear_delivery(mut state: ReaderState, sn: u64) {
-    let word = delivery_word(sn)
-    state.delivered[word] = state.delivered[word] & ~delivery_bit(sn)
+priv fn resolve(mut state: ReaderState, sn: u64) -> bool {
+    if sn < state.base || sn - state.base >= READER_WINDOW { return false }
+    if is_resolved(state, sn) { return false }
+    let word = resolution_word(sn)
+    state.resolved[word] = state.resolved[word] | resolution_bit(sn)
+    advance_resolved(mut state)
+    true
 }
 
-priv fn advance_delivered(mut state: ReaderState) {
-    while is_delivered(state, state.base) {
-        clear_delivery(mut state, state.base)
+priv fn advance_to(mut state: ReaderState, next: u64) {
+    if next <= state.base { return }
+    let clear_end = std.num.min(next, state.base + READER_WINDOW)
+    for sn in state.base..clear_end {
+        clear_resolution(mut state, sn)
+    }
+    state.base = next
+    advance_resolved(mut state)
+}
+
+priv fn clear_resolution(mut state: ReaderState, sn: u64) {
+    let word = resolution_word(sn)
+    state.resolved[word] = state.resolved[word] & ~resolution_bit(sn)
+}
+
+priv fn advance_resolved(mut state: ReaderState) {
+    while is_resolved(state, state.base) {
+        clear_resolution(mut state, state.base)
         state.base += 1
     }
 }

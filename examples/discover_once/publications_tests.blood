@@ -78,3 +78,103 @@ test "endpoint probe directs ACKNACK to the peer publications writer" {
         && std.bytes.eq(sub.body, b"\0\0\x03\xc7\0\0\x03\xc2\0\0\0\0\x01\0\0\0\x01\0\0\0\0\0\0\x80\x01\0\0\0")
     assert message.next()?.is_none()
 }
+
+priv fn test_publication_gap(mut packet: std.bytes.Bytes, reader_id: [u8; 4], writer_id: [u8; 4]) {
+    packet.push_bytes([bros.rtps.GAP, 1, 28, 0])
+    packet.push_bytes(reader_id)
+    packet.push_bytes(writer_id)
+    // All sequence numbers in [1, 2) are irrelevant, with no additional bits.
+    packet.push_bytes(b"\0\0\0\0\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0")
+}
+
+test "endpoint probe applies GAP only for the matched source, destination and endpoints" {
+    let reader = bros.rtps.ReaderState.new()
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(test_header([3; 12]))
+    test_publication_gap(mut packet, PUBLICATIONS_READER, PUBLICATIONS_WRITER)
+    assert read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?.ack.is_none()
+    packet.clear()
+    packet.push_bytes(test_header(TEST_REMOTE))
+    test_publication_gap(mut packet, [5; 4], PUBLICATIONS_WRITER)
+    test_publication_gap(mut packet, PUBLICATIONS_READER, [6; 4])
+    packet.push_bytes([INFO_DST, 1, 12, 0])
+    packet.push_bytes([3; 12])
+    test_publication_gap(mut packet, PUBLICATIONS_READER, PUBLICATIONS_WRITER)
+    packet.push_bytes([INFO_DST, 1, 12, 0])
+    packet.push_bytes(TEST_LOCAL)
+    packet.push_bytes([INFO_SRC, 1, 20, 0, 0, 0, 0, 0, 2, 3, 0, 0])
+    packet.push_bytes([3; 12])
+    test_publication_gap(mut packet, PUBLICATIONS_READER, PUBLICATIONS_WRITER)
+    assert read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?.ack.is_none()
+
+    // A final heartbeat still requests sequence 1 after all misrouted GAPs.
+    let beat = std.bytes.Bytes.new()
+    beat.push_bytes(test_header(TEST_REMOTE))
+    beat.push_bytes(b"\x07\x03\x1c\0\0\0\0\0\0\0\x03\xc2\0\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01\0\0\0")
+    assert read_publications(mut reader, beat, TEST_LOCAL, TEST_REMOTE)?.ack is .Some(ack) && !ack.final_flag
+
+    packet.clear()
+    packet.push_bytes(test_header(TEST_REMOTE))
+    test_publication_gap(mut packet, [0; 4], PUBLICATIONS_WRITER)
+    let gap_traffic = read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?
+    assert gap_traffic.ack.is_none() && gap_traffic.endpoint.is_none()
+    assert read_publications(mut reader, beat, TEST_LOCAL, TEST_REMOTE)?.ack.is_none()
+}
+
+priv fn test_publication_heartbeat(first_sn: i64, last_sn: i64, count: i32, final_flag: bool, liveliness: bool)
+    -> Vec<u8> fails { std.Malformed } {
+    bros.rtps.encode_heartbeat(bros.rtps.Heartbeat {
+        reader_id: [0; 4],
+        writer_id: PUBLICATIONS_WRITER,
+        first_sn,
+        last_sn,
+        count,
+        final_flag,
+        liveliness,
+    }, true)?
+}
+
+test "endpoint probe suppresses an advisory HEARTBEAT reply when a following GAP resolves the request" {
+    let reader = bros.rtps.ReaderState.new()
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(test_header(TEST_REMOTE))
+    packet.push_bytes(test_publication_heartbeat(1, 1, 1, true, false)?)
+    test_publication_gap(mut packet, PUBLICATIONS_READER, PUBLICATIONS_WRITER)
+    assert read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?.ack.is_none()
+}
+
+test "endpoint probe requests only what is still missing after DATA following a HEARTBEAT" {
+    let reader = bros.rtps.ReaderState.new()
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(test_header(TEST_REMOTE))
+    // The HEARTBEAT must advance the window before DATA at sequence 1000 arrives.
+    packet.push_bytes(test_publication_heartbeat(1000, 1001, 1, true, false)?)
+    let publication = test_publication("rt/chatter", "std_msgs::msg::dds_::String_", TEST_LOCAL, 1000)?
+    packet.push_bytes(publication.view_of()[20..publication.len()])
+    let traffic = read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?
+    assert traffic.endpoint is .Some(endpoint) && endpoint.endpoint_guid == TEST_WRITER
+    let .Some(ack) = traffic.ack else { fail std.Malformed { at: 0 } }
+    assert !ack.final_flag && ack.count == 1
+    assert ack.reader_sn_state.base() == 1001
+    assert ack.reader_sn_state.num_bits() == 1
+}
+
+test "endpoint probe retains a mandatory reply across advisory and liveliness-only HEARTBEATs" {
+    let reader = bros.rtps.ReaderState.new()
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(test_header(TEST_REMOTE))
+    packet.push_bytes(test_publication_heartbeat(1, 1, 1, true, true)?)
+    assert read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?.ack.is_none()
+
+    packet.clear()
+    packet.push_bytes(test_header(TEST_REMOTE))
+    packet.push_bytes(test_publication_heartbeat(1, 1, 2, false, false)?)
+    packet.push_bytes(test_publication_heartbeat(1, 1, 3, true, false)?)
+    packet.push_bytes(test_publication_heartbeat(1, 1, 4, true, true)?)
+    test_publication_gap(mut packet, PUBLICATIONS_READER, PUBLICATIONS_WRITER)
+    let traffic = read_publications(mut reader, packet, TEST_LOCAL, TEST_REMOTE)?
+    let .Some(ack) = traffic.ack else { fail std.Malformed { at: 0 } }
+    assert ack.final_flag && ack.count == 1
+    assert ack.reader_sn_state.base() == 2
+    assert ack.reader_sn_state.num_bits() == 0
+}

@@ -1,0 +1,51 @@
+namespace bros.rtps
+
+// OMG DDSI-RTPS 2.5, §§8.3.8.4, 9.4.2.6 and 9.4.5.6.
+pub const GAP: u8 = 0x08
+priv const GAP_FIXED_BODY_SIZE: u64 = 28
+
+@derive(Copy)
+pub struct Gap {
+    pub reader_id: [u8; 4],
+    pub writer_id: [u8; 4],
+    priv start: i64,
+    priv list: SequenceNumberSet,
+}
+
+/// Parses an ordinary GAP. GroupInfo and FilteredCount extensions are unsupported.
+/// Error offsets are relative to the body.
+pub fn parse_gap(sub: Submessage) -> Gap fails { std.Malformed } {
+    if sub.id != GAP || (sub.flags & 6) != 0 { fail std.Malformed { at: 0 } }
+    let body = sub.body
+    if body.len() < GAP_FIXED_BODY_SIZE { fail std.Malformed { at: body.len() } }
+    let little = (sub.flags & 1) != 0
+    let start = read_sequence_number(body, 8, little)
+    if start <= 0 { fail std.Malformed { at: 8 } }
+    let base = read_sequence_number(body, 16, little)
+    if base <= 0 { fail std.Malformed { at: 16 } }
+    let num_bits = read_u32(body, 24, little)
+    if num_bits.to_i64() > MAX_BITMAP_BITS { fail std.Malformed { at: 24 } }
+    let words = (num_bits.to_u64() + 31) / 32
+    if body.len() < GAP_FIXED_BODY_SIZE + words * 4 { fail std.Malformed { at: body.len() } }
+    let bitmap: [u32; 8] = [0; 8]
+    for word in 0..words {
+        bitmap[word] = read_u32(body, GAP_FIXED_BODY_SIZE + word * 4, little)
+    }
+    let list = SequenceNumberSet { base, num_bits, bitmap }
+    // Only set bits inside numBits denote sequence numbers.
+    let max_offset = (std.i64.MAX - base).to_u64()
+    for offset in std.num.min(max_offset + 1, num_bits.to_u64())..num_bits.to_u64() {
+        if gap_bit(list, offset) { fail std.Malformed { at: GAP_FIXED_BODY_SIZE + offset / 32 * 4 } }
+    }
+    Gap {
+        reader_id: [body[0], body[1], body[2], body[3]],
+        writer_id: [body[4], body[5], body[6], body[7]],
+        start,
+        list,
+    }
+}
+
+priv fn gap_bit(list: SequenceNumberSet, offset: u64) -> bool {
+    let bit: u32 = 1 << (31 - offset % 32).to_u32()
+    (list.bitmap[offset / 32] & bit) != 0
+}

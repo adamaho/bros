@@ -4,6 +4,7 @@ priv const PUBLICATIONS_ANNOUNCER: u32 = 0x00000004
 priv const PUBLICATIONS_DETECTOR: u32 = 0x00000008
 priv const PUBLICATIONS_WRITER: [u8; 4] = [0, 0, 3, 0xc2]
 priv const PUBLICATIONS_READER: [u8; 4] = [0, 0, 3, 0xc7]
+priv const INFO_SRC: u8 = 0x0c
 priv const INFO_DST: u8 = 0x0e
 
 priv fn guid_prefix(guid: [u8; 16]) -> [u8; 12] {
@@ -38,20 +39,37 @@ priv fn read_publications(mut reader: bros.rtps.ReaderState, raw: [u8], local: [
     if message.header.guid_prefix != remote { return move traffic }
 
     let addressed_to_us = true
+    let from_peer = true
+    let reply_allowed = false
+    let reply_required = false
     let updated_reader = reader
     while message.next()? is .Some(sub) {
+        if sub.id == INFO_SRC {
+            if sub.body.len() < 20 { fail std.Malformed { at: sub.body.len() } }
+            from_peer = std.bytes.eq(sub.body[8..20], remote)
+            continue
+        }
         if sub.id == INFO_DST {
             if sub.body.len() != 12 { fail std.Malformed { at: sub.body.len() } }
             addressed_to_us = std.bytes.eq(sub.body, local) || std.bytes.eq(sub.body, [0; 12])
             continue
         }
-        if !addressed_to_us { continue }
+        if !addressed_to_us || !from_peer { continue }
+        if sub.id == bros.rtps.GAP {
+            let gap = bros.rtps.parse_gap(sub)?
+            if gap.writer_id != PUBLICATIONS_WRITER { continue }
+            if gap.reader_id != PUBLICATIONS_READER && gap.reader_id != [0; 4] { continue }
+            updated_reader.on_gap(gap)
+            continue
+        }
         if sub.id == bros.rtps.HEARTBEAT {
             let beat = bros.rtps.parse_heartbeat(sub)?
             if beat.writer_id != PUBLICATIONS_WRITER { continue }
             if beat.reader_id != PUBLICATIONS_READER && beat.reader_id != [0; 4] { continue }
-            let ack = updated_reader.on_heartbeat(beat, PUBLICATIONS_READER)?
-            if !beat.final_flag || !ack.final_flag { traffic.ack = .Some(ack) }
+            updated_reader.observe_heartbeat(beat)?
+            // A final liveliness-only HEARTBEAT does not trigger a reply.
+            reply_allowed = reply_allowed || !beat.final_flag || !beat.liveliness
+            reply_required = reply_required || !beat.final_flag
             continue
         }
         let .Some(sample) = bros.rtps.decode_sedp_data(sub, remote)? else { continue }
@@ -60,6 +78,9 @@ priv fn read_publications(mut reader: bros.rtps.ReaderState, raw: [u8], local: [
             let endpoint = sample.endpoint
             traffic.endpoint = .Some(move endpoint)
         }
+    }
+    if reply_allowed {
+        traffic.ack = updated_reader.heartbeat_reply(PUBLICATIONS_READER, PUBLICATIONS_WRITER, reply_required)?
     }
     reader = updated_reader
     move traffic
