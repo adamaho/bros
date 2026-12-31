@@ -57,3 +57,61 @@ test "DDS topic discovery accepts subscription-only peers and retires SEDP endpo
         assert reader.topic_endpoints().is_empty()
     }
 }
+
+test "DDS topic discovery reports capacity before acknowledging an unrecorded publication or subscription" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        for publisher in [true, false] {
+            let domain: u32 = 205
+            let source = GRAPH_TEST_LOCAL
+            let ports = bros.addressing.unicast_ports(domain.to_u64(), 0)?
+            let meta = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+            defer std.sys.Net.close_quiet(move meta)
+            let destination = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery)
+            let cache = bros.graph.Cache.new()
+            let reader = GraphReader.open_topics(domain, 1, [0])?
+            defer reader.close(mut cache)
+            let kind: u8 = if publisher { 3 } else { 4 }
+            let sedp = SharedSedp.new(source, ports.user)?
+            bros.udp.send(meta, destination, participant_packet(source, domain, 0, publisher, 1)?)?
+            reader.poll(mut cache)?
+            let _ = session_test_datagram(meta)?
+
+            let samples: Vec<SedpSample> = []
+            for key in 1..=PEER_MAX_TOPIC_ENDPOINTS {
+                let id: [u8; 4] = [0, (key / 256).to_u8(), (key % 256).to_u8(), kind]
+                samples.push(sedp.announce_named(id, GRAPH_QOS, "rt/topic$key", "std_msgs::msg::dds_::String_")?)
+            }
+            for packet in sedp.packets(reader.local, samples, .None, .None, 8192)? {
+                bros.udp.send(meta, destination, packet)?
+                reader.poll(mut cache)?
+            }
+            assert reader.topic_endpoints().len() == PEER_MAX_TOPIC_ENDPOINTS
+
+            let extra = sedp.announce_named([0, 1, 1, kind], GRAPH_QOS, "rt/extra", "std_msgs::msg::dds_::String_")?
+            let beat = SedpHeartbeat { first_sn: 1, last_sn: extra.sequence_number(), count: 1 }
+            let publication: Option<SedpHeartbeat> = if publisher { .Some(beat) } else { .None }
+            let subscription: Option<SedpHeartbeat> = if publisher { .None } else { .Some(beat) }
+            let overflow = sedp.packets(reader.local, [extra], publication, subscription, 8192)?
+            bros.udp.send(meta, destination, overflow[0])?
+            let direction = if publisher { "publications" } else { "subscriptions" }
+            let result = try reader.poll(mut cache)
+            let .Err(.Backend { message }) = result else {
+                assert false
+                return
+            }
+            assert message == "DDS topic discovery capacity exhausted: more than 256 topic $direction from one participant"
+            let bytes = std.bytes.Bytes.new()
+            assert bros.udp.receive(meta, mut bytes, 8192)?.is_none()
+            assert reader.topic_endpoints().len() == PEER_MAX_TOPIC_ENDPOINTS
+
+            // A retirement makes room for the very same SEDP sequence number.
+            let retired = sedp.dispose([0, 0, 1, kind])?
+            let packets = sedp.packets(reader.local, [retired], .None, .None, 8192)?
+            bros.udp.send(meta, destination, packets[0])?
+            reader.poll(mut cache)?
+            bros.udp.send(meta, destination, overflow[0])?
+            reader.poll(mut cache)?
+            assert reader.topic_endpoints().any { endpoint => endpoint.topic_name == "rt/extra" }
+        }
+    }
+}

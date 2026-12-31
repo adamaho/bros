@@ -28,6 +28,12 @@ priv struct PeerMatches {
     out_of_order: Vec<PeerEndpointSequence>
 }
 
+@derive(Copy)
+priv enum EndpointChange { Accepted, Retired, AtCapacity }
+
+@derive(Copy)
+priv struct TopicDiscoveryCapacity { subscriptions: bool }
+
 /// Discovery state for one local endpoint and one direct loopback participant.
 pub struct Peer {
     priv local: [u8; 12]
@@ -126,6 +132,14 @@ pub fn Peer.observe(mut peer: Peer, raw: [u8]) -> Option<bros.rtps.AckNack> fail
 /// Report committed match retirements, including same-GUID QoS replacements.
 pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
     -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed } {
+    observe_peer(mut peer, raw) catch {
+        TopicDiscoveryCapacity { .. } => fail std.Malformed { at: 0 },
+        _ => ?,
+    }
+}
+
+priv fn observe_peer(mut peer: Peer, raw: [u8])
+    -> (Option<bros.rtps.AckNack>, Vec<[u8; 16]>) fails { std.Malformed, TopicDiscoveryCapacity } {
     let message = bros.rtps.parse_message(raw)?
     let source = message.header.guid_prefix
     if source == peer.local || source == [0; 12] { return (.None, []) }
@@ -190,8 +204,11 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
                     .None => peer.matches.clone(),
                 }
                 let limit = if peer.topic_metadata { PEER_MAX_TOPIC_ENDPOINTS } else { PEER_MAX_ENDPOINTS }
-                let retire = apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn, reader.next_expected(), limit)
-                if retire && !retired.contains(guid) { retired.push(guid) }
+                let change = apply_endpoint_change(mut updated, guid, move endpoint, sample.writer_sn, reader.next_expected(), limit)
+                if change is .AtCapacity && peer.topic_metadata {
+                    fail TopicDiscoveryCapacity { subscriptions: peer.publisher }
+                }
+                if change is .Retired && !retired.contains(guid) { retired.push(guid) }
                 matches = .Some(move updated)
             }
             continue
@@ -316,11 +333,11 @@ priv fn apply_endpoint_change(
     sn: i64,
     base: u64,
     limit: u64,
-) -> bool {
+) -> EndpointChange {
     // A newly filled sequence hole can move the base past a newer change.
     // Check ordering before dropping records no longer needed by the window.
     for observed in matches.out_of_order {
-        if observed.guid == guid && observed.sn > sn { return false }
+        if observed.guid == guid && observed.sn > sn { return .Accepted }
     }
     matches.out_of_order.retain { observed => observed.guid != guid && observed.sn.to_u64() >= base }
     if sn.to_u64() >= base { matches.out_of_order.push(PeerEndpointSequence { guid, sn }) }
@@ -328,7 +345,7 @@ priv fn apply_endpoint_change(
     let .Some(alive) = move endpoint else {
         let before = matches.endpoints.len()
         matches.endpoints.retain { matched => matched.endpoint_guid != guid }
-        return matches.endpoints.len() != before
+        return if matches.endpoints.len() != before { .Retired } else { .Accepted }
     }
     for i in 0..matches.endpoints.len() {
         if matches.endpoints[i].endpoint_guid == guid {
@@ -336,9 +353,10 @@ priv fn apply_endpoint_change(
             let reliability_changed = (matches.endpoints[i].reliability is .Reliable) != (alive.reliability is .Reliable)
             let durability_changed = (matches.endpoints[i].durability is .TransientLocal) != (alive.durability is .TransientLocal)
             matches.endpoints[i] = move alive
-            return reliability_changed || durability_changed
+            return if reliability_changed || durability_changed { .Retired } else { .Accepted }
         }
     }
-    if matches.endpoints.len() < limit { matches.endpoints.push(move alive) }
-    false
+    if matches.endpoints.len() == limit { return .AtCapacity }
+    matches.endpoints.push(move alive)
+    .Accepted
 }

@@ -81,6 +81,8 @@ The command uses the same loopback discovery window and `ROS_DOMAIN_ID`,
 `--spin-time`, `--peer-slot`, and `--local-slot` settings as [node list](#list-nodes).
 Start the peers first. An empty result prints nothing and exits 0.
 Invalid arguments exit 2; transport and output errors exit 1.
+If a participant advertises more than 256 topic publications or more than
+256 topic subscriptions at once, the command reports the limit and exits 1.
 
 To verify the list against the Blood Burger simulator, run both binaries
 in an isolated container:

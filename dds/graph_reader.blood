@@ -92,6 +92,10 @@ pub fn GraphReader.poll(mut reader: GraphReader, mut cache: bros.graph.Cache)
         std.sys.IoError { kind, path } => fail .Backend { message: "DDS graph reader: ${kind.message()} ($path)" },
         std.Malformed { at } => fail .Backend { message: "DDS graph reader: invalid announcement at byte $at" },
         std.Overflow { .. } => fail .Backend { message: "DDS graph reader: packet or sequence out of range" },
+        TopicDiscoveryCapacity { subscriptions } => {
+            let direction = if subscriptions { "subscriptions" } else { "publications" }
+            fail .Backend { message: "DDS topic discovery capacity exhausted: more than $PEER_MAX_TOPIC_ENDPOINTS topic $direction from one participant" }
+        },
     }
 }
 
@@ -136,7 +140,7 @@ priv fn remove_graph_reader_peer(prefix: Option<[u8; 12]>, mut cache: bros.graph
 }
 
 priv fn poll_graph_reader(mut reader: GraphReader, mut cache: bros.graph.Cache)
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow, TopicDiscoveryCapacity } {
     let now = std.sys.Clock.now()
     let count = reader.peers.len()
     let prefixes: [Option<[u8; 12]>; 8] = [.None; 8]
@@ -163,6 +167,7 @@ priv fn poll_graph_reader(mut reader: GraphReader, mut cache: bros.graph.Cache)
         if known.is_some() && known != .Some(index) { continue }
         let replies = observe_graph_reader_meta(mut reader.peers[index], prefix, bytes, now, mut cache) catch {
             std.Malformed { .. } => continue,
+            _ => ?,
         }
         prefixes[index] = graph_reader_prefix(reader.peers[index])
         for reply in replies {
@@ -225,21 +230,22 @@ priv fn expire_graph_reader_peer(mut peer: GraphReaderPeer, mut cache: bros.grap
 }
 
 priv fn observe_graph_reader_cursors(mut publications: Peer, mut subscriptions: Option<Peer>, raw: [u8])
-    -> ([Option<bros.rtps.AckNack>; 2], Vec<[u8; 16]>) fails { std.Malformed } {
+    -> ([Option<bros.rtps.AckNack>; 2], Vec<[u8; 16]>) fails { std.Malformed, TopicDiscoveryCapacity } {
     let subscription_reply: Option<bros.rtps.AckNack> = .None
     let updated_subscriptions: Option<Peer> = .None
     if subscriptions is .Some(cursor) {
         let next = cursor.clone()
-        subscription_reply = next.observe(raw)?
+        let (reply, _) = observe_peer(mut next, raw)?
+        subscription_reply = reply
         updated_subscriptions = .Some(move next)
     }
-    let (publication_reply, retired) = publications.observe_with_retirements(raw)?
+    let (publication_reply, retired) = observe_peer(mut publications, raw)?
     subscriptions = move updated_subscriptions
     ([publication_reply, subscription_reply], move retired)
 }
 
 priv fn observe_graph_reader_meta(mut peer: GraphReaderPeer, prefix: [u8; 12], raw: [u8], now: u64,
-    mut cache: bros.graph.Cache) -> [Option<bros.rtps.AckNack>; 2] fails { std.Malformed } {
+    mut cache: bros.graph.Cache) -> [Option<bros.rtps.AckNack>; 2] fails { std.Malformed, TopicDiscoveryCapacity } {
     let previous = graph_reader_prefix(peer)
     let last_sn = graph_reader_spdp_sn(peer)
     let refresh = false
