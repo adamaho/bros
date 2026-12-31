@@ -13,12 +13,15 @@ blood build bros_cli.main -o .blood/bros
 .blood/bros topic echo /cmd_vel geometry_msgs/msg/TwistStamped --once --field twist.angular.z
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --no-arr --peer-slot 1
 .blood/bros topic echo /scan sensor_msgs/msg/LaserScan --once --field 'ranges.[0]' --peer-slot 1
+.blood/bros topic echo /clock rosgraph_msgs/msg/Clock --once --field clock.nanosec --peer-slot 1
+.blood/bros topic echo /joint_states sensor_msgs/msg/JointState --once --field 'position.[0]' --peer-slot 1
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
 Both commands accept fully qualified topic names and `std_msgs/msg/String`.
 `echo` also accepts `nav_msgs/msg/Odometry`, `geometry_msgs/msg/Twist`,
-`geometry_msgs/msg/TwistStamped`, and `sensor_msgs/msg/LaserScan`. Both commands use volatile,
+`geometry_msgs/msg/TwistStamped`, `sensor_msgs/msg/LaserScan`,
+`rosgraph_msgs/msg/Clock`, and `sensor_msgs/msg/JointState`. Both commands use volatile,
 best-effort KeepLast QoS with depth 5 by default:
 
 - `--qos-reliability reliable|best_effort`
@@ -47,6 +50,11 @@ such as `ranges` or `intensities`, or a zero-based element such as `ranges.[0]`.
 Selected arrays use stock Lyrical's `array('f', [...])` representation and
 are unaffected by `--no-arr`. An out-of-range index exits 1. Echo exits 1
 after 10 seconds without a sample.
+
+Clock supports `clock.sec` and `clock.nanosec`. JointState supports
+`header.frame_id`, `header.stamp.sec`, `header.stamp.nanosec`, and indexed
+elements of `name`, `position`, `velocity`, and `effort`. Use `--no-arr`
+to summarize all four arrays. Full JointState output quotes joint names.
 
 `pub` requires a positive `--times` and accepts an integer
 `--rate` from 1 to 1000 Hz (default 1). The publication schedule may span
@@ -80,7 +88,14 @@ wait "$reader"
 ```sh
 .blood/bros topic list
 .blood/bros topic list -t --include-hidden-topics --peer-slot 0 --peer-slot 1
+.blood/bros topic find sensor_msgs/msg/LaserScan --peer-slot 1
+.blood/bros topic find geometry_msgs/msg/TwistStamped --peer-slot 1 -c
 ```
+
+`topic find TYPE` lists each matching topic once in lexical order, including
+subscription-only topics. The type must match exactly. Use `-c` or
+`--count-topics` for the count and `--include-hidden-topics` to include
+hidden names.
 
 `topic list` discovers remote DDS publications and subscriptions, including
 topics that have only subscribers. It prints one fully qualified topic name
