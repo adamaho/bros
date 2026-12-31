@@ -1,0 +1,134 @@
+namespace burger_drive
+
+priv const TICK_NS: u64 = 20_000_000
+
+priv fn pose_stamp(odom: bros.nav_msgs.msg.Odometry) -> i64 {
+    if odom.header.frame_id != "odom" || odom.child_frame_id != BASE_FRAME { return -1 }
+    bros.rosgraph_msgs.msg.Clock { clock: odom.header.stamp }.to_ns() ?? -1
+}
+
+priv fn observe(odom: bros.Subscription<bros.nav_msgs.msg.Odometry>) -> bool
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio } fails { bros.TransportError, std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ns() < RUN_NS {
+        let sample: Option<bros.nav_msgs.msg.Odometry> = odom.take() catch {
+            std.Malformed { .. } => .None,
+            err => fail err,
+        }
+        if sample is .Some(message) {
+            let position = message.pose.pose.position
+            if pose_stamp(message) >= 0 && std.f64.is_finite(position.x) && std.f64.is_finite(position.y) {
+                std.sys.Stdio.write_out("Dry run: /odom x=${position.x} m, y=${position.y} m; no commands published\n")?
+                return true
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(TICK_NS))
+    }
+    std.sys.Stdio.eprintln("Dry run: no valid /odom before timeout; no commands published")
+    false
+}
+
+priv fn command(cmd: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>, stamp_ns: i64, speed: f64)
+    needs { bros.Transport } fails { bros.TransportError, std.Malformed, std.Overflow } {
+    cmd.publish(bros.geometry_msgs.msg.TwistStamped {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time.from_ns(std.num.max(stamp_ns, 0))?, frame_id: BASE_FRAME,
+        },
+        twist: bros.geometry_msgs.msg.Twist {
+            linear: bros.geometry_msgs.msg.Vector3 { x: speed, y: 0.0, z: 0.0 },
+            angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: 0.0 },
+        },
+    })?
+}
+
+priv fn simulate(node: bros.Node, odom: bros.Subscription<bros.nav_msgs.msg.Odometry>) -> bool
+    needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let clock_qos = bros.QoS { reliability: .BestEffort, ..bros.QoS.keep_last(1) }
+    let clock = node.create_subscription<bros.rosgraph_msgs.msg.Clock>("/clock", clock_qos)?
+    defer clock.destroy()?
+    let cmd = node.create_publisher<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", bros.QoS.keep_last(1))?
+    defer cmd.destroy()?
+    let control = new_controller()
+    errdefer command(cmd, control.clock.stamp_ns, 0.0) ?? ()
+    let timer = std.time.Timer.start()
+    let distance: Option<f64> = .None
+    while true {
+        let tick: Option<bros.rosgraph_msgs.msg.Clock> = clock.take() catch {
+            std.Malformed { .. } => {
+                observe_time(mut control.clock, -1, timer.elapsed_ns())
+                .None
+            },
+            err => fail err,
+        }
+        if tick is .Some(message) {
+            observe_time(mut control.clock, message.to_ns() ?? -1, timer.elapsed_ns())
+        }
+        let sample: Option<bros.nav_msgs.msg.Odometry> = odom.take() catch {
+            std.Malformed { .. } => {
+                observe_time(mut control.odom, -1, timer.elapsed_ns())
+                .None
+            },
+            err => fail err,
+        }
+        if sample is .Some(message) {
+            let position = message.pose.pose.position
+            observe_pose(mut control, pose_stamp(message), position.x, position.y, timer.elapsed_ns())
+        }
+        let speed: f64 = match decide(control, timer.elapsed_ns()) {
+            .Wait => 0.0,
+            .Forward(value) => value,
+            .Complete(value) => {
+                distance = .Some(value)
+                break
+            },
+            .Timeout => break,
+        }
+        command(cmd, control.clock.stamp_ns, speed)?
+        std.sys.Clock.sleep(std.time.nanos(TICK_NS))
+    }
+    // Leave the publisher up briefly to deliver the stop before removing it.
+    for _ in 0..5 {
+        command(cmd, control.clock.stamp_ns, 0.0)?
+        std.sys.Clock.sleep(std.time.nanos(TICK_NS))
+    }
+    if distance is .Some(metres) {
+        std.sys.Stdio.write_out("Burger drive: reached $metres m from initial /odom; sent zero velocity\n")?
+        return true
+    }
+    std.sys.Stdio.eprintln("Burger drive: timed out before reaching 0.3 m; sent zero velocity")
+    false
+}
+
+priv fn run(simulation: bool) -> bool needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.Overflow, std.sys.IoError } {
+    let node = bros.Node.new("burger_drive", "/")?
+    let odom = node.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", bros.QoS.keep_last(1))?
+    defer odom.destroy()?
+    if simulation { simulate(node, odom)? } else { observe(odom)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let simulation = args.len() == 1 && args[0] == "--simulate"
+        if !args.is_empty() && !simulation {
+            std.sys.Stdio.eprintln("Usage: burger_drive [--simulate] (isolated Burger simulator only)")
+            return 2
+        }
+        try {
+            provide { bros.dds.SharedLoopback(0, 0, 1) } {
+                if run(simulation)? { 0 } else { 1 }
+            }
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("burger_drive: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("burger_drive: simulation or message error")
+                1
+            },
+        }
+    }
+}

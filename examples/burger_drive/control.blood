@@ -1,0 +1,79 @@
+namespace burger_drive
+
+priv const GOAL_METRES: f64 = 0.3
+priv const MAX_SPEED: f64 = 0.1
+priv const FEEDBACK_NS: u64 = 150_000_000
+priv const MAX_STAMP_SKEW_NS: i64 = 60_000_000
+priv const RUN_NS: u64 = 8_000_000_000
+priv const BASE_FRAME: str = "base_footprint"
+
+@derive(Copy)
+priv struct FeedbackTime {
+    stamp_ns: i64,
+    received_ns: u64,
+    valid: bool,
+    advancing: bool,
+}
+
+priv fn FeedbackTime.new() -> FeedbackTime {
+    FeedbackTime { stamp_ns: -1, received_ns: 0, valid: false, advancing: false }
+}
+
+priv fn observe_time(mut time: FeedbackTime, stamp_ns: i64, now: u64) -> bool {
+    if stamp_ns < 0 || stamp_ns < time.stamp_ns {
+        time.valid = false
+        time.advancing = false
+        return false
+    }
+    // Repeated timestamps don't renew the freshness deadline.
+    if stamp_ns == time.stamp_ns { return false }
+    let advancing = time.fresh(now)
+    time = FeedbackTime { stamp_ns, received_ns: now, valid: true, advancing }
+    true
+}
+
+priv fn FeedbackTime.fresh(time: FeedbackTime, now: u64) -> bool {
+    time.valid && now >= time.received_ns && now - time.received_ns < FEEDBACK_NS
+}
+
+priv struct Controller {
+    clock: FeedbackTime,
+    odom: FeedbackTime,
+    origin: Option<(f64, f64)>,
+    position: (f64, f64),
+}
+
+priv fn new_controller() -> Controller {
+    Controller {
+        clock: FeedbackTime.new(), odom: FeedbackTime.new(),
+        origin: .None, position: (0.0, 0.0),
+    }
+}
+
+priv fn observe_pose(mut control: Controller, stamp_ns: i64, x: f64, y: f64, now: u64) {
+    let valid_stamp = if std.f64.is_finite(x) && std.f64.is_finite(y) { stamp_ns } else { -1 }
+    if observe_time(mut control.odom, valid_stamp, now) {
+        control.position = (x, y)
+        if control.origin.is_none() { control.origin = .Some((x, y)) }
+    }
+}
+
+@derive(Copy)
+priv enum Decision { Wait, Forward(f64), Complete(f64), Timeout }
+
+priv fn decide(control: Controller, now: u64) -> Decision {
+    if now >= RUN_NS { return .Timeout }
+    if !control.clock.advancing || !control.clock.fresh(now) || !control.odom.fresh(now) ||
+        (control.clock.stamp_ns - control.odom.stamp_ns).abs() > MAX_STAMP_SKEW_NS {
+        return .Wait
+    }
+    let .Some((origin_x, origin_y)) = control.origin else { return .Wait }
+    let (x, y) = control.position
+    let dx = x - origin_x
+    let dy = y - origin_y
+    let distance = std.f64.sqrt(dx * dx + dy * dy)
+    if !std.f64.is_finite(distance) { return .Wait }
+    if distance >= GOAL_METRES { return .Complete(distance) }
+    // Ease off near the target while retaining enough speed to cross it.
+    .Forward(std.f64.clamp((GOAL_METRES - distance) * 10.0, 0.005, MAX_SPEED))
+}
