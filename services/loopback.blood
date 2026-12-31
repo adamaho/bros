@@ -8,82 +8,21 @@ pub enum LoopbackRole {
     Server,
 }
 
-priv linear struct ServiceSockets {
-    meta: std.os.Fd
-    user: std.os.Fd
-}
-
-priv fn bind_service_sockets(ports: bros.addressing.UnicastPorts) -> ServiceSockets from {}
-    needs { std.sys.Net } fails { bros.TransportError } {
-    try {
-        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
-        errdefer std.sys.Net.close_quiet(move meta)
-        let user = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
-        ServiceSockets { meta: move meta, user: move user }
-    } catch {
-        std.sys.IoError { kind, .. } =>
-            fail .Backend { message: "service loopback bind (ports ${ports.discovery}/${ports.user}): ${kind.message()}" },
-    }
-}
-
-priv fn close_service_sockets(move sockets: ServiceSockets) needs { std.sys.Net } {
-    let ServiceSockets { meta, user } = move sockets
-    std.sys.Net.close_quiet(move user)
-    std.sys.Net.close_quiet(move meta)
-}
-
-@derive(Copy)
-priv struct ServiceLoopbackConfig {
-    domain: u32
-    slot: u64
-    peer_request_slot: u64
-    peer_reply_slot: u64
-    role: LoopbackRole
-    max_pending: u64
-    prefix_seed: [u8; 12]
-    request_ports: bros.addressing.UnicastPorts
-    reply_ports: bros.addressing.UnicastPorts
-}
-
-priv fn ServiceLoopbackConfig.bind(config: ServiceLoopbackConfig, publisher: bool) -> ServiceSockets from {}
-    needs { std.sys.Net } fails { bros.TransportError } {
-    let request = publisher == (config.role == .Client)
-    bind_service_sockets(if request { config.request_ports } else { config.reply_ports })?
-}
-
 priv struct ServicePair {
     id: u64
     name: str
-    writer: bros.dds.Session
-    reader: bros.dds.Session
+    sessions: ServiceSessions
     client_calls: ClientCorrelation
     server_calls: ServerCorrelation
     last_request_sequence: i64
 }
 
-priv fn service_prefix(seed: [u8; 12], id: u64, request: bool) -> [u8; 12] {
-    let prefix = seed
-    for i in 0..8 { prefix[i] ^= (id >> (8 * i)).to_u8() }
-    prefix[8] ^= if request { 1 } else { 2 }
-    // Guarantee distinct, nonzero prefixes even with a deterministic Random.
-    prefix[11] |= 1
-    prefix
-}
-
 priv fn new_service_pair(config: ServiceLoopbackConfig, id: u64, name: str) -> ServicePair
     fails { Error } {
     try {
-        let qos = bros.QoS.keep_last(config.max_pending)
-        let endpoint = bros.EndpointConfig { topic: name.clone(), type_name: ADD_TWO_INTS_TYPE.clone(), qos }
-        let client = config.role == .Client
-        let request = bros.dds.Session.new_service(service_prefix(config.prefix_seed, id, true),
-            config.domain, config.slot, config.peer_request_slot, endpoint, client, .Request)?
-        let reply = bros.dds.Session.new_service(service_prefix(config.prefix_seed, id, false),
-            config.domain, config.slot + 1, config.peer_reply_slot, endpoint, !client, .Response)?
-        let (writer, reader) = if client { (move request, move reply) } else { (move reply, move request) }
-        if client { reader.use_reply_history() }
+        let sessions = new_service_sessions(config, id, name, ADD_TWO_INTS_TYPE)?
         ServicePair {
-            id, name: name.clone(), writer: move writer, reader: move reader,
+            id, name: name.clone(), sessions: move sessions,
             client_calls: ClientCorrelation.new(config.max_pending),
             server_calls: ServerCorrelation.new(config.max_pending),
             last_request_sequence: 0,
@@ -93,21 +32,14 @@ priv fn new_service_pair(config: ServiceLoopbackConfig, id: u64, name: str) -> S
     }
 }
 
-priv fn ServicePair.ready(mut pair: ServicePair, writer: ServiceSockets, reader: ServiceSockets) -> bool
-    needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    pair.writer.poll(writer.meta, writer.user) catch { _ => fail .Unavailable }
-    pair.reader.poll(reader.meta, reader.user) catch { _ => fail .Unavailable }
-    pair.writer.matched() && pair.reader.matched()
-}
-
 priv fn ServicePair.send_call(mut pair: ServicePair, client: Client, request: bros.example_interfaces.srv.AddTwoIntsRequest,
     writer: ServiceSockets, reader: ServiceSockets,
 ) -> RequestId needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    if !pair.ready(writer, reader)? { fail .Unavailable }
+    if !poll_service(mut pair.sessions, writer, reader)? { fail .Unavailable }
     if pair.client_calls.requests.len() == pair.client_calls.max_pending { fail .PendingLimit }
     if pair.last_request_sequence == std.i64.MAX - 1 { fail .SequenceExhausted }
-    let related = request_related_identity(pair.reader.endpoint_guid())
-    let identity = pair.writer.publish_related(writer.meta, writer.user, request.encode(), related) catch {
+    let related = request_related_identity(pair.sessions.reader.endpoint_guid())
+    let identity = pair.sessions.writer.publish_related(writer.meta, writer.user, request.encode(), related) catch {
         _ => fail .Unavailable,
     }
     pair.last_request_sequence = identity.sequence_number
@@ -116,7 +48,7 @@ priv fn ServicePair.send_call(mut pair: ServicePair, client: Client, request: br
         err => fail err,
     }
     let .Some(id) = tracked else { fail .Unavailable }
-    if !pair.reader.expect_reply(identity) {
+    if !pair.sessions.reader.expect_reply(identity) {
         let _ = pair.client_calls.remove_request(client, id)
         fail .Unavailable
     }
@@ -125,28 +57,11 @@ priv fn ServicePair.send_call(mut pair: ServicePair, client: Client, request: br
 
 priv fn ServicePair.take_call(mut pair: ServicePair, server: Server, writer: ServiceSockets, reader: ServiceSockets)
     -> Option<Request> needs { std.sys.Net, std.sys.Clock } fails { Error, std.Malformed } {
-    pair.writer.poll(writer.meta, writer.user) catch { _ => fail .Unavailable }
-    if !pair.writer.matched() || pair.server_calls.requests.len() == pair.server_calls.max_pending {
-        pair.reader.poll(reader.meta, reader.user) catch { _ => fail .Unavailable }
-        return .None
-    }
-    let sample = pair.reader.take_sample(reader.meta, reader.user) catch { _ => fail .Unavailable }
-    let .Some(received) = sample else { return .None }
+    let .Some(received) = take_service_call(mut pair.sessions, pair.server_calls, writer, reader)? else { return .None }
     let message = bros.example_interfaces.srv.AddTwoIntsRequest.decode(received.payload)?
     let id = pair.server_calls.track_request(server, received.identity, received.related)?
     if id is .Some(value) { return .Some(Request { id: value, message }) }
     .None
-}
-
-priv fn ServicePair.reply(mut pair: ServicePair, server: Server, id: RequestId, response: bros.example_interfaces.srv.AddTwoIntsResponse,
-    writer: ServiceSockets, reader: ServiceSockets,
-) needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    let related = pair.server_calls.response_identity(server, id)?
-    if !pair.ready(writer, reader)? { fail .Unavailable }
-    let _ = pair.writer.publish_related(writer.meta, writer.user, response.encode(), related) catch {
-        _ => fail .Unavailable,
-    }
-    let _ = pair.server_calls.remove_request(server, id)
 }
 
 priv fn ServicePair.take_reply(mut pair: ServicePair, client: Client, id: RequestId,
@@ -154,42 +69,13 @@ priv fn ServicePair.take_reply(mut pair: ServicePair, client: Client, id: Reques
 ) -> Option<bros.example_interfaces.srv.AddTwoIntsResponse> needs { std.sys.Net, std.sys.Clock } fails { Error, std.Malformed } {
     let pending = pair.client_calls.requests.find_index { call => call.id == id }
     if pending.is_none() { fail .UnknownRequest }
-    pair.writer.poll(writer.meta, writer.user) catch { _ => fail .Unavailable }
-    let incoming = pair.reader.take_reply(reader.meta, reader.user, id.sequence.to_i64()) catch { _ => fail .Unavailable }
+    pair.sessions.writer.poll(writer.meta, writer.user) catch { _ => fail .Unavailable }
+    let incoming = pair.sessions.reader.take_reply(reader.meta, reader.user, id.sequence.to_i64()) catch { _ => fail .Unavailable }
     let .Some(received) = incoming else { return .None }
     if pair.client_calls.match_response(client, received.related) != .Some(id) { return .None }
     let _ = pair.client_calls.remove_request(client, id)
-    pair.reader.forget_reply(id.sequence.to_i64())
+    pair.sessions.reader.forget_reply(id.sequence.to_i64())
     .Some(bros.example_interfaces.srv.AddTwoIntsResponse.decode(received.payload)?)
-}
-
-priv fn service_loopback_config(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
-    role: LoopbackRole, max_pending: u64,
-) -> ServiceLoopbackConfig needs { std.sys.Random } fails { bros.TransportError } {
-    if max_pending == 0 || max_pending > bros.dds.WRITER_MAX_DEPTH { fail .InvalidDepth }
-    let request_ports = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
-        std.Overflow { .. } => fail .Backend { message: "service loopback local request slot out of range" },
-    }
-    let reply_ports = bros.addressing.unicast_ports(domain.to_u64(), slot + 1) catch {
-        std.Overflow { .. } => fail .Backend { message: "service loopback local reply slot out of range" },
-    }
-    for peer_slot in [peer_request_slot, peer_reply_slot] {
-        if peer_slot == slot || peer_slot == slot + 1 {
-            fail .Backend { message: "service loopback requires distinct local and remote slots" }
-        }
-        let _ = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
-            std.Overflow { .. } => fail .Backend { message: "service loopback remote slot out of range" },
-        }
-    }
-    let random = std.sys.Random.bytes(12) catch {
-        std.os.Errno { .. } => fail .Backend { message: "could not generate service RTPS GUID prefix" },
-    }
-    if random.len() != 12 { fail .Backend { message: "service Random returned the wrong byte count" } }
-    let seed: [u8; 12] = [0; 12]
-    for i in 0..12 { seed[i] = random[i] }
-    ServiceLoopbackConfig {
-        domain, slot, peer_request_slot, peer_reply_slot, role, max_pending, prefix_seed: seed, request_ports, reply_ports,
-    }
 }
 
 /// Scoped UDP AddTwoInts client or server. The request Session uses `slot`;
@@ -204,9 +90,9 @@ pub layer AddTwoIntsTransport.Loopback(domain: u32, slot: u64, peer_request_slot
 ): AddTwoIntsTransport needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { bros.TransportError } {
     let config: ServiceLoopbackConfig =
         service_loopback_config(domain, slot, peer_request_slot, peer_reply_slot, role, max_pending)?
-    let writer: ServiceSockets = ServiceLoopbackConfig.bind(config, true)?
+    let writer: ServiceSockets = bind_service_leg(config, true)?
     defer close_service_sockets(move writer)
-    let reader: ServiceSockets = ServiceLoopbackConfig.bind(config, false)?
+    let reader: ServiceSockets = bind_service_leg(config, false)?
     defer close_service_sockets(move reader)
     let state: std.sync.Shared<std.sync.Mutex<Option<ServicePair>>> = std.sync.Shared.new_mutex(.None)
 
@@ -257,7 +143,7 @@ pub layer AddTwoIntsTransport.Loopback(domain: u32, slot: u64, peer_request_slot
             let .Some(pair) = move std.mem.take(mut active) else { fail .UnknownClient }
             defer { active = .Some(move pair) }
             if pair.id != client.id { fail .UnknownClient }
-            pair.ready(writer, reader)?
+            poll_service(mut pair.sessions, writer, reader)?
         }
     }
 
@@ -288,7 +174,7 @@ pub layer AddTwoIntsTransport.Loopback(domain: u32, slot: u64, peer_request_slot
             let .Some(pair) = move std.mem.take(mut active) else { fail .UnknownServer }
             defer { active = .Some(move pair) }
             if pair.id != server.id { fail .UnknownServer }
-            pair.reply(server, id, response, writer, reader)?
+            send_service_reply(mut pair.sessions, mut pair.server_calls, server, id, response.encode(), writer, reader)?
         }
     }
 
@@ -310,7 +196,7 @@ pub layer AddTwoIntsTransport.Loopback(domain: u32, slot: u64, peer_request_slot
             defer { active = .Some(move pair) }
             if pair.id != client.id { fail .UnknownClient }
             if !pair.client_calls.remove_request(client, id) { return false }
-            pair.reader.forget_reply(id.sequence.to_i64())
+            pair.sessions.reader.forget_reply(id.sequence.to_i64())
             true
         }
     }

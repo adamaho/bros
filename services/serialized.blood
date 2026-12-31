@@ -1,0 +1,191 @@
+namespace bros.services
+
+priv linear struct ServiceSockets {
+    meta: std.os.Fd
+    user: std.os.Fd
+}
+
+priv fn bind_service_sockets(ports: bros.addressing.UnicastPorts) -> ServiceSockets from {}
+    needs { std.sys.Net } fails { bros.TransportError } {
+    try {
+        let meta = bros.udp.bind(std.sys.SocketAddr.localhost(ports.discovery))?
+        errdefer std.sys.Net.close_quiet(move meta)
+        let user = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+        ServiceSockets { meta: move meta, user: move user }
+    } catch {
+        std.sys.IoError { kind, .. } =>
+            fail .Backend { message: "service loopback bind (ports ${ports.discovery}/${ports.user}): ${kind.message()}" },
+    }
+}
+
+priv fn close_service_sockets(move sockets: ServiceSockets) needs { std.sys.Net } {
+    let ServiceSockets { meta, user } = move sockets
+    std.sys.Net.close_quiet(move user)
+    std.sys.Net.close_quiet(move meta)
+}
+
+@derive(Copy)
+priv struct ServiceLoopbackConfig {
+    domain: u32
+    slot: u64
+    peer_request_slot: u64
+    peer_reply_slot: u64
+    role: LoopbackRole
+    max_pending: u64
+    prefix_seed: [u8; 12]
+    request_ports: bros.addressing.UnicastPorts
+    reply_ports: bros.addressing.UnicastPorts
+}
+
+priv fn bind_service_leg(config: ServiceLoopbackConfig, publisher: bool) -> ServiceSockets from {}
+    needs { std.sys.Net } fails { bros.TransportError } {
+    let request = publisher == (config.role == .Client)
+    bind_service_sockets(if request { config.request_ports } else { config.reply_ports })?
+}
+
+priv fn service_loopback_config(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    role: LoopbackRole, max_pending: u64,
+) -> ServiceLoopbackConfig needs { std.sys.Random } fails { bros.TransportError } {
+    if max_pending == 0 || max_pending > bros.dds.WRITER_MAX_DEPTH { fail .InvalidDepth }
+    let request_ports = bros.addressing.unicast_ports(domain.to_u64(), slot) catch {
+        std.Overflow { .. } => fail .Backend { message: "service loopback local request slot out of range" },
+    }
+    let reply_ports = bros.addressing.unicast_ports(domain.to_u64(), slot + 1) catch {
+        std.Overflow { .. } => fail .Backend { message: "service loopback local reply slot out of range" },
+    }
+    for peer_slot in [peer_request_slot, peer_reply_slot] {
+        if peer_slot == slot || peer_slot == slot + 1 {
+            fail .Backend { message: "service loopback requires distinct local and remote slots" }
+        }
+        let _ = bros.addressing.unicast_ports(domain.to_u64(), peer_slot) catch {
+            std.Overflow { .. } => fail .Backend { message: "service loopback remote slot out of range" },
+        }
+    }
+    let random = std.sys.Random.bytes(12) catch {
+        std.os.Errno { .. } => fail .Backend { message: "could not generate service RTPS GUID prefix" },
+    }
+    if random.len() != 12 { fail .Backend { message: "service Random returned the wrong byte count" } }
+    let seed: [u8; 12] = [0; 12]
+    for i in 0..12 { seed[i] = random[i] }
+    ServiceLoopbackConfig {
+        domain, slot, peer_request_slot, peer_reply_slot, role, max_pending, prefix_seed: seed, request_ports, reply_ports,
+    }
+}
+
+priv struct ServiceSessions {
+    writer: bros.dds.Session
+    reader: bros.dds.Session
+}
+
+priv fn service_prefix(seed: [u8; 12], id: u64, request: bool) -> [u8; 12] {
+    let prefix = seed
+    for i in 0..8 { prefix[i] ^= (id >> (8 * i)).to_u8() }
+    prefix[8] ^= if request { 1 } else { 2 }
+    // Guarantee distinct, nonzero prefixes even with a deterministic Random.
+    prefix[11] |= 1
+    prefix
+}
+
+priv fn new_service_sessions(config: ServiceLoopbackConfig, id: u64, name: str, type_name: str)
+    -> ServiceSessions fails { bros.TransportError } {
+    let endpoint = bros.EndpointConfig { topic: name.clone(), type_name: type_name.clone(), qos: bros.QoS.keep_last(config.max_pending) }
+    let client = config.role == .Client
+    let request = bros.dds.Session.new_service(service_prefix(config.prefix_seed, id, true),
+        config.domain, config.slot, config.peer_request_slot, endpoint, client, .Request)?
+    let reply = bros.dds.Session.new_service(service_prefix(config.prefix_seed, id, false),
+        config.domain, config.slot + 1, config.peer_reply_slot, endpoint, !client, .Response)?
+    let (writer, reader) = if client { (move request, move reply) } else { (move reply, move request) }
+    if client { reader.use_reply_history() }
+    ServiceSessions { writer: move writer, reader: move reader }
+}
+
+priv fn poll_service(mut sessions: ServiceSessions, writer: ServiceSockets, reader: ServiceSockets) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    sessions.writer.poll(writer.meta, writer.user) catch { _ => fail .Unavailable }
+    sessions.reader.poll(reader.meta, reader.user) catch { _ => fail .Unavailable }
+    sessions.writer.matched() && sessions.reader.matched()
+}
+
+priv fn take_service_call(mut sessions: ServiceSessions, calls: ServerCorrelation, writer: ServiceSockets,
+    reader: ServiceSockets,
+) -> Option<bros.dds.ReceivedSample> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    sessions.writer.poll(writer.meta, writer.user) catch { _ => fail .Unavailable }
+    if !sessions.writer.matched() || calls.requests.len() == calls.max_pending {
+        sessions.reader.poll(reader.meta, reader.user) catch { _ => fail .Unavailable }
+        return .None
+    }
+    sessions.reader.take_sample(reader.meta, reader.user) catch { _ => fail .Unavailable }
+}
+
+priv fn send_service_reply(mut sessions: ServiceSessions, mut calls: ServerCorrelation, server: Server,
+    id: RequestId, payload: [u8], writer: ServiceSockets, reader: ServiceSockets,
+) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let related = calls.response_identity(server, id)?
+    if !poll_service(mut sessions, writer, reader)? { fail .Unavailable }
+    let _ = sessions.writer.publish_related(writer.meta, writer.user, payload, related) catch { _ => fail .Unavailable }
+    let _ = calls.remove_request(server, id)
+}
+
+/// A request payload as received by DDS, including the CDR encapsulation.
+pub struct SerializedRequest {
+    pub id: RequestId
+    pub payload: Vec<u8>
+}
+
+/// An independently owned loopback UDP service with bounded in-flight requests.
+pub linear struct SerializedServer {
+    priv server: Server
+    priv sessions: ServiceSessions
+    priv calls: ServerCorrelation
+    priv writer: ServiceSockets
+    priv reader: ServiceSockets
+}
+
+/// Bind the request leg at `slot` and the reply leg at `slot + 1`.
+/// Use disjoint local slot pairs for simultaneous servers. Both peer slots can
+/// be equal for a remote peer using a single DDS participant. Use a fully
+/// qualified ROS name and canonical service or generated action service type.
+pub fn SerializedServer.open(domain: u32, slot: u64, peer_request_slot: u64, peer_reply_slot: u64,
+    name: str, type_name: str, max_pending: u64,
+) -> SerializedServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let config = service_loopback_config(domain, slot, peer_request_slot, peer_reply_slot, .Server, max_pending)?
+    let server = Server { id: std.sync.next_unique_id() }
+    let sessions = new_service_sessions(config, server.id, name, type_name)?
+    let writer = bind_service_leg(config, true)?
+    errdefer close_service_sockets(move writer)
+    let reader = bind_service_leg(config, false)?
+    SerializedServer { server, sessions: move sessions, calls: ServerCorrelation.new(max_pending), writer: move writer, reader: move reader }
+}
+
+pub fn SerializedServer.close(move server: SerializedServer) needs { std.sys.Net } {
+    let SerializedServer { server: _, sessions: _, calls: _, writer, reader } = move server
+    close_service_sockets(move reader)
+    close_service_sockets(move writer)
+}
+
+/// Pump discovery and reliable traffic on both legs without taking a request.
+/// Returns true when both endpoints are matched.
+pub fn SerializedServer.poll(mut server: SerializedServer) -> bool needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    poll_service(mut server.sessions, server.writer, server.reader)?
+}
+
+/// Takes one request when replies can be sent and there is pending capacity.
+/// The caller must respond or discard the request to release that capacity.
+pub fn SerializedServer.take_request(mut server: SerializedServer) -> Option<SerializedRequest>
+    needs { std.sys.Net, std.sys.Clock } fails { Error, std.Malformed } {
+    let .Some(sample) = take_service_call(mut server.sessions, server.calls, server.writer, server.reader)? else { return .None }
+    let .Some(id) = server.calls.track_request(server.server, sample.identity, sample.related)? else { return .None }
+    .Some(SerializedRequest { id, payload: move sample.payload })
+}
+
+/// Send a CDR payload correlated to a request from this server. A failed send
+/// leaves the request pending so the caller can retry or discard it.
+pub fn SerializedServer.send_response(mut server: SerializedServer, id: RequestId, payload: [u8])
+    needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    send_service_reply(mut server.sessions, mut server.calls, server.server, id, payload, server.writer, server.reader)?
+}
+
+/// Release a pending request without replying, e.g. after a payload fails decoding.
+pub fn SerializedServer.discard_request(mut server: SerializedServer, id: RequestId) -> bool {
+    server.calls.remove_request(server.server, id)
+}

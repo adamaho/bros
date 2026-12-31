@@ -1,0 +1,81 @@
+namespace bros.services
+
+test "serialized servers own distinct action service slots and release them on close" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let slot: u64 = 100
+        let goal_name = "/tf2_buffer_server/_action/send_goal"
+        let goal_type = "tf2_msgs/action/LookupTransform_SendGoal"
+        let cancel_name = "/tf2_buffer_server/_action/cancel_goal"
+        let cancel_type = "action_msgs/srv/CancelGoal"
+        let goal = SerializedServer.open(domain, slot, 0, 0, goal_name, goal_type, 1)?
+        defer goal.close()
+        let result = SerializedServer.open(domain, slot + 2, 0, 0, "/tf2_buffer_server/_action/get_result",
+            "tf2_msgs/action/LookupTransform_GetResult", 1)?
+        defer result.close()
+        {
+            let cancel = SerializedServer.open(domain, slot + 4, 0, 0, cancel_name, cancel_type, 1)?
+            defer cancel.close()
+            assert cancel.take_request()?.is_none()
+        }
+        let reopened = SerializedServer.open(domain, slot + 4, 0, 0, cancel_name, cancel_type, 1)?
+        defer reopened.close()
+        assert goal.take_request()?.is_none()
+        assert !result.poll()?
+    }
+}
+
+priv fn open_and_close_server(domain: u32, slot: u64) needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let server = SerializedServer.open(domain, slot, 0, 0, "/service_udp/get_parameters", "rcl_interfaces/srv/GetParameters", 1)?
+    server.close()
+}
+
+test "serialized server rolls back sockets when the request user port is occupied" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let slot: u64 = 108
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), slot)?
+        {
+            let occupied = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+            defer std.sys.Net.close_quiet(move occupied)
+            assert (try open_and_close_server(domain, slot)) is .Err(.Backend { .. })
+        }
+        open_and_close_server(domain, slot)?
+    }
+}
+
+test "serialized server releases a bounded pending entry on discard" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        let domain: u32 = 182
+        let slot: u64 = 112
+        let peer = slot + 2
+        let name = "/service_udp/serialized"
+        let server = SerializedServer.open(domain, slot, peer, peer + 1, name, "example_interfaces/srv/AddTwoInts", 1)?
+        defer server.close()
+        provide { AddTwoIntsTransport.Loopback(domain, peer, slot, slot + 1, .Client, 2) } {
+            let client = AddTwoIntsTransport.create_client(name)
+            for _ in 0..8 {
+                let ready = server.poll()?
+                if client.server_is_ready()? && ready { break }
+                std.sys.Clock.Test.advance(std.time.millis(250))
+            }
+            let first_id = client.send_request(bros.example_interfaces.srv.AddTwoIntsRequest { a: 1, b: 2 })?
+            let second_id = client.send_request(bros.example_interfaces.srv.AddTwoIntsRequest { a: 3, b: 4 })?
+            let .Some(first) = server.take_request()? else { fail Error.UnknownRequest }
+            assert first.id.sequence == first_id.sequence
+            assert server.take_request()?.is_none()
+            assert server.discard_request(first.id)
+            assert !server.discard_request(first.id)
+            assert client.remove_pending_request(first_id)?
+
+            let .Some(second) = server.take_request()? else { fail Error.UnknownRequest }
+            let message = bros.example_interfaces.srv.AddTwoIntsRequest.decode(second.payload)?
+            let payload = bros.example_interfaces.srv.AddTwoIntsResponse { sum: message.a + message.b }.encode()
+            assert (try server.send_response(first.id, payload)) is .Err(.UnknownRequest)
+            server.send_response(second.id, payload)?
+            assert (try server.send_response(second.id, payload)) is .Err(.UnknownRequest)
+            let .Some(response) = client.take_response(second_id)? else { fail Error.UnknownRequest }
+            assert response.sum == 7
+        }
+    }
+}
