@@ -14,7 +14,9 @@ exchange `std_msgs/msg/String` messages offline using `Transport.Memory`.
 Nodes resolve absolute, relative, and private topic names. The memory
 transport supports volatile KeepLast queues and reliability matching.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
-on the transport that created them. There is no network transport or discovery yet.
+on the transport that created them. Separate tests exercise RTPS DATA over UDP
+loopback and decode a captured participant announcement. The node API still
+needs a network transport and live discovery.
 
 `lib.blood` emits unpadded little-endian CDR1 and accepts that representation
 and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
@@ -43,6 +45,29 @@ test "two nodes exchange String on /chatter" {
     }
 }
 ```
+
+## Benchmarks
+
+Run `blood bench` for a quick check. For a change to a hot path, run the
+first command before editing and the second after editing on the same machine:
+
+```sh
+blood bench --samples 15 --warmup-ms 100 --min-ms 100 --save before
+blood bench --samples 15 --warmup-ms 100 --min-ms 100 --save after --compare before
+```
+
+Compare `median_ns`, `allocs` and `heap_bytes` per iteration in the saved
+`.blood/bench/*.jsonl` files. Repeat in reverse order to check for drift.
+Run `blood test --engine native` to verify behavior separately.
+
+- String benchmarks count UTF-8 input bytes. RTPS parsing uses a prepared frame.
+- Transport benchmarks count serialized bytes. One iteration publishes once
+  and drains all matching subscribers (one or eight).
+- Typed `/chatter` includes encoding, in-memory delivery and decoding for one
+  subscriber. The 7- and 4,087-byte strings produce 16- and 4,096-byte samples.
+
+These measurements cover steady-state local work. Benchmark sample percentiles
+describe batch averages, not individual message latency over a network.
 
 ## First milestone: `/chatter` in both directions
 
