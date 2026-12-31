@@ -21,17 +21,19 @@ pub fn LookupTransformServer.new(capacity: u64, result_timeout_ns: i64) -> Looku
     }
 }
 
-/// `now_ns` is the ROS acceptance stamp and the start of the lookup timeout.
-/// The resolver does one nonblocking lookup; NO_ERROR means a transform is available.
+/// Node time supplies the acceptance stamp and starts result retention upon
+/// completion. System time starts the lookup timeout. Both callbacks must be nonblocking.
 /// Like Lyrical BufferServer, a nonpositive timeout completes immediately with
 /// SUCCEEDED and carries any lookup error in the result.
 pub fn LookupTransformServer.send_goal(
     mut server: LookupTransformServer,
     request: bros.tf2_msgs.action.LookupTransform_SendGoal_Request,
-    now_ns: i64,
+    node_now_ns: i64,
+    system_now_ns: i64,
+    can_transform: (bros.tf2_msgs.action.LookupTransformGoal) -> bool,
     lookup: (bros.tf2_msgs.action.LookupTransformGoal) -> bros.tf2_msgs.action.LookupTransformResult,
 ) -> bros.tf2_msgs.action.LookupTransform_SendGoal_Response fails { std.Overflow } {
-    let stamp = bros.builtin_interfaces.msg.Time.from_ns(now_ns)?
+    let stamp = bros.builtin_interfaces.msg.Time.from_ns(node_now_ns)?
     let goal_id = request.goal_id.uuid
     let info = bros.actions.GoalInfo { goal_id, stamp }
     let accepted: Option<()> = try server.registry.accept(info)
@@ -44,48 +46,49 @@ pub fn LookupTransformServer.send_goal(
     let executing: Option<bros.actions.GoalStatus> = try server.registry.transition(goal_id, .Execute)
     assert executing.is_some()
 
-    let result = lookup(request.goal)
     // tf2_ros::fromMsg adds both fields directly, even for non-normalized durations.
     let timeout = request.goal.timeout
     let timeout_ns = timeout.sec.to_i64() * 1_000_000_000 + timeout.nanosec.to_i64()
-    if result.error.error == bros.tf2_msgs.msg.NO_ERROR || timeout_ns <= 0 {
+    if can_transform(request.goal) || timeout_ns <= 0 {
         let completed: Option<bros.actions.GoalStatus> =
-            try server.registry.complete(goal_id, .Succeed, move result, now_ns)
+            try server.registry.complete(goal_id, .Succeed, lookup(request.goal), node_now_ns)
         assert completed.is_some()
     } else {
         server.pending.push(PendingLookup {
             id: request.goal_id,
             goal: request.goal.clone(),
-            deadline_ns: now_ns.saturating_add(timeout_ns),
+            deadline_ns: system_now_ns.saturating_add(timeout_ns),
         })
     }
     bros.tf2_msgs.action.LookupTransform_SendGoal_Response { accepted: true, stamp }
 }
 
-/// Retry each pending lookup once. As in Lyrical BufferServer, availability
-/// wins even after the deadline; an unavailable transform aborts with an empty
-/// result only once `now_ns` is strictly past the deadline.
-/// Returns the goal IDs that completed during this pass.
+/// Probe each pending goal once. If available, run the nonblocking lookup and
+/// abort with its error if it fails. If unavailable, abort with an empty result
+/// only once system time is strictly past the deadline. Returns the IDs
+/// completed in this pass and uses node time to start retaining their results.
 pub fn LookupTransformServer.poll(
     mut server: LookupTransformServer,
-    now_ns: i64,
+    node_now_ns: i64,
+    system_now_ns: i64,
+    can_transform: (bros.tf2_msgs.action.LookupTransformGoal) -> bool,
     lookup: (bros.tf2_msgs.action.LookupTransformGoal) -> bros.tf2_msgs.action.LookupTransformResult,
 ) -> Vec<bros.unique_identifier_msgs.msg.UUID> {
     let completed_ids: Vec<bros.unique_identifier_msgs.msg.UUID> = []
     server.pending.retain { pending =>
-        let result = lookup(pending.goal)
-        if result.error.error == bros.tf2_msgs.msg.NO_ERROR {
-            let completed: Option<bros.actions.GoalStatus> =
-                try server.registry.complete(pending.id.uuid, .Succeed, move result, now_ns)
-            assert completed.is_some()
-        } else if pending.deadline_ns < now_ns {
-            let completed: Option<bros.actions.GoalStatus> = try server.registry.complete(
-                pending.id.uuid, .Abort, empty_lookup_action_result(), now_ns,
-            )
-            assert completed.is_some()
+        let (event, result) = if can_transform(pending.goal) {
+            let result = lookup(pending.goal)
+            let event: bros.actions.GoalEvent =
+                if result.error.error == bros.tf2_msgs.msg.NO_ERROR { .Succeed } else { .Abort }
+            (event, move result)
+        } else if pending.deadline_ns < system_now_ns {
+            (bros.actions.GoalEvent.Abort, empty_lookup_action_result())
         } else {
             return true
         }
+        let completed: Option<bros.actions.GoalStatus> =
+            try server.registry.complete(pending.id.uuid, event, move result, node_now_ns)
+        assert completed.is_some()
         completed_ids.push(pending.id)
         false
     }
@@ -112,16 +115,16 @@ pub fn LookupTransformServer.get_result(
 }
 
 /// Apply ROS cancellation selection, then immediately complete every selected
-/// active lookup as CANCELED with the default result.
+/// active lookup as CANCELED with the default result, retained from node time.
 pub fn LookupTransformServer.cancel_goal(
     mut server: LookupTransformServer,
     request: bros.action_msgs.srv.CancelGoalRequest,
-    now_ns: i64,
+    node_now_ns: i64,
 ) -> bros.action_msgs.srv.CancelGoalResponse {
     let response = server.registry.cancel_request(request) { _ => true }
     for info in response.goals_canceling {
         let completed: Option<bros.actions.GoalStatus> = try server.registry.complete(
-            info.goal_id.uuid, .Canceled, empty_lookup_action_result(), now_ns,
+            info.goal_id.uuid, .Canceled, empty_lookup_action_result(), node_now_ns,
         )
         assert completed.is_some()
     }
@@ -138,10 +141,10 @@ pub fn LookupTransformServer.status_snapshot(server: LookupTransformServer)
     server.registry.status_snapshot()
 }
 
-/// Drop expired terminal results and release capacity. With zero retention,
-/// service deferred GetResult requests and publish terminal status first.
-pub fn LookupTransformServer.expire(mut server: LookupTransformServer, now_ns: i64) {
-    server.registry.expire(now_ns)
+/// Drop terminal results whose retention has elapsed on the node clock.
+/// With zero retention, service deferred GetResult requests and publish terminal status first.
+pub fn LookupTransformServer.expire(mut server: LookupTransformServer, node_now_ns: i64) {
+    server.registry.expire(node_now_ns)
 }
 
 priv fn empty_lookup_action_result() -> bros.tf2_msgs.action.LookupTransformResult {

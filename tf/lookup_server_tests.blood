@@ -31,7 +31,11 @@ priv fn lookup_cancel_request(id: u8, nanosec: u32) -> bros.action_msgs.srv.Canc
     }
 }
 
-priv fn lookup_unavailable(_: bros.tf2_msgs.action.LookupTransformGoal)
+priv fn can_lookup(_: bros.tf2_msgs.action.LookupTransformGoal) -> bool { true }
+
+priv fn cannot_lookup(_: bros.tf2_msgs.action.LookupTransformGoal) -> bool { false }
+
+priv fn lookup_failure(_: bros.tf2_msgs.action.LookupTransformGoal)
     -> bros.tf2_msgs.action.LookupTransformResult {
     bros.tf2_msgs.action.LookupTransformResult {
         error: bros.tf2_msgs.msg.TF2Error {
@@ -53,8 +57,8 @@ priv fn lookup_available(goal: bros.tf2_msgs.action.LookupTransformGoal)
 
 test "LookupTransform SendGoal retains the immediate result including an error without a wait" {
     let server = LookupTransformServer.new(3, 10)?
-    let now_ns: i64 = 1_000_000_013
-    let accepted = server.send_goal(lookup_request(1, 10)?, now_ns, lookup_available)?
+    let node_now_ns: i64 = 1_000_000_013
+    let accepted = server.send_goal(lookup_request(1, 10)?, node_now_ns, 20, can_lookup, lookup_available)?
     assert accepted.accepted
     assert accepted.stamp.sec == 1
     assert accepted.stamp.nanosec == 13
@@ -67,29 +71,31 @@ test "LookupTransform SendGoal retains the immediate result including an error w
     let no_wait_timeouts: [i64; 2] = [-1, 0]
     for timeout_ns in no_wait_timeouts {
         let id = (timeout_ns + 3).to_u8()
-        let accepted = server.send_goal(lookup_request(id, timeout_ns)?, now_ns, lookup_unavailable)?
+        let accepted = server.send_goal(
+            lookup_request(id, timeout_ns)?, node_now_ns, 20, cannot_lookup, lookup_failure,
+        )?
         assert accepted.accepted
         let result = server.get_result(lookup_result_request(id)) ?? fail std.NotFound {}
         assert result.status == 4
         assert result.result.error.error == bros.tf2_msgs.msg.LOOKUP_ERROR
         assert result.result.error.error_string == "unknown source frame"
     }
-    assert server.poll(now_ns + 1, lookup_unavailable).is_empty()
+    assert server.poll(node_now_ns, 21, cannot_lookup, lookup_failure).is_empty()
 }
 
 test "LookupTransform retries a pending typed goal, preferring availability even past the deadline" {
     let server = LookupTransformServer.new(1, 10)?
     let request = lookup_request(1, 5)?
-    assert server.send_goal(request, 10, lookup_unavailable)?.accepted
+    assert server.send_goal(request, 10, 100, cannot_lookup, lookup_available)?.accepted
     let status = server.status_snapshot().status_list[0]
     assert status.status == 2
     assert status.goal_info.stamp.nanosec == 10
     assert server.get_result(lookup_result_request(1)).is_none()
 
-    assert server.poll(15, lookup_unavailable).is_empty()
+    assert server.poll(11, 105, cannot_lookup, lookup_available).is_empty()
     assert server.get_result(lookup_result_request(1)).is_none()
     let expected_source = "base_link"
-    let completed = server.poll(16) { goal =>
+    let completed = server.poll(11, 106, can_lookup) { goal =>
         assert goal.advanced
         assert goal.fixed_frame == "odom"
         assert goal.source_frame == expected_source
@@ -103,23 +109,24 @@ test "LookupTransform retries a pending typed goal, preferring availability even
     assert result.status == 4
     assert result.result.transform.header.stamp.sec == 7
     assert result.result.transform.header.stamp.nanosec == 8
-    assert server.poll(17, lookup_unavailable).is_empty()
+    assert server.poll(12, 107, can_lookup, lookup_available).is_empty()
 }
 
-test "LookupTransform timeout aborts and result retention gates admission and UUID reuse" {
+test "LookupTransform timeout follows system time and result retention follows paused node time" {
     let server = LookupTransformServer.new(1, 10)?
     let request = lookup_request(1, 5)?
     let other = lookup_request(2, 5)?
     let unknown = server.get_result(lookup_result_request(1)) ?? fail std.NotFound {}
     assert unknown.status == 0
-    assert server.send_goal(request, 10, lookup_unavailable)?.accepted
-    let duplicate = server.send_goal(request, 11, lookup_available)?
+    assert server.send_goal(request, 10, 100, cannot_lookup, lookup_available)?.accepted
+    let duplicate = server.send_goal(request, 10, 101, can_lookup, lookup_available)?
     assert !duplicate.accepted
     assert duplicate.stamp.nanosec == 0
-    assert !server.send_goal(other, 11, lookup_available)?.accepted
-    server.expire(15)
+    assert !server.send_goal(other, 10, 101, can_lookup, lookup_available)?.accepted
+    server.expire(10)
+    assert server.poll(10, 105, cannot_lookup, lookup_available).is_empty()
     assert server.get_result(lookup_result_request(1)).is_none()
-    assert server.poll(16, lookup_unavailable).len() == 1
+    assert server.poll(10, 106, cannot_lookup, lookup_available).len() == 1
     let aborted = server.get_result(lookup_result_request(1)) ?? fail std.NotFound {}
     assert aborted.status == 6
     assert aborted.result.error.error == bros.tf2_msgs.msg.NO_ERROR
@@ -128,21 +135,45 @@ test "LookupTransform timeout aborts and result retention gates admission and UU
     assert aborted.result.transform.transform.rotation.w == 1.0
     assert server.status_snapshot().status_list[0].status == 6
 
-    server.expire(25)
-    assert !server.send_goal(request, 25, lookup_available)?.accepted
-    assert !server.send_goal(other, 25, lookup_available)?.accepted
-    server.expire(26)
+    server.expire(10)
+    assert !server.send_goal(request, 10, 1000, can_lookup, lookup_available)?.accepted
+    server.expire(19)
+    assert !server.send_goal(other, 19, 1001, can_lookup, lookup_available)?.accepted
+    server.expire(20)
     let expired = server.get_result(lookup_result_request(1)) ?? fail std.NotFound {}
     assert expired.status == 0
     assert server.status_snapshot().status_list.is_empty()
-    assert server.send_goal(request, 27, lookup_available)?.accepted
+    assert server.send_goal(request, 20, 1002, can_lookup, lookup_available)?.accepted
+}
+
+test "LookupTransform queued lookup aborts with its error as soon as availability succeeds" {
+    let server = LookupTransformServer.new(2, 10)?
+    let queued = lookup_request(1, 50)?
+    assert server.send_goal(queued, 10, 100, cannot_lookup, lookup_failure)?.accepted
+    assert server.poll(11, 101, cannot_lookup, lookup_failure).is_empty()
+    assert server.get_result(lookup_result_request(1)).is_none()
+
+    let completed = server.poll(11, 102, can_lookup, lookup_failure)
+    assert completed.len() == 1
+    assert completed[0].uuid == queued.goal_id.uuid
+    let aborted = server.get_result(lookup_result_request(1)) ?? fail std.NotFound {}
+    assert aborted.status == 6
+    assert aborted.result.error.error == bros.tf2_msgs.msg.LOOKUP_ERROR
+    assert aborted.result.error.error_string == "unknown source frame"
+
+    // The same availability/lookup race in Lyrical's acceptance path reports SUCCEEDED.
+    let immediate = lookup_request(2, 50)?
+    assert server.send_goal(immediate, 11, 102, can_lookup, lookup_failure)?.accepted
+    let succeeded = server.get_result(lookup_result_request(2)) ?? fail std.NotFound {}
+    assert succeeded.status == 4
+    assert succeeded.result.error.error == bros.tf2_msgs.msg.LOOKUP_ERROR
 }
 
 test "LookupTransform cancels the UUID and stamp matches without retrying canceled goals" {
     let server = LookupTransformServer.new(3, 0)?
-    assert server.send_goal(lookup_request(1, 100)?, 10, lookup_unavailable)?.accepted
-    assert server.send_goal(lookup_request(2, 100)?, 20, lookup_unavailable)?.accepted
-    assert server.send_goal(lookup_request(3, 100)?, 30, lookup_unavailable)?.accepted
+    assert server.send_goal(lookup_request(1, 100)?, 10, 100, cannot_lookup, lookup_failure)?.accepted
+    assert server.send_goal(lookup_request(2, 100)?, 20, 200, cannot_lookup, lookup_failure)?.accepted
+    assert server.send_goal(lookup_request(3, 100)?, 30, 300, cannot_lookup, lookup_failure)?.accepted
 
     assert server.cancel_goal(lookup_cancel_request(4, 0), 31).return_code == 2
     let cancel = server.cancel_goal(lookup_cancel_request(3, 10), 31)
@@ -160,7 +191,7 @@ test "LookupTransform cancels the UUID and stamp matches without retrying cancel
     assert statuses[0].status == 5
     assert statuses[1].status == 2
     assert statuses[2].status == 5
-    let completed = server.poll(31, lookup_available)
+    let completed = server.poll(31, 301, can_lookup, lookup_available)
     assert completed.len() == 1
     assert completed[0].uuid == [2; 16]
     server.expire(31)
