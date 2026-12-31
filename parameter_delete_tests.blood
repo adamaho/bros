@@ -1,5 +1,57 @@
 namespace bros
 
+test "direct parameter undeclaration rejects missing, static and read-only declarations" {
+    let node = Node.new("parameters", "/")?
+    let static_descriptor = parameters.Descriptor {}
+    let _ = node.declare_parameter("static", .Integer(1), static_descriptor)?
+    let _ = node.declare_parameter("static_locked", .Bool(true), parameters.Descriptor { read_only: true })?
+    let _ = node.declare_parameter("dynamic_locked", .Bool(false), parameters.Descriptor {
+        dynamic_typing: true, read_only: true,
+    })?
+
+    assert !node.has_parameter("missing")
+    assert !node.has_parameter("")
+    assert (try node.undeclare_parameter("missing")) is .Err(.NotDeclared { name: "missing" })
+    assert (try node.undeclare_parameter("")) is .Err(.NotDeclared { name: "" })
+    assert (try node.undeclare_parameter("static")) is .Err(.CannotUndeclareStatic)
+    assert (try node.undeclare_parameter("static_locked")) is .Err(.ReadOnly { name: "static_locked" })
+    assert (try node.undeclare_parameter("dynamic_locked")) is .Err(.ReadOnly { name: "dynamic_locked" })
+
+    assert node.has_parameter("static") && node.get_parameter("static")? is .Integer(1)
+    assert node.has_parameter("static_locked") && node.get_parameter("static_locked")? is .Bool(true)
+    assert node.has_parameter("dynamic_locked") && node.get_parameter("dynamic_locked")? is .Bool(false)
+}
+
+test "direct parameter undeclaration removes service visibility and preserves declaration overrides" {
+    let context = Context.init(["--ros-args", "-p", "tuning.rate:=10"])?
+    defer context.close()
+    let node = context.create_node("parameters", "/")?
+    let other = context.create_node("other", "/")?
+    let descriptor = parameters.Descriptor { dynamic_typing: true }
+
+    assert !node.has_parameter("tuning.rate")
+    assert node.declare_parameter("tuning.rate", .Bool(false), descriptor)? is .Integer(10)
+    assert node.has_parameter("tuning.rate")
+    assert !node.has_parameter("tuning")
+    assert other.declare_parameter("tuning.rate", .Integer(0), descriptor)? is .Integer(10)
+    node.set_parameters_atomically([parameters.Parameter { name: "tuning.rate", value: .Integer(20) }])?
+    node.undeclare_parameter("tuning.rate")?
+
+    assert !node.has_parameter("tuning.rate")
+    assert other.has_parameter("tuning.rate")
+    assert (try node.get_parameter("tuning.rate")) is .Err(.NotDeclared { name: "tuning.rate" })
+    assert (try node.undeclare_parameter("tuning.rate")) is .Err(.NotDeclared { name: "tuning.rate" })
+    let listed = node.handle_list_parameters(rcl_interfaces.srv.ListParametersRequest {}).result
+    assert listed.names.is_empty() && listed.prefixes.is_empty()
+    assert node.handle_get_parameters(rcl_interfaces.srv.GetParametersRequest { names: ["tuning.rate"] }).values.is_empty()
+    assert node.handle_describe_parameters(rcl_interfaces.srv.DescribeParametersRequest { names: ["tuning.rate"] }).descriptors.is_empty()
+    assert node.handle_get_parameter_types(rcl_interfaces.srv.GetParameterTypesRequest { names: ["tuning.rate"] }).types.is_empty()
+
+    assert node.declare_parameter("tuning.rate", .Integer(0), parameters.Descriptor {})? is .Integer(10)
+    assert node.has_parameter("tuning.rate")
+    assert (try node.undeclare_parameter("tuning.rate")) is .Err(.CannotUndeclareStatic)
+}
+
 test "parameter deletion respects Lyrical descriptor restrictions and removes the declaration" {
     let node = Node.new("parameters", "/")?
     let _ = node.declare_parameter("static", .Integer(1), parameters.Descriptor {})?

@@ -33,6 +33,13 @@ order of first appearance across `--params-file` and `-p`, with the last
 assignment within each group winning. Relative and absolute spellings form
 separate groups. An unscoped `-p` assignment shares the `/**` group.
 
+`Node.has_parameter` checks for an existing declaration on that node.
+`Node.undeclare_parameter` removes a writable, dynamically typed parameter.
+It returns `NotDeclared` for an absent name, `ReadOnly` for a read-only
+parameter, and `CannotUndeclareStatic` for a writable, statically typed
+parameter. A later declaration still uses any configured override.
+Like Lyrical `rclcpp`, direct undeclaration does not publish a parameter event.
+
 `Node.with_pattern_remaps` is an opt-in Blood extension based on the
 [ROS 2 static remapping design](https://design.ros2.org/articles/static_remapping.html).
 It accepts exact rules and whole-token `*` and `**` captures, with `\1` through
