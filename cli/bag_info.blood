@@ -90,34 +90,48 @@ priv fn bag_info(path: str, options: BagInfoOptions = BagInfoOptions {}) -> str
     format_bag_info(bag, options, topics)?
 }
 
-priv fn is_bag_internal_topic(name: str, type_name: str) -> bool {
-    let service_suffix = "/_service_event"
-    if name.len() > service_suffix.len() && name.ends_with(service_suffix) && !name.contains("/_action/") {
-        return type_name.contains("/srv/") && type_name.ends_with("_Event")
-    }
-    if name.len() > "/_action/status".len() && name.ends_with("/_action/status") {
-        return type_name == "action_msgs/msg/GoalStatusArray"
-    }
-    if name.len() > "/_action/cancel_goal/_service_event".len() && name.ends_with("/_action/cancel_goal/_service_event") {
-        return type_name == "action_msgs/srv/CancelGoal_Event"
-    }
-    let action = type_name.find("/action/") ?? 0
-    if action == 0 { return false }
+priv struct BagTopicType {
+    service_event: bool = false,
+    action_suffix: str = "",
+}
+
+priv fn bag_action_topic_suffix(type_name: str) -> str {
+    if type_name == "action_msgs/msg/GoalStatusArray" { return "/_action/status" }
+    if type_name == "action_msgs/srv/CancelGoal_Event" { return "/_action/cancel_goal/_service_event" }
     for (topic_suffix, type_suffix) in [
         ("/_action/send_goal/_service_event", "SendGoal_Event"),
         ("/_action/get_result/_service_event", "GetResult_Event"),
         ("/_action/feedback", "_FeedbackMessage"),
     ] {
-        if name.len() > topic_suffix.len() && name.ends_with(topic_suffix) && type_name.ends_with(type_suffix) &&
-            type_name.len() > action + "/action/".len() + type_suffix.len() {
-            return true
+        if !type_name.ends_with(type_suffix) { continue }
+        let action = type_name.find("/action/") ?? 0
+        if action > 0 && type_name.len() > action + "/action/".len() + type_suffix.len() {
+            return topic_suffix.clone()
         }
     }
-    false
+    ""
 }
 
-priv fn append_bag_topic_name(mut out: str, name: str, type_name: str) fails { BagError } {
-    if is_bag_internal_topic(name, type_name) { return }
+priv fn classify_bag_topic_type(type_name: str) -> BagTopicType {
+    BagTopicType {
+        service_event: type_name.ends_with("_Event") && type_name.contains("/srv/"),
+        action_suffix: bag_action_topic_suffix(type_name),
+    }
+}
+
+priv fn is_bag_internal_topic(name: str, topic_type: BagTopicType) -> bool {
+    let service_suffix = "/_service_event"
+    if topic_type.service_event && name.len() > service_suffix.len() && name.ends_with(service_suffix) &&
+        !name.contains("/_action/") { return true }
+    !topic_type.action_suffix.is_empty() && name.len() > topic_type.action_suffix.len() &&
+        name.ends_with(topic_type.action_suffix)
+}
+
+priv fn append_bag_topic_name(mut out: str, name: str, topic_type: BagTopicType) fails { BagError } {
+    if !is_single_line_text(name) {
+        fail BagError { message: "bag topic name contains a control character or line separator" }
+    }
+    if is_bag_internal_topic(name, topic_type) { return }
     if name.len() + 1 > BAG_INFO_OUTPUT_LIMIT - out.len() {
         fail BagError { message: "MCAP bag info summary exceeds 4 MiB" }
     }
@@ -134,7 +148,9 @@ priv fn format_metadata_topic_names(move topics: Vec<BagMetadataTopic>, sort: Ba
         }
     }
     let out = ""
-    for topic in topics { append_bag_topic_name(mut out, topic.name, topic.type_name)? }
+    for topic in topics {
+        append_bag_topic_name(mut out, topic.name, classify_bag_topic_type(topic.type_name))?
+    }
     out
 }
 
@@ -227,24 +243,31 @@ priv fn format_bag_info(bag: bros.bag.mcap.Bag, options: BagInfoOptions = BagInf
     }
 
     let out = ""
-    if !options.topic_names {
-        out.push("Messages: ${bag.messages.len()}\n")
-        if bag.messages.is_empty() {
-            out.push("Start (Unix ns): n/a\nEnd (Unix ns): n/a\nDuration (ns): 0\n")
-        } else {
-            out.push("Start (Unix ns): $start\nEnd (Unix ns): $end\nDuration (ns): ${end - start}\n")
+    if options.topic_names {
+        // Channels share schema names, which may be large. Classify each once.
+        let topic_types: Vec<BagTopicType> = Vec.with_capacity(schema_order.len() + 1)
+        for index in schema_order {
+            topic_types.push(classify_bag_topic_type(schemas[index].name))
         }
-        out.push("Topics:\n")
+        topic_types.push(BagTopicType {})
+        for row in active_rows {
+            append_bag_topic_name(mut out, channels[row.channel_index].topic, topic_types[row.type_rank])?
+        }
+        return out
     }
+
+    out.push("Messages: ${bag.messages.len()}\n")
+    if bag.messages.is_empty() {
+        out.push("Start (Unix ns): n/a\nEnd (Unix ns): n/a\nDuration (ns): 0\n")
+    } else {
+        out.push("Start (Unix ns): $start\nEnd (Unix ns): $end\nDuration (ns): ${end - start}\n")
+    }
+    out.push("Topics:\n")
     for row in active_rows {
         let topic = channels[row.channel_index].topic
         let count = row.count
         let unknown = row.type_rank == unknown_rank
         let type_name = if unknown { "<unknown>" } else { schemas[schema_order[row.type_rank]].name }
-        if options.topic_names {
-            append_bag_topic_name(mut out, topic, type_name)?
-            continue
-        }
         let type_length = if unknown { "<unknown>".len() }
             else { std.json.str_encoded_len(type_name) }
         let suffix = " | Count: $count\n"

@@ -138,8 +138,9 @@ test "bag info prints bare ROS topic names and uses MCAP summary order for sort 
     assert sorted.ends_with("  \"/z\" | Type: \"std_msgs/msg/String\" | Count: 1\n  \"/a\" | Type: \"std_msgs/msg/String\" | Count: 1\n")
 }
 
-test "bag info encodes a shared schema name once for thousands of channels on one topic" {
-    let name = std.text.repeat("x", 1024 * 1024)
+test "bag info encodes and classifies a large schema once for thousands of channels" {
+    let prefix = std.text.repeat("x", 1024 * 1024)
+    let name = "$prefix/action/Foo_FeedbackMessage"
     let file = start_mcap()
     add_mcap_schema(mut file, 1, name)
     for index in 0..65_536 {
@@ -154,6 +155,48 @@ test "bag info encodes a shared schema name once for thousands of channels on on
     let row = "  \"/shared\" | Type: \"$name\" | Count: 2\n"
     let header = "Messages: 2\nStart (Unix ns): 0\nEnd (Unix ns): 0\nDuration (ns): 0\nTopics:\n"
     assert summary == "$header$row"
+    assert format_bag_info(bag, BagInfoOptions { topic_names: true })? == std.text.repeat("/shared\n", 65_536)
+}
+
+test "bag info topic names reject controls from standalone channels and directory metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("bag-info-controls")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("capture")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        let safe = start_mcap()
+        add_mcap_channel(mut safe, 1, 0, "/\u{011b}")
+        finish_mcap(mut safe)
+        std.sys.Fs.write("$dir/safe.mcap", std.bytes.Bytes.into_vec(move safe))?
+        let names = BagInfoOptions { topic_names: true }
+        assert bag_info("$dir/safe.mcap", names)? == "/\u{011b}\n"
+        for (control, escaped) in [
+            ("\n", "\\n"), ("\r", "\\r"), ("\u{0000}", "\\0"),
+            ("\u{001b}[31m", "\\e[31m"), ("\u{007f}", "\\u007f"),
+            ("\u{009b}31m", "\\u009b31m"), ("\u{2028}", "\\u2028"), ("\u{2029}", "\\u2029"),
+        ] {
+            let file = start_mcap()
+            add_mcap_channel(mut file, 1, 0, "/a")
+            add_mcap_channel(mut file, 2, 0, "/z$control")
+            finish_mcap(mut file)
+            let path = temp.join("standalone.mcap")?
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move file))?
+            std.sys.write_text("$dir/metadata.yaml", """
+rosbag2_bagfile_information:
+  storage_identifier: mcap
+  relative_file_paths: [safe.mcap]
+  topics_with_message_count:
+    - topic_metadata: {name: /a, type: std_msgs/msg/String}
+      message_count: 0
+    - topic_metadata: {name: "/z$escaped", type: std_msgs/msg/String}
+      message_count: 0
+""")?
+            let expected = "bag topic name contains a control character or line separator"
+            let file_error = bag_info(path, names) catch { BagError { message } => message, _ => ? }
+            let directory_error = bag_info(dir, names) catch { BagError { message } => message, _ => ? }
+            assert file_error == expected && directory_error == expected
+        }
+    }
 }
 
 test "bag info bounds cumulative output and accounts for JSON escapes" {

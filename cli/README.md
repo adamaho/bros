@@ -1152,9 +1152,14 @@ empty bag has no start or end time and a duration of zero.
 
 `-t` (`--topic-name`) prints one bare topic name per line, omitting service
 events and action internals. For a rosbag2 directory, this view uses the topic
-list from `metadata.yaml` when present. `--sort name` is the default;
+list from `metadata.yaml` when present. Topic names containing control
+characters or Unicode line separators fail without printing any names.
+`--sort name` is the default;
 `--sort count` orders counts from lowest to highest, and `--sort type`
-orders by schema type. Equal keys are not secondarily sorted by name.
+orders by schema type. Equal counts or types use metadata order for directories and
+reverse summary channel order for standalone files (reverse definition
+order if the summary omits channels). Lyrical's tie order is implementation
+dependent and can differ for larger topic sets or sparse MCAP channel IDs.
 
 `PATH` can be a standalone MCAP file or a rosbag2 directory recorded by
 stock ROS or Blood. A directory must have a regular `metadata.yaml` up to
