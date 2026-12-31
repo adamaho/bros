@@ -241,3 +241,160 @@ test "graph bounds participant and endpoint counts and can reuse freed records" 
     cache.update_participant(fixture_snapshot(extra.gid.data[0], [fixture_node("extra", "/", [], [extra_writer])]))?
     assert cache.publishers("extra", "/").len() == 1
 }
+
+test "graph events coalesce in a context wait set and stop on shutdown" {
+    provide { std.sys.Clock.Test } {
+        let context = bros.Context.init([])?
+        defer context.close()
+        let observed = Cache.new().observe(context)?
+        defer observed.close()
+        let guard = observed.guard_condition()
+        defer guard.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        assert set.add_guard(guard)? == 0
+        let clock = bros.time.Clock.new(.Steady)
+        let zero = std.time.millis(0)
+        assert set.wait([], clock, zero)? is .TimedOut
+
+        let writer = fixture_gid(1, 2, 3)
+        let endpoint = fixture_endpoint(writer, "rt/data", "std_msgs::msg::dds_::String_")
+        let snapshot = fixture_snapshot(1, [fixture_node("node", "/", [], [writer])])
+        observed.update(|mut cache: Cache| cache.update_participant(snapshot)?)?
+        observed.update(|mut cache: Cache| cache.update_endpoint(.Publication, endpoint)?)?
+        let .Ready(ready) = set.wait([], clock, zero)? else { assert false }
+        assert ready.guards == [0u64]
+        assert observed.cache().publishers("node", "/").len() == 1
+        assert set.wait([], clock, zero)? is .TimedOut
+
+        observed.update(|mut cache: Cache| {
+            cache.update_participant(snapshot)?
+            cache.update_endpoint(.Publication, endpoint)?
+        })?
+        assert set.wait([], clock, zero)? is .TimedOut
+
+        observed.update(|mut cache: Cache| cache.remove_participant(snapshot.gid))
+        context.shutdown()
+        assert set.wait([], clock, zero)? is .Cancelled
+        assert guard.reset()
+        observed.update(|mut cache: Cache| cache.update_participant(snapshot)?)?
+        assert observed.cache().nodes().len() == 1
+        assert !guard.reset()
+        assert set.wait([], clock, zero)? is .Cancelled
+    }
+}
+
+test "graph events report participant snapshot changes and real removals" {
+    let context = bros.Context.init([])?
+    defer context.close()
+    let observed = Cache.new().observe(context)?
+    defer observed.close()
+    let guard = observed.guard_condition()
+    defer guard.close()
+    let endpoint = fixture_gid(1, 2, 3)
+    let original = fixture_snapshot(1, [fixture_node("node", "/", [], [])])
+    let updated = fixture_snapshot(1, [fixture_node("node", "/", [], [endpoint])])
+    let empty = fixture_snapshot(1, [])
+
+    observed.update(|mut cache: Cache| cache.update_participant(original)?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.update_participant(updated)?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.update_participant(empty)?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| {
+        cache.update_participant(empty)?
+        cache.remove_participant(empty.gid)
+    })?
+    assert !guard.reset()
+
+    let publication = fixture_endpoint(endpoint, "rt/data", "std_msgs::msg::dds_::String_")
+    observed.update(|mut cache: Cache| cache.update_endpoint(.Publication, publication)?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.remove_participant(empty.gid))
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.remove_participant(empty.gid))
+    assert !guard.reset()
+}
+
+test "graph events compare retained endpoint metadata for both update paths" {
+    let context = bros.Context.init([])?
+    defer context.close()
+    let observed = Cache.new().observe(context)?
+    defer observed.close()
+    let guard = observed.guard_condition()
+    defer guard.close()
+    let participant = fixture_gid(1, 1, 0xc1)
+    let writer = fixture_gid(1, 2, 3)
+    let endpoint = fixture_endpoint(writer, "rt/data", "std_msgs::msg::dds_::String_")
+    let retransmitted = endpoint.clone()
+    retransmitted.reliability = .BestEffort
+    observed.update(|mut cache: Cache| cache.update_endpoint(.Publication, endpoint)?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.update_endpoint(.Publication, retransmitted)?)?
+    assert !guard.reset()
+    observed.update(|mut cache: Cache| cache.update_endpoint(.Subscription, endpoint)?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.remove_endpoint(writer.data))
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.remove_endpoint(writer.data))
+    assert !guard.reset()
+
+    let publications = [endpoint.clone()]
+    observed.update(|mut cache: Cache| cache.replace_participant_endpoints(participant, publications, [])?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.replace_participant_endpoints(participant, publications, [])?)?
+    assert !guard.reset()
+    publications[0].topic_name = "rt/updated"
+    observed.update(|mut cache: Cache| cache.replace_participant_endpoints(participant, publications, [])?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.replace_participant_endpoints(participant, [], [])?)?
+    assert guard.reset()
+    observed.update(|mut cache: Cache| cache.replace_participant_endpoints(participant, [], [])?)?
+    assert !guard.reset()
+}
+
+test "graph events ignore invalid and oversized mutations without hiding earlier changes" {
+    let context = bros.Context.init([])?
+    defer context.close()
+    let observed = Cache.new().observe(context)?
+    defer observed.close()
+    let guard = observed.guard_condition()
+    defer guard.close()
+    let valid = fixture_snapshot(1, [fixture_node("valid", "/", [], [])])
+    let invalid = fixture_snapshot(1, [fixture_node("invalid name", "/", [], [])])
+    let rejected: Option<()> = try observed.update(|mut cache: Cache| {
+        cache.update_participant(valid)?
+        cache.update_participant(invalid)?
+    })
+    assert rejected.is_none()
+    assert guard.reset()
+    let invalid_name: Option<()> = try observed.update(|mut cache: Cache| cache.update_participant(invalid)?)
+    assert invalid_name.is_none()
+    let node = fixture_node("another", "/", [], [])
+    let oversized = fixture_snapshot(1, Vec.filled(MAX_NODES_PER_PARTICIPANT + 1, move node))
+    let too_many_nodes: Option<()> = try observed.update(|mut cache: Cache| cache.update_participant(oversized)?)
+    assert too_many_nodes.is_none()
+    assert observed.cache().nodes()[0].name == "valid"
+    assert !guard.reset()
+
+    let endpoints: Vec<bros.rtps.SedpEndpoint> = []
+    for id in 0..=MAX_ENDPOINTS {
+        let gid = fixture_gid(1, (id % 256).to_u8(), 3)
+        gid.data[13] = (id / 256).to_u8()
+        endpoints.push(fixture_endpoint(gid, "rt/data", "std_msgs::msg::dds_::String_"))
+    }
+    observed.update(|mut cache: Cache| cache.replace_participant_endpoints(valid.gid, endpoints[..MAX_ENDPOINTS], [])?)?
+    assert guard.reset()
+    let too_many_endpoints: Option<()> = try observed.update(|mut cache: Cache| {
+        cache.update_endpoint(.Publication, endpoints[MAX_ENDPOINTS])?
+    })
+    assert too_many_endpoints.is_none()
+    let oversized_replacement: Option<()> = try observed.update(|mut cache: Cache| {
+        cache.replace_participant_endpoints(valid.gid, endpoints, [])?
+    })
+    assert oversized_replacement.is_none()
+    assert !guard.reset()
+    observed.update(|mut cache: Cache| cache.replace_participant_endpoints(valid.gid, endpoints[..MAX_ENDPOINTS], [])?)?
+    assert !guard.reset()
+}

@@ -13,6 +13,7 @@ pub struct NodeInfo {
     pub node_namespace: str
 }
 
+@derive(Eq)
 pub struct EndpointInfo {
     pub gid: bros.rmw_dds_common.msg.Gid
     pub topic_name: str
@@ -22,6 +23,7 @@ pub struct EndpointInfo {
 @derive(Copy, Eq)
 priv enum EndpointRole { Publisher, Subscription, ServiceServer, ServiceClient }
 
+@derive(Eq)
 priv struct MatchedEndpoint {
     role: EndpointRole
     info: EndpointInfo
@@ -32,9 +34,56 @@ priv struct MatchedEndpoint {
 pub struct Cache {
     priv participants: Vec<bros.rmw_dds_common.msg.ParticipantEntitiesInfo>
     priv endpoints: Vec<MatchedEndpoint>
+    priv changed: bool
 }
 
-pub fn Cache.new() -> Cache { Cache { participants: [], endpoints: [] } }
+pub fn Cache.new() -> Cache { Cache { participants: [], endpoints: [], changed: false } }
+
+/// A cache with a context-bound graph guard. Each handle must be closed.
+pub struct ObservableCache {
+    priv cache: Cache
+    priv guard: bros.GuardCondition
+}
+
+/// Observe subsequent changes to this cache. The guard starts clear.
+pub fn Cache.observe(move cache: Cache, context: bros.Context) -> ObservableCache fails { bros.ContextError } {
+    let guard = context.create_guard_condition()?
+    ObservableCache { cache: move cache, guard: move guard }
+}
+
+/// Share an owning guard for registration in a wait set from the same context.
+pub fn ObservableCache.guard_condition(observed: ObservableCache) -> bros.GuardCondition {
+    observed.guard.share()
+}
+
+pub fn ObservableCache.cache(observed: ObservableCache) -> view Cache from { observed } {
+    observed.cache
+}
+
+/// Run cache mutations and signal once if any changed the graph. Successful
+/// mutations are observable even if a later operation in the callback fails.
+/// Context shutdown suppresses signaling but does not affect cache mutations.
+pub fn ObservableCache.update<T: ?Discard>(mut observed: ObservableCache,
+    update: |mut Cache| -> T fails E) -> T fails E {
+    observed.update_with((), |mut cache: Cache, move _unit: ()| update(mut cache)?)?
+}
+
+/// Like `update`, passing ownership of a resource to the callback (for
+/// example, a graph reader removing its participants when it closes).
+pub fn ObservableCache.update_with<T: ?Discard, A: ?Discard>(mut observed: ObservableCache,
+    move arg: A, update: |mut Cache, move A| -> T fails E) -> T fails E {
+    observed.cache.changed = false
+    defer {
+        if observed.cache.changed { observed.guard.trigger() ?? () }
+    }
+    update(mut observed.cache, move arg)?
+}
+
+/// Release the producer's guard and discard the cache.
+pub fn ObservableCache.close(move observed: ObservableCache) {
+    let ObservableCache { guard, .. } = move observed
+    guard.close()
+}
 
 /// Replace a participant's complete node snapshot. Empty snapshots clear its nodes.
 /// An invalid or oversized snapshot leaves the previous snapshot intact.
@@ -42,7 +91,9 @@ pub fn Cache.update_participant(mut cache: Cache, snapshot: bros.rmw_dds_common.
     fails { std.Overflow, bros.NameError } {
     let gid = snapshot.gid.data
     if snapshot.node_entities_info_seq.is_empty() {
+        let before = cache.participants.len()
         cache.participants.retain { participant => participant.gid.data != gid }
+        if cache.participants.len() != before { cache.changed = true }
         return
     }
 
@@ -62,19 +113,22 @@ pub fn Cache.update_participant(mut cache: Cache, snapshot: bros.rmw_dds_common.
         bros.validate_namespace(node.node_namespace)?
     }
 
-    let copy = snapshot.clone()
     if index is .Some(at) {
-        let _ = std.mem.replace(mut cache.participants[at], move copy)
+        if cache.participants[at] == snapshot { return }
+        let _ = std.mem.replace(mut cache.participants[at], snapshot.clone())
     } else {
-        cache.participants.push(move copy)
+        cache.participants.push(snapshot.clone())
     }
+    cache.changed = true
 }
 
 /// Remove the participant's nodes and its matched endpoints, even if no snapshot arrived.
 pub fn Cache.remove_participant(mut cache: Cache, participant: bros.rmw_dds_common.msg.Gid) {
     let guid = participant.data
+    let before = cache.participants.len() + cache.endpoints.len()
     cache.participants.retain { snapshot => snapshot.gid.data != guid }
     cache.endpoints.retain { matched => matched.info.gid.data[..12] != guid[..12] }
+    if cache.participants.len() + cache.endpoints.len() != before { cache.changed = true }
 }
 
 /// Insert or replace matched metadata for ROS topics and service readers.
@@ -88,11 +142,13 @@ pub fn Cache.update_endpoint(mut cache: Cache, kind: bros.rtps.SedpKind, endpoin
     }
     let index = cache.endpoints.find_index { entry => entry.info.gid.data == guid }
     if index is .Some(at) {
+        if cache.endpoints[at] == matched { return }
         let _ = std.mem.replace(mut cache.endpoints[at], move matched)
     } else {
         if cache.endpoints.len() == MAX_ENDPOINTS { fail std.Overflow {} }
         cache.endpoints.push(move matched)
     }
+    cache.changed = true
 }
 
 /// Replace the supported endpoint metadata for one participant without changing its nodes.
@@ -112,8 +168,18 @@ pub fn Cache.replace_participant_endpoints(mut cache: Cache, participant: bros.r
             }
         }
     }
+    if cache.endpoints.len() == retained + replacement.len() {
+        let at: u64 = 0
+        for entry in cache.endpoints {
+            if entry.info.gid.data[..12] != prefix { continue }
+            if entry != replacement[at] { break }
+            at += 1
+        }
+        if at == replacement.len() { return }
+    }
     cache.endpoints.retain { entry => entry.info.gid.data[..12] != prefix }
     cache.endpoints.append_move(move replacement)
+    cache.changed = true
 }
 
 priv fn matched_endpoint(kind: bros.rtps.SedpKind, endpoint: bros.rtps.SedpEndpoint) -> Option<MatchedEndpoint> {
@@ -138,7 +204,9 @@ priv fn matched_endpoint(kind: bros.rtps.SedpKind, endpoint: bros.rtps.SedpEndpo
 }
 
 pub fn Cache.remove_endpoint(mut cache: Cache, guid: [u8; 16]) {
+    let before = cache.endpoints.len()
     cache.endpoints.retain { matched => matched.info.gid.data != guid }
+    if cache.endpoints.len() != before { cache.changed = true }
 }
 
 /// One row per advertised node, retaining duplicate names even within a participant.

@@ -33,16 +33,21 @@ test "DDS graph reader acknowledges matched data and expires the source-checked 
         defer std.sys.Net.close_quiet(move meta)
         let user = bros.udp.bind(std.sys.SocketAddr.localhost(peer_ports.user))?
         defer std.sys.Net.close_quiet(move user)
-        let cache = bros.graph.Cache.new()
+        let context = bros.Context.init([])?
+        defer context.close()
+        let observed = bros.graph.Cache.new().observe(context)?
+        defer observed.close()
+        let guard = observed.guard_condition()
+        defer guard.close()
         let reader = GraphReader.open(domain, 1, 0)?
-        defer reader.close(mut cache)
+        defer observed.update_with(move reader, |mut cache: bros.graph.Cache, move handle: GraphReader| handle.close(mut cache))
         let local = reader.local
         let meta_addr = std.sys.SocketAddr.localhost(bros.addressing.unicast_ports(domain.to_u64(), 1)?.discovery)
         let user_addr = std.sys.SocketAddr.localhost(reader.slots.local.user)
         let graph_writer = GraphWriter.new(remote, meta_addr.port(), true)?
         let spdp = graph_writer.participant_packet(domain, 0, 1)?
         bros.udp.send(meta, meta_addr, spdp)?
-        reader.poll(mut cache)?
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
 
         let participant = bros.rtps.decode_spdp_packet(session_test_datagram(meta)?)?
         assert participant[0].builtin_endpoint_set == 0x1b
@@ -60,7 +65,7 @@ test "DDS graph reader acknowledges matched data and expires the source-checked 
         ack.push_bytes(match_ack(PEER_SUBSCRIPTIONS_READER, PEER_SUBSCRIPTIONS_WRITER, 2, [])?)
         bros.udp.send(meta, meta_addr, ack)?
         bros.udp.send(meta, meta_addr, graph_writer.announcement(local, peer_ports.user, match_config(), 1)?)?
-        reader.poll(mut cache)?
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
         assert reader.peers[0].discovery.acked()
         let reply = session_test_datagram(meta)?
         let meta_ack = bros.rtps.parse_acknack(graph_reader_test_sub(reply, local, remote)?)?
@@ -71,33 +76,41 @@ test "DDS graph reader acknowledges matched data and expires the source-checked 
         bros.udp.send(user, user_addr, graph_reader_test_data(unrelated, local, GRAPH_WRITER_ID, 1, payload)?)?
         bros.udp.send(user, user_addr, graph_reader_test_data(remote, unrelated, GRAPH_WRITER_ID, 1, payload)?)?
         bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, SAMPLE_WRITER_ID, 1, payload)?)?
-        reader.poll(mut cache)?
-        assert cache.nodes().is_empty()
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
+        assert observed.cache().nodes().is_empty()
+        assert !guard.reset()
 
         bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 1, payload)?)?
-        reader.poll(mut cache)?
-        assert cache.nodes().len() == 1
-        assert cache.nodes()[0].name == "stock_tf" && cache.nodes()[0].node_namespace == "/robot"
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
+        assert guard.reset()
+        assert observed.cache().nodes().len() == 1
+        assert observed.cache().nodes()[0].name == "stock_tf" && observed.cache().nodes()[0].node_namespace == "/robot"
         let reply = session_test_datagram(user)?
         let user_ack = bros.rtps.parse_acknack(graph_reader_test_sub(reply, local, remote)?)?
         assert user_ack.writer_id == GRAPH_WRITER_ID && user_ack.reader_id == GRAPH_READER_ID
         assert user_ack.reader_sn_state.base() == 2
 
+        bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 2, payload)?)?
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
+        assert !guard.reset()
+
         let forged = graph_test_snapshot("forged")
         forged.gid = graph_participant_gid(unrelated)
-        bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 2, forged.encode()?)?)?
-        reader.poll(mut cache)?
-        assert cache.nodes().len() == 1 && cache.nodes()[0].name == "stock_tf"
+        bros.udp.send(user, user_addr, graph_reader_test_data(remote, local, GRAPH_WRITER_ID, 3, forged.encode()?)?)?
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
+        assert observed.cache().nodes().len() == 1 && observed.cache().nodes()[0].name == "stock_tf"
+        assert !guard.reset()
 
         std.sys.Clock.Test.advance(std.time.millis(4_000))
         bros.udp.send(meta, meta_addr, spdp)?
-        reader.poll(mut cache)?
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
         std.sys.Clock.Test.advance(std.time.millis(4_000))
-        reader.poll(mut cache)?
-        assert cache.nodes().len() == 1
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
+        assert observed.cache().nodes().len() == 1
         std.sys.Clock.Test.advance(std.time.millis(1_000))
-        reader.poll(mut cache)?
-        assert cache.nodes().is_empty() && reader.peers[0].discovery.remote().is_none()
+        observed.update(|mut cache: bros.graph.Cache| reader.poll(mut cache)?)?
+        assert observed.cache().nodes().is_empty() && reader.peers[0].discovery.remote().is_none()
+        assert guard.reset()
     }
 }
 
