@@ -742,12 +742,20 @@ on the configured DDS loopback peers. It uses `ROS_DOMAIN_ID`, repeatable
 `--peer-slot`, `--local-slot`, and `--spin-time` like `topic list` (peer slot 0
 and a five-second discovery window by default). Every selected topic needs a
 publisher during startup discovery. Conflicting or unsupported types fail
-before creating output. Supported types are `std_msgs/msg/String`,
-`rosgraph_msgs/msg/Clock`, `nav_msgs/msg/Odometry`, and
-`sensor_msgs/msg/LaserScan`, regardless of topic name. There is no late type
+before creating output. Supported types, regardless of topic name:
+
+- `std_msgs/msg/String` and `rosgraph_msgs/msg/Clock`
+- `nav_msgs/msg/Odometry` and `nav_msgs/msg/OccupancyGrid`
+- `sensor_msgs/msg/LaserScan`, `sensor_msgs/msg/Imu`,
+  `sensor_msgs/msg/JointState`, and `sensor_msgs/msg/PointCloud2`
+- `tf2_msgs/msg/TFMessage` and `geometry_msgs/msg/TwistStamped`
+
+Each MCAP schema includes its nested `.msg` definitions. There is no late type
 discovery. Subscriptions use volatile KeepLast depth 5, requesting reliable
 delivery unless a discovered publisher for the topic offers best effort.
-Queues may drop samples when the recorder cannot keep up.
+Queues may drop samples when the recorder cannot keep up. One-shot samples
+published before the recorder matches, such as Burger's `/map` and
+`/tf_static`, are not part of the live capture.
 
 After discovery, the recorder waits up to five seconds for the first sample
 on every selected topic. It writes those first samples immediately, then
@@ -775,18 +783,25 @@ and fall back to the log time. Offered QoS and type hashes are not included
 in metadata. There is no signal-triggered finalization, split rotation,
 snapshotting, or simulation-time timestamping.
 
-To capture the Burger simulator in an isolated container, start
-`burger_udp --multi-peer` on slot 1 and run the recorder on slot 0:
+To capture live Burger telemetry in a Docker container with `--network none`,
+start `burger_udp --multi-peer --points` on slot 1 and run the recorder on
+slot 0:
 
 ```sh
-bros bag record -o burger_capture --topics /clock /odom /scan \
+bros bag record -o burger_capture --topics /clock /odom /scan /imu /joint_states /tf /points \
   --duration 3 --peer-slot 1 --local-slot 0 --spin-time 1
 ros2 bag info burger_capture
 ```
 
+Omit `/points` if the simulator was started without `--points`.
 Use a separate DDS domain for playback so subscribers receive only recorded
-data. For example, set `ROS_DOMAIN_ID=42` for both `ros2 bag play burger_capture`
-and the observing `ros2 topic echo` commands.
+data. For example, run the first line in a separate terminal, then start
+playback in the same container:
+
+```sh
+ROS_DOMAIN_ID=42 ros2 topic echo /imu sensor_msgs/msg/Imu --no-daemon --once --timeout 15
+ROS_DOMAIN_ID=42 ros2 bag play burger_capture --message-order received --delay 3
+```
 
 ## Inspect an MCAP bag
 
