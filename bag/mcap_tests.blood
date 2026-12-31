@@ -165,13 +165,13 @@ test "MCAP rejects unknown channel and schema references" {
 
 test "MCAP rejects unsupported compression, nested chunks, and malformed chunks" {
     let compressed = file_header()
-    append_chunk(mut compressed, "lz4", 0, [])
+    append_chunk(mut compressed, "unknown", 0, [])
     finish_file(mut compressed)
     let rejected = try {
         let _bag = read(compressed)?
         false
     } catch {
-        Error.UnsupportedCompression { compression } => compression == "lz4",
+        Error.UnsupportedCompression { compression } => compression == "unknown",
         Error.Malformed { .. } => false,
     }
     assert rejected
@@ -455,4 +455,88 @@ test "MCAP bounds metadata entries against the map length" {
     append_record(mut bytes, 0x04, channel)
     finish_file(mut bytes)
     assert (try read(bytes)).is_err()
+}
+
+test "MCAP reads LZ4 frame chunk records in file order" {
+    let bytes = file_header()
+    append_schema(mut bytes, "string data\n")
+    append_channel(mut bytes, 2)
+    append_message(mut bytes, 200, [44])
+
+    let chunk = std.bytes.Bytes.new()
+    let payload: [u8; 128] = [11; 128]
+    append_message(mut chunk, 100, payload)
+    let compressed = lz4.compress_frame_with_options(chunk, lz4.FrameOptions { content_size: false })
+    assert compressed.len() < chunk.len()
+    append_chunk(mut bytes, "lz4", chunk.len(), compressed)
+    finish_file(mut bytes)
+
+    let bag = read(bytes)?
+    assert bag.messages.len() == 2
+    assert bag.messages[0].log_time_ns == 200
+    assert bag.messages[0].data == [44]
+    assert bag.messages[1].log_time_ns == 100
+    assert bag.messages[1].data == payload
+}
+
+test "MCAP rejects malformed LZ4 frames, sizes, and records" {
+    let records = std.bytes.Bytes.new()
+    append_record(mut records, 0x80, [0; 128])
+    let compressed = lz4.compress_frame_with_options(records, lz4.FrameOptions { content_size: false })
+    for size in [records.len() - 1, records.len() + 1] {
+        let bytes = file_header()
+        append_chunk(mut bytes, "lz4", size, compressed)
+        finish_file(mut bytes)
+        assert (try read(bytes)).is_err()
+    }
+
+    let truncated = file_header()
+    let short_frame = compressed.view_of()[..compressed.len() - 1]
+    append_chunk(mut truncated, "lz4", records.len(), short_frame)
+    let payload_offset = truncated.len() - short_frame.len()
+    finish_file(mut truncated)
+    assert try {
+        let _bag = read(truncated)?
+        false
+    } catch {
+        Error.Malformed { at } => at == payload_offset,
+        Error.UnsupportedCompression { .. } => false,
+    }
+
+    let corrupt = file_header()
+    let bad_checksum = compressed.clone()
+    let last = bad_checksum.len() - 1
+    bad_checksum[last] ^= 1
+    append_chunk(mut corrupt, "lz4", records.len(), bad_checksum)
+    finish_file(mut corrupt)
+    assert (try read(corrupt)).is_err()
+
+    let invalid = file_header()
+    let malformed_record = lz4.compress_frame([0x05])
+    append_chunk(mut invalid, "lz4", 1, malformed_record)
+    finish_file(mut invalid)
+    assert (try read(invalid)).is_err()
+}
+
+test "MCAP bounds LZ4 chunk output and shares its file budget with Zstandard" {
+    let records = std.bytes.Bytes.new()
+    append_record(mut records, 0x80, [])
+    let bytes = file_header()
+    append_chunk(mut bytes, "zstd", records.len(), std.compress.zstd.compress(records))
+    append_chunk(mut bytes, "lz4", records.len(), lz4.compress_frame(records))
+    finish_file(mut bytes)
+    assert read_with_decompression_budget(bytes, 2 * records.len())?.messages.is_empty()
+    assert (try read_with_decompression_budget(bytes, 2 * records.len() - 1)).is_err()
+
+    let oversized = file_header()
+    let size_offset = oversized.len() + 9 + 16
+    append_chunk(mut oversized, "lz4", MAX_DECOMPRESSED_CHUNK_BYTES + 1, [0])
+    finish_file(mut oversized)
+    assert try {
+        let _bag = read(oversized)?
+        false
+    } catch {
+        Error.Malformed { at } => at == size_offset,
+        Error.UnsupportedCompression { .. } => false,
+    }
 }

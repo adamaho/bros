@@ -45,8 +45,8 @@ pub enum Error {
     UnsupportedCompression { compression: str },
 }
 
-/// Read a complete MCAP file with uncompressed or Zstandard chunks. Zstandard
-/// output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
+/// Read a complete MCAP file with uncompressed, Zstandard, or LZ4 frame chunks.
+/// Decompressed output is limited to 64 MiB per chunk and 256 MiB per file. The bag owns its
 /// message bytes. Schema definitions and channel metadata are checked while
 /// reading and are not returned. Nonzero chunk CRCs are checked; indexes and
 /// other CRCs are skipped. Malformed offsets are relative to the start of the
@@ -119,7 +119,9 @@ priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
     let crc_offset = cursor.pos()
     let crc = cursor.u32_le()?
     let compression = cursor.string()?
-    if !compression.is_empty() && compression != "zstd" { fail .UnsupportedCompression { compression } }
+    if !compression.is_empty() && compression != "zstd" && compression != "lz4" {
+        fail .UnsupportedCompression { compression }
+    }
     let size = cursor.u64_le()?
     let offset = cursor.pos()
     let records = cursor.take(size)?
@@ -133,7 +135,13 @@ priv fn read_chunk(mut state: ReadState, body: Cursor) fails { Error } {
     if uncompressed_size > MAX_DECOMPRESSED_CHUNK_BYTES || uncompressed_size > state.decompression_budget {
         fail .Malformed { at: uncompressed_size_offset }
     }
-    let decoded = std.compress.zstd.decompress(records, uncompressed_size) catch {
+    let decoded = try {
+        if compression == "lz4" {
+            lz4.decompress_frame(records, uncompressed_size)?
+        } else {
+            std.compress.zstd.decompress(records, uncompressed_size)?
+        }
+    } catch {
         _ => fail .Malformed { at: offset },
     }
     if decoded.len() != uncompressed_size { fail .Malformed { at: uncompressed_size_offset } }

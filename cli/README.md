@@ -263,9 +263,9 @@ share both. Channels without a schema are shown as `<unknown>`. An
 empty bag has no start or end time and a duration of zero.
 
 The command reads one regular MCAP file up to 64 MiB into memory. It
-supports direct records, uncompressed chunks and Zstandard chunks.
-Zstandard output is limited to 64 MiB per chunk and 256 MiB across the
-file. LZ4 remains unsupported. Malformed records detected by
+supports direct records and chunks with no compression, Zstandard compression,
+or LZ4 frame compression. Decompressed output is limited to 64 MiB per chunk
+and 256 MiB across the file. Malformed records detected by
 the MCAP reader, unsupported compression, file errors, and summaries that
 would exceed 4 MiB exit 1 without printing a summary. The reader does not
 verify CRCs or indexes.
