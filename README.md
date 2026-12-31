@@ -649,7 +649,8 @@ reader's requested kind, from `.Automatic` through the DDS-only
 finite offer. `.None` is infinite; `.Some(0)` encodes an explicit zero lease.
 DDS advertises non-default liveliness in SEDP and rejects leases with more
 than `2_147_483_647` whole seconds. Memory and DDS use these settings for
-matching. `Transport.TimedMemory()` additionally provides `LivelinessEvents`:
+matching. `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`
+and `dds.MultiLoopback` provide `LivelinessEvents`:
 
 - Call `publisher.assert_liveliness()` to renew a `.ManualByTopic` publisher
   without publishing a sample. The first write or assertion starts tracking;
@@ -675,6 +676,19 @@ liveliness. TimedMemory counts automatic writers when the endpoints match.
 A late TimedMemory reader starts from the last assertion and its own lease.
 Clock-driven Blood tests cover independent leases, first write and assertion,
 loss and recovery, removal, and counter and timer limits.
+
+On DDS, events currently cover finite `.ManualByTopic` writers. An explicit
+assertion sends a directed liveliness HEARTBEAT to matched readers without
+advancing the DATA sequence. It renews the publisher lease even with no
+readers. If a send fails, the transport tries the remaining routes and
+reports the first error without renewing the local lease. Some readers may
+already have received the assertion.
+
+Call `Transport.poll()` to process incoming assertions and discovery changes.
+Taking a status checks elapsed time without reading sockets. A subscription
+with a finite lease tracks each matched manual writer from its first accepted
+sample or liveliness HEARTBEAT. Automatic participant heartbeats and
+`.ManualByParticipant` assertions are still unsupported.
 
 `Transport.TimedMemory()`, `dds.Loopback`, `dds.SharedLoopback`, and
 `dds.MultiLoopback` provide `IncompatibleQoSEvents`. For a publisher
