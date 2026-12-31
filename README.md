@@ -16,7 +16,7 @@ transport supports volatile KeepLast queues and reliability matching.
 Subscriptions are polled with `take`, and endpoints are explicitly destroyed
 on the transport that created them. Separate tests exercise RTPS DATA over UDP
 loopback and decode a captured participant announcement. The node API still
-needs a network transport and live discovery.
+needs a network transport and discovery integration.
 
 `lib.blood` emits unpadded little-endian CDR1 and accepts that representation
 and its four-byte-aligned variant. The unpadded fixtures came from `rosbags`
@@ -45,6 +45,30 @@ test "two nodes exchange String on /chatter" {
     }
 }
 ```
+
+### Live participant announcement
+
+The [one-shot probe](examples/discover_once/main.blood) listens on
+`127.0.0.1:7412` (DDS domain 0, participant slot 1). It passively decodes
+PL_CDR_LE SPDP announcements only. It prints the first participant GUID and
+exits, or reports a timeout after five seconds.
+
+From the repository root, build and start the probe:
+
+```sh
+blood build discover_once.main -o .blood/discover-once
+.blood/discover-once
+```
+
+Start stock ROS 2 Lyrical in another terminal in the same network namespace:
+
+```sh
+ROS_DOMAIN_ID=0 ROS_STATIC_PEERS=127.0.0.1 RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  ros2 topic pub /bros_spdp std_msgs/msg/String '{data: probe}'
+```
+
+For an isolated run, mount the built probe into a `ros:lyrical-ros-base`
+container started with Docker `--network none` and run both processes there.
 
 ## Benchmarks
 

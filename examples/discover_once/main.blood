@@ -1,0 +1,56 @@
+namespace discover_once
+
+// Passive PL_CDR_LE SPDP probe on IPv4 loopback, domain 0, participant slot 1.
+
+priv const WAIT_MS: u64 = 5_000
+priv const MAX_UDP_BYTES: u64 = 65_507
+
+priv fn discover() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Overflow, std.Malformed } {
+    let ports = bros.addressing.unicast_ports(0, 1)?
+    let address = std.sys.SocketAddr.localhost(ports.discovery)
+    let fd = bros.udp.bind(address)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let bytes = std.bytes.Bytes.with_capacity(MAX_UDP_BYTES)
+    let timer = std.time.Timer.start()
+    while timer.elapsed_ms() < WAIT_MS {
+        let .Some(datagram) = bros.udp.receive(fd, mut bytes, MAX_UDP_BYTES)? else {
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        let participants = bros.rtps.decode_spdp_packet(bytes)?
+        if !participants.is_empty() {
+            let participant = participants[0]
+            let guid = std.enc.hex_str(participant.participant_guid)
+            let source = datagram.addr.text()
+            let locators = participant.metatraffic_unicast.len()
+            let endpoints = participant.builtin_endpoint_set
+            std.sys.Stdio.write_out("SPDP participant $guid from $source (builtin endpoint mask=$endpoints, UDPv4 metatraffic unicast locators=$locators)\n")?
+            return
+        }
+        bytes.clear()
+    }
+    fail std.sys.IoError { kind: .TimedOut, path: "waiting for SPDP on ${address.text()}" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemStdio } {
+        try {
+            discover()?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("SPDP discovery: ${kind.message()} ($path)")
+                1
+            },
+            std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("SPDP discovery: invalid discovery port")
+                1
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("SPDP discovery: decoder rejected datagram (reported offset $at)")
+                1
+            },
+        }
+    }
+}
