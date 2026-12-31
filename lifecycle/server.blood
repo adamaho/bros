@@ -1,0 +1,175 @@
+namespace bros.lifecycle
+
+priv const LIFECYCLE_REPLY_ATTEMPTS: u64 = 3
+
+priv struct LifecycleReply {
+    id: bros.services.RequestId
+    payload: Vec<u8>
+    attempts: u64 = 0
+}
+
+priv linear struct LifecycleEndpoint {
+    wire: bros.services.SerializedServer
+    reply: Option<LifecycleReply> = .None
+}
+
+priv fn LifecycleEndpoint.close(move endpoint: LifecycleEndpoint) needs { std.sys.Net } {
+    let LifecycleEndpoint { wire, reply: _ } = move endpoint
+    wire.close()
+}
+
+/// The loopback ROS 2 GetState and ChangeState services of one lifecycle node.
+pub linear struct LifecycleServer {
+    priv machine: StateMachine
+    priv get: LifecycleEndpoint
+    priv change: LifecycleEndpoint
+}
+
+/// Start in Unconfigured at the fully qualified ROS node name. The local
+/// slots are request/reply for GetState, then request/reply for ChangeState.
+/// Use `peer_slot` for a single DDS participant, such as stock Fast DDS.
+/// `depth` bounds DDS history and pending requests on each service.
+pub fn LifecycleServer.open(node_name: str, domain: u32, first_slot: u64, peer_slot: u64, depth: u64)
+    -> LifecycleServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    open_lifecycle_server(node_name, domain, first_slot, [(peer_slot, peer_slot), (peer_slot, peer_slot)], depth)?
+}
+
+/// Like `open`, for a Blood peer using four consecutive slots in the same
+/// service and leg order. The local and peer ranges must be disjoint.
+pub fn LifecycleServer.open_paired(node_name: str, domain: u32, first_slot: u64, first_peer_slot: u64, depth: u64)
+    -> LifecycleServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    let last_peer_slot = last_lifecycle_slot(domain, first_peer_slot)?
+    open_lifecycle_server(node_name, domain, first_slot, [
+        (first_peer_slot, first_peer_slot + 1),
+        (first_peer_slot + 2, last_peer_slot),
+    ], depth)?
+}
+
+priv fn last_lifecycle_slot(domain: u32, first_slot: u64) -> u64 fails { bros.TransportError } {
+    let last_slot = std.u64.checked_add(first_slot, 3) catch {
+        std.Overflow { .. } => fail .Backend { message: "lifecycle service slots out of range" },
+    }
+    let _ = bros.addressing.unicast_ports(domain.to_u64(), last_slot) catch {
+        std.Overflow { .. } => fail .Backend { message: "lifecycle service slots out of range" },
+    }
+    last_slot
+}
+
+priv fn open_lifecycle_server(node_name: str, domain: u32, first_slot: u64, peers: [(u64, u64); 2], depth: u64)
+    -> LifecycleServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    let get_name = "$node_name/get_state"
+    let change_name = "$node_name/change_state"
+    bros.validate_full_topic_name(change_name)?
+    let last_slot = last_lifecycle_slot(domain, first_slot)?
+    for (request, reply) in peers {
+        if (request >= first_slot && request <= last_slot) || (reply >= first_slot && reply <= last_slot) {
+            fail .Backend { message: "lifecycle services require distinct local and peer slots" }
+        }
+    }
+
+    let (get_request, get_reply) = peers[0]
+    let get = bros.services.SerializedServer.open(domain, first_slot, get_request, get_reply,
+        get_name, "lifecycle_msgs/srv/GetState", depth)?
+    errdefer get.close()
+    let (change_request, change_reply) = peers[1]
+    let change = bros.services.SerializedServer.open(domain, first_slot + 2, change_request, change_reply,
+        change_name, "lifecycle_msgs/srv/ChangeState", depth)?
+    LifecycleServer {
+        machine: StateMachine.new(),
+        get: LifecycleEndpoint { wire: move get },
+        change: LifecycleEndpoint { wire: move change },
+    }
+}
+
+pub fn LifecycleServer.close(move server: LifecycleServer) needs { std.sys.Net } {
+    let LifecycleServer { machine: _, get, change } = move server
+    change.close()
+    get.close()
+}
+
+pub fn LifecycleServer.state(server: LifecycleServer) -> State {
+    server.machine.state()
+}
+
+@derive(Copy)
+priv enum LifecycleService {
+    GetState,
+    ChangeState,
+}
+
+priv fn decode_lifecycle_change(payload: [u8]) -> bros.lifecycle_msgs.srv.ChangeStateRequest fails { std.Malformed } {
+    bros.lifecycle_msgs.srv.ChangeStateRequest.decode(payload) catch {
+        std.Malformed { at } => {
+            // Fast DDS can align DATA without recording the zero tail in CDR options.
+            if payload.len() % 4 != 0 || at >= payload.len() || payload.len() - at > 3 ||
+                payload[2] != 0 || payload[3] != 0 {
+                fail std.Malformed { at }
+            }
+            for byte in payload[at..] {
+                if byte != 0 { fail std.Malformed { at } }
+            }
+            bros.lifecycle_msgs.srv.ChangeStateRequest.decode(payload[..at])?
+        },
+    }
+}
+
+priv fn LifecycleService.respond(service: LifecycleService, mut machine: StateMachine, payload: [u8])
+    -> Vec<u8> needs { TransitionCallbacks } fails { std.Malformed, std.Overflow } {
+    match service {
+        .GetState => {
+            let request = bros.lifecycle_msgs.srv.GetStateRequest.decode(payload)?
+            machine.handle_get_state(request).encode()?
+        },
+        .ChangeState => {
+            let request = decode_lifecycle_change(payload)?
+            machine.handle_change_state(request).encode()
+        },
+    }
+}
+
+priv fn LifecycleEndpoint.flush_reply(mut endpoint: LifecycleEndpoint) -> u64
+    needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    let .Some(reply) = move std.mem.take(mut endpoint.reply) else { return 0 }
+    reply.attempts += 1
+    endpoint.wire.send_response(reply.id, reply.payload) catch {
+        bros.services.Error.Unavailable if reply.attempts < LIFECYCLE_REPLY_ATTEMPTS => {
+            endpoint.reply = .Some(move reply)
+            return 0
+        },
+        error => {
+            let _ = endpoint.wire.discard_request(reply.id)
+            fail error
+        },
+    }
+    1
+}
+
+priv fn LifecycleEndpoint.serve(mut endpoint: LifecycleEndpoint, mut machine: StateMachine, service: LifecycleService)
+    -> u64 needs { std.sys.Net, std.sys.Clock, TransitionCallbacks } fails { bros.services.Error } {
+    if endpoint.reply.is_some() { return endpoint.flush_reply()? }
+    let request = endpoint.wire.take_request() catch {
+        std.Malformed { .. } => return 0,
+        error => fail error,
+    }
+    let .Some(call) = move request else { return 0 }
+    let payload = service.respond(mut machine, call.payload) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            let _ = endpoint.wire.discard_request(call.id)
+            return 0
+        },
+    }
+    endpoint.reply = .Some(LifecycleReply { id: call.id, payload: move payload })
+    endpoint.flush_reply()?
+}
+
+/// Drive GetState, then ChangeState, without waiting. Each service takes at
+/// most one new request or retries one pending reply. Returns the number of
+/// replies sent. Malformed requests are discarded. An unavailable reply is
+/// retried on the next two polls without running callbacks again, then
+/// discarded with an error.
+pub fn LifecycleServer.poll(mut server: LifecycleServer) -> u64
+    needs { std.sys.Net, std.sys.Clock, TransitionCallbacks } fails { bros.services.Error } {
+    let get = try server.get.serve(mut server.machine, .GetState)
+    let change = try server.change.serve(mut server.machine, .ChangeState)
+    get? + change?
+}

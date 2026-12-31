@@ -1,0 +1,201 @@
+namespace bros.lifecycle
+
+priv const LIFECYCLE_TEST_DOMAIN: u32 = 193
+priv const LIFECYCLE_TEST_NODE: str = "/robot/live_lifecycle"
+priv const LIFECYCLE_TEST_SLOT: u64 = 40
+priv const LIFECYCLE_TEST_PEER: u64 = 44
+
+priv layer TransitionCallbacks.LifecycleTest: TransitionCallbacks {
+    fn run(state: State, previous: State) -> CallbackOutcome {
+        assert (state == .Configuring && previous == .Unconfigured) ||
+            (state == .Activating && previous == .Inactive)
+        .Success
+    }
+}
+
+priv fn match_lifecycle_client(mut server: LifecycleServer, mut client: bros.services.SerializedClient)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, TransitionCallbacks } fails { bros.services.Error } {
+    for _ in 0..40 {
+        let _ = server.poll()?
+        if client.poll()? { return }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+    }
+    fail .Unavailable
+}
+
+priv fn lifecycle_test_change(id: u8, label: str) -> Vec<u8> fails { std.Malformed, std.Overflow } {
+    bros.lifecycle_msgs.srv.ChangeStateRequest {
+        transition: bros.lifecycle_msgs.msg.Transition { id, label: label.clone() },
+    }.encode()?
+}
+
+priv fn lifecycle_test_reply(mut client: bros.services.SerializedClient, id: bros.services.RequestId)
+    -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { bros.services.Error } {
+    let .Some(payload) = client.take_response(id)? else { fail .UnknownRequest }
+    move payload
+}
+
+test "lifecycle server correlates both named services and frees malformed pending requests" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, TransitionCallbacks.LifecycleTest } {
+        let domain = LIFECYCLE_TEST_DOMAIN
+        let slot = LIFECYCLE_TEST_SLOT
+        let peer = LIFECYCLE_TEST_PEER
+        let name = LIFECYCLE_TEST_NODE
+        let server = LifecycleServer.open_paired(name, domain, slot, peer, 1)?
+        defer server.close()
+        let get = bros.services.SerializedClient.open(domain, peer, slot, slot + 1,
+            "$name/get_state", "lifecycle_msgs/srv/GetState", 1)?
+        defer get.close()
+        let change = bros.services.SerializedClient.open(domain, peer + 2, slot + 2, slot + 3,
+            "$name/change_state", "lifecycle_msgs/srv/ChangeState", 1)?
+        defer change.close()
+        match_lifecycle_client(mut server, mut get)?
+        match_lifecycle_client(mut server, mut change)?
+
+        let configure = lifecycle_test_change(1, "")?
+        // A Fast DDS DATA packet may omit the CDR tail padding count.
+        let end = configure.len()
+        configure.push(1)
+        configure.push(0)
+        configure.push(0)
+        let bad_get = get.send_request([0, 1, 0, 0])?
+        let bad_change = change.send_request(configure)?
+        assert server.poll()? == 0
+        assert server.state() == .Unconfigured
+        assert get.take_response(bad_get)?.is_none()
+        assert change.take_response(bad_change)?.is_none()
+        assert get.remove_pending_request(bad_get)
+        assert change.remove_pending_request(bad_change)
+        configure[end] = 0
+
+        let get_request = bros.lifecycle_msgs.srv.GetStateRequest {}.encode()
+        let initial = get.send_request(get_request)?
+        let configured = change.send_request(configure)?
+        assert server.poll()? == 2
+        let before = bros.lifecycle_msgs.srv.GetStateResponse.decode(lifecycle_test_reply(mut get, initial)?)?
+        assert before.current_state.id == 1 && before.current_state.label == "unconfigured"
+        assert bros.lifecycle_msgs.srv.ChangeStateResponse.decode(lifecycle_test_reply(mut change, configured)?)?.success
+        assert server.state() == .Inactive
+
+        let activated = change.send_request(lifecycle_test_change(1, "activate")?)?
+        assert server.poll()? == 1
+        assert bros.lifecycle_msgs.srv.ChangeStateResponse.decode(lifecycle_test_reply(mut change, activated)?)?.success
+        let rejected = change.send_request(configure)?
+        assert server.poll()? == 1
+        assert !bros.lifecycle_msgs.srv.ChangeStateResponse.decode(lifecycle_test_reply(mut change, rejected)?)?.success
+
+        let final_id = get.send_request(get_request)?
+        assert server.poll()? == 1
+        let final_state = bros.lifecycle_msgs.srv.GetStateResponse.decode(lifecycle_test_reply(mut get, final_id)?)?
+        assert final_state.current_state.id == 3 && final_state.current_state.label == "active"
+    }
+}
+
+priv fn is_lifecycle_test_data(bytes: [u8]) -> bool {
+    try {
+        let message = bros.rtps.parse_message(bytes)?
+        while message.next()? is .Some(submessage) {
+            if submessage.id == bros.rtps.DATA { return true }
+        }
+        false
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv layer Net.RejectLifecycleReply(port: u16): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if addr.port() == port && is_lifecycle_test_data(bytes) {
+            fail std.sys.io(.Invalid, "test reply send failure")
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+priv fn await_lifecycle_reply(mut server: LifecycleServer, mut client: bros.services.SerializedClient,
+    id: bros.services.RequestId,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Clock.TestControl, TransitionCallbacks }
+    fails { bros.services.Error } {
+    // A socket send failure leaves a missing DDS sequence for reliable repair.
+    for _ in 0..8 {
+        if move client.take_response(id)? is .Some(payload) { return move payload }
+        std.sys.Clock.Test.advance(std.time.millis(250))
+        let _ = server.poll()?
+    }
+    fail .Unavailable
+}
+
+test "lifecycle server retries encoded replies and releases correlation if retries fail" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, TransitionCallbacks.LifecycleTest } {
+        let domain = LIFECYCLE_TEST_DOMAIN
+        let slot = LIFECYCLE_TEST_SLOT + 8
+        let peer = slot + 4
+        let name = LIFECYCLE_TEST_NODE
+        let server = LifecycleServer.open_paired(name, domain, slot, peer, 1)?
+        defer server.close()
+        let change = bros.services.SerializedClient.open(domain, peer + 2, slot + 2, slot + 3,
+            "$name/change_state", "lifecycle_msgs/srv/ChangeState", 1)?
+        defer change.close()
+        match_lifecycle_client(mut server, mut change)?
+        let ports = bros.addressing.unicast_ports(domain.to_u64(), peer + 3)?
+
+        let configured = change.send_request(lifecycle_test_change(1, "")?)?
+        provide { Net.RejectLifecycleReply(ports.user) } {
+            assert server.poll()? == 0
+            assert server.state() == .Inactive
+            assert change.take_response(configured)?.is_none()
+        }
+        assert server.poll()? == 1
+        let success = await_lifecycle_reply(mut server, mut change, configured)?
+        assert bros.lifecycle_msgs.srv.ChangeStateResponse.decode(success)?.success
+
+        let activated = change.send_request(lifecycle_test_change(3, "")?)?
+        provide { Net.RejectLifecycleReply(ports.user) } {
+            assert server.poll()? == 0
+            assert server.state() == .Active
+            assert server.poll()? == 0
+            assert (try server.poll()) is .Err(bros.services.Error.Unavailable)
+        }
+        assert change.remove_pending_request(activated)
+        assert server.state() == .Active
+        let next = change.send_request(lifecycle_test_change(1, "")?)?
+        assert server.poll()? == 1
+        let rejected = await_lifecycle_reply(mut server, mut change, next)?
+        assert !bros.lifecycle_msgs.srv.ChangeStateResponse.decode(rejected)?.success
+    }
+}
+
+priv fn open_and_close_lifecycle_server(slot: u64, peer: u64)
+    needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    let server = LifecycleServer.open(LIFECYCLE_TEST_NODE, LIFECYCLE_TEST_DOMAIN, slot, peer, 1)?
+    server.close()
+}
+
+priv fn lifecycle_slots_rejected(slot: u64, peer: u64) -> bool
+    needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
+    try {
+        open_and_close_lifecycle_server(slot, peer)?
+        false
+    } catch {
+        bros.TransportError.Backend { .. } => true,
+        _ => ?,
+    }
+}
+
+test "lifecycle server rolls back both pairs if a ChangeState socket cannot bind" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let slot = LIFECYCLE_TEST_SLOT + 16
+        for offset in 2..4 {
+            let ports = bros.addressing.unicast_ports(LIFECYCLE_TEST_DOMAIN.to_u64(), slot + offset)?
+            {
+                let occupied = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
+                defer std.sys.Net.close_quiet(move occupied)
+                assert lifecycle_slots_rejected(slot, 0)?
+            }
+            open_and_close_lifecycle_server(slot, 0)?
+        }
+        assert lifecycle_slots_rejected(std.u64.MAX - 2, 0)?
+        assert lifecycle_slots_rejected(slot, slot + 2)?
+    }
+}
