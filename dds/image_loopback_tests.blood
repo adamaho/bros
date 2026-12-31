@@ -1,0 +1,101 @@
+namespace bros.dds
+
+priv const IMAGE_LOOPBACK_DEADLINE_MS: u64 = 5_000
+
+priv fn loopback_image(index: u32) -> bros.sensor_msgs.msg.Image {
+    let height = 272 + index
+    let step: u32 = 257
+    let length = (height * step).to_u64()
+    let pixels = Vec.with_capacity<u8>(length)
+    for offset in 0..length {
+        pixels.push(((offset + index.to_u64() * 97) % 251).to_u8())
+    }
+    bros.sensor_msgs.msg.Image {
+        header: bros.std_msgs.msg.Header {
+            stamp: bros.builtin_interfaces.msg.Time { sec: -4, nanosec: 100 + index },
+            frame_id: "camera_$index",
+        },
+        height, width: 256, encoding: "mono8", is_bigendian: 0, step, data: move pixels,
+    }
+}
+
+priv fn same_loopback_image(actual: bros.sensor_msgs.msg.Image, expected: bros.sensor_msgs.msg.Image) -> bool {
+    actual.header.stamp.sec == expected.header.stamp.sec &&
+        actual.header.stamp.nanosec == expected.header.stamp.nanosec &&
+        actual.header.frame_id == expected.header.frame_id &&
+        actual.height == expected.height && actual.width == expected.width &&
+        actual.encoding == expected.encoding && actual.is_bigendian == expected.is_bigendian &&
+        actual.step == expected.step && actual.data == expected.data
+}
+
+priv fn send_loopback_images(domain: u32, writer_slot: u64, reader_slot: u64, received: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, std.Overflow, std.Malformed } {
+    provide { Loopback(domain, writer_slot, reader_slot) } {
+        let node = bros.Node.new("writer", "/blood_image_loopback")?
+        let publisher = node.create_publisher<bros.sensor_msgs.msg.Image>("image", bros.QoS.sensor_data())?
+        defer publisher.destroy()?
+        let images = [loopback_image(0), loopback_image(1)]
+        for image in images { assert image.data.len() > 65_536 }
+        let timer = std.time.Timer.start()
+        while timer.elapsed_ms() < IMAGE_LOOPBACK_DEADLINE_MS {
+            let next = received.load(.Acquire)
+            if next == images.len() { return }
+            publisher.publish(images[next])?
+            std.tasks.sleep(std.time.millis(5)) ?? return
+        }
+        fail bros.TransportError.Backend { message: "loopback writer timed out waiting for Image samples to be received" }
+    }
+}
+
+priv fn receive_loopback_images(domain: u32, writer_slot: u64, reader_slot: u64, received: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { bros.NameError, bros.TransportError, std.Malformed } {
+    provide { Loopback(domain, reader_slot, writer_slot) } {
+        let node = bros.Node.new("reader", "/blood_image_loopback")?
+        let subscription = node.create_subscription<bros.sensor_msgs.msg.Image>("image", bros.QoS.sensor_data())?
+        defer subscription.destroy()?
+        let images = [loopback_image(0), loopback_image(1)]
+        let timer = std.time.Timer.start()
+        let next: u64 = 0
+        while next < images.len() && timer.elapsed_ms() < IMAGE_LOOPBACK_DEADLINE_MS {
+            if subscription.take()? is .Some(image) {
+                // A retry of the previous publish may still be queued.
+                if same_loopback_image(image, images[next]) {
+                    next += 1
+                    received.store(next, .Release)
+                } else if next == 0 || !same_loopback_image(image, images[next - 1]) {
+                    fail bros.TransportError.Backend { message: "unexpected loopback Image at sample index $next" }
+                }
+            }
+            if next < images.len() { std.tasks.sleep(std.time.millis(5)) ?? return }
+        }
+        if next != images.len() {
+            fail bros.TransportError.Backend { message: "loopback reader timed out after $next Image samples" }
+        }
+    }
+}
+
+test "two Blood loopback nodes exchange consecutive typed Images over 64 KiB via UDP" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        // Pick adjacent slots within one domain and retry only on a bind conflict.
+        for attempt in 0..4 {
+            let pair = std.rand.below(960)?
+            let domain = (216 + pair / 60).to_u32()
+            let writer_slot = (pair % 60) * 2
+            let reader_slot = writer_slot + 1
+            let received = std.sync.Atomic.new(0u64)
+            try {
+                let _ = all {
+                    receive_loopback_images(domain, writer_slot, reader_slot, received)?,
+                    send_loopback_images(domain, writer_slot, reader_slot, received)?,
+                }
+            } catch {
+                bros.TransportError.Backend { message } if attempt < 3 && message.starts_with("loopback bind on port ") => continue,
+                err => fail err,
+            }
+            assert received.load(.Acquire) == 2
+            return
+        }
+    }
+}
