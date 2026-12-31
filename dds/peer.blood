@@ -21,6 +21,7 @@ priv struct PeerEndpointSequence {
 }
 
 priv struct PeerMatches {
+    // Publisher-side matches with no unicast locators inherit participant defaults.
     endpoints: Vec<bros.rtps.SedpEndpoint>
     // Changes ahead of the contiguous reader base, including disposals.
     out_of_order: Vec<PeerEndpointSequence>
@@ -38,6 +39,7 @@ pub struct Peer {
     priv reader: bros.rtps.ReaderState
     priv announcement: PeerAnnouncement
     priv matches: PeerMatches
+    priv routable_readers: Vec<bros.rtps.SedpEndpoint>
 }
 
 pub fn Peer.new(local: [u8; 12], peer_port: u16, config: bros.EndpointConfig, publisher: bool)
@@ -56,6 +58,7 @@ pub fn Peer.new(local: [u8; 12], peer_port: u16, config: bros.EndpointConfig, pu
         reader: bros.rtps.ReaderState.new(),
         announcement: .Pending,
         matches: PeerMatches { endpoints: [], out_of_order: [] },
+        routable_readers: [],
     }
 }
 
@@ -69,7 +72,9 @@ pub fn Peer.announced(mut peer: Peer) {
 
 pub fn Peer.acked(peer: Peer) -> bool { peer.announcement is .Acked }
 
-pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] { peer.matches.endpoints.view_of() }
+pub fn Peer.endpoints(peer: Peer) -> [bros.rtps.SedpEndpoint] {
+    if peer.publisher { peer.routable_readers.view_of() } else { peer.matches.endpoints.view_of() }
+}
 
 /// Accept metadata from the selected participant and emit at most one ACKNACK.
 /// Changes are staged until the entire datagram has been parsed successfully.
@@ -131,14 +136,7 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
                 let .Some(sample) = bros.rtps.decode_sedp_change(sub, source)? else { continue }
                 if !reader.deliver(sample.writer_sn) { continue }
                 let (guid, endpoint) = match move sample.endpoint {
-                    .Alive { endpoint } => {
-                        let defaults = if default_unicast is .Some(staged) {
-                            staged.view_of()
-                        } else {
-                            peer.default_unicast.view_of()
-                        }
-                        (endpoint.endpoint_guid, matching_endpoint(peer, sub, defaults, move endpoint)?)
-                    },
+                    .Alive { endpoint } => (endpoint.endpoint_guid, matching_endpoint(peer, sub, move endpoint)?),
                     .Retired { guid } => {
                         let missing: Option<bros.rtps.SedpEndpoint> = .None
                         (guid, move missing)
@@ -180,12 +178,32 @@ pub fn Peer.observe_with_retirements(mut peer: Peer, raw: [u8])
 
     let reply: Option<bros.rtps.AckNack> =
         if reply_allowed { reader.heartbeat_reply(reader_id, writer_id, reply_required)? } else { .None }
+    let refresh_routes = peer.publisher && (default_unicast.is_some() || matches.is_some())
     peer.remote_prefix = remote
     if default_unicast is .Some(locators) { peer.default_unicast = move locators }
     peer.reader = reader
     peer.announcement = announcement
     if matches is .Some(updated) { peer.matches = move updated }
+    if refresh_routes {
+        peer.routable_readers = routable_readers(peer.matches.endpoints, peer.default_unicast)
+    }
     (reply, move retired)
+}
+
+priv fn routable_readers(endpoints: [bros.rtps.SedpEndpoint], defaults: [bros.rtps.Udpv4Locator])
+    -> Vec<bros.rtps.SedpEndpoint> {
+    let readers: Vec<bros.rtps.SedpEndpoint> = []
+    for endpoint in endpoints {
+        if endpoint.unicast.is_empty() {
+            if defaults.is_empty() { continue }
+            let inherited = endpoint.clone()
+            inherited.unicast = defaults.to_vec()
+            readers.push(move inherited)
+        } else {
+            readers.push(endpoint.clone())
+        }
+    }
+    move readers
 }
 
 priv fn participant_defaults(sub: bros.rtps.Submessage, source: [u8; 12], peer_port: u16, required: u32)
@@ -206,7 +224,6 @@ priv fn participant_defaults(sub: bros.rtps.Submessage, source: [u8; 12], peer_p
 priv fn matching_endpoint(
     peer: Peer,
     sub: bros.rtps.Submessage,
-    defaults: [bros.rtps.Udpv4Locator],
     move endpoint: bros.rtps.SedpEndpoint,
 ) -> Option<bros.rtps.SedpEndpoint> fails { std.Malformed } {
     if endpoint.topic_name != peer.topic || endpoint.type_name != peer.type_name { return .None }
@@ -220,10 +237,7 @@ priv fn matching_endpoint(
         bros.qos_check_compatible(remote_qos, local_qos)
     }
     if !compatible { return .None }
-    if peer.publisher {
-        if endpoint.unicast.is_empty() && !defaults.is_empty() && !has_endpoint_locators(sub)? {
-            endpoint.unicast = defaults.to_vec()
-        }
+    if peer.publisher && (!endpoint.unicast.is_empty() || has_endpoint_locators(sub)?) {
         endpoint.unicast.retain { locator => locator.address == PEER_LOOPBACK }
         if endpoint.unicast.is_empty() { return .None }
     }
