@@ -1,0 +1,60 @@
+namespace bros.rosidl
+
+test "ROS Fibonacci action generates three typed CDR payloads in the action namespace" {
+    let action = parse_action("action_tutorials_interfaces", "Fibonacci",
+        "int32 order\r\n---\r\nint32[] sequence\r\n---\r\nint32[] partial_sequence")?
+    assert action.goal().fields()[0].name == "order"
+    assert action.result().fields()[0].cardinality is .Sequence
+    assert action.feedback().fields()[0].name == "partial_sequence"
+
+    let source = generate_action(action)?
+    assert source.starts_with("namespace bros.action_tutorials_interfaces.action\n\n")
+    assert source.contains("pub struct FibonacciGoal {\n    pub order: i32,\n}\n")
+    assert source.contains("pub struct FibonacciResult {\n    pub sequence: std.Vec<i32>,\n}\n")
+    assert source.contains("pub struct FibonacciFeedback {\n    pub partial_sequence: std.Vec<i32>,\n}\n")
+    assert source.contains("pub fn FibonacciGoal.encode(message: bros.action_tutorials_interfaces.action.FibonacciGoal)")
+    assert source.contains("pub fn FibonacciResult.decode(payload: [u8]) -> bros.action_tutorials_interfaces.action.FibonacciResult")
+    assert source.contains("pub fn FibonacciFeedback.read_cdr(mut reader: bros.cdr.Reader) -> bros.action_tutorials_interfaces.action.FibonacciFeedback")
+    assert !source.contains("impl bros.Message")
+}
+
+test "empty ROS action sections generate Lyrical dummy members and accept the Fast DDS reserved tail" {
+    let action = parse_action("test_msgs", "Empty", "---\n---")?
+    assert action.goal().fields().len() == 0
+    assert action.result().fields().len() == 0
+    assert action.feedback().fields().len() == 0
+    let source = generate_action(action)?
+    for name in ["EmptyGoal", "EmptyResult", "EmptyFeedback"] {
+        assert source.contains("$name, mut writer: bros.cdr.Writer) fails { std.Overflow, std.Malformed } {\n    writer.write_u8(0)\n")
+        assert source.contains("    let _ = reader.read_u8()?\n    bros.test_msgs.action.$name {}")
+        assert source.contains("    let message = bros.test_msgs.action.$name.read_cdr(mut reader)?\n    if reader.remaining() != 3 { reader.finish()? }")
+    }
+}
+
+test "ROS action separator and field diagnostics report original source lines" {
+    assert (try parse_action("test_msgs", "probe", "---\n---")) is .Err(ActionError.InvalidActionName { name: "probe" })
+    assert (try parse_action("TestMsgs", "Probe", "---\n---")) is .Err(ActionError.InvalidPackageName { name: "TestMsgs" })
+    assert (try parse_action("test_msgs", "Probe", "# ---\n--- # not a separator\n---")) is .Err(ActionError.MissingSeparator)
+    assert (try parse_action("test_msgs", "Probe", "---\n---\n\n---")) is .Err(ActionError.ExtraSeparator { line: 4 })
+    assert (try parse_action("test_msgs", "Probe", "\nuint8 item\nuint8 item\n---\n---")) is
+        .Err(ActionError.InvalidField { line: 3, detail: "duplicate field 'item'" })
+    assert (try parse_action("test_msgs", "Probe", "uint8 item\n---\n\nuint8 item\nuint8 item\n---")) is
+        .Err(ActionError.InvalidField { line: 5, detail: "duplicate field 'item'" })
+    assert (try parse_action("test_msgs", "Probe", "---\r\n---\r\n# Comment\r\nuint8 item\r\nuint8 item")) is
+        .Err(ActionError.InvalidField { line: 5, detail: "duplicate field 'item'" })
+}
+
+test "ROS action sections share message field rules and retain nested message namespaces" {
+    let action = parse_action("match", "Probe", "ProbeGoal nested\n---\nmatch/ProbeResult nested\n---\nstd_msgs/String note")?
+    let source = generate_action(action)?
+    assert source.starts_with("namespace bros.r#match.action\n")
+    assert source.contains("pub nested: bros.r#match.msg.ProbeGoal")
+    assert source.contains("pub nested: bros.r#match.msg.ProbeResult")
+    assert source.contains("bros.r#match.msg.ProbeGoal.write_cdr)?")
+    assert source.contains("bros.r#match.msg.ProbeResult.read_cdr(mut reader)?")
+    assert source.contains("pub note: bros.std_msgs.msg.String")
+
+    let unsupported = parse_action("test_msgs", "Probe", "---\n---\nwstring label")?
+    assert (try generate_action(unsupported)) is
+        .Err(GenerateError.UnsupportedField { field: "label", detail: "wstring CDR encoding is unsupported" })
+}

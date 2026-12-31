@@ -1,0 +1,88 @@
+namespace bros.rosidl
+
+pub enum ActionError {
+    InvalidPackageName { name: str },
+    InvalidActionName { name: str },
+    InvalidField { line: u64, detail: str },
+    MissingSeparator,
+    ExtraSeparator { line: u64 },
+}
+
+pub struct Action {
+    priv goal: Message,
+    priv result: Message,
+    priv feedback: Message,
+}
+
+pub fn Action.goal(action: Action) -> view Message {
+    action.goal
+}
+
+pub fn Action.result(action: Action) -> view Message {
+    action.result
+}
+
+pub fn Action.feedback(action: Action) -> view Message {
+    action.feedback
+}
+
+/// Parse a ROS 2 `.action`: goal, result, and feedback separated by two
+/// standalone `---` lines. Sections accept the same fields as `parse_message`,
+/// including empty bodies. Diagnostics refer to 1-based original source lines.
+pub fn parse_action(package_name: str, action_name: str, source: str) -> Action
+    fails { ActionError } {
+    let feedback_name = "${action_name}Feedback"
+    if action_name.is_empty() || !is_message_name(feedback_name) {
+        fail .InvalidActionName { name: action_name.clone() }
+    }
+    if !is_lower_name(package_name) {
+        fail .InvalidPackageName { name: package_name.clone() }
+    }
+
+    let lines = source.lines()
+    let separators: Vec<u64> = []
+    for index in 0..lines.len() {
+        let line = lines[index]
+        if line == "---" || line == "---\r" {
+            if separators.len() == 2 { fail .ExtraSeparator { line: index + 1 } }
+            separators.push(index)
+        }
+    }
+    if separators.len() != 2 { fail .MissingSeparator }
+
+    let goal_end = separators[0]
+    let result_end = separators[1]
+    let name = MessageName { package_name: package_name.clone(), name: action_name.clone() }
+    let goal = parse_action_section(name, "${action_name}Goal", std.text.join(lines.slice(0, goal_end), "\n"), 0)?
+    let result = parse_action_section(name, "${action_name}Result",
+        std.text.join(lines.slice(goal_end + 1, result_end), "\n"), goal_end + 1)?
+    let feedback = parse_action_section(name, feedback_name,
+        std.text.join(lines.slice(result_end + 1, lines.len()), "\n"), result_end + 1)?
+    Action { goal: move goal, result: move result, feedback: move feedback }
+}
+
+priv fn parse_action_section(action: MessageName, section_name: str, source: str,
+    offset: u64) -> Message fails { ActionError } {
+    parse_message_body(action.package_name, section_name, source, .Payload) catch {
+        MsgError.InvalidField { line, detail } => fail .InvalidField { line: offset + line, detail: move detail },
+        MsgError.InvalidPackageName { name } => fail .InvalidPackageName { name: move name },
+        MsgError.InvalidMessageName { .. } => fail .InvalidActionName { name: action.name.clone() },
+    }
+}
+
+/// Emit `<Name>Goal`, `<Name>Result`, and `<Name>Feedback` in
+/// `bros.<package>.action`, with inherent CDR1 cursor and payload codecs.
+/// Nested fields still refer to `.msg` types. Empty sections use the Lyrical
+/// IDL dummy byte; their payload decoders also accept the Fast DDS reserved tail.
+/// The same field and inline array limits as `generate_message` apply.
+pub fn generate_action(action: Action) -> str fails { GenerateError } {
+    let name = action.goal.name()
+    let namespace_name = "bros.${blood_identifier(name.package_name)}.action"
+    let source = "namespace $namespace_name\n\n"
+    source.push(generate_payload_type(action.goal, namespace_name, true)?)
+    source.push("\n")
+    source.push(generate_payload_type(action.result, namespace_name, true)?)
+    source.push("\n")
+    source.push(generate_payload_type(action.feedback, namespace_name, true)?)
+    source
+}

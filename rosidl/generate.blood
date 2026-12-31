@@ -11,14 +11,20 @@ pub enum GenerateError {
 /// Direct fixed primitive arrays may occupy at most 64 KiB total per schema,
 /// measured in Blood inline storage bytes.
 pub fn generate_struct(message: Message) -> str fails { GenerateError } {
+    let name = message.name()
+    let source = "namespace ${message_namespace(name.package_name)}\n\n"
+    source.push(generate_struct_body(message)?)
+    source
+}
+
+priv fn generate_struct_body(message: Message) -> str fails { GenerateError } {
     let fields = message.fields()
     validate_inline_arrays(fields)?
     let name = message.name()
-    let namespace_name = message_namespace(name.package_name)
     if fields.len() == 0 {
-        return "namespace $namespace_name\n\npub struct ${name.name} {}\n"
+        return "pub struct ${name.name} {}\n"
     }
-    let source = "namespace $namespace_name\n\npub struct ${name.name} {\n"
+    let source = "pub struct ${name.name} {\n"
     for field in fields {
         let field_name = blood_identifier(field.name)
         let element = blood_element(field.element)
@@ -42,6 +48,39 @@ pub fn generate_message(message: Message) -> str fails { GenerateError } {
     let source = generate_struct(message)?
     let name = message.name()
     let full_type = blood_message_type(name)
+    append_cursor_codecs(mut source, message, full_type)?
+    source.push("\nimpl bros.Message for $full_type {\n")
+    source.push("    fn type_name() -> str { \"${name.package_name}/msg/${name.name}\" }\n\n")
+    source.push("    fn encode(message: $full_type) -> std.Vec<u8> fails { std.Overflow, std.Malformed } {\n")
+    source.push("        let writer = bros.cdr.Writer.new()\n        message.write_cdr(mut writer)?\n        writer.finish()\n    }\n\n")
+    source.push("    fn decode(payload: [u8]) -> $full_type fails { std.Malformed } {\n")
+    source.push("        let reader = bros.cdr.Reader.new(payload)?\n        let message = $full_type.read_cdr(mut reader)?\n        reader.finish()?\n        message\n    }\n}\n")
+    source
+}
+
+priv fn generate_payload_type(message: Message, namespace_name: str,
+    accept_empty_fast_dds_tail: bool) -> str fails { GenerateError } {
+    let source = generate_struct_body(message)?
+    let name = message.name()
+    let full_type = "$namespace_name.${name.name}"
+    append_cursor_codecs(mut source, message, full_type)?
+
+    source.push("\npub fn ${name.name}.encode(message: $full_type) -> std.Vec<u8> fails { std.Overflow, std.Malformed } {\n")
+    source.push("    let writer = bros.cdr.Writer.new()\n    message.write_cdr(mut writer)?\n    writer.finish()\n}\n")
+    source.push("\npub fn ${name.name}.decode(payload: [u8]) -> $full_type fails { std.Malformed } {\n")
+    source.push("    let reader = bros.cdr.Reader.new(payload)?\n    let message = $full_type.read_cdr(mut reader)?\n")
+    if accept_empty_fast_dds_tail && message.fields().len() == 0 {
+        // Fast DDS reserves four bytes for a top-level empty ROS structure.
+        source.push("    if reader.remaining() != 3 { reader.finish()? }\n")
+    } else {
+        source.push("    reader.finish()?\n")
+    }
+    source.push("    message\n}\n")
+    source
+}
+
+priv fn append_cursor_codecs(mut source: str, message: Message, full_type: str) fails { GenerateError } {
+    let name = message.name()
     let fields = message.fields()
 
     let writes = ""
@@ -105,13 +144,7 @@ pub fn generate_message(message: Message) -> str fails { GenerateError } {
     } else {
         source.push("    $full_type {\n$members    }\n")
     }
-    source.push("}\n\nimpl bros.Message for $full_type {\n")
-    source.push("    fn type_name() -> str { \"${name.package_name}/msg/${name.name}\" }\n\n")
-    source.push("    fn encode(message: $full_type) -> std.Vec<u8> fails { std.Overflow, std.Malformed } {\n")
-    source.push("        let writer = bros.cdr.Writer.new()\n        message.write_cdr(mut writer)?\n        writer.finish()\n    }\n\n")
-    source.push("    fn decode(payload: [u8]) -> $full_type fails { std.Malformed } {\n")
-    source.push("        let reader = bros.cdr.Reader.new(payload)?\n        let message = $full_type.read_cdr(mut reader)?\n        reader.finish()?\n        message\n    }\n}\n")
-    source
+    source.push("}\n")
 }
 
 priv fn validate_inline_arrays(fields: [Field]) fails { GenerateError } {
