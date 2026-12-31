@@ -285,8 +285,9 @@ Readers may advertise loopback unicast locators in SEDP or inherit them
 from SPDP. Large best-effort samples use RTPS fragmentation. The receiver
 bounds pending reassembly to 32 samples and 16 MiB.
 
-Reliable topic writers retain up to 100 samples and 16 MiB of payload per
-endpoint. They accept serialized samples up to 1 MiB, using `DATA_FRAG`
+Reliable topic writers retain up to 1,000 samples and 16 MiB of payload per
+endpoint. Service writers are capped at 100 samples. Topic writers accept
+serialized samples up to 1 MiB, using `DATA_FRAG`
 above 65,447 bytes. The reader requests missing sequence numbers
 and releases repaired messages in order. Once history evicts a requested
 sample, the writer sends a GAP so the reader can continue. Repair requires
@@ -398,9 +399,18 @@ wait "$server"
 ```
 
 Look for `bool_value=True` in the stock response. Ordinary nodes still
-require explicit setup to expose a parameter service.
+require explicit setup to expose a parameter service. Use
+[`ParameterServer.open`](parameter_server.blood) to serve GetParameters,
+SetParameters, ListParameters and SetParametersAtomically on one node.
+Call `poll` to advance requests and `close` to release the sockets.
+The [parameter event publisher](parameter_event.blood) uses reliable,
+volatile KeepLast(1000). The caller supplies each event explicitly.
 
 ### Live TF2 buffer server
+
+For two Blood processes without ROS installed, follow the
+[paired action example](examples/buffer_server/README.md). It checks an
+identity lookup, an unknown frame and cancellation of a queued goal.
 
 The [buffer server example](examples/buffer_server/main.blood) serves
 `tf2_msgs/action/LookupTransform` at the stock default name
