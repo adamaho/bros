@@ -1,0 +1,71 @@
+namespace bros.action_msgs.srv
+
+// Stock Lyrical rmw_fastrtps_cpp via rclpy.serialization (docker --network none).
+priv fn lyrical_cancel_request() -> [u8; 28] {
+    [
+        0, 1, 0, 0,
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+        0xfe, 0xff, 0xff, 0xff, 0x15, 0xcd, 0x5b, 0x07,
+    ]
+}
+
+test "CancelGoal request and response match stock Lyrical CDR1" {
+    let stock_request = lyrical_cancel_request()
+    let request = CancelGoalRequest.decode(stock_request)?
+    assert request.goal_info.goal_id.uuid[..] == stock_request[4..20]
+    assert request.goal_info.stamp.sec == -2
+    assert request.goal_info.stamp.nanosec == 123_456_789
+    assert request.encode().view_of() == stock_request[..]
+    assert (try CancelGoalRequest.decode(stock_request[..27])).is_err()
+
+    let empty: [u8; 12] = [0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+    let empty_response = CancelGoalResponse.decode(empty)?
+    assert empty_response.return_code == 2
+    assert empty_response.goals_canceling.is_empty()
+    assert empty_response.encode()?.view_of() == empty[..]
+
+    let stock: [u8; 60] = [
+        0, 1, 0, 0, 0xfd, 0x77, 0, 0, 2, 0, 0, 0,
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+        0xfe, 0xff, 0xff, 0xff, 0x15, 0xcd, 0x5b, 0x07,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        7, 0, 0, 0, 42, 0, 0, 0,
+    ]
+    let response = CancelGoalResponse.decode(stock)?
+    assert response.return_code == -3
+    assert response.goals_canceling.len() == 2
+    assert response.goals_canceling[0].encode()?.view_of() == stock_request[..]
+    assert response.goals_canceling[1].goal_id.uuid[..] == stock[36..52]
+    assert response.goals_canceling[1].stamp.sec == 7
+    assert response.goals_canceling[1].stamp.nanosec == 42
+    // Fast DDS can leave nonzero padding before the sequence count.
+    let expected = stock
+    expected[5] = 0
+    assert response.encode()?.view_of() == expected[..]
+
+    assert (try CancelGoalResponse.decode(stock[..59])).is_err()
+    let huge_count: [u8; 12] = [0, 1, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]
+    assert (try CancelGoalResponse.decode(huge_count)).is_err()
+}
+
+test "CancelGoal wire request and response integrate with the action registry" {
+    let request = CancelGoalRequest.decode(lyrical_cancel_request())?
+    let info = request.goal_info.to_registry()
+    let registry = bros.actions.GoalRegistry.new()
+    registry.accept(info)?
+    let result = registry.cancel(info) { _ => true }
+    let response = CancelGoalResponse.from_registry(result)
+    assert response.return_code == 0
+    assert response.goals_canceling.len() == 1
+    assert response.goals_canceling[0].encode()?.view_of() == request.encode().view_of()
+
+    let .Some(goal) = registry.get(info.goal_id) else {
+        assert false
+        return
+    }
+    let status = bros.action_msgs.msg.GoalStatus.from_registry(goal)
+    assert status.status == 3
+    assert status.goal_info.goal_id.uuid == info.goal_id
+}

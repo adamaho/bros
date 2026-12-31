@@ -1,0 +1,79 @@
+namespace bros.action_msgs.msg
+
+// Stock Lyrical rmw_fastrtps_cpp via rclpy.serialization (docker --network none).
+priv fn lyrical_goal_status() -> [u8; 32] {
+    [
+        0, 1, 0, 0,
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+        0xfe, 0xff, 0xff, 0xff, 0x15, 0xcd, 0x5b, 0x07,
+        2, 0x74, 0x61, 0x74,
+    ]
+}
+
+test "GoalInfo and standalone GoalStatus match stock Lyrical CDR1 fields" {
+    let stock = lyrical_goal_status()
+    let info: GoalInfo = bros.Message.decode(stock[..28])?
+    assert info.goal_id.uuid[..] == stock[4..20]
+    assert info.stamp.sec == -2
+    assert info.stamp.nanosec == 123_456_789
+    assert info.encode()?.view_of() == stock[..28]
+
+    let status: GoalStatus = bros.Message.decode(stock)?
+    assert status.status == 2
+    assert status.goal_info.encode()?.view_of() == stock[..28]
+    // The 29-byte form omits the stock reserved tail and is accepted by stock.
+    assert status.encode()?.view_of() == stock[..29]
+    let canonical: GoalStatus = bros.Message.decode(stock[..29])?
+    assert canonical.status == status.status
+    let malformed_lengths: [u64; 3] = [28, 30, 31]
+    for length in malformed_lengths {
+        let malformed: Result<GoalStatus, std.Malformed> = try bros.Message.decode(stock[..length])
+        assert malformed.is_err()
+    }
+}
+
+test "GoalStatusArray matches stock Lyrical CDR1 with empty, single and multiple goals" {
+    let empty: [u8; 8] = [0, 1, 0, 0, 0, 0, 0, 0]
+    let empty_message: GoalStatusArray = bros.Message.decode(empty)?
+    assert empty_message.status_list.is_empty()
+    assert empty_message.encode()?.view_of() == empty[..]
+
+    let first: [u8; 33] = [
+        0, 1, 0, 0, 1, 0, 0, 0,
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+        0xfe, 0xff, 0xff, 0xff, 0x15, 0xcd, 0x5b, 0x07, 2,
+    ]
+    let single: GoalStatusArray = bros.Message.decode(first)?
+    assert single.status_list.len() == 1
+    assert single.status_list[0].status == 2
+    assert single.encode()?.view_of() == first[..]
+
+    let stock: [u8; 61] = [
+        0, 1, 0, 0, 2, 0, 0, 0,
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+        0xfe, 0xff, 0xff, 0xff, 0x15, 0xcd, 0x5b, 0x07, 2,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        0x65, 0xae, 0, 7, 0, 0, 0, 42, 0, 0, 0, 0xf9,
+    ]
+    let batch: GoalStatusArray = bros.Message.decode(stock)?
+    assert batch.status_list.len() == 2
+    assert batch.status_list[0].goal_info.stamp.sec == -2
+    assert batch.status_list[1].goal_info.goal_id.uuid[..] == stock[33..49]
+    assert batch.status_list[1].goal_info.stamp.nanosec == 42
+    assert batch.status_list[1].status == -7
+
+    // Fast DDS can leave nonzero padding before the second timestamp.
+    let expected = stock
+    expected[49] = 0
+    expected[50] = 0
+    assert batch.encode()?.view_of() == expected[..]
+
+    let truncated: Result<GoalStatusArray, std.Malformed> = try bros.Message.decode(stock[..60])
+    assert truncated.is_err()
+    let huge_count: [u8; 8] = [0, 1, 0, 0, 255, 255, 255, 255]
+    let oversized: Result<GoalStatusArray, std.Malformed> = try bros.Message.decode(huge_count)
+    assert oversized.is_err()
+}
