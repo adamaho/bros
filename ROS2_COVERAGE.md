@@ -70,7 +70,7 @@ BROS_LYRICAL_SHARE="$PWD/.blood/lyrical-share" BLOOD_JOBS=1 \
 - **Blood simulation:** In isolated Ubuntu containers, the [motion observer](examples/burger_launch/README.md#discover-the-simulator-during-motion)
   joined after the first moving tick. It verified six advancing streams,
   wheel-derived pose and twist at 145 matching timestamps going forward
-  and 148 turning left, and a 200 ms stop. The simulated Burger stopped at
+  and 148 turning left, and at least 200 ms at rest. The simulated Burger stopped at
   0.300060 m and 1.570899 rad respectively. Commands targeted a fixed slot.
 - **Recording:** `bros bag record --discover-peers --announce` discovered
   the simulator without configured peers. Lyrical read 815 messages on ten
