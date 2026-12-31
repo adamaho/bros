@@ -102,9 +102,9 @@ has stopped at its starting pose. Missing feedback triggers a stop.
 ### Observe the simulator from stock ROS 2
 
 The [UDP example](examples/burger_udp/main.blood) runs for ten seconds
-and starts at rest. Use an isolated container for each test. The simulator
-targets a single stock participant at slot 0, so run the observer and
-command publisher in separate tests. `bros.dds.SharedLoopback` gives
+and starts at rest. Use an isolated container for each test. By default,
+the simulator targets a single stock participant at slot 0.
+`bros.dds.SharedLoopback` gives
 the simulator one DDS participant and one socket pair for up to 16
 local topic endpoints. Each 20 ms step checks a 0.10 m circular footprint
 against the room walls. If a command would cross a wall, the simulator
@@ -145,6 +145,23 @@ robot stops moving 500 ms after the last valid command arrives. Commands
 above 0.22 m/s or 2.84 rad/s in magnitude are ignored. This run uses
 wall time for pacing and command expiry. Use the in-memory example above
 for exact trajectory checks.
+
+To observe motion while a second process sends commands, start a fresh
+isolated container as above. `--multi-peer` keeps the simulator in slot 1
+and targets slots 0 and 2. Run only these three processes in the domain:
+
+```sh
+/burger --multi-peer &
+sim=$!
+timeout 9s ros2 topic pub --qos-reliability reliable -r 10 -t 20 -w 1 \
+  /cmd_vel geometry_msgs/msg/TwistStamped \
+  '{twist: {linear: {x: 0.1}}}' >/dev/null &
+timeout 8s ros2 topic echo --no-daemon --field pose.pose.position.x /odom nav_msgs/msg/Odometry
+wait "$sim"
+```
+
+The reported x coordinate should increase, then hold steady after command
+expiry. The simulator's final report should show zero linear velocity.
 
 For a ground-truth map and projected lidar points, run `/burger --map
 --points` inside the same isolated setup. `/map` is a reliable,
