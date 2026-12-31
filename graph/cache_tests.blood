@@ -47,16 +47,18 @@ test "graph joins both discovery streams without merging same-named node rows" {
     let foreign_writer = fixture_gid(3, 2, 3)
     let unknown_writer = fixture_gid(1, 3, 3)
     let reader = fixture_gid(1, 2, 4)
+    let other_reader = fixture_gid(2, 2, 4)
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/camera", "sensor_msgs::msg::dds_::Image_"))?
     cache.update_endpoint(.Publication, fixture_endpoint(foreign_writer, "rt/camera", "sensor_msgs::msg::dds_::Image_"))?
     assert cache.publishers("camera", "/robot").is_empty()
+    assert cache.count_publishers("/camera") == 2
 
     let first = fixture_snapshot(1, [
         fixture_node("camera", "/robot", [reader], [writer, writer, unknown_writer, foreign_writer, reader]),
         fixture_node("camera", "/robot", [], [writer]),
         fixture_node("camera", "/", [], []),
     ])
-    let second = fixture_snapshot(2, [fixture_node("camera", "/robot", [], [other_writer])])
+    let second = fixture_snapshot(2, [fixture_node("camera", "/robot", [other_reader], [other_writer])])
     cache.update_participant(first)?
     cache.update_participant(second)?
     assert cache.publishers("camera", "/robot").len() == 1
@@ -87,7 +89,17 @@ test "graph joins both discovery streams without merging same-named node rows" {
     assert subscriptions[0].type_name == "sensor_msgs/msg/Image"
     assert cache.publishers("camera", "/").is_empty()
 
+    let other_subscription = fixture_endpoint(other_reader, "rt/camera", "std_msgs::msg::dds_::String_")
+    cache.update_endpoint(.Subscription, other_subscription)?
+    cache.update_endpoint(.Subscription, other_subscription)?
+    assert cache.count_publishers("/camera") == 3
+    assert cache.count_subscribers("/camera") == 2
+    assert cache.count_publishers("camera") == 0
+    assert cache.count_subscribers("/robot/camera") == 0
+
     cache.remove_participant(first.gid)
+    assert cache.count_publishers("/camera") == 2
+    assert cache.count_subscribers("/camera") == 1
     assert cache.nodes().len() == 1
     let remaining = cache.publishers("camera", "/robot")
     assert remaining.len() == 1
@@ -102,6 +114,7 @@ test "graph snapshot replacement, endpoint retirement and participant removal ar
     cache.update_participant(original)?
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/old", "std_msgs::msg::dds_::String_"))?
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/new", "std_msgs::msg::dds_::String_"))?
+    assert cache.count_publishers("/old") == 0 && cache.count_publishers("/new") == 1
     cache.update_participant(renamed)?
     assert cache.nodes().len() == 1
     assert cache.publishers("original", "/").is_empty()
@@ -112,12 +125,14 @@ test "graph snapshot replacement, endpoint retirement and participant removal ar
     cache.remove_endpoint(fixture_gid(1, 99, 3).data)
     assert cache.publishers("renamed", "/").len() == 1
     cache.remove_endpoint(writer.data)
+    assert cache.count_publishers("/new") == 0
     assert cache.publishers("renamed", "/").is_empty()
     assert cache.nodes().len() == 1
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rt/new", "std_msgs::msg::dds_::String_"))?
 
     cache.update_participant(fixture_snapshot(1, []))?
     assert cache.nodes().is_empty()
+    assert cache.count_publishers("/new") == 1
     cache.update_participant(original)?
     assert cache.publishers("original", "/").len() == 1
     cache.remove_participant(fixture_snapshot(2, []).gid)
@@ -161,6 +176,11 @@ test "graph joins service readers by GID without counting service writers as top
     assert cache.publishers("node", "/robot").len() == 1
 
     cache.update_endpoint(.Publication, fixture_endpoint(writer, "rq/serviceRequest", request_type))?
+    cache.update_endpoint(.Publication, fixture_endpoint(fixture_gid(1, 3, 3), "rr/serviceReply", reply_type))?
+    for topic in ["/service", "/serviceRequest", "/serviceReply"] {
+        assert cache.count_publishers(topic) == 0
+        assert cache.count_subscribers(topic) == 0
+    }
     assert cache.publishers("node", "/robot").is_empty()
     assert cache.service_clients("node", "/robot").len() == 1
     cache.update_endpoint(.Subscription, fixture_endpoint(request, "rr/serviceReply", request_type))?
@@ -173,6 +193,29 @@ test "graph joins service readers by GID without counting service writers as top
     cache.remove_participant(snapshot.gid)
     cache.update_participant(snapshot)?
     assert cache.service_servers("node", "/robot").is_empty()
+}
+
+test "node graph counts expand relative and private topics without remapping" {
+    let node = bros.Node.with_topic_remaps("camera", "/robot", ["image:=/elsewhere", "~/image:=/elsewhere"])?
+    let context = bros.Context.init([])?
+    defer context.close()
+    let observed = Cache.new().observe(context)?
+    defer observed.close()
+    observed.update(|mut cache: Cache| {
+        cache.update_endpoint(.Publication, fixture_endpoint(fixture_gid(1, 2, 3), "rt/robot/image",
+            "sensor_msgs::msg::dds_::Image_"))?
+        cache.update_endpoint(.Subscription, fixture_endpoint(fixture_gid(2, 2, 4), "rt/robot/camera/image",
+            "sensor_msgs::msg::dds_::Image_"))?
+    })?
+    assert node.count_publishers(observed.cache(), "image")? == 1
+    assert node.count_publishers(observed.cache(), "/robot/image")? == 1
+    assert node.count_publishers(observed.cache(), "~/image")? == 0
+    assert node.count_subscribers(observed.cache(), "~/image")? == 1
+    assert node.count_subscribers(observed.cache(), "/robot/camera/image")? == 1
+    assert node.count_subscribers(observed.cache(), "{namespace}/{node}/image")? == 1
+    assert node.count_subscribers(observed.cache(), "image")? == 0
+    assert (try node.count_publishers(observed.cache(), "bad topic")).is_err()
+    assert (try node.count_subscribers(observed.cache(), "/bad//topic")).is_err()
 }
 
 test "graph rejects oversized snapshots without replacing valid state" {
