@@ -1178,9 +1178,11 @@ timestamp plus the start offset, regardless of topic selection or rate.
 log timestamp since the Unix epoch. Use the nanosecond form for exact
 timestamps. The two `--playback-until-*` options are mutually exclusive.
 When a duration and a timestamp are both enabled, the later cutoff wins.
-Samples exactly at a positive cutoff are included. Negative values disable
-their limit. An absolute timestamp of zero is disabled; a duration of zero
-publishes nothing unless a positive absolute cutoff also applies.
+Samples exactly at a positive cutoff are included. A nonpositive absolute
+timestamp disables that limit. Durations are truncated toward zero to whole
+nanoseconds before checking the sign. A negative result disables the duration
+limit. A zero result (including `-0.0000000005` seconds) publishes nothing
+unless a positive absolute cutoff also applies.
 
 ## Message argument
 
