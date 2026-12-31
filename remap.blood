@@ -7,9 +7,14 @@ pub enum RemapError {
     UnsupportedRule { index: u64 },
 }
 
-priv struct TopicRemap {
-    priv source: str
-    priv target: str
+priv enum TopicRemap {
+    Exact { source: str, target: str },
+    Pattern { tokens: Vec<str>, rooted_capture: bool, target: RemapTarget },
+}
+
+priv enum RemapTarget {
+    Absolute(str),
+    Template(Vec<str>),
 }
 
 priv const TOPIC_SCHEME: str = "rostopic://"
@@ -21,9 +26,9 @@ priv fn resolve_endpoint_topic(topic: str, node_name: str, node_namespace: str) 
     expanded
 }
 
-priv fn resolve_remap_side(topic: str, node_name: str, node_namespace: str, index: u64)
+priv fn resolve_remap_side(topic: str, node_name: str, node_namespace: str, index: u64, template: bool = false)
     -> str fails { RemapError } {
-    if topic.contains("*") || topic.contains("\\") || topic.contains("{") || topic.contains("}") {
+    if topic.contains("{") || topic.contains("}") {
         fail .UnsupportedRule { index }
     }
     // The rule lexer requires "~/", and reserves double-underscore token starts.
@@ -31,8 +36,160 @@ priv fn resolve_remap_side(topic: str, node_name: str, node_namespace: str, inde
         topic.starts_with("__") || topic.contains("/__") {
         fail .InvalidRule { index }
     }
-    resolve_endpoint_topic(topic, node_name, node_namespace) catch {
+    let expanded = expand_topic_name(topic, node_name, node_namespace) catch {
         _ => fail .InvalidRule { index }
+    }
+    // A placeholder can stand for an empty or multi-token capture, so only
+    // check a template's length once its actual replacement is known.
+    let max_length = if template { std.u64.MAX } else { TOPIC_NAME_MAX }
+    validate_absolute_path(expanded, max_length) catch { _ => fail .InvalidRule { index } }
+    expanded
+}
+
+priv fn remap_reference(token: str) -> u64 {
+    if token.len() == 2 && token.byte(0) == '\\' && token.byte(1) >= '1' && token.byte(1) <= '9' {
+        return (token.byte(1) - '0').to_u64()
+    }
+    0
+}
+
+priv fn build_topic_remap(sides: (str, str), node_name: str, node_namespace: str, index: u64)
+    -> TopicRemap fails { RemapError } {
+    let (source, target) = sides
+    if !source.contains("*") {
+        return .Exact {
+            source: resolve_remap_side(source, node_name, node_namespace, index)?,
+            target: resolve_remap_side(target, node_name, node_namespace, index)?,
+        }
+    }
+    let captures: u64 = 0
+    let tokens = source.split("/")
+    // Leading wildcards are global even when the node has a namespace.
+    let leading_wildcard = tokens[0] == "*" || tokens[0] == "**"
+    let rooted_capture = tokens[0] == "**"
+    let masked = if leading_wildcard { "/" } else { "" }
+    for i in 0..tokens.len() {
+        if i > 0 { masked.push("/") }
+        if tokens[i] == "*" || tokens[i] == "**" {
+            masked.push("x")
+            captures += 1
+        } else {
+            masked.push(tokens[i])
+        }
+    }
+    let expanded = resolve_remap_side(masked, node_name, node_namespace, index)?
+    let pattern = expanded.split("/")
+    let start = pattern.len() - tokens.len()
+    for i in 0..tokens.len() {
+        if tokens[i] == "*" || tokens[i] == "**" { pattern[start + i] = tokens[i].clone() }
+    }
+
+    let replacement = if target.contains("\\") {
+        let tokens = target.split("/")
+        let masked = ""
+        for i in 0..tokens.len() {
+            if i > 0 { masked.push("/") }
+            let token = tokens[i]
+            let reference = remap_reference(token)
+            if token.contains("\\") {
+                if reference == 0 || reference > captures { fail .InvalidRule { index } }
+                masked.push("x")
+            } else {
+                masked.push(token)
+            }
+        }
+        let _ = resolve_remap_side(masked, node_name, node_namespace, index, true)?
+        RemapTarget.Template(move tokens)
+    } else {
+        RemapTarget.Absolute(resolve_remap_side(target, node_name, node_namespace, index)?)
+    }
+    .Pattern { tokens: move pattern, rooted_capture, target: move replacement }
+}
+
+priv fn match_remap_pattern(pattern: [str], topic: [str]) -> Option<Vec<str>> {
+    // Both paths are absolute; token 0 is empty. A suffix table avoids
+    // backtracking: each (pattern position, topic position) is visited once.
+    let width = topic.len() + 1
+    let suffix = Vec.filled((pattern.len() + 1) * width, false)
+    suffix[pattern.len() * width + topic.len()] = true
+    for remaining in 1..pattern.len() {
+        let p = pattern.len() - remaining
+        let segment = pattern[p]
+        for unconsumed in 0..topic.len() {
+            let t = topic.len() - unconsumed
+            let next = suffix[(p + 1) * width + t]
+            if segment == "**" {
+                if remaining == 1 {
+                    // A trailing "/**" matches descendants, not their parent.
+                    suffix[p * width + t] = t < topic.len()
+                } else if t < topic.len() {
+                    suffix[p * width + t] = next || suffix[p * width + t + 1]
+                } else {
+                    suffix[p * width + t] = next
+                }
+            } else if t < topic.len() {
+                suffix[p * width + t] = (segment == "*" || segment == topic[t]) &&
+                    suffix[(p + 1) * width + t + 1]
+            }
+        }
+    }
+    if !suffix[width + 1] { return .None }
+
+    let captures: Vec<str> = []
+    let t: u64 = 1
+    for p in 1..pattern.len() {
+        if captures.len() == 9 { break }
+        let segment = pattern[p]
+        if segment == "**" {
+            // Give the earlier capture as many tokens as the remainder allows.
+            let end = topic.len()
+            while !suffix[(p + 1) * width + end] { end -= 1 }
+            let captured = ""
+            for i in t..end {
+                if i > t { captured.push("/") }
+                captured.push(topic[i])
+            }
+            captures.push(move captured)
+            t = end
+        } else {
+            if segment == "*" { captures.push(topic[t].clone()) }
+            t += 1
+        }
+    }
+    .Some(move captures)
+}
+
+priv fn apply_topic_remap(rule: TopicRemap, topic: str, node_name: str, node_namespace: str)
+    -> Option<str> fails { NameError } {
+    match rule {
+        .Exact { source, target } => {
+            if source != topic { return .None }
+            .Some(target.clone())
+        },
+        .Pattern { tokens, rooted_capture, target } => {
+            let .Some(captures) = match_remap_pattern(tokens, topic.split("/")) else { return .None }
+            match target {
+                .Absolute(target) => .Some(target.clone()),
+                .Template(template) => {
+                    let replacement = if template[0].is_empty() { "/" } else { "" }
+                    for token in template {
+                        let reference = remap_reference(token)
+                        let part = if reference == 0 { token.clone() } else { captures[reference - 1].clone() }
+                        if part.is_empty() { continue }
+                        if replacement.is_empty() {
+                            if reference == 1 && rooted_capture { replacement.push("/") }
+                        } else if !replacement.ends_with("/") {
+                            replacement.push("/")
+                        }
+                        replacement.push(part)
+                        if replacement.len() > TOPIC_NAME_MAX {
+                            fail .InvalidTopicName { at: TOPIC_NAME_MAX - 1 }
+                        }
+                    }
+                    .Some(resolve_endpoint_topic(replacement, node_name, node_namespace)?)
+                },
+            }
+        },
     }
 }
 
@@ -42,12 +199,12 @@ priv fn compile_topic_remap(rule: str, node_name: str, node_namespace: str, inde
         std.NotFound { .. } => fail .InvalidRule { index }
     }
     let source = rule[..separator]
-    let target = rule[(separator + 2)..rule.len()]
+    let target = rule[(separator + 2)..rule.len()].clone()
     let source_start: u64 = 0
-    let scope = node_name
+    let scope = node_name.clone()
     if !source.starts_with(TOPIC_SCHEME) && !source.starts_with(SERVICE_SCHEME) {
         if (try source.find(":")) is .Ok(colon) {
-            scope = source[..colon]
+            scope = source[..colon].clone()
             if scope.starts_with("__") { fail .InvalidRule { index } }
             validate_node_name(scope) catch {
                 _ => fail .InvalidRule { index }
@@ -66,8 +223,8 @@ priv fn compile_topic_remap(rule: str, node_name: str, node_namespace: str, inde
     // determine whether a name will fit on a differently named node.
     let active = scope == node_name
     let rule_namespace = if active { node_namespace } else { "/" }
-    let expanded_source = resolve_remap_side(source[source_start..source.len()], scope, rule_namespace, index)?
-    let expanded_target = resolve_remap_side(target, scope, rule_namespace, index)?
+    let topic = source[source_start..source.len()].clone()
+    let compiled = build_topic_remap((move topic, move target), scope, rule_namespace, index)?
     if !active { return .None }
-    .Some(TopicRemap { source: expanded_source, target: expanded_target })
+    .Some(move compiled)
 }

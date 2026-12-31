@@ -18,7 +18,7 @@ The [RViz project](RVIZ.md) is paused and optional.
 
 Run `blood test --engine native` with Blood 0.0.28. Blood nodes can exchange
 typed messages including `std_msgs/msg/String` and `geometry_msgs/msg/Twist`
-offline using `Transport.Memory`. Nodes support exact topic remapping and
+offline using `Transport.Memory`. Nodes support exact and wildcard topic remapping and
 local parameter declarations, reads and atomic updates. `--ros-args -p`
 and `--param` can override declaration defaults for the remapped node.
 Use `Context.init_with_files` with an injected `std.sys.Fs` to load
@@ -32,6 +32,13 @@ Exact and wildcard selectors have equal precedence: matching groups apply in
 order of first appearance across `--params-file` and `-p`, with the last
 assignment within each group winning. Relative and absolute spellings form
 separate groups. An unscoped `-p` assignment shares the `/**` group.
+
+Topic remaps follow the [ROS 2 static remapping design](https://design.ros2.org/articles/static_remapping.html).
+Use whole-token `*` and `**` on the match side and `\1` through `\9` on the
+replacement side, for example `--ros-args -r '/robot/*:=/sensors/\1'`.
+The first eligible match wins. Stock Lyrical's `rcl` accepts exact remaps
+but rejects wildcard and backreference syntax.
+
 The memory transport supports volatile queues, transient-local KeepLast replay and
 reliability, durability and deadline matching. Use `bros.Transport.TimedMemory()` with an injected
 `std.sys.Clock` to expire queued and retained samples by publisher lifespan.
