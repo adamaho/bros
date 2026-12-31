@@ -8,6 +8,7 @@ pub enum WaitSetError {
 
 pub struct WaitReady {
     pub guards: Vec<u64>
+    pub subscriptions: Vec<u64>
     pub timers: Vec<u64>
 }
 
@@ -17,8 +18,8 @@ pub enum WaitResult {
     Cancelled
 }
 
-/// A reusable local wait set scoped to one context. It keeps shared handles
-/// to registered guards and borrows the current timer schedules on each wait.
+/// A reusable wait set scoped to one context. It keeps shared handles to
+/// registered guards and borrows timer schedules and subscription IDs per wait.
 pub struct WaitSet {
     priv cancellation: std.tasks.CancelSource
     priv guards: Vec<GuardCondition>
@@ -77,9 +78,49 @@ pub fn WaitSet.wait(
     clock: bros.time.Clock,
     timeout: std.time.Duration,
 ) -> WaitResult needs { std.sys.Clock } fails { WaitSetError, std.Overflow } {
+    wait_loop(set, timers, clock, timeout, false, || [])?
+}
+
+/// Return this subscription's ID for waiting with the transport that created
+/// it. The caller retains ownership and is responsible for destroying it.
+pub fn Subscription.wait_id<M: Message>(subscription: Subscription<M>) -> SubscriptionId {
+    subscription.id
+}
+
+/// Like `wait`, also report ready subscriptions as ascending, zero-based
+/// indices into `subscriptions`. Supply the same transport instance that
+/// created the IDs and its matching readiness provider. This borrows the IDs
+/// without transferring ownership or taking any samples. Each scan polls
+/// the transport once. Transport failures leave pending guard triggers intact.
+pub fn WaitSet.wait_with_subscriptions(
+    mut set: WaitSet,
+    subscriptions: [SubscriptionId],
+    timers: [bros.time.Timer],
+    clock: bros.time.Clock,
+    timeout: std.time.Duration,
+) -> WaitResult needs { std.sys.Clock, Transport, SubscriptionReadiness }
+    fails { WaitSetError, std.Overflow, TransportError } {
+    wait_loop(set, timers, clock, timeout, !subscriptions.is_empty(), || {
+        Transport.poll()?
+        let ready: Vec<u64> = []
+        for index in 0..subscriptions.len() {
+            if SubscriptionReadiness.ready(subscriptions[index])? { ready.push(index) }
+        }
+        ready
+    })?
+}
+
+priv fn wait_loop(
+    set: WaitSet,
+    timers: [bros.time.Timer],
+    clock: bros.time.Clock,
+    timeout: std.time.Duration,
+    has_subscriptions: bool,
+    scan_subscriptions: || -> Vec<u64> fails E,
+) -> WaitResult needs { std.sys.Clock } fails { WaitSetError, std.Overflow, E } {
     if set.cancellation.is_cancelled() { return .Cancelled }
     let guards = set.guards.view_linear()
-    if guards.is_empty() && timers.is_empty() { fail WaitSetError.Empty }
+    if guards.is_empty() && timers.is_empty() && !has_subscriptions { fail WaitSetError.Empty }
 
     let started_ns = if timeout.ns > 0 { std.sys.Clock.now() } else { 0u64 }
     let final_scan = false
@@ -108,12 +149,17 @@ pub fn WaitSet.wait(
             }
         }
 
+        let ready_subscriptions = scan_subscriptions()?
         if set.cancellation.is_cancelled() { return .Cancelled }
         for index in 0..guards.len() {
             if guards[index].reset() { ready_guards.push(index) }
         }
-        if !ready_guards.is_empty() || !ready_timers.is_empty() {
-            return .Ready(WaitReady { guards: move ready_guards, timers: move ready_timers })
+        if !ready_guards.is_empty() || !ready_subscriptions.is_empty() || !ready_timers.is_empty() {
+            return .Ready(WaitReady {
+                guards: move ready_guards,
+                subscriptions: move ready_subscriptions,
+                timers: move ready_timers,
+            })
         }
         if timeout.ns == 0 || final_scan { return .TimedOut }
         if timeout.ns > 0 {

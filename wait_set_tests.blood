@@ -33,6 +33,7 @@ test "wait set reports all ready slots and consumes only guards" {
 
         let .Ready(ready) = set.wait(timers, clock, zero)? else { assert false }
         assert ready.guards == [1u64, 2]
+        assert ready.subscriptions.is_empty()
         assert ready.timers == [1u64, 2]
         assert !first.reset()
         assert !last.reset()
@@ -53,6 +54,116 @@ test "wait set reports all ready slots and consumes only guards" {
         assert retriggered.guards == [0u64]
         assert retriggered.timers.is_empty()
         assert std.sys.Clock.Test.reading() == 10
+    }
+}
+
+test "wait set reports typed subscriptions, guards and timers without taking messages" {
+    provide { std.sys.Clock.Test, Transport.Memory } {
+        let context = Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        assert set.add_guard(guard)? == 0
+        guard.trigger()?
+
+        let node = Node.new("waiter", "/")?
+        let qos = QoS.keep_last(2)
+        let publisher = node.create_publisher<bros.std_msgs.msg.String>("ready", qos)?
+        defer publisher.destroy()?
+        let first = node.create_subscription<bros.std_msgs.msg.String>("ready", qos)?
+        defer first.destroy()?
+        let pending = node.create_subscription<bros.std_msgs.msg.String>("pending", qos)?
+        defer pending.destroy()?
+        let last = node.create_subscription<bros.std_msgs.msg.String>("ready", qos)?
+        defer last.destroy()?
+        publisher.publish(bros.std_msgs.msg.String { data: "first" })?
+        publisher.publish(bros.std_msgs.msg.String { data: "second" })?
+
+        let subscriptions = [last.wait_id(), pending.wait_id(), first.wait_id()]
+        let timers = [bros.time.Timer.new(0, 10, true)?]
+        let clock = bros.time.Clock.new(.Steady)
+        let zero = std.time.millis(0)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+
+        let .Ready(ready) = set.wait_with_subscriptions(
+            subscriptions, timers, clock, zero,
+        )? else { assert false }
+        assert ready.guards == [0u64]
+        assert ready.subscriptions == [0u64, 2]
+        assert ready.timers == [0u64]
+        let .Ready(again) = set.wait_with_subscriptions(
+            subscriptions, [], clock, zero,
+        )? else { assert false }
+        assert again.guards.is_empty()
+        assert again.subscriptions == [0u64, 2]
+        assert again.timers.is_empty()
+        assert first.take()? is .Some(message) && message.data == "first"
+        assert first.take()? is .Some(message) && message.data == "second"
+        assert first.take()?.is_none()
+        assert last.take()? is .Some(message) && message.data == "first"
+        assert last.take()? is .Some(message) && message.data == "second"
+        assert set.wait_with_subscriptions(subscriptions, [], clock, zero)? is .TimedOut
+    }
+}
+
+test "wait set preserves a pending guard when subscription readiness fails" {
+    provide { std.sys.Clock.Test, Transport.Memory } {
+        let context = Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        assert set.add_guard(guard)? == 0
+        guard.trigger()?
+
+        let node = Node.new("waiter", "/")?
+        let sub = node.create_subscription<bros.std_msgs.msg.String>("closed", QoS.default())?
+        let ids = [sub.wait_id()]
+        sub.destroy()?
+        let clock = bros.time.Clock.new(.Steady)
+        let zero = std.time.millis(0)
+        assert try {
+            let _ = set.wait_with_subscriptions(ids, [], clock, zero)?
+            false
+        } catch {
+            TransportError.UnknownSubscription => true,
+            _ => ?,
+        }
+        context.shutdown()
+        assert set.wait_with_subscriptions(ids, [], clock, zero)? is .Cancelled
+        assert guard.reset()
+    }
+}
+
+priv layer SubscriptionReadyAt(ready_ns: u64): SubscriptionReadiness
+    needs { std.sys.Clock.TestControl } {
+    fn ready(id: SubscriptionId) -> bool {
+        id.value == 2 && std.sys.Clock.Test.reading() >= ready_ns
+    }
+}
+
+test "wait set polls once per scan including the scan after observing expiry" {
+    provide { std.sys.Clock.Test, Transport.TimedMemory } {
+        let context = Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let ids = [SubscriptionId { value: 1 }, SubscriptionId { value: 2 }]
+        let clock = bros.time.Clock.new(.Steady)
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 10 })
+
+        // The start and expiry reads advance the clock once each, as does
+        // each TimedMemory poll. Readiness observes the clock without a step.
+        provide { SubscriptionReadyAt(40) } {
+            let .Ready(ready) = set.wait_with_subscriptions(
+                ids, [], clock, std.time.Duration { ns: 20 },
+            )? else { assert false }
+            assert ready.subscriptions == [1u64]
+            assert std.sys.Clock.Test.reading() == 40
+        }
     }
 }
 
