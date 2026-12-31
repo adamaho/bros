@@ -93,12 +93,20 @@ The hash lookup cannot detect a custom schema reusing one of those names.
 Stock Lyrical `rmw_fastrtps_cpp` 9.4.12 loopback SEDP in a network-isolated
 container advertised the directional request or response hash as `typehash`
 and the enclosing service hash as `sertypehash`. Blood uses the captured
-identifiers for fourteen service types: six parameter types, four lifecycle
+identifiers for fifteen service types: six parameter types, four lifecycle
 types (one shared by `get_available_transitions` and `get_transition_graph`),
-three `std_srvs` types, and `nav_msgs/srv/GetMap`. The `GetMap` request and reply
+three `std_srvs` types, `nav_msgs/srv/GetMap` and `nav_msgs/srv/GetPlan`.
+The `GetMap` request and reply
 and the `MetricsMessage` topic matched the installed Lyrical type-description JSON
 and stock loopback SEDP captured with Docker `--network none`.
 Unknown types omit this metadata.
+
+With [map-server](examples/map_server/README.md) running `--owned --obstacle`,
+stock Lyrical listed `/map_server` once. `bros node info` and `ros2 node info`
+produced identical output, including `/map: nav_msgs/srv/GetMap` under
+Service Servers. Three successive stock CLI processes each received the
+same 21,293-byte response line, including its newline. Each used slot 0
+in turn; this check does not cover concurrent callers.
 
 In a stationary [stock Zstandard recording](README.md#check-a-stock-recording-of-the-simulated-room),
 `bros bag info` and stock `ros2 bag info` agreed on 2,460 messages across
@@ -163,10 +171,12 @@ running as a fourth Blood process, the follower obtained its path via
 `/make_plan` and stopped at the same pose. The observer matched 390 wheel
 and odometry samples and verified clearance and 200 ms of rest.
 
-The [Blood GetPlan probe](examples/plan_client/README.md) uses an empty
-room. It received 16 waypoints for a reachable goal and an empty path
+In an empty room, the [Blood GetPlan probe](examples/plan_client/README.md)
+received 16 waypoints for a reachable goal and an empty path
 for a wall-adjacent goal. With 0.2 m tolerance it received 36 waypoints
-to a nearby cell. These checks exercise a grid planner and a DDS service;
+to a nearby cell. With `--obstacle`, the probe verified a 15-waypoint
+detour. A blocked goal yielded an empty path at 0.13 m tolerance and a
+five-waypoint path at 0.16 m. These checks exercise a grid planner and a DDS service;
 Nav2 replacement remains open.
 
 ### Shared Burger participant and Blood playback
