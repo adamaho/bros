@@ -295,6 +295,15 @@ an isolated Ubuntu container. It defaults to a stationary check.
 Use `--simulate` for a 0.30 m drive or `--simulate --turn-left` for
 a quarter turn. Both modes stop using odometry feedback.
 
+To inspect the robot's frames, pass the URDF string to
+[`bros.urdf.parse`](urdf/parse.blood). The returned tree provides
+[`fixed_transforms(stamp)` and `moving_transforms(joint_state)`](urdf/kinematics.blood).
+The latter uses the `JointState` timestamp and returns parent-to-child
+transforms for the named moving joints. These methods calculate transforms
+without publishing them. The loader supports fixed, continuous, revolute
+and prismatic joints. It rejects mimic joints and skips visuals, dynamics
+and limits.
+
 The `burger_sim` example runs entirely in memory. With no arguments it prints
 the smoke-test report. `--mcap` runs the same checks and writes a standalone
 MCAP to stdout containing 200 `/clock`, 200 `/odom` and 20 `/scan` samples,
@@ -567,6 +576,9 @@ uses separate DDS participants for the endpoints and targets one local
 Fast DDS peer in domain 0, participant slot 0.
 
 ### Read transforms from stock ROS
+
+For the reverse direction, the [Blood static transform publisher](tools/static_transform_publisher/README.md)
+can send a fixed transform to a late-joining stock listener.
 
 Build the [TF listener](tools/tf2_echo/main.blood) and the
 [action client](examples/lookup_client/main.blood) from the workspace root:
