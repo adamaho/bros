@@ -159,6 +159,10 @@ sends stamped velocity commands to a second in-memory node. It drives
 four 0.5 m sides, turns 90° at each corner, then checks that the robot
 has stopped at its starting pose. Missing feedback triggers a stop.
 
+The [Burger route example](examples/burger_route/README.md) plans around a
+virtual occupied cell in the room map, follows the detour using odometry,
+and verifies that the simulated drive stops at the goal.
+
 ### Drive the simulator over DDS without ROS
 
 The [odometry drive example](examples/burger_drive/README.md) runs the

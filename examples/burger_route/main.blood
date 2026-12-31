@@ -1,0 +1,220 @@
+namespace burger_route
+
+priv const STEP_NS: u64 = 20_000_000
+priv const STEP_SECONDS: f64 = STEP_NS.to_f64() / 1_000_000_000.0
+priv const MAX_STEPS: u64 = 1000
+priv const MAX_LINEAR: f64 = 0.22
+priv const MAX_ANGULAR: f64 = 2.84
+priv const TOLERANCE: f64 = 1e-8
+priv const BASE_FRAME: str = "base_footprint"
+
+@derive(Copy, Show)
+priv enum RouteError {
+    PlanFailed(bros.navigation.PlanError)
+    UnsafeTrajectory
+    StepLimit
+    Command
+    Feedback
+    Drive
+    Stop
+    FinalPose
+}
+
+@derive(Copy)
+priv struct Wire {
+    command_pub: bros.Publisher<bros.geometry_msgs.msg.TwistStamped>
+    command_sub: bros.Subscription<bros.geometry_msgs.msg.TwistStamped>
+    odom_pub: bros.Publisher<bros.nav_msgs.msg.Odometry>
+    odom_sub: bros.Subscription<bros.nav_msgs.msg.Odometry>
+}
+
+priv struct Run {
+    outcome: Result<u64, RouteError>
+    steps: u64
+    stopped: bros.nav_msgs.msg.Odometry
+}
+
+priv fn stamp_at(step: u64) -> bros.builtin_interfaces.msg.Time {
+    let ns = step * STEP_NS
+    bros.builtin_interfaces.msg.Time { sec: (ns / 1_000_000_000).to_i32(), nanosec: (ns % 1_000_000_000).to_u32() }
+}
+
+priv fn Wire.command(wire: Wire, step: u64, linear: f64, angular: f64) -> (f64, f64) needs { bros.Transport }
+    fails { RouteError } {
+    let stamp = stamp_at(step)
+    let message = bros.geometry_msgs.msg.TwistStamped {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: BASE_FRAME },
+        twist: bros.geometry_msgs.msg.Twist {
+            linear: bros.geometry_msgs.msg.Vector3 { x: linear, y: 0.0, z: 0.0 },
+            angular: bros.geometry_msgs.msg.Vector3 { x: 0.0, y: 0.0, z: angular },
+        },
+    }
+    let received = try {
+        wire.command_pub.publish(message)?
+        wire.command_sub.take()?
+    } catch { _ => fail .Command }
+    let .Some(cmd) = received else { fail .Command }
+    let v = cmd.twist.linear
+    let w = cmd.twist.angular
+    if cmd.header.frame_id != BASE_FRAME || cmd.header.stamp.sec != stamp.sec ||
+        cmd.header.stamp.nanosec != stamp.nanosec || v.x != linear || w.z != angular ||
+        v.y != 0.0 || v.z != 0.0 || w.x != 0.0 || w.y != 0.0 ||
+        v.x.abs() > MAX_LINEAR || w.z.abs() > MAX_ANGULAR || (v.x != 0.0 && w.z != 0.0) {
+        fail .Command
+    }
+    (v.x, w.z)
+}
+
+priv fn Wire.feedback(wire: Wire, drive: bros.sim.Drive, step: u64) -> bros.nav_msgs.msg.Odometry
+    needs { bros.Transport } fails { RouteError } {
+    let stamp = stamp_at(step)
+    let received = try {
+        wire.odom_pub.publish(drive.odometry(stamp))?
+        wire.odom_sub.take()?
+    } catch { _ => fail .Feedback }
+    let .Some(odom) = move received else { fail .Feedback }
+    if odom.header.frame_id != "odom" || odom.child_frame_id != BASE_FRAME ||
+        odom.header.stamp.sec != stamp.sec || odom.header.stamp.nanosec != stamp.nanosec {
+        fail .Feedback
+    }
+    odom
+}
+
+priv fn heading(q: bros.geometry_msgs.msg.Quaternion) -> f64 {
+    2.0 * std.f64.atan2(q.z, q.w)
+}
+
+priv fn heading_error(target: f64, yaw: f64) -> f64 {
+    let (sin, cos) = std.f64.sin_cos(target - yaw)
+    std.f64.atan2(sin, cos)
+}
+
+priv fn follow(wire: Wire, grid: bros.nav_msgs.msg.OccupancyGrid, obstacle: Obstacle,
+    goal: bros.geometry_msgs.msg.PoseStamped, limit: u64, mut drive: bros.sim.Drive, mut steps: u64)
+    -> u64 needs { bros.Transport } fails { RouteError } {
+    let odom = wire.feedback(drive, steps)?
+    let start = bros.geometry_msgs.msg.PoseStamped { header: odom.header.clone(), pose: odom.pose.pose }
+    let path = bros.navigation.plan(grid, start, goal, FOOTPRINT_RADIUS) catch { e => fail .PlanFailed(e) }
+    if !route_clear(obstacle, start.pose.position, path, goal.pose.position) { fail .UnsafeTrajectory }
+
+    let waypoint: u64 = 0
+    while waypoint <= path.poses.len() {
+        let pose = odom.pose.pose
+        let position = pose.position
+        let yaw = heading(pose.orientation)
+        let at_goal = waypoint == path.poses.len()
+        let target = if at_goal { goal.pose.position } else { path.poses[waypoint].pose.position }
+        let dx = target.x - position.x
+        let dy = target.y - position.y
+        let distance = std.f64.hypot(dx, dy)
+        let target_yaw = if distance > TOLERANCE { std.f64.atan2(dy, dx) } else { heading(goal.pose.orientation) }
+        let turn = heading_error(target_yaw, yaw)
+        if distance <= TOLERANCE && (!at_goal || turn.abs() <= TOLERANCE) {
+            waypoint += 1
+            continue
+        }
+        if steps >= limit { fail .StepLimit }
+        let velocity: (f64, f64) = if turn.abs() > TOLERANCE {
+            (0.0, std.f64.clamp(turn / STEP_SECONDS, -MAX_ANGULAR, MAX_ANGULAR))
+        } else {
+            (std.f64.min(distance / STEP_SECONDS, MAX_LINEAR), 0.0)
+        }
+        let (linear, angular) = velocity
+        let (forward, rotation) = wire.command(steps, linear, angular)?
+        let candidate = drive
+        candidate.step_in_room(forward, rotation) catch { _ => fail .Drive }
+        let previous = bros.geometry_msgs.msg.Point { x: drive.x, y: drive.y, z: 0.0 }
+        let next = bros.geometry_msgs.msg.Point { x: candidate.x, y: candidate.y, z: 0.0 }
+        // The accepted command either turns in place or traverses a line,
+        // so this checks every point of the actual step before committing it.
+        if !segment_clear(obstacle, previous, next) { fail .UnsafeTrajectory }
+        drive = candidate
+        steps += 1
+        odom = wire.feedback(drive, steps)?
+    }
+    path.poses.len()
+}
+
+priv fn Wire.stop(wire: Wire, mut drive: bros.sim.Drive, steps: u64) -> bros.nav_msgs.msg.Odometry
+    needs { bros.Transport } fails { RouteError } {
+    let before = drive
+    // If even the stop message fails, locally clear the simulator's motion.
+    errdefer { let _ = try drive.step(0.0, 0.0, STEP_NS) }
+    let (linear, angular) = wire.command(steps, 0.0, 0.0)?
+    drive.step_in_room(linear, angular) catch { _ => fail .Drive }
+    let stopped = wire.feedback(drive, steps + 1)?
+    let pose = stopped.pose.pose
+    let v = stopped.twist.twist.linear
+    let w = stopped.twist.twist.angular
+    if pose.position.x != before.x || pose.position.y != before.y ||
+        heading_error(before.yaw, heading(pose.orientation)).abs() > TOLERANCE ||
+        v.x != 0.0 || v.y != 0.0 || v.z != 0.0 || w.x != 0.0 || w.y != 0.0 || w.z != 0.0 {
+        fail .Stop
+    }
+    stopped
+}
+
+priv fn simulate(grid: bros.nav_msgs.msg.OccupancyGrid, obstacle: Obstacle, limit: u64) -> Run
+    needs { bros.Transport } fails { RouteError, bros.NameError, bros.TransportError } {
+    let robot = bros.Node.new("burger", "/")?
+    let controller = bros.Node.new("burger_route", "/")?
+    let qos = bros.QoS.keep_last(1)
+    let command_pub = controller.create_publisher<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", qos)?
+    defer command_pub.destroy()?
+    let command_sub = robot.create_subscription<bros.geometry_msgs.msg.TwistStamped>("/cmd_vel", qos)?
+    defer command_sub.destroy()?
+    let odom_pub = robot.create_publisher<bros.nav_msgs.msg.Odometry>("/odom", qos)?
+    defer odom_pub.destroy()?
+    let odom_sub = controller.create_subscription<bros.nav_msgs.msg.Odometry>("/odom", qos)?
+    defer odom_sub.destroy()?
+    let wire = Wire { command_pub, command_sub, odom_pub, odom_sub }
+
+    let drive = bros.sim.Drive.new()
+    let goal = bros.geometry_msgs.msg.PoseStamped {
+        header: grid.header.clone(),
+        pose: bros.geometry_msgs.msg.Pose {
+            position: bros.geometry_msgs.msg.Point { x: 0.50, y: 0.0, z: 0.0 },
+            orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        },
+    }
+    let steps: u64 = 0
+    let outcome = try follow(wire, grid, obstacle, goal, limit, mut drive, mut steps)
+    let stopped = wire.stop(mut drive, steps)?
+    let final_pose = stopped.pose.pose
+    let target = goal.pose.position
+    if outcome.is_ok() && (std.f64.hypot(final_pose.position.x - target.x, final_pose.position.y - target.y) > TOLERANCE ||
+        heading_error(heading(goal.pose.orientation), heading(final_pose.orientation)).abs() > TOLERANCE) {
+        fail .FinalPose
+    }
+    Run { outcome, steps, stopped }
+}
+
+pub fn main() -> u8 {
+    provide { bros.Transport.Memory, std.sys.SystemStdio } {
+        try {
+            let grid = bros.sim.room_map(stamp_at(0))
+            let obstacle = add_obstacle(mut grid)
+            let run = simulate(grid, obstacle, MAX_STEPS)?
+            let count = match run.outcome {
+                .Ok(waypoints) => waypoints,
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("Burger route: $error after ${run.steps} motion ticks; stopped")
+                    return 1
+                },
+            }
+            let pose = run.stopped.pose.pose
+            std.sys.Stdio.write_out("Burger route: $count waypoints, stopped after ${run.steps} motion ticks\n")?
+            std.sys.Stdio.write_out("/odom: x=${pose.position.x} m, y=${pose.position.y} m, yaw=${heading(pose.orientation)} rad; zero twist verified\n")?
+            0
+        } catch {
+            RouteError.FinalPose => {
+                std.sys.Stdio.eprintln("Burger route: stopped outside the goal pose tolerance")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("Burger route: endpoint, stop confirmation, or output error")
+                1
+            },
+        }
+    }
+}

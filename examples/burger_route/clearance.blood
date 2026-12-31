@@ -1,0 +1,75 @@
+namespace burger_route
+
+priv const FOOTPRINT_RADIUS: f64 = 0.10
+priv const OBSTACLE_COLUMN: u64 = 45
+priv const OBSTACLE_ROW: u64 = 41
+
+@derive(Copy)
+priv struct Obstacle {
+    left: f64
+    right: f64
+    bottom: f64
+    top: f64
+}
+
+priv fn add_obstacle(mut grid: bros.nav_msgs.msg.OccupancyGrid) -> Obstacle {
+    grid.data[OBSTACLE_ROW * grid.info.width.to_u64() + OBSTACLE_COLUMN] = 100
+    let origin = grid.info.origin.position
+    let size = grid.info.resolution.to_f64()
+    Obstacle {
+        left: origin.x + OBSTACLE_COLUMN.to_f64() * size,
+        right: origin.x + (OBSTACLE_COLUMN + 1).to_f64() * size,
+        bottom: origin.y + OBSTACLE_ROW.to_f64() * size,
+        top: origin.y + (OBSTACLE_ROW + 1).to_f64() * size,
+    }
+}
+
+priv fn hits_box(start: bros.geometry_msgs.msg.Point, end: bros.geometry_msgs.msg.Point,
+    left: f64, right: f64, bottom: f64, top: f64) -> bool {
+    if std.f64.max(start.x, end.x) < left || std.f64.min(start.x, end.x) > right ||
+        std.f64.max(start.y, end.y) < bottom || std.f64.min(start.y, end.y) > top {
+        return false
+    }
+    // With overlapping X and Y projections, only the segment normal can
+    // separate the segment from the rectangle.
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    let normal_offset = dy * (left + right - 2.0 * start.x) - dx * (bottom + top - 2.0 * start.y)
+    normal_offset.abs() <= dy.abs() * (right - left) + dx.abs() * (top - bottom)
+}
+
+priv fn segment_clear(obstacle: Obstacle, start: bros.geometry_msgs.msg.Point,
+    end: bros.geometry_msgs.msg.Point) -> bool {
+    // The square with a circular footprint added is the union of two
+    // overlapping strips and four corner circles. Touching counts as blocked.
+    let radius = FOOTPRINT_RADIUS + 1e-9
+    let Obstacle { left, right, bottom, top } = obstacle
+    if hits_box(start, end, left - radius, right + radius, bottom, top) ||
+        hits_box(start, end, left, right, bottom - radius, top + radius) {
+        return false
+    }
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    let length_squared = dx * dx + dy * dy
+    let corners: [(f64, f64); 4] = [(left, bottom), (left, top), (right, bottom), (right, top)]
+    for (x, y) in corners {
+        let ox = x - start.x
+        let oy = y - start.y
+        let along = if length_squared == 0.0 { 0.0 } else {
+            std.f64.clamp((ox * dx + oy * dy) / length_squared, 0.0, 1.0)
+        }
+        if std.f64.hypot(ox - along * dx, oy - along * dy) <= radius { return false }
+    }
+    true
+}
+
+priv fn route_clear(obstacle: Obstacle, start: bros.geometry_msgs.msg.Point,
+    path: bros.nav_msgs.msg.Path, goal: bros.geometry_msgs.msg.Point) -> bool {
+    let previous = start
+    for waypoint in path.poses {
+        let point = waypoint.pose.position
+        if !segment_clear(obstacle, previous, point) { return false }
+        previous = point
+    }
+    segment_clear(obstacle, previous, goal)
+}
