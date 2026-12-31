@@ -126,7 +126,7 @@ test "DDS reliable sessions repair a lost sample and cumulative ACK on user sock
         for sn in 1..=3 {
             writer.publish(meta, pub_user, [0, 1, 0, 0, sn.to_u8()])?
             let packet = session_test_datagram(sub_relay)?
-            let data = bros.rtps.parse_data(writer_test_sub(packet, sub_guid)?)?
+            let data = bros.rtps.parse_data(writer_test_sub(packet, sub_guid, .Some(0))?)?
             assert data.writer_sn == sn.to_i64()
             if sn == 2 {
                 lost = move packet
@@ -233,7 +233,7 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
         writer.publish(meta, pub_user, [0, 1, 0, 0, 2])?
         for guid in [first, best_effort] {
             let packet = session_test_datagram(sub_user)?
-            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid)?)?
+            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid, .Some(0))?)?
             assert sample.reader_id == writer_entity(guid) && sample.writer_sn == 2
         }
 
@@ -245,7 +245,7 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
         writer.publish(meta, pub_user, [0, 1, 0, 0, 3])?
         for guid in [first, late, best_effort] {
             let packet = session_test_datagram(sub_user)?
-            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid)?)?
+            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid, .Some(0))?)?
             assert sample.reader_id == writer_entity(guid) && sample.writer_sn == 3
         }
 
@@ -260,7 +260,7 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
         assert gap.reader_id == writer_entity(first) && gap.start == 2
         assert gap.list.requests(2) && !gap.list.requests(3)
         let repeated = session_test_datagram(sub_user)?
-        let sample = bros.rtps.parse_data(writer_test_sub(repeated, first)?)?
+        let sample = bros.rtps.parse_data(writer_test_sub(repeated, first, .Some(0))?)?
         assert sample.writer_sn == 3 && std.bytes.eq(sample.payload, [0, 1, 0, 0, 3])
         let scratch = std.bytes.Bytes.new()
         assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
@@ -382,8 +382,10 @@ test "DDS reliable transient local session replays only retained changes to a la
         config.qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.keep_last(2) }
         let writer = Session.new(local, 100, 0, 1, config, true)?
         for sn in 1..=3 {
+            std.sys.Clock.Test.advance(std.time.millis(1))
             writer.publish(meta, pub_user, [0, 1, 0, 0, sn.to_u8()])?
         }
+        std.sys.Clock.Test.advance(std.time.millis(5))
 
         let reader = Session.new(remote, 100, 1, 0, config, false)?
         let publication = session_test_endpoint(packet_guid(local, SAMPLE_WRITER_ID), std.sys.Net.local_port(pub_user)?, .Reliable)
@@ -406,8 +408,11 @@ test "DDS reliable transient local session replays only retained changes to a la
         assert beat.first_sn == 4 && beat.last_sn == 3
         assert reader.take(meta, sub_user)?.is_none()
         writer.poll(meta, pub_user)?
-        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 2])
-        assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 3])
+        for sn in 2..=3 {
+            let .Some(sample) = reader.take_with_info(meta, sub_user)? else { fail std.Malformed { at: 0 } }
+            assert sample.payload == [0, 1, 0, 0, sn.to_u8()]
+            assert sample.info.source_timestamp_ns == sn.to_i64() * 1_000_000
+        }
         assert reader.take(meta, sub_user)?.is_none()
         let scratch = std.bytes.Bytes.new()
         assert bros.udp.receive(live_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
@@ -416,7 +421,7 @@ test "DDS reliable transient local session replays only retained changes to a la
         assert reader.take(meta, sub_user)? == .Some([0, 1, 0, 0, 4])
         for guid in [volatile, best_effort] {
             let packet = session_test_datagram(live_user)?
-            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid)?)?
+            let sample = bros.rtps.parse_data(writer_test_sub(packet, guid, .Some(8_000_000))?)?
             assert sample.reader_id == writer_entity(guid) && sample.writer_sn == 4
         }
     }
@@ -457,7 +462,7 @@ test "DDS reliable session repairs a live sample and GAPs an expired sample at t
         std.sys.Clock.Test.advance(std.time.millis(1))
         writer.publish(meta, pub_user, [0, 1, 0, 0, 2])?
         let live = session_test_datagram(sub_user)?
-        let data = session_timestamped_sub(live, 1_000_000)?
+        let data = writer_test_sub(live, reader, .Some(1_000_000))?
         assert bros.rtps.parse_data(data)?.writer_sn == 2
 
         let ack = writer_test_ack(SAMPLE_READER_ID, 1, [1, 2], 1, false)?
@@ -475,8 +480,12 @@ test "DDS reliable session repairs a live sample and GAPs an expired sample at t
     }
 }
 
-test "DDS finite lifespan timestamps DATA and fragments within the UDP budget and preserves fragment repairs" {
-    for reliability in [bros.Reliability.BestEffort, bros.Reliability.Reliable] {
+test "DDS topic timestamps fit the UDP budget and survive fragment repairs with finite and infinite lifespan" {
+    let cases: [(bros.Reliability, Option<u64>); 4] = [
+        (.BestEffort, .None), (.Reliable, .None),
+        (.BestEffort, .Some(1_000_000_000)), (.Reliable, .Some(1_000_000_000)),
+    ]
+    for (reliability, lifespan_ns) in cases {
         provide { std.sys.Net.Live, std.sys.Clock.Test } {
             let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
             defer std.sys.Net.close_quiet(move pub_user)
@@ -486,7 +495,7 @@ test "DDS finite lifespan timestamps DATA and fragments within the UDP budget an
             let remote: [u8; 12] = [2; 12]
             let reader = packet_guid(remote, SAMPLE_READER_ID)
             let config = session_config()
-            config.qos = bros.QoS { reliability, lifespan_ns: .Some(1_000_000_000), ..bros.QoS.default() }
+            config.qos = bros.QoS { reliability, lifespan_ns, ..bros.QoS.default() }
             let writer = Session.new(local, 100, 0, 1, config, true)?
             session_test_match(mut writer, remote, [
                 session_test_endpoint(reader, std.sys.Net.local_port(sub_user)?, reliability),
@@ -500,7 +509,7 @@ test "DDS finite lifespan timestamps DATA and fragments within the UDP budget an
             }
             let packet = session_test_datagram(sub_user)?
             assert packet.len() == SESSION_MAX_DATAGRAM
-            let data = bros.rtps.parse_data(session_timestamped_sub(packet, 2_000_000_000)?)?
+            let data = bros.rtps.parse_data(writer_test_sub(packet, reader, .Some(2_000_000_000))?)?
             assert data.writer_sn == 1 && data.payload.len() == payload.len() - 1
 
             std.sys.Clock.Test.advance(std.time.nanos(62_500_000))
@@ -511,7 +520,7 @@ test "DDS finite lifespan timestamps DATA and fragments within the UDP budget an
             let second = session_test_datagram(sub_user)?
             for packet in [first.view_of(), second.view_of()] {
                 assert packet.len() <= SESSION_MAX_DATAGRAM
-                let frag = bros.rtps.parse_data_frag(session_timestamped_sub(packet, 2_062_500_000)?)?
+                let frag = bros.rtps.parse_data_frag(writer_test_sub(packet, reader, .Some(2_062_500_000))?)?
                 assert frag.writer_sn == 2 && frag.sample_size.to_u64() == payload.len()
             }
             if reliability is .BestEffort { continue }
@@ -544,19 +553,6 @@ priv layer SessionTestWallClock: std.sys.Clock needs { std.sys.Clock.TestControl
     }
     fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
     fn sleep(duration: std.time.Duration) { std.sys.Clock.Test.advance(duration) }
-}
-
-priv fn session_timestamped_sub(raw: [u8], timestamp_ns: i64) -> bros.rtps.Submessage fails { std.Malformed } {
-    let message = bros.rtps.parse_message(raw)?
-    let .Some(destination) = message.next()? else { fail std.Malformed { at: 20 } }
-    assert destination.id == SAMPLE_INFO_DST
-    let .Some(info) = message.next()? else { fail std.Malformed { at: 36 } }
-    assert info.flags == 1 && bros.rtps.decode_info_timestamp(info)? == .Some(timestamp_ns)
-    let .Some(sample) = message.next()? else { fail std.Malformed { at: 48 } }
-    let id = sample.id
-    let flags = sample.flags
-    assert message.next()?.is_none()
-    bros.rtps.Submessage { id, flags, body: raw[52..] }
 }
 
 test "DDS session polls both sockets within a fixed budget when unmatched" {
