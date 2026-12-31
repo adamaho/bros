@@ -13,40 +13,55 @@ priv linear struct LifecycleEndpoint {
     reply: Option<LifecycleReply> = .None
 }
 
+priv fn LifecycleEndpoint.open(domain: u32, slot: u64, peers: (u64, u64), name: str, type_name: str, depth: u64)
+    -> LifecycleEndpoint from {} needs { std.sys.Net, std.sys.Random } fails { bros.TransportError } {
+    let (request, reply) = peers
+    let wire = bros.services.SerializedServer.open(domain, slot, request, reply, name, type_name, depth)?
+    LifecycleEndpoint { wire: move wire }
+}
+
 priv fn LifecycleEndpoint.close(move endpoint: LifecycleEndpoint) needs { std.sys.Net } {
     let LifecycleEndpoint { wire, reply: _ } = move endpoint
     wire.close()
 }
 
-/// The loopback ROS 2 GetState and ChangeState services of one lifecycle node.
+/// The five loopback ROS 2 services of one lifecycle node.
 pub linear struct LifecycleServer {
     priv machine: StateMachine
     priv get: LifecycleEndpoint
     priv change: LifecycleEndpoint
+    priv states: LifecycleEndpoint
+    priv transitions: LifecycleEndpoint
+    priv graph: LifecycleEndpoint
 }
 
 /// Start in Unconfigured at the fully qualified ROS node name. The local
-/// slots are request/reply for GetState, then request/reply for ChangeState.
+/// request/reply pairs start at `first_slot` and offsets +2, +4, +6, +8:
+/// GetState, ChangeState, GetAvailableStates, GetAvailableTransitions,
+/// and get_transition_graph.
 /// Use `peer_slot` for a single DDS participant, such as stock Fast DDS.
 /// `depth` bounds DDS history and pending requests on each service.
 pub fn LifecycleServer.open(node_name: str, domain: u32, first_slot: u64, peer_slot: u64, depth: u64)
     -> LifecycleServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
-    open_lifecycle_server(node_name, domain, first_slot, [(peer_slot, peer_slot), (peer_slot, peer_slot)], depth)?
+    open_lifecycle_server(node_name, domain, first_slot, [(peer_slot, peer_slot); 5], depth)?
 }
 
-/// Like `open`, for a Blood peer using four consecutive slots in the same
+/// Like `open`, for a Blood peer using ten consecutive slots in the same
 /// service and leg order. The local and peer ranges must be disjoint.
 pub fn LifecycleServer.open_paired(node_name: str, domain: u32, first_slot: u64, first_peer_slot: u64, depth: u64)
     -> LifecycleServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
     let last_peer_slot = last_lifecycle_slot(domain, first_peer_slot)?
     open_lifecycle_server(node_name, domain, first_slot, [
         (first_peer_slot, first_peer_slot + 1),
-        (first_peer_slot + 2, last_peer_slot),
+        (first_peer_slot + 2, first_peer_slot + 3),
+        (first_peer_slot + 4, first_peer_slot + 5),
+        (first_peer_slot + 6, first_peer_slot + 7),
+        (first_peer_slot + 8, last_peer_slot),
     ], depth)?
 }
 
 priv fn last_lifecycle_slot(domain: u32, first_slot: u64) -> u64 fails { bros.TransportError } {
-    let last_slot = std.u64.checked_add(first_slot, 3) catch {
+    let last_slot = std.u64.checked_add(first_slot, 9) catch {
         std.Overflow { .. } => fail .Backend { message: "lifecycle service slots out of range" },
     }
     let _ = bros.addressing.unicast_ports(domain.to_u64(), last_slot) catch {
@@ -55,11 +70,10 @@ priv fn last_lifecycle_slot(domain: u32, first_slot: u64) -> u64 fails { bros.Tr
     last_slot
 }
 
-priv fn open_lifecycle_server(node_name: str, domain: u32, first_slot: u64, peers: [(u64, u64); 2], depth: u64)
+priv fn open_lifecycle_server(node_name: str, domain: u32, first_slot: u64, peers: [(u64, u64); 5], depth: u64)
     -> LifecycleServer from {} needs { std.sys.Net, std.sys.Random } fails { bros.NameError, bros.TransportError } {
-    let get_name = "$node_name/get_state"
-    let change_name = "$node_name/change_state"
-    bros.validate_full_topic_name(change_name)?
+    let transitions_name = "$node_name/get_available_transitions"
+    bros.validate_full_topic_name(transitions_name)?
     let last_slot = last_lifecycle_slot(domain, first_slot)?
     for (request, reply) in peers {
         if (request >= first_slot && request <= last_slot) || (reply >= first_slot && reply <= last_slot) {
@@ -67,22 +81,31 @@ priv fn open_lifecycle_server(node_name: str, domain: u32, first_slot: u64, peer
         }
     }
 
-    let (get_request, get_reply) = peers[0]
-    let get = bros.services.SerializedServer.open(domain, first_slot, get_request, get_reply,
-        get_name, "lifecycle_msgs/srv/GetState", depth)?
+    let get = LifecycleEndpoint.open(domain, first_slot, peers[0],
+        "$node_name/get_state", "lifecycle_msgs/srv/GetState", depth)?
     errdefer get.close()
-    let (change_request, change_reply) = peers[1]
-    let change = bros.services.SerializedServer.open(domain, first_slot + 2, change_request, change_reply,
-        change_name, "lifecycle_msgs/srv/ChangeState", depth)?
+    let change = LifecycleEndpoint.open(domain, first_slot + 2, peers[1],
+        "$node_name/change_state", "lifecycle_msgs/srv/ChangeState", depth)?
+    errdefer change.close()
+    let states = LifecycleEndpoint.open(domain, first_slot + 4, peers[2],
+        "$node_name/get_available_states", "lifecycle_msgs/srv/GetAvailableStates", depth)?
+    errdefer states.close()
+    let transitions = LifecycleEndpoint.open(domain, first_slot + 6, peers[3],
+        transitions_name, "lifecycle_msgs/srv/GetAvailableTransitions", depth)?
+    errdefer transitions.close()
+    let graph = LifecycleEndpoint.open(domain, first_slot + 8, peers[4],
+        "$node_name/get_transition_graph", "lifecycle_msgs/srv/GetAvailableTransitions", depth)?
     LifecycleServer {
         machine: StateMachine.new(),
-        get: LifecycleEndpoint { wire: move get },
-        change: LifecycleEndpoint { wire: move change },
+        get: move get, change: move change, states: move states, transitions: move transitions, graph: move graph,
     }
 }
 
 pub fn LifecycleServer.close(move server: LifecycleServer) needs { std.sys.Net } {
-    let LifecycleServer { machine: _, get, change } = move server
+    let LifecycleServer { machine: _, get, change, states, transitions, graph } = move server
+    graph.close()
+    transitions.close()
+    states.close()
     change.close()
     get.close()
 }
@@ -95,6 +118,9 @@ pub fn LifecycleServer.state(server: LifecycleServer) -> State {
 priv enum LifecycleService {
     GetState,
     ChangeState,
+    GetAvailableStates,
+    GetAvailableTransitions,
+    GetTransitionGraph,
 }
 
 priv fn decode_lifecycle_change(payload: [u8]) -> bros.lifecycle_msgs.srv.ChangeStateRequest fails { std.Malformed } {
@@ -123,6 +149,18 @@ priv fn LifecycleService.respond(service: LifecycleService, mut machine: StateMa
         .ChangeState => {
             let request = decode_lifecycle_change(payload)?
             machine.handle_change_state(request).encode()
+        },
+        .GetAvailableStates => {
+            let request = bros.lifecycle_msgs.srv.GetAvailableStatesRequest.decode(payload)?
+            machine.handle_get_available_states(request).encode()?
+        },
+        .GetAvailableTransitions => {
+            let request = bros.lifecycle_msgs.srv.GetAvailableTransitionsRequest.decode(payload)?
+            machine.handle_get_available_transitions(request).encode()?
+        },
+        .GetTransitionGraph => {
+            let request = bros.lifecycle_msgs.srv.GetAvailableTransitionsRequest.decode(payload)?
+            machine.handle_get_transition_graph(request).encode()?
         },
     }
 }
@@ -162,7 +200,7 @@ priv fn LifecycleEndpoint.serve(mut endpoint: LifecycleEndpoint, mut machine: St
     endpoint.flush_reply()?
 }
 
-/// Drive GetState, then ChangeState, without waiting. Each service takes at
+/// Drive the services in slot order without waiting. Each service takes at
 /// most one new request or retries one pending reply. Returns the number of
 /// replies sent. Malformed requests are discarded. An unavailable reply is
 /// retried on the next two polls without running callbacks again, then
@@ -171,5 +209,8 @@ pub fn LifecycleServer.poll(mut server: LifecycleServer) -> u64
     needs { std.sys.Net, std.sys.Clock, TransitionCallbacks } fails { bros.services.Error } {
     let get = try server.get.serve(mut server.machine, .GetState)
     let change = try server.change.serve(mut server.machine, .ChangeState)
-    get? + change?
+    let states = try server.states.serve(mut server.machine, .GetAvailableStates)
+    let transitions = try server.transitions.serve(mut server.machine, .GetAvailableTransitions)
+    let graph = try server.graph.serve(mut server.machine, .GetTransitionGraph)
+    get? + change? + states? + transitions? + graph?
 }

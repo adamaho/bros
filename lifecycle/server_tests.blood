@@ -3,7 +3,7 @@ namespace bros.lifecycle
 priv const LIFECYCLE_TEST_DOMAIN: u32 = 193
 priv const LIFECYCLE_TEST_NODE: str = "/robot/live_lifecycle"
 priv const LIFECYCLE_TEST_SLOT: u64 = 40
-priv const LIFECYCLE_TEST_PEER: u64 = 44
+priv const LIFECYCLE_TEST_PEER: u64 = LIFECYCLE_TEST_SLOT + 10
 
 priv layer TransitionCallbacks.LifecycleTest: TransitionCallbacks {
     fn run(state: State, previous: State) -> CallbackOutcome {
@@ -91,6 +91,57 @@ test "lifecycle server correlates both named services and frees malformed pendin
     }
 }
 
+test "lifecycle server serves the state list, current transitions, and full graph on distinct pairs" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, TransitionCallbacks.LifecycleTest } {
+        let domain = LIFECYCLE_TEST_DOMAIN
+        let slot = LIFECYCLE_TEST_SLOT + 60
+        let peer = slot + 10
+        let name = LIFECYCLE_TEST_NODE
+        let server = LifecycleServer.open_paired(name, domain, slot, peer, 1)?
+        defer server.close()
+        let change = bros.services.SerializedClient.open(domain, peer + 2, slot + 2, slot + 3,
+            "$name/change_state", "lifecycle_msgs/srv/ChangeState", 1)?
+        defer change.close()
+        let states = bros.services.SerializedClient.open(domain, peer + 4, slot + 4, slot + 5,
+            "$name/get_available_states", "lifecycle_msgs/srv/GetAvailableStates", 1)?
+        defer states.close()
+        let transitions = bros.services.SerializedClient.open(domain, peer + 6, slot + 6, slot + 7,
+            "$name/get_available_transitions", "lifecycle_msgs/srv/GetAvailableTransitions", 1)?
+        defer transitions.close()
+        let graph = bros.services.SerializedClient.open(domain, peer + 8, slot + 8, slot + 9,
+            "$name/get_transition_graph", "lifecycle_msgs/srv/GetAvailableTransitions", 1)?
+        defer graph.close()
+        match_lifecycle_client(mut server, mut change)?
+        match_lifecycle_client(mut server, mut states)?
+        match_lifecycle_client(mut server, mut transitions)?
+        match_lifecycle_client(mut server, mut graph)?
+
+        let malformed = graph.send_request([0, 1, 0, 0])?
+        assert server.poll()? == 0
+        assert graph.take_response(malformed)?.is_none()
+        assert graph.remove_pending_request(malformed)
+
+        let configured = change.send_request(lifecycle_test_change(1, "")?)?
+        let listed = states.send_request(bros.lifecycle_msgs.srv.GetAvailableStatesRequest {}.encode())?
+        let empty = bros.lifecycle_msgs.srv.GetAvailableTransitionsRequest {}.encode()
+        let outgoing = transitions.send_request(empty)?
+        let all = graph.send_request(empty)?
+        assert server.poll()? == 4
+        assert bros.lifecycle_msgs.srv.ChangeStateResponse.decode(lifecycle_test_reply(mut change, configured)?)?.success
+        let state_list = bros.lifecycle_msgs.srv.GetAvailableStatesResponse.decode(lifecycle_test_reply(mut states, listed)?)?
+        assert state_list.available_states.len() == 11
+        assert state_list.available_states[10].label == "errorprocessing"
+        let current = bros.lifecycle_msgs.srv.GetAvailableTransitionsResponse.decode(lifecycle_test_reply(mut transitions, outgoing)?)?
+        assert current.available_transitions.len() == 3
+        assert current.available_transitions[1].transition.label == "activate"
+        assert current.available_transitions[1].start_state.label == "inactive"
+        let complete = bros.lifecycle_msgs.srv.GetAvailableTransitionsResponse.decode(lifecycle_test_reply(mut graph, all)?)?
+        assert complete.available_transitions.len() == 25
+        assert complete.available_transitions[0].transition.label == "configure"
+        assert complete.available_transitions[24].transition.label == "transition_error"
+    }
+}
+
 priv fn is_lifecycle_test_data(bytes: [u8]) -> bool {
     try {
         let message = bros.rtps.parse_message(bytes)?
@@ -129,8 +180,8 @@ priv fn await_lifecycle_reply(mut server: LifecycleServer, mut client: bros.serv
 test "lifecycle server retries encoded replies and releases correlation if retries fail" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, TransitionCallbacks.LifecycleTest } {
         let domain = LIFECYCLE_TEST_DOMAIN
-        let slot = LIFECYCLE_TEST_SLOT + 8
-        let peer = slot + 4
+        let slot = LIFECYCLE_TEST_SLOT + 20
+        let peer = slot + 10
         let name = LIFECYCLE_TEST_NODE
         let server = LifecycleServer.open_paired(name, domain, slot, peer, 1)?
         defer server.close()
@@ -183,10 +234,10 @@ priv fn lifecycle_slots_rejected(slot: u64, peer: u64) -> bool
     }
 }
 
-test "lifecycle server rolls back both pairs if a ChangeState socket cannot bind" {
+test "lifecycle server rolls back all pairs if a final service socket cannot bind" {
     provide { std.sys.Net.Live, std.sys.Random.Live } {
-        let slot = LIFECYCLE_TEST_SLOT + 16
-        for offset in 2..4 {
+        let slot = LIFECYCLE_TEST_SLOT + 40
+        for offset in 8..10 {
             let ports = bros.addressing.unicast_ports(LIFECYCLE_TEST_DOMAIN.to_u64(), slot + offset)?
             {
                 let occupied = bros.udp.bind(std.sys.SocketAddr.localhost(ports.user))?
@@ -195,7 +246,7 @@ test "lifecycle server rolls back both pairs if a ChangeState socket cannot bind
             }
             open_and_close_lifecycle_server(slot, 0)?
         }
-        assert lifecycle_slots_rejected(std.u64.MAX - 2, 0)?
-        assert lifecycle_slots_rejected(slot, slot + 2)?
+        assert lifecycle_slots_rejected(std.u64.MAX - 8, 0)?
+        assert lifecycle_slots_rejected(slot, slot + 9)?
     }
 }
