@@ -1,6 +1,15 @@
 namespace bros.dds
 
 priv const MULTI_WLP_TOPIC_WRITER: [u8; 4] = [0, 0, 3, 3]
+priv const WLP_DISCOVERY_CASES: [(i64, u32, bool); 7] = [
+    (2, 0x18 | bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT, true),
+    (1, 0x24, true), // Older SPDP can still initialize the publication cursor.
+    (3, 0x24, false),
+    (3, 0x18 | bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT, false), // Same sequence cannot re-enable the writer.
+    (4, 0x24 | bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT, true),
+    (5, 0x18, false),
+    (6, 0x18 | bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT, true),
+]
 
 priv fn multi_wlp_discovery(domain: u32, slot: u64, prefix: [u8; 12], config: bros.EndpointConfig,
     mask: u32 = bros.rtps.PARTICIPANT_MESSAGE_WRITER_BIT) -> std.bytes.Bytes fails { std.Malformed, std.Overflow } {
@@ -52,6 +61,77 @@ priv fn discover_multi_wlp_peer(mut state: MultiParticipant, sockets: LoopbackSo
         bros.udp.send(peer, std.sys.SocketAddr.localhost(state.slots.local.discovery), packet)?
     }
     poll_multi_sockets(mut state, sockets)?
+}
+
+test "MultiLoopback acknowledges participant writers with subscription-only discovery and follows the latest SPDP" {
+    for dynamic in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+            let local: [u8; 12] = [90; 12]
+            let remote: [u8; 12] = [91; 12]
+            let slots = if dynamic { empty_peer_slots(0, 0)? } else { new_peer_slots(0, 0, [1])? }
+            let sockets = bind_loopback_primary(slots.local)?
+            defer close_loopback_sockets(move sockets)
+            let meta = std.sys.SocketAddr.localhost(slots.local.discovery)
+            let peer = bros.udp.bind(std.sys.SocketAddr.localhost(7412))?
+            defer std.sys.Net.close_quiet(move peer)
+            let state = new_multi_participant(local, 0, 0, move slots)?
+            let sample: i64 = 1
+            for (sn, mask, supported) in WLP_DISCOVERY_CASES {
+                let spdp = participant_packet_with_endpoints(remote, 0, 1, mask, sn)?
+                discover_multi_wlp_peer(mut state, sockets, peer, 1, remote, spdp)?
+                send_multi_wlp(peer, meta, remote, local, sample, sample, sample.to_i32(), .Automatic)?
+                poll_multi_sockets(mut state, sockets)?
+                let ack = take_multi_wlp_ack(peer, local, remote)?
+                assert ack.is_some() == supported
+                if ack is .Some(received) {
+                    assert received.reader_sn_state.base() == sample + 1
+                    sample += 1
+                }
+            }
+
+            std.sim.ClockCtrl.advance(PEER_IDLE_NS)
+            poll_multi_sockets(mut state, sockets)?
+            let replacement: [u8; 12] = [92; 12]
+            let spdp = participant_packet_with_endpoints(replacement, 0, 1, 0x18, 1)?
+            discover_multi_wlp_peer(mut state, sockets, peer, 1, replacement, spdp)?
+            send_multi_wlp(peer, meta, remote, local, sample, sample, sample.to_i32(), .Automatic)?
+            send_multi_wlp(peer, meta, replacement, local, 1, 1, 1, .Automatic)?
+            poll_multi_sockets(mut state, sockets)?
+            assert take_multi_wlp_ack(peer, local, replacement)?.is_none()
+        }
+    }
+}
+
+test "SharedLoopback acknowledges participant writers with subscription-only discovery and follows the latest SPDP" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let sockets = bind_loopback_primary(loopback_ports(0, 0, 1)?)?
+        defer close_loopback_sockets(move sockets)
+        let state = new_shared_participant(WLP_LOCAL, 0, 0, 1, 7411)?
+        let peer = bros.udp.bind(state.peer_meta)?
+        defer std.sys.Net.close_quiet(move peer)
+        let sample: i64 = 1
+        for (sn, mask, supported) in WLP_DISCOVERY_CASES {
+            let spdp = participant_packet_with_endpoints(WLP_REMOTE, 0, 1, mask, sn)?
+            observe_shared_meta(mut state, sockets.meta, spdp, std.sys.Clock.now())?
+            let packet = directed_discovery_packet(WLP_REMOTE, WLP_LOCAL)
+            packet.push_bytes(test_wlp_data(sample)?)
+            packet.push_bytes(test_wlp_heartbeat(1, sample, sample.to_i32())?)
+            observe_shared_meta(mut state, sockets.meta, packet, std.sys.Clock.now())?
+            let ack = take_multi_wlp_ack(peer, WLP_LOCAL, WLP_REMOTE)?
+            assert ack.is_some() == supported
+            if ack is .Some(received) {
+                assert received.reader_sn_state.base() == sample + 1
+                sample += 1
+            }
+        }
+        let spdp = participant_packet_with_endpoints(WLP_OTHER, 0, 1, 0x18, 1)?
+        observe_shared_meta(mut state, sockets.meta, spdp, std.sys.Clock.now())?
+        let packet = directed_discovery_packet(WLP_OTHER, WLP_LOCAL)
+        packet.push_bytes(test_wlp_data(1, WLP_OTHER)?)
+        packet.push_bytes(test_wlp_heartbeat(1, 1, 1)?)
+        observe_shared_meta(mut state, sockets.meta, packet, std.sys.Clock.now())?
+        assert take_multi_wlp_ack(peer, WLP_LOCAL, WLP_OTHER)?.is_none()
+    }
 }
 
 test "MultiLoopback participant messages isolate reliable receipt and reader leases across fixed and dynamic peers" {
