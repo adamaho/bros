@@ -11,6 +11,7 @@ priv struct BagRecording {
     path: str,
     topics: Vec<str>,
     duration_ns: u64,
+    compression: bros.bag.writer.ChunkCompression,
     options: GraphListOptions,
 }
 
@@ -21,6 +22,7 @@ priv fn parse_bag_record(args: [str]) -> BagRecording fails { UsageError } {
     let graph_args: Vec<str> = []
     let cache_set = false
     let storage_set = false
+    let compression: Option<bros.bag.writer.ChunkCompression> = .None
     let at: u64 = 0
     while at < args.len() {
         let flag = args[at]
@@ -67,6 +69,13 @@ priv fn parse_bag_record(args: [str]) -> BagRecording fails { UsageError } {
                 cache_set = true
             },
             "-s" | "--storage" if !storage_set && value == "mcap" => storage_set = true,
+            "--chunk-compression" if compression.is_none() => {
+                compression = match value {
+                    "none" => .Some(bros.bag.writer.ChunkCompression.None),
+                    "zstd" => .Some(bros.bag.writer.ChunkCompression.Zstd),
+                    _ => fail UsageError { message: "--chunk-compression must be none or zstd" },
+                }
+            },
             "--spin-time" | "--peer-slot" | "--local-slot" => {
                 graph_args.push(flag.clone())
                 graph_args.push(value.clone())
@@ -79,7 +88,7 @@ priv fn parse_bag_record(args: [str]) -> BagRecording fails { UsageError } {
     let .Some(duration_ns) = duration_ns else { fail UsageError { message: "bag record requires --duration SECONDS" } }
     if topics.is_empty() { fail UsageError { message: "bag record requires --topics" } }
     let options = parse_graph_list(graph_args, .BagRecord)?
-    BagRecording { path: move path, topics: move topics, duration_ns, options }
+    BagRecording { path: move path, topics: move topics, duration_ns, compression: compression ?? .None, options }
 }
 
 priv fn record_schema(type_name: str, topic: str) -> bros.bag.writer.Schema fails { BagError } {
@@ -238,7 +247,7 @@ priv fn close_record_subscriptions(subscriptions: [bros.SubscriptionId]) needs {
 }
 
 priv fn record_mcap(path: str, configs: [bros.EndpointConfig], schemas: [bros.bag.writer.Schema],
-    channels: [bros.bag.writer.Channel], duration_ns: u64) -> RecordSummary
+    channels: [bros.bag.writer.Channel], duration_ns: u64, compression: bros.bag.writer.ChunkCompression) -> RecordSummary
     needs { bros.Transport, std.sys.Fs, std.sys.Clock }
     fails { bros.TransportError, bros.bag.writer.Error, std.sys.IoError, BagError } {
     let subscriptions: Vec<bros.SubscriptionId> = []
@@ -257,7 +266,9 @@ priv fn record_mcap(path: str, configs: [bros.EndpointConfig], schemas: [bros.ba
                 ..bros.bag.writer.Limits.default()
             }
             // Leave space for MCAP framing even for a maximum-size DDS sample.
-            let writer = bros.bag.writer.Writer.open_indexed(schemas, channels, limits, 2 * limits.max_message_bytes)?
+            let writer = bros.bag.writer.Writer.open_indexed_with_compression(
+                schemas, channels, limits, 2 * limits.max_message_bytes, compression,
+            )?
             let summary = record_samples(mut writer, subscriptions, channels, duration_ns)?
             let _ = bros.bag.writer.Writer.finish(move writer)?
             summary
@@ -325,7 +336,7 @@ priv fn record_bag(recording: BagRecording)
         provide { bros.dds.MultiLoopback(domain, recording.options.local_slot, []) } {
             let offers = discover_active_topic_offers(domain, recording.options)?
             let (configs, schemas, channels) = recording_plan(recording, offers)?
-            write_recording_directory(recording.path, configs, schemas, channels, recording.duration_ns)?
+            write_recording_directory(recording, configs, schemas, channels)?
         }
         return
     }
@@ -333,7 +344,7 @@ priv fn record_bag(recording: BagRecording)
     let endpoints = discover_graph_endpoints(domain, options)?
     let (configs, schemas, channels) = recording_plan(recording, endpoints)?
     provide { bros.dds.MultiLoopback(domain, options.local_slot, options.peer_slots) } {
-        write_recording_directory(recording.path, configs, schemas, channels, recording.duration_ns)?
+        write_recording_directory(recording, configs, schemas, channels)?
     }
 }
 
@@ -355,13 +366,14 @@ priv fn recording_plan(recording: BagRecording, endpoints: [bros.rtps.SedpEndpoi
     (move configs, move schemas, move channels)
 }
 
-priv fn write_recording_directory(path: str, configs: [bros.EndpointConfig], schemas: [bros.bag.writer.Schema],
-    channels: [bros.bag.writer.Channel], duration_ns: u64)
+priv fn write_recording_directory(recording: BagRecording, configs: [bros.EndpointConfig],
+    schemas: [bros.bag.writer.Schema], channels: [bros.bag.writer.Channel])
     needs { bros.Transport, std.sys.Fs, std.sys.Clock } fails { BagError, std.sys.IoError, bros.TransportError } {
+    let path = recording.path
     std.sys.Fs.create_dir_mode(path, 0o755)?
     errdefer std.sys.Fs.remove(path) ?? ()
     let mcap_path = std.path.join(path, RECORD_FILE)
-    let summary = record_mcap(mcap_path, configs, schemas, channels, duration_ns) catch {
+    let summary = record_mcap(mcap_path, configs, schemas, channels, recording.duration_ns, recording.compression) catch {
         bros.bag.writer.Error.FileLimit =>
             fail BagError { message: "recording exceeded the 64 MiB MCAP file limit" },
         bros.bag.writer.Error.MessageLimit =>

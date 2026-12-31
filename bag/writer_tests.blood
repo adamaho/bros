@@ -272,6 +272,59 @@ test "MCAP indexed writer emits bounded chunks and both index kinds without reor
     }
 }
 
+test "MCAP Zstd chunks preserve physical index positions, decoded offsets and CRCs" {
+    let schemas = [string_schema()]
+    let channels = [
+        Channel { id: 24, schema_id: 11, topic: "/mcap_string" },
+        Channel { id: 30, schema_id: 11, topic: "/other" },
+    ]
+    let message = bros.bag.mcap.Message {
+        channel_id: 24, sequence: 1, log_time_ns: 300, publish_time_ns: 80, data: Vec.filled(256, 42),
+    }
+    let msg_size = MESSAGE_HEADER_BYTES + message.data.len()
+    provide { MemorySink } {
+        let writer = Writer.open_indexed_with_compression(schemas, channels, Limits.default(), 2 * msg_size, .Zstd)?
+        let first_chunk = writer.offset
+        writer.append(message)?
+        writer.append(bros.bag.mcap.Message { channel_id: 30, log_time_ns: 100, ..message.clone() })?
+        writer.append(bros.bag.mcap.Message { sequence: 2, log_time_ns: 150, ..message.clone() })?
+        let second_chunk = writer.offset
+        writer.append(bros.bag.mcap.Message { sequence: 3, log_time_ns: 200, ..message.clone() })?
+        // A short final record cannot save enough to cover the frame and both tags.
+        writer.append(bros.bag.mcap.Message {
+            channel_id: 24, sequence: 0x11223344, log_time_ns: 0x123456789abcdef0,
+            publish_time_ns: 0x9876543210fedcba, data: [],
+        })?
+        let third_chunk = writer.offset
+        let size = Writer.finish(move writer)?
+        let bytes = MemoryOutput.take()
+        assert size == bytes.len()
+        assert bytes.view_of()[first_chunk + 41..first_chunk + 45] == b"zstd"
+        assert bytes.view_of()[second_chunk + 41..second_chunk + 45] == b"zstd"
+        assert std.bytes.load_u32_le(bytes, third_chunk + 37) == 0
+        let first_index = first_chunk + 9 + std.bytes.load_u64_le(bytes, first_chunk + 1)
+        assert bytes[first_index] == 0x07
+        let other_index = first_index + 31
+        assert bytes[other_index] == 0x07
+        assert std.bytes.load_u64_le(bytes, other_index + 23) == msg_size
+
+        // The reader validates the Chunk Index against the actual Chunk and
+        // Message Index positions, and each entry against the decoded records.
+        let bag = bros.bag.mcap.read(bytes)?
+        assert bag.messages.len() == 5
+        assert bag.messages[0].data == message.data
+        assert bag.messages[1].channel_id == 30
+        assert bag.messages[1].log_time_ns == 100
+        assert bag.messages[2].sequence == 2
+        assert bag.messages[3].sequence == 3
+        assert bag.messages[4].data.is_empty()
+        let crc_at = first_chunk + 33
+        assert std.bytes.load_u32_le(bytes, crc_at) != 0
+        bytes[crc_at] = bytes[crc_at] ^ 1
+        assert (try bros.bag.mcap.read(bytes)) is .Err(bros.bag.mcap.Error.Malformed { at }) && at == crc_at
+    }
+}
+
 test "MCAP indexed writer reserves pending chunks and indexes before accepting messages" {
     let schemas = [string_schema()]
     let channels = [
@@ -335,5 +388,35 @@ test "MCAP indexed writer leaves its pending chunk intact on rejection and poiso
         assert PartialOutput.bytes().len() == prefix_size
         assert (try Writer.finish(move writer)) is .Err(Error.SinkFailure { cause }) && cause.kind is .BrokenPipe
         assert PartialOutput.bytes().len() == index_limit
+    }
+}
+
+test "MCAP Zstd writer reserves space before flushing and poisons on a partial frame write" {
+    let schemas = [string_schema()]
+    let channels = [Channel { id: 24, schema_id: 11, topic: "/mcap_string" }]
+    let message = bros.bag.mcap.Message {
+        channel_id: 24, sequence: 1, log_time_ns: 20, publish_time_ns: 15, data: Vec.filled(256, 42),
+    }
+    let empty = write(schemas, channels, [])?
+    let prefix_size = std.bytes.load_u64_le(empty, empty.len() - 28) - 13
+    let msg_size = MESSAGE_HEADER_BYTES + message.data.len()
+    let file_limit = empty.len() + 49 + msg_size + 31 + 83
+    let frame_limit = prefix_size + 49 + 4 + 5
+    provide { FailOnceAfter(frame_limit) } {
+        let limits = Limits { max_file_bytes: file_limit, ..Limits.default() }
+        let writer = Writer.open_indexed_with_compression(schemas, channels, limits, msg_size, .Zstd)?
+        writer.append(message)?
+        assert (try writer.append(message)) is .Err(Error.FileLimit)
+        assert PartialOutput.bytes().len() == prefix_size
+        assert (try Writer.finish(move writer)) is .Err(Error.SinkFailure { cause }) && cause.kind is .BrokenPipe
+        assert PartialOutput.bytes().len() == frame_limit
+    }
+    provide { FailOnceAfter(frame_limit) } {
+        let writer = Writer.open_indexed_with_compression(schemas, channels, Limits.default(), msg_size, .Zstd)?
+        writer.append(message)?
+        assert (try writer.append(message)) is .Err(Error.SinkFailure { cause }) && cause.kind is .BrokenPipe
+        assert (try writer.append(message)) is .Err(Error.Poisoned)
+        assert (try Writer.finish(move writer)) is .Err(Error.Poisoned)
+        assert PartialOutput.bytes().len() == frame_limit
     }
 }

@@ -43,6 +43,15 @@ chunk. The writer starts a new chunk before exceeding the bound and returns
 chunk and its message indexes, plus the chunk indexes for the summary.
 `max_file_bytes` includes all pending chunks and indexes.
 
+Use `Writer.open_indexed_with_compression(schemas, channels, limits,
+max_chunk_bytes, .Zstd)` to compress chunks with Blood's Zstandard encoder.
+The writer uses one temporary frame buffer and codec workspace per chunk. It
+stores a Zstandard frame and an uncompressed-record CRC when the frame saves
+space after including both compression tags; otherwise it writes the original
+chunk. Message offsets still refer to the decoded records. The file limit
+uses the uncompressed layout, so compression does not increase how much data
+the writer accepts. `finish` returns the actual bytes written.
+
 ## Check stock Lyrical interoperability
 
 From the repository root, generate a standalone bag with a String and a Clock

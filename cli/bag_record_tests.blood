@@ -1,5 +1,21 @@
 namespace bros_cli
 
+test "bag record accepts opt-in Zstd chunk compression" {
+    let args: Vec<str> = ["-o", "capture", "--topics", "/clock", "--duration", "1"]
+    assert parse_bag_record(args)?.compression is .None
+    args.push("--chunk-compression")
+    args.push("none")
+    assert parse_bag_record(args)?.compression is .None
+    args[7] = "zstd"
+    assert parse_bag_record(args)?.compression is .Zstd
+    args[7] = "lz4"
+    assert (try parse_bag_record(args)).is_err()
+    args[7] = "none"
+    args.push("--chunk-compression")
+    args.push("zstd")
+    assert (try parse_bag_record(args)).is_err()
+}
+
 test "bag record parses stock topic and loopback options and requires a finite duration" {
     let .BagRecord(recording) = parse_command(["bag", "record", "--topics", "/clock", "/chatter",
         "-o", "a bag", "--duration", "2", "-s", "mcap", "--max-cache-size", "0",
@@ -313,8 +329,10 @@ test "bag record times out if a discovered topic delivers nothing and removes th
         let _silent = bros.Transport.advertise(configs[1])?
         let payload = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "first" })?
         bros.Transport.publish(heard, payload)?
+        let recording = parse_bag_record(["-o", "/capture", "--topics", "/heard", "/silent",
+            "--duration", "1", "--chunk-compression", "zstd"])?
         let timed_out = try {
-            write_recording_directory("/capture", configs, schemas, channels, 1_000_000_000)?
+            write_recording_directory(recording, configs, schemas, channels)?
             false
         } catch {
             BagError { message } => message.contains("waiting for first samples on /silent"),
@@ -366,13 +384,24 @@ test "bag record preserves staggered startup samples and gives the full window a
         let late_clock_payload = bros.rosgraph_msgs.msg.Clock.encode(bros.rosgraph_msgs.msg.Clock {
             clock: bros.builtin_interfaces.msg.Time { sec: 43, nanosec: 10 },
         })?
-        let chatter_payload = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String { data: "first" })?
+        let chatter_payload = bros.std_msgs.msg.String.encode(bros.std_msgs.msg.String {
+            data: "first first first first first first first first first first first first first first",
+        })?
         bros.Transport.publish(clock, clock_payload)?
+        let recording = parse_bag_record(["-o", "/capture", "--topics", "/clock", "/chatter",
+            "--duration", "1", "--chunk-compression", "zstd"])?
         provide { StaggeredRecordingTransport(chatter, chatter_payload, clock, late_clock_payload) } {
-            write_recording_directory("/capture", configs, schemas, channels, 1_000_000_000)?
+            write_recording_directory(recording, configs, schemas, channels)?
         }
         assert std.sys.Clock.Test.reading() == 1_750_000_000
-        let bag = read_bag("/capture/recording_0.mcap")?
+        let bytes = std.sys.Fs.read("/capture/recording_0.mcap")?
+        let bag = bros.bag.mcap.read(bytes)?
+        let chunk = 8
+        for _ in 0..1 + schemas.len() + channels.len() {
+            chunk += 9 + std.bytes.load_u64_le(bytes, chunk + 1)
+        }
+        assert bytes[chunk] == 0x06
+        assert bytes.view_of()[chunk + 41..chunk + 45] == b"zstd"
         assert bag.messages.len() == 3
         assert bag.messages[0].data == clock_payload
         assert bag.messages[0].channel_id == 1
@@ -385,6 +414,7 @@ test "bag record preserves staggered startup samples and gives the full window a
         assert bag.messages[2].channel_id == 1
         assert bag.messages[2].log_time_ns == 1_600_000_000
         let metadata = std.sys.Fs.read_text("/capture/metadata.yaml")?
+        assert metadata.contains("compression_format: \"\"\n  compression_mode: \"\"")
         assert metadata.contains("  duration:\n    nanoseconds: 1600000000\n  starting_time:\n    nanoseconds_since_epoch: 0\n  message_count: 3\n")
         assert metadata.contains("      duration:\n        nanoseconds: 1600000000\n      message_count: 3\n")
     }

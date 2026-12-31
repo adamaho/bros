@@ -13,8 +13,10 @@ priv const MESSAGE_INDEX_HEADER_BYTES: u64 = RECORD_HEADER_BYTES + 6
 priv const MESSAGE_INDEX_ENTRY_BYTES: u64 = 16
 priv const CHUNK_INDEX_FIXED_BYTES: u64 = RECORD_HEADER_BYTES + 64
 priv const CHUNK_INDEX_ENTRY_BYTES: u64 = 10
+priv const ZSTD_COMPRESSION: str = "zstd"
+priv const FOOTER_BYTES: u64 = 29 + 8 // Footer record and trailing magic.
 // DataEnd, Statistics (before the channel counts), Footer and trailing magic.
-priv const TRAILER_BYTES: u64 = 13 + 55 + 29 + 8
+priv const TRAILER_BYTES: u64 = 13 + 55 + FOOTER_BYTES
 
 pub struct Schema {
     pub id: u16,
@@ -64,6 +66,12 @@ pub fn Limits.default() -> Limits {
     }
 }
 
+@derive(Copy, Eq)
+pub enum ChunkCompression {
+    None,
+    Zstd,
+}
+
 /// Append every byte on success. A failed call may have written a prefix.
 pub service Sink {
     fn write_all(bytes: [u8]) fails { std.sys.IoError }
@@ -81,7 +89,7 @@ pub struct Writer {
     priv counts: Map<u16, u64>,
     priv max_message_bytes: u64,
     priv max_file_bytes: u64,
-    // Complete file size if finished now, including all pending data and indexes.
+    // Complete file size budgeted as uncompressed, including pending data and indexes.
     priv file_size: u64,
     priv offset: u64,
     priv message_count: u64,
@@ -93,6 +101,7 @@ pub struct Writer {
 
 priv struct Index {
     priv max_chunk_bytes: u64,
+    priv compression: ChunkCompression,
     priv records: std.bytes.Bytes,
     priv message_indexes: Map<u16, std.bytes.Bytes>,
     priv summary: std.bytes.Bytes,
@@ -106,7 +115,7 @@ priv struct Index {
 /// Use the same sink for every operation on this writer, with no interleaved writes.
 pub fn Writer.open(schemas: [Schema], channels: [Channel], limits: Limits) -> Writer
     needs { Sink } fails { Error } {
-    open(schemas, channels, limits, 0)?
+    open(schemas, channels, limits, 0, .None)?
 }
 
 /// Start an indexed MCAP file. The chunk limit counts complete encoded Message
@@ -115,14 +124,23 @@ pub fn Writer.open(schemas: [Schema], channels: [Channel], limits: Limits) -> Wr
 /// play in receive (log) timestamp order.
 pub fn Writer.open_indexed(schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_bytes: u64) -> Writer
     needs { Sink } fails { Error } {
+    Writer.open_indexed_with_compression(schemas, channels, limits, max_chunk_bytes, .None)?
+}
+
+/// Start an indexed file with optional Zstandard compression. File limits are
+/// enforced against the uncompressed layout. Use a Zstandard frame only if it
+/// saves space after accounting for the compression fields.
+pub fn Writer.open_indexed_with_compression(
+    schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_bytes: u64, compression: ChunkCompression,
+) -> Writer needs { Sink } fails { Error } {
     if max_chunk_bytes < MESSAGE_HEADER_BYTES { fail .MessageLimit }
     // This bound also keeps each channel's encoded index entries within u32.
     if max_chunk_bytes > std.u32.MAX.to_u64() { fail .FieldTooLong }
-    open(schemas, channels, limits, max_chunk_bytes)?
+    open(schemas, channels, limits, max_chunk_bytes, compression)?
 }
 
-priv fn open(schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_bytes: u64) -> Writer
-    needs { Sink } fails { Error } {
+priv fn open(schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_bytes: u64,
+    compression: ChunkCompression) -> Writer needs { Sink } fails { Error } {
     let schema_ids = Set.new<u16>()
     let definition_bytes: u64 = 0
     for schema in schemas {
@@ -181,6 +199,7 @@ priv fn open(schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_b
         poisoned: false,
         index: Index {
             max_chunk_bytes,
+            compression,
             records: std.bytes.Bytes.new(),
             message_indexes: Map.new(),
             summary: std.bytes.Bytes.new(),
@@ -192,8 +211,9 @@ priv fn open(schemas: [Schema], channels: [Channel], limits: Limits, max_chunk_b
 }
 
 /// Append pre-serialized CDR in call order. The unchunked writer does not copy
-/// payloads; the indexed writer buffers one chunk. Rejected inputs do not
-/// change the file. If the sink fails, discard its output.
+/// payloads; the indexed writer buffers one chunk and optionally compresses it
+/// when flushed. Rejected inputs do not change the file. If the sink fails,
+/// discard its output.
 pub fn Writer.append(mut writer: Writer, message: bros.bag.mcap.Message)
     needs { Sink } fails { Error } {
     if writer.poisoned { fail .Poisoned }
@@ -266,20 +286,31 @@ priv fn append_indexed(mut writer: Writer, message: bros.bag.mcap.Message, size:
 priv fn flush_chunk(mut writer: Writer) needs { Sink } fails { Error } {
     let size = writer.index.records.len()
     if size == 0 { return }
-    let out = std.bytes.Bytes.with_capacity(CHUNK_HEADER_BYTES)
+    let compressed: Vec<u8> = if writer.index.compression is .Zstd {
+        std.compress.zstd.compress(writer.index.records)
+    } else {
+        []
+    }
+    // The compression name occurs once in the chunk and again in its index.
+    let use_zstd = !compressed.is_empty() && compressed.len() + 2 * ZSTD_COMPRESSION.len() < size
+    let compression = if use_zstd { ZSTD_COMPRESSION } else { "" }
+    let records: [u8] = if use_zstd { compressed.view_of() } else { writer.index.records.view_of() }
+    let stored_size = records.len()
+    let header_size = CHUNK_HEADER_BYTES + compression.len()
+    let out = std.bytes.Bytes.with_capacity(header_size)
     out.push_byte(0x06)
-    out.push_u64_le(CHUNK_HEADER_BYTES - RECORD_HEADER_BYTES + size)
+    out.push_u64_le(header_size - RECORD_HEADER_BYTES + stored_size)
     out.push_u64_le(writer.index.start_time)
     out.push_u64_le(writer.index.end_time)
     out.push_u64_le(size)
-    out.push_u32_le(0) // No chunk CRC.
-    write_string(mut out, "") // No compression.
-    out.push_u64_le(size)
+    out.push_u32_le(if use_zstd { std.hash.crc32(writer.index.records) } else { 0 })
+    write_string(mut out, compression)
+    out.push_u64_le(stored_size)
     writer.poisoned = true
     emit(out)?
-    emit(writer.index.records)?
+    emit(records)?
 
-    let chunk_length = CHUNK_HEADER_BYTES + size
+    let chunk_length = header_size + stored_size
     let index_start = writer.offset + chunk_length
     let offset = index_start
     let summary = start_record(mut writer.index.summary, 0x08)
@@ -303,8 +334,8 @@ priv fn flush_chunk(mut writer: Writer) needs { Sink } fails { Error } {
         offset += out.len() + entries.len()
     }
     writer.index.summary.push_u64_le(offset - index_start)
-    write_string(mut writer.index.summary, "")
-    writer.index.summary.push_u64_le(size)
+    write_string(mut writer.index.summary, compression)
+    writer.index.summary.push_u64_le(stored_size)
     writer.index.summary.push_u64_le(size)
     end_record(mut writer.index.summary, summary)
 
@@ -344,6 +375,7 @@ pub fn Writer.finish(move writer: Writer) -> u64 needs { Sink } fails { Error } 
         out.push_u64_le(count)
     }
     end_record(mut out, statistics)
+    let size = summary_start + writer.definitions.len() + out.len() + writer.index.summary.len() + FOOTER_BYTES
     if !writer.index.summary.is_empty() {
         emit(out)?
         emit(writer.index.summary)?
@@ -357,7 +389,7 @@ pub fn Writer.finish(move writer: Writer) -> u64 needs { Sink } fails { Error } 
     end_record(mut out, footer)
     out.push_bytes(MAGIC)
     emit(out)?
-    writer.file_size
+    size
 }
 
 priv fn emit(bytes: [u8]) needs { Sink } fails { Error } {

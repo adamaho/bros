@@ -1090,6 +1090,10 @@ supported cache setting). The MCAP writer buffers up to 2 MiB of uncompressed
 message records per chunk and writes message and chunk indexes for playback
 in receive timestamp order. Limits are 1 MiB per delivered sample and 64 MiB
 per file, including indexes.
+Chunks are uncompressed by default. Use `--chunk-compression zstd` to compress
+chunks when this saves space. The file limit is still measured against the
+uncompressed layout. This is MCAP storage compression; the manifest's
+rosbag2 compression format and mode remain empty.
 An I/O or size-limit failure exits nonzero and attempts to remove the
 incomplete output. MCAP log times are Unix nanoseconds when the recorder
 takes each sample; publish times use the DDS source timestamp when available
