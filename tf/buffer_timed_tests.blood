@@ -1,0 +1,78 @@
+namespace bros.tf
+
+test "TF buffer evaluates both branches at the latest common time below their ancestor" {
+    let buffer = Buffer.with_cache_window(100)
+    let identity: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let half_sqrt_two = (2.0f64).sqrt() / 2.0
+    let camera_rotation: [f64; 4] = [0.0, 0.0, half_sqrt_two, half_sqrt_two]
+    let odom_at_zero = Transform.new([0.0; 3], identity)?
+    let odom_at_twenty = Transform.new([20.0, 0.0, 0.0], identity)?
+    buffer.set_transform_dynamic("world", "map", 500, odom_at_zero)?
+    buffer.set_transform_dynamic("map", "odom", 0, odom_at_zero)?
+    buffer.set_transform_dynamic("map", "odom", 20, odom_at_twenty)?
+    buffer.set_transform_static("odom", "base_link", Transform.new([0.0, 3.0, 0.0], identity)?)?
+    buffer.set_transform_static("base_link", "sensor", Transform.new([0.0, 0.0, 2.0], identity)?)?
+    buffer.set_transform_dynamic("map", "camera", 5, Transform.new([0.0; 3], camera_rotation)?)?
+    buffer.set_transform_dynamic("map", "camera", 15, Transform.new([2.0, 0.0, 0.0], camera_rotation)?)?
+
+    let latest = buffer.lookup_transform_latest("camera", "sensor")?
+    assert latest.stamp_ns == .Some(15)
+    assert_transform_point(latest.transform.translation(), [3.0, -13.0, 2.0])
+    assert_transform_point(buffer.lookup_transform("camera", "sensor")?.translation(), [3.0, -13.0, 2.0])
+    let reverse = buffer.lookup_transform_latest("sensor", "camera")?
+    assert reverse.stamp_ns == .Some(15)
+    assert_transform_point(reverse.transform.apply_point([4.0, -13.0, 2.0]), [0.0, 1.0, 0.0])
+    assert_transform_point(buffer.lookup_transform_at("camera", "sensor", 5)?.translation(), [3.0, -5.0, 2.0])
+    assert_transform_point(buffer.lookup_transform_at("camera", "sensor", 10)?.translation(), [3.0, -9.0, 2.0])
+    assert_transform_point(buffer.lookup_transform_at("map", "sensor", 0)?.translation(), [0.0, 3.0, 2.0])
+
+    let static_path = buffer.lookup_transform_latest("odom", "sensor")?
+    assert static_path.stamp_ns == .None
+    assert_transform_point(static_path.transform.translation(), [0.0, 3.0, 2.0])
+    assert_transform_point(buffer.lookup_transform_at("odom", "sensor", -100)?.translation(), [0.0, 3.0, 2.0])
+    let same_frame = buffer.lookup_transform_latest("camera", "camera")?
+    assert same_frame.stamp_ns == .None
+    assert_transform_point(same_frame.transform.apply_point([1.0, 2.0, 3.0]), [1.0, 2.0, 3.0])
+}
+
+test "TF buffer distinguishes disjoint history, exact extrapolation and a shared endpoint" {
+    let buffer = Buffer.with_cache_window(10)
+    let pose = Transform.new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_dynamic("map", "odom", 0, pose)?
+    buffer.set_transform_dynamic("map", "odom", 10, pose)?
+    buffer.set_transform_dynamic("odom", "base_link", 20, pose)?
+    buffer.set_transform_dynamic("odom", "base_link", 30, pose)?
+
+    assert (try buffer.lookup_transform_latest("map", "base_link")) is
+        .Err(.NoCommonTime { oldest_ns: 20, latest_ns: 10 })
+    assert (try buffer.lookup_transform_at("map", "base_link", 10)) is
+        .Err(.CacheError { cause: .PastExtrapolation { stamp_ns: 10, oldest_ns: 20 } })
+    assert (try buffer.lookup_transform_at("base_link", "map", 20)) is
+        .Err(.CacheError { cause: .FutureExtrapolation { stamp_ns: 20, latest_ns: 10 } })
+
+    buffer.set_transform_dynamic("map", "odom", 20, pose)?
+    let latest = buffer.lookup_transform_latest("map", "base_link")?
+    assert latest.stamp_ns == .Some(20)
+    assert_transform_point(latest.transform.translation(), [2.0, 0.0, 0.0])
+    assert (try buffer.set_transform_dynamic("map", "odom", 9, pose)) is
+        .Err(.CacheError { cause: .TooOld { stamp_ns: 9, latest_ns: 20 } })
+}
+
+test "TF buffer rejects dynamic reparenting and edge kind changes without altering history" {
+    let buffer = Buffer.new()
+    let pose = Transform.new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])?
+    buffer.set_transform_dynamic("/map", "/odom", 10, pose)?
+    buffer.set_transform_static("odom", "sensor", pose)?
+    assert (try buffer.set_transform_dynamic("world", "odom", 20, pose)) is
+        .Err(.DynamicReparenting { child_frame: "odom", current_parent: "map", requested_parent: "world" })
+    assert (try buffer.set_transform_static("map", "odom", pose)) is
+        .Err(.EdgeKindConflict { child_frame: "odom" })
+    assert (try buffer.set_transform_dynamic("odom", "sensor", 20, pose)) is
+        .Err(.EdgeKindConflict { child_frame: "sensor" })
+    assert (try buffer.set_transform_dynamic("sensor", "map", 20, pose)) is
+        .Err(.Cycle { parent_frame: "sensor", child_frame: "map" })
+    assert (try buffer.lookup_transform("world", "odom")) is .Err(.UnknownFrame { frame_id: "world" })
+    let lookup = buffer.lookup_transform_latest("map", "sensor")?
+    assert lookup.stamp_ns == .Some(10)
+    assert_transform_point(lookup.transform.translation(), [2.0, 0.0, 0.0])
+}

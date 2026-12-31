@@ -5,21 +5,49 @@ pub enum BufferError {
     UnknownFrame { frame_id: str },
     Disconnected { target_frame: str, source_frame: str },
     Cycle { parent_frame: str, child_frame: str },
+    DynamicReparenting { child_frame: str, current_parent: str, requested_parent: str },
+    EdgeKindConflict { child_frame: str },
+    CacheError { cause: TimeCacheError },
+    NoCommonTime { oldest_ns: i64, latest_ns: i64 },
 }
 
-priv enum StaticFrame {
+pub struct TimedTransform {
+    stamp_ns: Option<i64>,
+    transform: Transform,
+}
+
+@derive(Copy)
+priv enum Edge {
+    Static(Transform),
+    Dynamic(u64),
+}
+
+priv enum Frame {
     Root,
-    Child { parent: str, parent_from_child: Transform },
+    Child { parent: str, edge: Edge },
 }
 
-/// An in-memory forest of static transforms. Each known frame has at most one
-/// parent. There are no timestamps, interpolation, timeouts, or ROS subscriptions.
+priv struct TransformPath {
+    source: Vec<Edge>,
+    target: Vec<Edge>,
+}
+
+/// An in-memory forest of static and dynamic transforms on one ROS clock.
+/// Each known frame has at most one parent; dynamic parents are fixed.
 pub struct Buffer {
-    priv frames: Map<str, StaticFrame>,
+    priv frames: Map<str, Frame>,
+    // Dynamic edges keep stable indices; their caches are updated in place.
+    priv caches: Vec<TimeCache>,
+    priv cache_window_ns: u64,
 }
 
+/// Uses the default TF2 dynamic history window of 10 seconds.
 pub fn Buffer.new() -> Buffer {
-    Buffer { frames: Map.new() }
+    Buffer.with_cache_window(10_000_000_000)
+}
+
+pub fn Buffer.with_cache_window(cache_window_ns: u64) -> Buffer {
+    Buffer { frames: Map.new(), caches: [], cache_window_ns: cache_window_ns }
 }
 
 /// Registers a standalone root. Registering a known frame leaves its edge intact.
@@ -30,8 +58,8 @@ pub fn Buffer.register_frame(mut buffer: Buffer, frame_id: str) -> () fails { Bu
     }
 }
 
-/// Stores the pose of child_frame in parent_frame. A new edge replaces the
-/// child's previous edge, unless it would create a cycle. Insertion strips
+/// Stores the pose of child_frame in parent_frame. A static edge can replace
+/// another static edge if it creates no cycle. Both insertion methods strip
 /// one leading slash from each ID for compatibility with TF2 publishers.
 pub fn Buffer.set_transform_static(
     mut buffer: Buffer,
@@ -41,6 +69,61 @@ pub fn Buffer.set_transform_static(
 ) -> () fails { BufferError } {
     let parent = insertion_frame_id(parent_frame)?
     let child = insertion_frame_id(child_frame)?
+    if buffer.frames.get_view(child) is .Some(.Child { edge: .Dynamic(_), .. }) {
+        fail .EdgeKindConflict { child_frame: child.clone() }
+    }
+    buffer.check_cycle(parent, child)?
+    buffer.insert_edge(move parent, move child, .Static(parent_from_child))
+}
+
+/// Stores a timestamped pose of child_frame in parent_frame. After the first
+/// sample, the child keeps the same dynamic parent and cannot become static.
+pub fn Buffer.set_transform_dynamic(
+    mut buffer: Buffer,
+    parent_frame: str,
+    child_frame: str,
+    stamp_ns: i64,
+    parent_from_child: Transform,
+) -> () fails { BufferError } {
+    let parent = insertion_frame_id(parent_frame)?
+    let child = insertion_frame_id(child_frame)?
+    if buffer.frames.get_view(child) is .Some(.Child { parent: current_parent, edge }) {
+        let .Dynamic(index) = edge else {
+            fail .EdgeKindConflict { child_frame: child.clone() }
+        }
+        if current_parent != parent {
+            fail .DynamicReparenting {
+                child_frame: child.clone(),
+                current_parent: current_parent.clone(),
+                requested_parent: parent.clone(),
+            }
+        }
+        cache_insert(mut buffer.caches[index], stamp_ns, parent_from_child)?
+        return
+    }
+
+    buffer.check_cycle(parent, child)?
+    let cache = TimeCache.new(buffer.cache_window_ns)
+    cache_insert(mut cache, stamp_ns, parent_from_child)?
+    let index = buffer.caches.len()
+    buffer.caches.push(move cache)
+    buffer.insert_edge(move parent, move child, .Dynamic(index))
+}
+
+priv fn cache_insert(mut cache: TimeCache, stamp_ns: i64, transform: Transform) -> () fails { BufferError } {
+    if (try cache.insert(stamp_ns, transform)) is .Err(cause) {
+        fail .CacheError { cause: cause }
+    }
+}
+
+priv fn Buffer.insert_edge(mut buffer: Buffer, move parent: str, move child: str, edge: Edge) {
+    if !buffer.frames.contains(parent) {
+        buffer.frames.insert(parent.clone(), .Root)
+    }
+    buffer.frames.insert(move child, .Child { parent: move parent, edge: edge })
+}
+
+priv fn Buffer.check_cycle(buffer: Buffer, parent: str, child: str) -> () fails { BufferError } {
     let ancestor = parent.clone()
     while true {
         if ancestor == child {
@@ -49,17 +132,46 @@ pub fn Buffer.set_transform_static(
         let .Some(.Child { parent: next, .. }) = buffer.frames.get_view(ancestor) else { break }
         ancestor = next.clone()
     }
-    if !buffer.frames.contains(parent) {
-        buffer.frames.insert(parent.clone(), .Root)
-    }
-    buffer.frames.insert(move child, .Child { parent: move parent, parent_from_child: parent_from_child })
 }
 
-/// Maps coordinates from source_frame into target_frame. Both IDs must be
-/// known, including for an identity lookup. Validates IDs in target/source order,
-/// then checks existence in the same order before testing connectivity.
+/// Maps coordinates from source_frame into target_frame at the latest common time.
 pub fn Buffer.lookup_transform(buffer: Buffer, target_frame: str, source_frame: str) -> Transform
     fails { BufferError } {
+    buffer.lookup_transform_latest(target_frame, source_frame)?.transform
+}
+
+/// Evaluates every edge on the path at stamp_ns. Static edges are timeless.
+/// Zero is an exact timestamp; use lookup_transform_latest for the latest time.
+pub fn Buffer.lookup_transform_at(buffer: Buffer, target_frame: str, source_frame: str, stamp_ns: i64)
+    -> Transform fails { BufferError } {
+    let path = buffer.resolve_path(target_frame, source_frame)?
+    buffer.compose_path(path, stamp_ns)?
+}
+
+/// Uses the newest time shared by every dynamic edge on the path, or reports
+/// NoCommonTime if their retained intervals do not overlap. A static-only
+/// path (including identity) returns no timestamp.
+pub fn Buffer.lookup_transform_latest(buffer: Buffer, target_frame: str, source_frame: str)
+    -> TimedTransform fails { BufferError } {
+    let path = buffer.resolve_path(target_frame, source_frame)?
+    let source_range = buffer.path_time_range(path.source)?
+    let target_range = buffer.path_time_range(path.target)?
+    let stamp_ns: Option<i64> = if combine_ranges(source_range, target_range) is .Some(range) {
+        if range.oldest_ns > range.latest_ns {
+            fail .NoCommonTime { oldest_ns: range.oldest_ns, latest_ns: range.latest_ns }
+        }
+        .Some(range.latest_ns)
+    } else {
+        .None
+    }
+    // A path without dynamic edges does not read the timestamp.
+    TimedTransform { stamp_ns: stamp_ns, transform: buffer.compose_path(path, stamp_ns ?? 0)? }
+}
+
+/// Resolves the path before testing time bounds, excluding edges above its
+/// common ancestor. Checks target/source IDs and existence in that order.
+priv fn Buffer.resolve_path(buffer: Buffer, target_frame: str, source_frame: str)
+    -> TransformPath fails { BufferError } {
     validate_frame_id(target_frame)?
     validate_frame_id(source_frame)?
     if !buffer.frames.contains(target_frame) {
@@ -69,32 +181,79 @@ pub fn Buffer.lookup_transform(buffer: Buffer, target_frame: str, source_frame: 
         fail .UnknownFrame { frame_id: source_frame.clone() }
     }
 
-    let identity = Transform { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0] }
     if target_frame == source_frame {
-        return identity
+        return TransformPath { source: [], target: [] }
     }
 
-    let source_ancestors: Map<str, Transform> = Map.new()
+    let source_ancestors: Map<str, u64> = Map.new()
+    let source_edges: Vec<Edge> = []
     let frame = source_frame.clone()
-    let ancestor_from_source = identity
     while true {
-        source_ancestors.insert(frame.clone(), ancestor_from_source)
-        let .Some(.Child { parent, parent_from_child }) = buffer.frames.get_view(frame) else { break }
-        ancestor_from_source = parent_from_child.compose(ancestor_from_source)
+        source_ancestors.insert(frame.clone(), source_edges.len())
+        let .Some(.Child { parent, edge }) = buffer.frames.get_view(frame) else { break }
+        source_edges.push(edge)
         frame = parent.clone()
     }
 
     frame = target_frame.clone()
-    let ancestor_from_target = identity
+    let target_edges: Vec<Edge> = []
     while true {
-        if source_ancestors.lookup(frame) is .Some(common_from_source) {
-            return ancestor_from_target.inverse().compose(common_from_source)
+        if source_ancestors.lookup(frame) is .Some(length) {
+            source_edges.truncate(length)
+            return TransformPath { source: move source_edges, target: move target_edges }
         }
-        let .Some(.Child { parent, parent_from_child }) = buffer.frames.get_view(frame) else { break }
-        ancestor_from_target = parent_from_child.compose(ancestor_from_target)
+        let .Some(.Child { parent, edge }) = buffer.frames.get_view(frame) else { break }
+        target_edges.push(edge)
         frame = parent.clone()
     }
     fail .Disconnected { target_frame: target_frame.clone(), source_frame: source_frame.clone() }
+}
+
+priv fn combine_ranges(first: Option<TimeRange>, second: Option<TimeRange>) -> Option<TimeRange> {
+    match (first, second) {
+        (.Some(a), .Some(b)) => .Some(TimeRange {
+            oldest_ns: std.num.max(a.oldest_ns, b.oldest_ns),
+            latest_ns: std.num.min(a.latest_ns, b.latest_ns),
+        }),
+        (.Some(a), .None) => .Some(a),
+        (.None, _) => second,
+    }
+}
+
+priv fn Buffer.path_time_range(buffer: Buffer, edges: [Edge]) -> Option<TimeRange> fails { BufferError } {
+    let range: Option<TimeRange> = .None
+    for edge in edges {
+        if edge is .Dynamic(index) {
+            let edge_range = match (try cache_time_range(buffer.caches[index])) {
+                .Ok(value) => value,
+                .Err(cause) => fail .CacheError { cause: cause },
+            }
+            range = combine_ranges(range, .Some(edge_range))
+        }
+    }
+    range
+}
+
+priv fn Buffer.compose_path(buffer: Buffer, path: TransformPath, stamp_ns: i64)
+    -> Transform fails { BufferError } {
+    let common_from_source = buffer.compose_edges(path.source, stamp_ns)?
+    let common_from_target = buffer.compose_edges(path.target, stamp_ns)?
+    common_from_target.inverse().compose(common_from_source)
+}
+
+priv fn Buffer.compose_edges(buffer: Buffer, edges: [Edge], stamp_ns: i64) -> Transform fails { BufferError } {
+    let composed = Transform { translation: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0] }
+    for edge in edges {
+        let pose = match edge {
+            .Static(transform) => transform,
+            .Dynamic(index) => match (try buffer.caches[index].lookup(stamp_ns)) {
+                .Ok(value) => value,
+                .Err(cause) => fail .CacheError { cause: cause },
+            },
+        }
+        composed = pose.compose(composed)
+    }
+    composed
 }
 
 priv fn validate_frame_id(frame_id: str) -> () fails { BufferError } {
