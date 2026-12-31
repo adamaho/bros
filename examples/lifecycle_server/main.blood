@@ -1,0 +1,58 @@
+namespace lifecycle_server
+
+priv const NODE_NAME: str = "blood_lifecycle"
+priv const FULL_NODE_NAME: str = "/blood_lifecycle"
+priv const RUN_MS: u64 = 30_000
+priv const POLL_MS: i64 = 10
+
+priv fn serve(blood_peer: bool) needs { bros.Transport, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, bros.services.Error, std.sys.IoError } {
+    let node = bros.Node.new(NODE_NAME, "/")?
+    let clock = bros.time.Clock.new(.Ros)
+    let publisher = node.create_transition_event_publisher()?
+    defer publisher.destroy()?
+
+    let server = if blood_peer {
+        bros.lifecycle.LifecycleServer.open_client_pair(FULL_NODE_NAME, 0, 1, 13, 10)?
+    } else {
+        // Stock observer and service callers use slots 0 and 1 respectively.
+        bros.lifecycle.LifecycleServer.open(FULL_NODE_NAME, 0, 2, 1, 10)?
+    }
+    defer server.close()
+
+    std.sys.Stdio.write_out("Serving $FULL_NODE_NAME lifecycle services for ${RUN_MS / 1000}s\n")?
+    let timer = std.time.Timer.start()
+    provide { bros.lifecycle.TransitionObserver.Publishing(publisher, clock), bros.lifecycle.TransitionCallbacks.Noop } {
+        while timer.elapsed_ms() < RUN_MS {
+            bros.Transport.poll()?
+            let _ = server.poll_observed()?
+            std.sys.Clock.sleep(std.time.millis(POLL_MS))
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let blood_peer = args.len() == 1 && args[0] == "--blood-peer"
+        if !args.is_empty() && !blood_peer {
+            std.sys.Stdio.eprintln("Usage: lifecycle-server [--blood-peer]")
+            return 2
+        }
+        try {
+            provide { bros.dds.SharedLoopback(0, 12, 0) } {
+                serve(blood_peer)?
+            }
+            0
+        } catch {
+            bros.TransportError.Backend { message } => {
+                std.sys.Stdio.eprintln("lifecycle-server: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("lifecycle-server: could not serve $FULL_NODE_NAME")
+                1
+            },
+        }
+    }
+}
