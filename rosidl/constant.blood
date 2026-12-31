@@ -1,0 +1,78 @@
+namespace bros.rosidl
+
+priv fn parse_constant(type_text: str, move name: str, text: str, line: u64) -> Constant fails { MsgError } {
+    if !is_constant_name(name) {
+        fail .InvalidField { line, detail: "invalid ROS constant name '$name'" }
+    }
+    let unsupported = "integer constants do not support ROS type '$type_text'"
+    let .Some(kind) = primitive_type(type_text) else {
+        fail .InvalidField { line, detail: unsupported.clone() }
+    }
+    let (negative_limit, upper_limit): (u64, u64) = match kind {
+        .Byte | .Char | .UInt8 => (0, std.u8.MAX.to_u64()),
+        .UInt16 => (0, std.u16.MAX.to_u64()),
+        .UInt32 => (0, std.u32.MAX.to_u64()),
+        .UInt64 => (0, std.u64.MAX),
+        .Int8 => (128, std.i8.MAX.to_u64()),
+        .Int16 => (32768, std.i16.MAX.to_u64()),
+        .Int32 => (2147483648, std.i32.MAX.to_u64()),
+        .Int64 => (9223372036854775808, std.i64.MAX.to_u64()),
+        _ => fail .InvalidField { line, detail: move unsupported },
+    }
+    let negative = text.starts_with("-")
+    let start: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let magnitude = parse_integer_magnitude(text[start..text.len()]) catch {
+        std.Malformed { .. } =>
+            fail .InvalidField { line, detail: "invalid integer literal '$text' for constant '$name'" },
+        std.Overflow { .. } =>
+            fail .InvalidField { line, detail: "constant '$name' is out of range for $type_text" },
+    }
+    let limit = if negative { negative_limit } else { upper_limit }
+    if magnitude > limit {
+        fail .InvalidField { line, detail: "constant '$name' is out of range for $type_text" }
+    }
+    let value: IntegerValue = if negative_limit == 0 {
+        .Unsigned { value: magnitude }
+    } else {
+        // Convert the magnitude of i64.MIN without narrowing or negating it.
+        let signed = if negative && magnitude != 0 { -(magnitude - 1).to_i64() - 1 } else { magnitude.to_i64() }
+        .Signed { value: signed }
+    }
+    Constant { name: move name, kind, value }
+}
+
+// rosidl_adapter tries decimal first, then Python's explicit base prefixes.
+// An unprefixed leading zero does not change the base.
+priv fn parse_integer_magnitude(text: str) -> u64 fails { std.Malformed, std.Overflow } {
+    let radix: u8 = if text.len() >= 2 && text.byte(0) == '0' {
+        match text.byte(1) {
+            'x' | 'X' => 16,
+            'o' | 'O' => 8,
+            'b' | 'B' => 2,
+            _ => 10,
+        }
+    } else { 10 }
+    let start: u64 = if radix == 10 { 0 } else { 2 }
+    if start == 2 && text.len() > 2 && text.byte(2) == '_' { start += 1 }
+    let digits = text[start..text.len()]
+    if digits.is_empty() || digits.starts_with("_") || digits.ends_with("_") || digits.contains("__")
+        || !std.text.is_ascii_alnum(digits.byte(0)) {
+        fail std.Malformed { at: start }
+    }
+    if !digits.contains("_") { return std.num.parse_u64_radix(digits, radix)? }
+    let owned_digits = digits.clone()
+    let normalized = owned_digits.replace("_", "")
+    std.num.parse_u64_radix(normalized, radix)?
+}
+
+priv fn is_constant_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || !std.text.is_ascii_upper(name.byte(0))
+        || name.ends_with("_") || name.contains("__") {
+        return false
+    }
+    for at in 1..name.len() {
+        let byte = name.byte(at)
+        if byte != '_' && !std.text.is_ascii_upper(byte) && !std.text.is_ascii_digit(byte) { return false }
+    }
+    true
+}

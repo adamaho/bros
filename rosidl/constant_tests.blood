@@ -1,0 +1,137 @@
+namespace bros.rosidl
+
+// Stock ROS 2 Lyrical geometry2/tf2_msgs/msg/TF2Error.msg.
+priv const TF2_ERROR_MSG: str = """
+uint8 NO_ERROR = 0
+uint8 LOOKUP_ERROR = 1
+uint8 CONNECTIVITY_ERROR = 2
+uint8 EXTRAPOLATION_ERROR = 3
+uint8 INVALID_ARGUMENT_ERROR = 4
+uint8 TIMEOUT_ERROR = 5
+uint8 TRANSFORM_ERROR = 6
+
+uint8 error
+string error_string
+"""
+
+test "stock TF2Error integer constants do not change the generated CDR layout" {
+    let message = parse_message("tf2_msgs", "TF2Error", TF2_ERROR_MSG)?
+    let constants = message.constants()
+    let names = ["NO_ERROR", "LOOKUP_ERROR", "CONNECTIVITY_ERROR", "EXTRAPOLATION_ERROR",
+        "INVALID_ARGUMENT_ERROR", "TIMEOUT_ERROR", "TRANSFORM_ERROR"]
+    assert constants.len() == names.len()
+    let fields = message.fields()
+    assert fields.len() == 2
+    assert fields[0].name == "error"
+    assert fields[1].name == "error_string"
+
+    let declarations = ""
+    for index in 0..names.len() {
+        let constant = constants[index]
+        assert constant.name == names[index]
+        assert constant.kind is .UInt8
+        assert constant.value is .Unsigned { value } && value == index
+        declarations.push("pub const TF2Error.${names[index]}: u8 = $index\n")
+    }
+    let without_constants = parse_message("tf2_msgs", "TF2Error", "uint8 error\nstring error_string\n")?
+    assert generate_message(message)?.replace("\n$declarations", "") == generate_message(without_constants)?
+}
+
+test "Blood compiles generated ROS structs with same-named scoped constants and 64-bit limits" {
+    let error = parse_message("tf2_msgs", "TF2Error", TF2_ERROR_MSG)?
+    let other = parse_message("tf2_msgs", "Other", """
+uint8 NO_ERROR = 1
+int64 MIN_VALUE = -0x8000000000000000
+uint64 MAX_VALUE = 0xffffffffffffffff
+""")?
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("rosidl_constants")?
+        let dir = temp.path()
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        std.sys.write_text(std.path.join(dir, "package.blood"), "Package { name: \"bros\" }\n")?
+        std.sys.write_text(std.path.join(dir, "tf2_error.blood"), generate_struct(error)?)?
+        let source = generate_struct(other)?
+        source.push("""
+
+pub fn constants_compile() -> bool {
+    let tf: u8 = TF2Error.NO_ERROR
+    let other: u8 = Other.NO_ERROR
+    let low: i64 = Other.MIN_VALUE
+    let high: u64 = Other.MAX_VALUE
+    tf == 0 && other == 1 && low == std.i64.MIN && high == std.u64.MAX
+}
+""")
+        std.sys.write_text(std.path.join(dir, "other.blood"), source)?
+        let command = std.sys.command("blood")
+        std.sys.in_dir(mut command, dir)
+        std.sys.arg(mut command, "check")
+        let output = std.sys.Process.run_status(command)?
+        if !(output.status is .Code { code: 0 }) {
+            dbg(output.stdout)
+            dbg(output.stderr)
+            assert false
+        }
+    }
+}
+
+test "ROS integer constants accept inclusive limits and explicit radix prefixes" {
+    let message = parse_message("test_msgs", "Limits", """
+byte OCTET = 0xFF
+char CHAR = 0O377
+int8 LOW_BYTE = -0x80
+uint8 DECIMAL = 037
+int16 LOW_SHORT = -0o100000
+uint16 HIGH_SHORT = +0X_FFFF
+int32 HIGH_LONG = 2147483647
+uint32 HIGH_ULONG = 0xffff_ffff
+int64 LOW_WIDE = -9223372036854775808
+uint64 HIGH_WIDE = 0xFFFF_FFFF_FFFF_FFFF
+uint8 BINARY = +0b1010
+uint8 NEGATIVE_ZERO = -0
+""")?
+    let source = generate_struct(message)?
+    for expected in ["OCTET: u8 = 255", "CHAR: u8 = 255", "LOW_BYTE: i8 = -128", "DECIMAL: u8 = 37",
+        "LOW_SHORT: i16 = -32768", "HIGH_SHORT: u16 = 65535", "HIGH_LONG: i32 = 2147483647",
+        "HIGH_ULONG: u32 = 4294967295", "LOW_WIDE: i64 = -9223372036854775808",
+        "HIGH_WIDE: u64 = 18446744073709551615", "BINARY: u8 = 10", "NEGATIVE_ZERO: u8 = 0"] {
+        assert source.contains("pub const Limits.$expected\n")
+    }
+    assert message.fields().len() == 0
+    assert generate_message(message)?.contains("    writer.write_u8(0)\n")
+}
+
+test "ROS integer constants reject out-of-range values, malformed literals and duplicate names" {
+    for invalid in ["byte N=-1", "char N=256", "int8 N=-129", "int8 N=128", "uint8 N=256",
+        "int16 N=32768", "uint16 N=65536", "int32 N=-2147483649", "uint32 N=4294967296",
+        "int64 N=-9223372036854775809", "int64 N=9223372036854775808", "uint64 N=0x10000000000000000"] {
+        assert_invalid_field(invalid, 1, "out of range")
+    }
+    for invalid in ["int32 N=", "int32 N=+-1", "int32 N=- 1", "int32 N=0o8", "int32 N=0x",
+        "int32 N=0x+f", "int32 N=0x__2", "int32 N=1__2", "int32 N=1_", "int32 N=1 2"] {
+        assert_invalid_field(invalid, 1, "invalid integer literal")
+    }
+    for invalid in ["uint8 _N=1", "uint8 N_=1", "uint8 N__Y=1", "uint8 n=1"] {
+        assert_invalid_field(invalid, 1, "invalid ROS constant name")
+    }
+    for invalid in ["uint8[] DATA=1", "bool OK=1", "string TEXT=hello", "Probe OTHER=2"] {
+        assert_invalid_field(invalid, 1, "integer constants do not support")
+    }
+    assert_invalid_field("uint8 N=1\nuint8 n\nint16 N=2", 3, "duplicate constant 'N'")
+}
+
+test "service and action integer constants use payload scopes and original diagnostic lines" {
+    let service = parse_service("test_msgs", "Probe", "uint8 OK=1\n---\nuint8 OK=2\n")?
+    let srv = generate_service(service)?
+    assert srv.contains("pub const ProbeRequest.OK: u8 = 1\n")
+    assert srv.contains("pub const ProbeResponse.OK: u8 = 2\n")
+    assert (try parse_service("test_msgs", "Probe", "---\nuint8 OK=0\nuint8 OK=1")) is
+        .Err(ServiceError.InvalidField { line: 3, detail: "duplicate constant 'OK'" })
+
+    let action = parse_action("test_msgs", "Probe", "uint8 OK=1\n---\nuint8 OK=2\n---\nuint8 OK=3\n")?
+    let act = generate_action(action)?
+    assert act.contains("pub const ProbeGoal.OK: u8 = 1\n")
+    assert act.contains("pub const ProbeResult.OK: u8 = 2\n")
+    assert act.contains("pub const ProbeFeedback.OK: u8 = 3\n")
+    assert (try parse_action("test_msgs", "Probe", "---\n---\nuint8 OK=0\nuint8 OK=1")) is
+        .Err(ActionError.InvalidField { line: 4, detail: "duplicate constant 'OK'" })
+}

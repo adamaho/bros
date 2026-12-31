@@ -36,10 +36,23 @@ pub struct Field {
     pub cardinality: Cardinality,
 }
 
+@derive(Copy)
+pub enum IntegerValue {
+    Signed { value: i64 },
+    Unsigned { value: u64 },
+}
+
+pub struct Constant {
+    pub name: str,
+    pub kind: Primitive,
+    pub value: IntegerValue,
+}
+
 pub struct Message {
     priv name: MessageName,
     priv fields: Vec<Field>,
     priv kind: InterfaceKind,
+    priv constants: Vec<Constant>,
     // Only synthesized action envelopes can reference a type in `.action`.
     priv action_payload_field: Option<str>,
 }
@@ -58,9 +71,14 @@ pub fn Message.fields(message: Message) -> [Field] {
     message.fields.view_of()
 }
 
+pub fn Message.constants(message: Message) -> [Constant] {
+    message.constants.view_of()
+}
+
 /// Parse a single ROS 2 `.msg` body. Syntax errors carry a 1-based source line.
 /// Supports primitives, nested `Type` or `package/Type`, fixed arrays and
-/// unbounded sequences. Constants, defaults, bounds, and IDL are unsupported.
+/// unbounded sequences, and integer constants. Other constants, defaults,
+/// bounds, and IDL are unsupported.
 /// Nested names are resolved to package/name pairs; their definitions are
 /// supplied separately by the caller.
 pub fn parse_message(package_name: str, message_name: str, source: str) -> Message
@@ -78,7 +96,9 @@ priv fn parse_message_body(package_name: str, message_name: str, source: str,
     }
     let name = MessageName { package_name: package_name.clone(), name: message_name.clone() }
     let fields: Vec<Field> = []
-    let seen: Set<str> = Set.new()
+    let constants: Vec<Constant> = []
+    let seen_fields: Set<str> = Set.new()
+    let seen_constants: Set<str> = Set.new()
     let line_number: u64 = 0
     for raw_line in source.lines() {
         line_number += 1
@@ -87,33 +107,39 @@ priv fn parse_message_body(package_name: str, message_name: str, source: str,
         if line == "---" {
             fail .InvalidField { line: line_number, detail: "service and action separators are unsupported" }
         }
-        if !line.is_empty() {
-            let field = parse_field(name, kind, line, line_number)?
-            if !seen.insert(field.name.clone()) {
+        if line.is_empty() { continue }
+        let type_end = token_end(line)
+        let type_text = line[0..type_end]
+        let tail = line[type_end..line.len()].trim()
+        let name_end = std.num.min(token_end(tail), tail.find("=") ?? tail.len())
+        let declaration_name = tail[0..name_end].clone()
+        let suffix = tail[name_end..tail.len()].trim()
+        if suffix.starts_with("=") {
+            let constant = parse_constant(type_text, move declaration_name, suffix[1..suffix.len()].trim(), line_number)?
+            if !seen_constants.insert(constant.name.clone()) {
+                fail .InvalidField { line: line_number, detail: "duplicate constant '${constant.name}'" }
+            }
+            constants.push(move constant)
+        } else {
+            let field = parse_field(name, kind, type_text, move declaration_name, suffix, line_number)?
+            if !seen_fields.insert(field.name.clone()) {
                 fail .InvalidField { line: line_number, detail: "duplicate field '${field.name}'" }
             }
             fields.push(move field)
         }
     }
-    Message { name: move name, fields: move fields, kind: kind, action_payload_field: .None }
+    Message { name: move name, fields: move fields, kind: kind, constants: move constants, action_payload_field: .None }
 }
 
-priv fn parse_field(owner: MessageName, kind: InterfaceKind, text: str, line: u64) -> Field fails { MsgError } {
-    let type_end = token_end(text)
-    let type_text = text[0..type_end]
-    let tail = text[type_end..text.len()].trim()
-    if tail.is_empty() {
+priv fn parse_field(owner: MessageName, kind: InterfaceKind, type_text: str, move name: str, remainder: str,
+    line: u64) -> Field fails { MsgError } {
+    if name.is_empty() {
         fail .InvalidField { line: line, detail: "expected a type and field name" }
-    }
-    let name_end = std.num.min(token_end(tail), tail.find("=") ?? tail.len())
-    let name = tail[0..name_end]
-    if tail[name_end..tail.len()].trim().starts_with("=") {
-        fail .InvalidField { line: line, detail: "constants are unsupported" }
     }
     if !is_lower_name(name) {
         fail .InvalidField { line: line, detail: "invalid ROS field name '$name'" }
     }
-    if name_end != tail.len() {
+    if !remainder.is_empty() {
         fail .InvalidField { line: line, detail: "field defaults and extra tokens are unsupported" }
     }
     let bracket = type_text.find("[") ?? type_text.len()
@@ -121,7 +147,7 @@ priv fn parse_field(owner: MessageName, kind: InterfaceKind, text: str, line: u6
     let cardinality = parse_cardinality(suffix, line)?
     let base = type_text[0..bracket].clone()
     let element = parse_element(owner, kind, base, line)?
-    Field { name: name.clone(), element: move element, cardinality: cardinality }
+    Field { name: move name, element: move element, cardinality: cardinality }
 }
 
 priv fn parse_cardinality(suffix: str, line: u64) -> Cardinality fails { MsgError } {
