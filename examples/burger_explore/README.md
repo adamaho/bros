@@ -7,6 +7,7 @@ blood run burger_explore.main
 blood run burger_explore.main -- --wheel-pose
 blood run burger_explore.main -- --drift-benchmark
 blood run burger_explore.main -- --drift-benchmark --compare-imu
+blood run burger_explore.main -- --drift-benchmark --imu-sensitivity
 blood test examples/burger_explore
 ```
 
@@ -130,3 +131,37 @@ calibration factors to correct the estimate.
 Both corrected runs reached one frontier, increased free and occupied
 coverage, and stopped at zero twist. In this fixture the opposite scale
 errors cancel in the wheel mean during straight travel.
+
+### Optional IMU sensitivity benchmark
+
+`--drift-benchmark --imu-sensitivity` runs three gyro profiles for each of the
+same ±1% encoder scale pairs: ideal, constant +0.01 rad/s bias, and the same
+bias plus one uniform draw in [−0.02, +0.02) rad/s per sample. The noise
+generator resets to seed 541 for every run, so the noisy profiles receive
+the same sequence indexed by tick, including the stationary startup sample.
+Only the IMU's Z angular velocity is perturbed. Timestamps, encoder error,
+simulated motion, room geometry, and the lidar model are unchanged.
+
+All profiles use the same estimator and controller settings. The physical
+collision guard, mapped-clearance guard, motion tick bound, and final stop
+stay active. Each trial reports its outcome, final pose error, and free and
+occupied IoU against its own scan replay after the stop, even when the
+exploration ends early. Simulator truth used for scoring does not feed back
+into the estimator or controller. The command runs all trials and exits
+nonzero if any trial fails or does not stop at zero twist.
+
+| Encoder error (left/right) | Gyro profile | Outcome | Ticks | Scans | Position error | Yaw error | Free IoU | Occupied IoU |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| +1% / −1% | Ideal | Completed | 316 | 11 | < 10⁻¹² m | 0 rad | 1.000000 | 1.000000 |
+| +1% / −1% | Bias only | `TickLimit` | 1200 | 1 | 0.18752 mm | 0.24020 rad | 0.999673 | 0.993289 |
+| +1% / −1% | Bias + noise | `TickLimit` | 1200 | 1 | 0.14935 mm | 0.23664 rad | 1.000000 | 1.000000 |
+| −1% / +1% | Ideal | Completed | 316 | 11 | < 10⁻¹² m | 0 rad | 1.000000 | 1.000000 |
+| −1% / +1% | Bias only | `TickLimit` | 1200 | 1 | 0.18752 mm | 0.24020 rad | 0.999673 | 0.993289 |
+| −1% / +1% | Bias + noise | `TickLimit` | 1200 | 1 | 0.14939 mm | 0.23664 rad | 1.000000 | 1.000000 |
+
+The ideal profiles reached one frontier each. The perturbed profiles kept
+correcting their heading: the turn controller requires heading error within
+10⁻⁸ rad before driving straight. They reached no frontier and mapped only
+the startup scan. The perfect noisy-run IoU describes agreement on that
+one scan; it does not imply successful exploration. All six trials stopped
+at zero twist, and the command exited 1.

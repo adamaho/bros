@@ -2,9 +2,9 @@ namespace burger_explore
 
 test "Burger drift scores both asymmetric errors and reports exploration stops" {
     let wheel = run(MAX_TICKS, .Wheels)?
-    let baseline = run(MAX_TICKS, .Benchmark(CALIBRATIONS[0], false))?
-    let left_high = run(MAX_TICKS, .Benchmark(CALIBRATIONS[1], false))?
-    let right_high = run(MAX_TICKS, .Benchmark(CALIBRATIONS[2], false))?
+    let baseline = run(MAX_TICKS, .Benchmark(CALIBRATIONS[0], .Off))?
+    let left_high = run(MAX_TICKS, .Benchmark(CALIBRATIONS[1], .Off))?
+    let right_high = run(MAX_TICKS, .Benchmark(CALIBRATIONS[2], .Off))?
 
     assert baseline.outcome.is_ok()
     assert baseline.ticks == wheel.ticks
@@ -34,7 +34,7 @@ test "Burger drift scores both asymmetric errors and reports exploration stops" 
         assert score.position_error > 1e-3 && score.yaw_error > 1e-2
         assert intersection_over_union(score.free) < 1.0 && intersection_over_union(score.occupied) < 1.0
 
-        let corrected = run(MAX_TICKS, .Benchmark(calibration, true))?
+        let corrected = run(MAX_TICKS, .Benchmark(calibration, .Ideal))?
         assert corrected.before.free == wheels.before.free
         assert corrected.before.occupied == wheels.before.occupied
         assert corrected.outcome.is_ok()
@@ -56,7 +56,7 @@ test "Burger drift scores both asymmetric errors and reports exploration stops" 
 
 test "gyro comparison rejects stale, future, missing and nonfinite readings before consuming the wheels" {
     let drive = bros.sim.Drive.new()
-    let explorer = new_explorer(mut drive, .Benchmark(CALIBRATIONS[0], true))?
+    let explorer = new_explorer(mut drive, .Benchmark(CALIBRATIONS[0], .Ideal))?
     scan_room(mut explorer, drive, [OBSTACLE])?
     let before = explorer.odom.header.stamp
     explorer.ticks += 1
@@ -79,7 +79,7 @@ test "gyro comparison rejects stale, future, missing and nonfinite readings befo
 
 test "gyro comparison follows the rate through disagreement and keeps wheel travel" {
     let drive = bros.sim.Drive.new()
-    let explorer = new_explorer(mut drive, .Benchmark(CALIBRATIONS[0], true))?
+    let explorer = new_explorer(mut drive, .Benchmark(CALIBRATIONS[0], .Ideal))?
     let radius = bros.sim.WheelOdometryConfig.burger().wheel_radius
     explorer.ticks += 1
     let stamp = sim_stamp(explorer, 0)
@@ -112,7 +112,7 @@ test "gyro comparison follows the rate through disagreement and keeps wheel trav
 
 test "gyro comparison removes pivot drift without discarding travel on a tight arc" {
     let drive = bros.sim.Drive.new()
-    let explorer = new_explorer(mut drive, .Benchmark(CALIBRATIONS[1], true))?
+    let explorer = new_explorer(mut drive, .Benchmark(CALIBRATIONS[1], .Ideal))?
     let rates: [f64; 2] = [2.0, -2.0]
     for rate in rates {
         drive.step(0.0, rate, STEP_NS)?
@@ -130,6 +130,73 @@ test "gyro comparison removes pivot drift without discarding travel on a tight a
     assert twist.angular.z == 2.0
     assert (twist.linear.x - 0.0184).abs() < 1e-12
     assert explorer.odom.pose.position.x > 0.0
+}
+
+test "gyro perturbations affect only yaw rate and replay with the same seed" {
+    let drive = bros.sim.Drive.new()
+    drive.step(0.0, 1.0, STEP_NS)?
+    let stamp = stamp_at(1)
+    let ideal = drive.imu(stamp)
+    let rng = std.rand.seeded(GYRO_SEED)
+    let replay_rng = std.rand.seeded(GYRO_SEED)
+    let other_rng = std.rand.seeded(GYRO_SEED + 1)
+    let biased = drive.imu(stamp)
+    perturb_gyro(mut biased, .Biased, mut rng)
+    assert biased.angular_velocity.z == ideal.angular_velocity.z + GYRO_BIAS
+    let different_seed = false
+    let varied = false
+    let previous = biased.angular_velocity.z
+    for _sample in 0..8 {
+        let noisy = drive.imu(stamp)
+        let replay = drive.imu(stamp)
+        let other = drive.imu(stamp)
+        perturb_gyro(mut noisy, .Noisy, mut rng)
+        perturb_gyro(mut replay, .Noisy, mut replay_rng)
+        perturb_gyro(mut other, .Noisy, mut other_rng)
+        let rate = noisy.angular_velocity.z
+        assert rate == replay.angular_velocity.z
+        assert (rate - biased.angular_velocity.z).abs() <= GYRO_NOISE
+        assert noisy.header.stamp.sec == stamp.sec && noisy.header.stamp.nanosec == stamp.nanosec
+        assert noisy.orientation.z == ideal.orientation.z && noisy.orientation.w == ideal.orientation.w
+        assert noisy.angular_velocity.x == ideal.angular_velocity.x && noisy.angular_velocity.y == ideal.angular_velocity.y
+        assert noisy.linear_acceleration.z == ideal.linear_acceleration.z
+        different_seed = different_seed || rate != other.angular_velocity.z
+        varied = varied || rate != previous
+        previous = rate
+    }
+    assert different_seed && varied
+}
+
+test "noisy IMU sensitivity replays scores and stops at zero twist" {
+    for index in 1..CALIBRATIONS.len() {
+        let calibration = CALIBRATIONS[index]
+        let ideal = run(MAX_TICKS, .Benchmark(calibration, .Ideal))?
+        let noisy = run(MAX_TICKS, .Benchmark(calibration, .Noisy))?
+        let replay = run(MAX_TICKS, .Benchmark(calibration, .Noisy))?
+        assert ideal.outcome.is_ok()
+        assert noisy.outcome is .Err(.TickLimit)
+        assert replay.outcome is .Err(.TickLimit)
+        assert noisy.ticks == MAX_TICKS && replay.ticks == noisy.ticks
+        assert noisy.scans == replay.scans && noisy.frontiers_reached == replay.frontiers_reached
+        assert noisy.stopped.linear.x == 0.0 && noisy.stopped.angular.z == 0.0
+        assert replay.stopped.linear.x == 0.0 && replay.stopped.angular.z == 0.0
+        let .Some(ideal_score) = ideal.drift else {
+            assert false
+            return
+        }
+        let .Some(score) = noisy.drift else {
+            assert false
+            return
+        }
+        let .Some(repeated) = replay.drift else {
+            assert false
+            return
+        }
+        assert score.yaw_error > ideal_score.yaw_error
+        assert score.position_error == repeated.position_error && score.yaw_error == repeated.yaw_error
+        assert score.free.overlap == repeated.free.overlap && score.free.union == repeated.free.union
+        assert score.occupied.overlap == repeated.occupied.overlap && score.occupied.union == repeated.occupied.union
+    }
 }
 
 test "map agreement counts omitted cells and false positives without rewarding joint unknowns" {

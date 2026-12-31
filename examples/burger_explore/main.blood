@@ -46,7 +46,7 @@ priv struct Coverage {
 priv enum PoseSource {
     Truth
     Wheels
-    Benchmark(WheelCalibration, bool)
+    Benchmark(WheelCalibration, BenchmarkImu)
 }
 
 priv struct Explorer {
@@ -54,6 +54,7 @@ priv struct Explorer {
     wheels: bros.sim.WheelOdometry,
     odom: bros.geometry_msgs.msg.PoseStamped,
     pose_source: PoseSource,
+    gyro_rng: std.rand.Rng,
     ticks: u64,
     scans: u64,
     frontiers_reached: u64,
@@ -158,13 +159,13 @@ priv fn update_odometry(mut explorer: Explorer, move joints: bros.sensor_msgs.ms
     imu: Option<bros.sensor_msgs.msg.Imu> = .None)
     -> bros.geometry_msgs.msg.Twist fails { ExploreError } {
     let use_gyro = false
-    if explorer.pose_source is .Benchmark(calibration, compare_gyro) {
+    if explorer.pose_source is .Benchmark(calibration, model) {
         // Drive.joint_state emits left/right in this order. Scale only the
         // positions consumed by WheelOdometry, leaving the simulator unchanged.
         if joints.position.len() != 2 { fail .Odometry }
         joints.position[0] *= calibration.left
         joints.position[1] *= calibration.right
-        use_gyro = compare_gyro
+        use_gyro = !(model is .Off)
     }
     let sample = if use_gyro {
         let .Some(reading) = imu else { fail .UnsynchronizedImu }
@@ -184,10 +185,13 @@ priv fn update_odometry(mut explorer: Explorer, move joints: bros.sensor_msgs.ms
 priv fn sample_odometry(mut explorer: Explorer, drive: bros.sim.Drive)
     -> bros.geometry_msgs.msg.Twist fails { ExploreError } {
     let stamp = sim_stamp(explorer, 0)
-    let imu: Option<bros.sensor_msgs.msg.Imu> = if explorer.pose_source is .Benchmark(_, true) {
-        .Some(drive.imu(stamp))
-    } else {
-        .None
+    let imu: Option<bros.sensor_msgs.msg.Imu> = .None
+    if explorer.pose_source is .Benchmark(_, model) {
+        if !(model is .Off) {
+            let reading = drive.imu(stamp)
+            perturb_gyro(mut reading, model, mut explorer.gyro_rng)
+            imu = .Some(move reading)
+        }
     }
     update_odometry(mut explorer, drive.joint_state(stamp), imu)?
 }
@@ -279,8 +283,8 @@ priv fn new_explorer(mut drive: bros.sim.Drive, pose_source: PoseSource) -> Expl
             orientation: bros.geometry_msgs.msg.Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
         },
     }
-    let explorer = Explorer { mapper: move mapper, wheels: move wheels, odom: move odom, pose_source, ticks: 0,
-        scans: 0, frontiers_reached: 0, recorded_scans: [] }
+    let explorer = Explorer { mapper: move mapper, wheels: move wheels, odom: move odom, pose_source,
+        gyro_rng: std.rand.seeded(GYRO_SEED), ticks: 0, scans: 0, frontiers_reached: 0, recorded_scans: [] }
     if !(pose_source is .Truth) {
         // The first encoder sample only sets the baseline. A stationary tick
         // yields a stamped estimate before the first scan in wheel mode.
@@ -323,12 +327,15 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--drift-benchmark" && args[1] == "--compare-imu" {
             return drift_benchmark(true)
         }
+        if args.len() == 2 && args[0] == "--drift-benchmark" && args[1] == "--imu-sensitivity" {
+            return imu_sensitivity_benchmark()
+        }
         let pose_source: PoseSource = if args.is_empty() {
             .Truth
         } else if args.len() == 1 && args[0] == "--wheel-pose" {
             .Wheels
         } else {
-            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu]]")
+            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu | --imu-sensitivity]]")
             return 1
         }
         try {

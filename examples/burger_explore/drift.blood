@@ -12,6 +12,26 @@ priv const CALIBRATIONS: [WheelCalibration; 3] = [
     WheelCalibration { left: 0.99, right: 1.01 },
 ]
 
+@derive(Copy)
+priv enum BenchmarkImu {
+    Off
+    Ideal
+    Biased
+    Noisy
+}
+
+priv const GYRO_BIAS: f64 = 0.01
+priv const GYRO_NOISE: f64 = 0.02
+priv const GYRO_SEED: u64 = 541
+
+priv fn perturb_gyro(mut reading: bros.sensor_msgs.msg.Imu, model: BenchmarkImu, mut rng: std.rand.Rng) {
+    match model {
+        .Off | .Ideal => {},
+        .Biased => { reading.angular_velocity.z += GYRO_BIAS },
+        .Noisy => { reading.angular_velocity.z += GYRO_BIAS + rng.range_f64(-GYRO_NOISE, GYRO_NOISE) },
+    }
+}
+
 priv struct RecordedScan {
     scan: bros.sensor_msgs.msg.LaserScan,
     truth: bros.mapping.SensorPose,
@@ -71,21 +91,38 @@ priv fn drift_benchmark(compare_imu: bool) -> u8 needs { std.sys.Stdio } {
     let passed = true
     for index in 0..CALIBRATIONS.len() {
         let calibration = CALIBRATIONS[index]
-        let wheels_passed = report_drift(calibration, false)
+        let wheels_passed = report_drift(calibration, .Off)
         passed = passed && wheels_passed
         if compare_imu && index != 0 {
-            let gyro_passed = report_drift(calibration, true)
+            let gyro_passed = report_drift(calibration, .Ideal)
             passed = passed && gyro_passed
         }
     }
     if passed { 0 } else { 1 }
 }
 
-priv fn report_drift(calibration: WheelCalibration, use_gyro: bool) -> bool needs { std.sys.Stdio } {
-    let estimator = if use_gyro { " with IMU yaw rate" } else { "" }
+priv fn imu_sensitivity_benchmark() -> u8 needs { std.sys.Stdio } {
+    let passed = true
+    let models: [BenchmarkImu; 3] = [.Ideal, .Biased, .Noisy]
+    for index in 1..CALIBRATIONS.len() {
+        for model in models {
+            let trial_passed = report_drift(CALIBRATIONS[index], model)
+            passed = passed && trial_passed
+        }
+    }
+    if passed { 0 } else { 1 }
+}
+
+priv fn report_drift(calibration: WheelCalibration, imu: BenchmarkImu) -> bool needs { std.sys.Stdio } {
+    let estimator = match imu {
+        .Off => "",
+        .Ideal => " with IMU yaw rate",
+        .Biased => " with IMU yaw rate (bias $GYRO_BIAS rad/s)",
+        .Noisy => " with IMU yaw rate (bias $GYRO_BIAS rad/s, uniform noise ±$GYRO_NOISE rad/s, seed $GYRO_SEED)",
+    }
     let label = "left ×${calibration.left}, right ×${calibration.right}$estimator"
     try {
-        let report = run(MAX_TICKS, .Benchmark(calibration, use_gyro))?
+        let report = run(MAX_TICKS, .Benchmark(calibration, imu))?
         let stopped = report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
         let completed = report.outcome.is_ok()
         let outcome = if report.outcome is .Err(error) { "$error" } else { "completed" }
