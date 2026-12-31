@@ -1,0 +1,137 @@
+namespace bros.rtps
+
+priv const USER_READER_ID: [u8; 4] = [0, 0, 1, 4]
+priv const USER_WRITER_ID: [u8; 4] = [0, 0, 1, 3]
+
+priv fn user_heartbeat(first_sn: i64, last_sn: i64, count: i32, final_flag: bool) -> Heartbeat {
+    Heartbeat {
+        reader_id: [0; 4], writer_id: USER_WRITER_ID, first_sn, last_sn, count, final_flag, liveliness: false,
+    }
+}
+
+priv fn assert_released(samples: [ReliableSample], sequences: [i64]) {
+    assert samples.len() == sequences.len()
+    for i in 0..sequences.len() {
+        assert samples[i].sn == sequences[i]
+        assert samples[i].payload == [sequences[i].to_u8()].to_vec()
+    }
+}
+
+test "reliable user reader releases each DATA once in writer order and owns its bytes" {
+    let reader = ReliableReader.new()
+    let other_writer = ReliableReader.new()
+    let payload: [u8; 1] = [3]
+    assert reader.on_data(3, payload).is_empty()
+    payload[0] = 99
+    assert reader.on_data(3, payload).is_empty()
+    assert reader.on_data(2, [2]).is_empty()
+    assert_released(other_writer.on_data(1, [1]), [1])
+    assert reader.on_data(0, [0]).is_empty()
+
+    assert reader.observe_heartbeat(user_heartbeat(1, 4, 1, true))?.is_empty()
+    let .Some(ack) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert ack.reader_id == USER_READER_ID && ack.writer_id == USER_WRITER_ID
+    assert ack.count == 1 && !ack.final_flag
+    assert ack.reader_sn_state.base() == 1 && ack.reader_sn_state.num_bits() == 4
+    assert ack.reader_sn_state.requests(1) && ack.reader_sn_state.requests(4)
+    assert !ack.reader_sn_state.requests(2) && !ack.reader_sn_state.requests(3)
+
+    assert_released(reader.on_data(1, [1]), [1, 2, 3])
+    assert reader.on_data(2, [42]).is_empty()
+    assert_released(reader.on_data(4, [4]), [4])
+    assert reader.observe_heartbeat(user_heartbeat(1, 4, 2, false))?.is_empty()
+    let .Some(complete) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert complete.count == 2 && complete.final_flag
+    assert complete.reader_sn_state.base() == 5 && complete.reader_sn_state.num_bits() == 0
+    assert reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)?.is_none()
+}
+
+test "reliable user reader resolves GAP runs and bitmap entries without releasing across a hole" {
+    let reader = ReliableReader.new()
+    let body: [u8; 32] = [
+        0, 0, 1, 4, 0, 0, 1, 3,
+        0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 3,
+        0, 0, 0, 3, 0xa0, 0, 0, 0,
+    ]
+    let gap = parse_gap(Submessage { id: GAP, flags: 0, body })?
+    assert reader.on_data(2, [2]).is_empty()
+    assert reader.on_data(6, [6]).is_empty()
+    assert reader.observe_heartbeat(user_heartbeat(1, 6, 1, true))?.is_empty()
+    assert_released(reader.on_gap(gap), [2])
+    assert reader.on_gap(gap).is_empty()
+    assert reader.on_data(3, [3]).is_empty()
+    assert reader.on_data(5, [5]).is_empty()
+    let .Some(ack) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert ack.reader_sn_state.base() == 4 && ack.reader_sn_state.num_bits() == 1
+    assert ack.reader_sn_state.requests(4)
+    assert_released(reader.on_data(4, [4]), [4, 6])
+}
+
+test "reliable user reader advances a late join to available history and retries outside the window" {
+    let reader = ReliableReader.new()
+    assert reader.on_data(256, [0]).is_empty()
+    assert reader.on_data(257, [99]).is_empty()
+    assert reader.observe_heartbeat(user_heartbeat(1, 1000, 1, true))?.is_empty()
+    let .Some(initial) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert initial.reader_sn_state.base() == 1 && initial.reader_sn_state.num_bits() == 255
+    assert initial.reader_sn_state.requests(255) && !initial.reader_sn_state.requests(256)
+    assert !initial.reader_sn_state.requests(257)
+
+    assert_released(reader.observe_heartbeat(user_heartbeat(1000, 1001, 2, true))?, [256])
+    assert reader.on_data(999, [0]).is_empty()
+    assert reader.on_data(1001, [233]).is_empty()
+    let .Some(repair) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert repair.reader_sn_state.base() == 1000 && repair.reader_sn_state.num_bits() == 1
+    assert repair.reader_sn_state.requests(1000)
+    assert_released(reader.on_data(1000, [232]), [1000, 1001])
+
+    // Sequence 1257 aliases the retired 1001 slot at the far end of the window.
+    assert reader.on_data(1258, [99]).is_empty()
+    assert reader.on_data(1257, [233]).is_empty()
+    assert_released(reader.on_data(1002, [234]), [1002])
+    assert reader.on_data(1258, [234]).is_empty()
+    assert_released(reader.observe_heartbeat(user_heartbeat(1257, 1258, 3, true))?, [1257, 1258])
+    assert reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)?.is_none()
+}
+
+test "reliable user reader bounds payloads without acknowledging rejected DATA" {
+    let reader = ReliableReader.new()
+    let oversized: [u8; 65_508] = [0; 65_508]
+    assert reader.on_data(1, oversized).is_empty()
+    assert reader.observe_heartbeat(user_heartbeat(1, 1, 1, true))?.is_empty()
+    let .Some(ack) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert ack.reader_sn_state.requests(1)
+    assert_released(reader.on_data(1, [1]), [1])
+}
+
+test "reliable user reader coalesces heartbeat replies and ignores stale counts across wrap" {
+    let reader = ReliableReader.new()
+    let liveliness = user_heartbeat(1, 1, -2, true)
+    liveliness.liveliness = true
+    assert reader.observe_heartbeat(liveliness)?.is_empty()
+    assert reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)?.is_none()
+    assert reader.observe_heartbeat(user_heartbeat(1, 1, -1, false))?.is_empty()
+    assert reader.observe_heartbeat(user_heartbeat(1, 1, 0, true))?.is_empty()
+    assert reader.observe_heartbeat(user_heartbeat(99, 99, -1, true))?.is_empty()
+    assert_released(reader.on_data(1, [1]), [1])
+    let .Some(ack) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert ack.count == 1 && ack.final_flag && ack.reader_sn_state.base() == 2
+    assert reader.observe_heartbeat(user_heartbeat(99, 99, 0, false))?.is_empty()
+    assert reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)?.is_none()
+    assert (try reader.observe_heartbeat(user_heartbeat(0, 0, 1, true))).is_err()
+    assert reader.observe_heartbeat(user_heartbeat(2, 2, 1, true))?.is_empty()
+    let .Some(next) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert next.count == 2 && next.reader_sn_state.requests(2)
+}
+
+test "reliable user reader releases the largest sequence and never redelivers it" {
+    let reader = ReliableReader.new()
+    let last = std.i64.MAX
+    assert reader.observe_heartbeat(user_heartbeat(last - 1, last, 1, false))?.is_empty()
+    assert reader.on_data(last, [255]).is_empty()
+    assert_released(reader.on_data(last - 1, [254]), [last - 1, last])
+    assert reader.on_data(last, [255]).is_empty()
+    let .Some(ack) = reader.heartbeat_reply(USER_READER_ID, USER_WRITER_ID)? else { assert false; return }
+    assert ack.final_flag && ack.reader_sn_state.base() == last && ack.reader_sn_state.num_bits() == 0
+}
