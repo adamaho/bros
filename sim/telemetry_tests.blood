@@ -1,0 +1,152 @@
+namespace bros.sim
+
+// Opt in with BROS_BURGER_MCAP pointing to a stock rosbag2 recording of burger_udp --map --points.
+test "stock Burger MCAP preserves room telemetry" {
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("BROS_BURGER_MCAP") else {
+            std.r#test.skip("set BROS_BURGER_MCAP to a stock Burger recording")
+            return
+        }
+        let bag = bros.bag.mcap.read(std.sys.Fs.read(path)?)?
+        assert bag.header.profile == "ros2"
+
+        let saw_map = false
+        let first_clock: i64 = -1
+        let last_clock: i64 = -1
+        let last_odom: i64 = -1
+        let last_scan: i64 = -1
+        let last_cloud: i64 = -1
+        let scans = Map.new<i64, bros.sensor_msgs.msg.LaserScan>()
+        let clouds: Vec<bros.sensor_msgs.msg.PointCloud2> = []
+
+        // Recorder receipt times and first samples can differ by topic.
+        // Use simulated stamps from the payloads and check order per stream.
+        for message in bag.messages {
+            let channel = bag.channels.get(message.channel_id)?
+            match channel.topic {
+                "/map" => {
+                    let grid = decode_telemetry<bros.nav_msgs.msg.OccupancyGrid>(bag.schemas, channel, message.data)?
+                    assert_room_occupancy(grid)?
+                    saw_map = true
+                },
+                "/scan" => {
+                    let scan = decode_telemetry<bros.sensor_msgs.msg.LaserScan>(bag.schemas, channel, message.data)?
+                    let stamp = scan.header.stamp.to_ns()?
+                    assert stamp >= 0 && stamp >= last_scan
+                    last_scan = stamp
+                    assert scan.header.frame_id == "base_scan"
+                    assert scan.ranges.len() == 360 && scan.intensities.is_empty()
+                    assert scan.angle_min == 0.0 && scan.angle_max == 6.28
+                    assert (scan.angle_increment * 359.0 - scan.angle_max).abs() < 0.000_001
+                    assert scan.range_min == 0.12 && scan.range_max == 3.5
+                    scans.insert(stamp, move scan)
+                },
+                "/points" => {
+                    let cloud = decode_telemetry<bros.sensor_msgs.msg.PointCloud2>(bag.schemas, channel, message.data)?
+                    let stamp = cloud.header.stamp.to_ns()?
+                    assert stamp >= 0 && stamp >= last_cloud
+                    last_cloud = stamp
+                    assert cloud.header.frame_id == "base_scan"
+                    assert_xyz_layout(cloud)
+                    clouds.push(move cloud)
+                },
+                "/odom" => {
+                    let odom = decode_telemetry<bros.nav_msgs.msg.Odometry>(bag.schemas, channel, message.data)?
+                    let stamp = odom.header.stamp.to_ns()?
+                    assert stamp >= 0 && stamp >= last_odom
+                    last_odom = stamp
+                    assert odom.header.frame_id == "odom" && odom.child_frame_id == "base_footprint"
+                    let pose = odom.pose.pose
+                    assert pose.position.x.is_finite() && pose.position.y.is_finite() && pose.position.z == 0.0
+                    let q = pose.orientation
+                    assert q.x == 0.0 && q.y == 0.0 && (q.z * q.z + q.w * q.w - 1.0).abs() < 0.000_001
+                },
+                "/clock" => {
+                    let clock = decode_telemetry<bros.rosgraph_msgs.msg.Clock>(bag.schemas, channel, message.data)?
+                    let stamp = clock.to_ns()?
+                    assert stamp >= 0 && stamp >= last_clock
+                    if first_clock < 0 { first_clock = stamp }
+                    last_clock = stamp
+                },
+                _ => (),
+            }
+        }
+        assert saw_map
+        assert last_scan >= 0 && last_cloud >= 0 && last_odom >= 0
+        assert first_clock >= 0 && last_clock > first_clock
+
+        // Best-effort topics can drop independently, and a cloud can arrive before its scan.
+        let matched = false
+        for cloud in clouds {
+            let stamp = cloud.header.stamp.to_ns()?
+            if scans.get_view(stamp) is .Some(scan) {
+                assert_projected_scan(scan, cloud)
+                matched = true
+            }
+        }
+        assert matched
+    }
+}
+
+priv fn decode_telemetry<M: bros.Message>(
+    schemas: Map<u16, bros.bag.mcap.Schema>, channel: bros.bag.mcap.Channel, data: [u8],
+) -> M fails { NotFound, std.Malformed } {
+    let schema = schemas.get(channel.schema_id)?
+    assert schema.name == M.type_name() && schema.encoding == "ros2msg"
+    assert channel.message_encoding == "cdr"
+    bros.Message.decode(data)?
+}
+
+priv fn assert_room_occupancy(grid: bros.nav_msgs.msg.OccupancyGrid) fails { bros.builtin_interfaces.msg.NanosecondsError } {
+    let stamp = grid.header.stamp.to_ns()?
+    assert stamp >= 0 && grid.info.map_load_time.to_ns()? == stamp
+    let expected = room_map(grid.header.stamp)
+    assert grid.header.frame_id == expected.header.frame_id
+    assert grid.info.resolution == expected.info.resolution
+    assert grid.info.width == expected.info.width && grid.info.height == expected.info.height
+    let origin = grid.info.origin
+    let room_origin = expected.info.origin
+    let p = origin.position
+    let q = origin.orientation
+    let room_p = room_origin.position
+    let room_q = room_origin.orientation
+    assert (p.x, p.y, p.z) == (room_p.x, room_p.y, room_p.z)
+    assert (q.x, q.y, q.z, q.w) == (room_q.x, room_q.y, room_q.z, room_q.w)
+    assert grid.data.view_of() == expected.data.view_of()
+}
+
+priv fn assert_xyz_layout(cloud: bros.sensor_msgs.msg.PointCloud2) {
+    assert cloud.height == 1 && !cloud.is_bigendian && !cloud.is_dense
+    assert cloud.point_step == 12 && cloud.row_step.to_u64() == cloud.width.to_u64() * 12
+    assert cloud.data.len() == cloud.row_step.to_u64()
+    assert cloud.fields.len() == 3
+    let names: [str; 3] = ["x", "y", "z"]
+    for index in 0..names.len() {
+        let field = cloud.fields[index]
+        assert field.name == names[index] && field.offset.to_u64() == index * 4
+        assert field.datatype == bros.sensor_msgs.msg.POINT_FIELD_FLOAT32 && field.count == 1
+    }
+}
+
+priv fn assert_projected_scan(scan: bros.sensor_msgs.msg.LaserScan, cloud: bros.sensor_msgs.msg.PointCloud2) {
+    assert cloud.header.frame_id == scan.header.frame_id
+    let width = cloud.width.to_u64()
+    let data = cloud.data.view_of()
+    let point: u64 = 0
+    for beam in 0..scan.ranges.len() {
+        let range = scan.ranges[beam]
+        if !(range.is_finite() && range >= scan.range_min && range < scan.range_max) { continue }
+        assert point < width
+        let angle = scan.angle_min.to_f64() + beam.to_f64() * scan.angle_increment.to_f64()
+        let (sin, cos) = std.f64.sin_cos(angle)
+        let offset = point * 12
+        let x = std.f32.from_bits(std.bytes.load_u32_le(data, offset))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(data, offset + 4))
+        let z = std.f32.from_bits(std.bytes.load_u32_le(data, offset + 8))
+        assert (x.to_f64() - range.to_f64() * cos).abs() < 0.000_01
+        assert (y.to_f64() - range.to_f64() * sin).abs() < 0.000_01
+        assert z == 0.0
+        point += 1
+    }
+    assert point == width && point > 0
+}
