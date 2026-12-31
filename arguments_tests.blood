@@ -61,6 +61,32 @@ test "ROS CLI namespace remaps can select root and first eligible unscoped rules
     assert node.resolve_topic_name("~/topic")? == "/root/topic"
 }
 
+// These names and rule priorities match stock Lyrical rclpy.
+test "ROS CLI filters endpoint remaps by scheme and renamed node in rule order" {
+    let parsed = parse_ros_arguments([
+        "--ros-args", "-r", "sensor:__node:=camera", "-r", "camera:__ns:=/robot",
+        "-r", "sensor:rosservice://~/add:=/wrong",
+        "-r", "camera:rostopic://~/add:=~/topic",
+        "-r", "camera:rosservice://~/add:=~/sum",
+        "-r", "~/add:=/late", "-r", "~/sum:=/chained",
+        "-r", "common:=shared", "-r", "rosservice://common:=/late_service",
+        "-r", "rostopic://topic_only:=topic_result",
+        "-r", "rosservice://service_only:=service_result",
+    ])?
+    let node = Node.with_ros_arguments("sensor", "/original", parsed)?
+    assert node.resolve_service_name("~/add")? == "/robot/camera/sum"
+    assert node.resolve_service_name("/robot/camera/add")? == "/robot/camera/sum"
+    assert node.resolve_service_name("~/add", true)? == "/robot/camera/add"
+    assert node.resolve_topic_name("~/add")? == "/robot/camera/topic"
+    assert node.resolve_topic_name("common")? == "/robot/shared"
+    assert node.resolve_service_name("common")? == "/robot/shared"
+    assert node.resolve_service_name("topic_only")? == "/robot/topic_only"
+    assert node.resolve_topic_name("topic_only")? == "/robot/topic_result"
+    assert node.resolve_service_name("service_only")? == "/robot/service_result"
+    assert node.resolve_topic_name("service_only")? == "/robot/service_only"
+    assert (try node.resolve_service_name("/foo/{ns}", true)).err() is .Some(.InvalidTopicName { at: 5 })
+}
+
 test "ROS CLI reports unsupported options and malformed remaps at their argv positions" {
     for option in ["--log-level", "--disable-rosout-logs", "-e",
         "--enclave", "--remap=input:=output", "--param=rate:=10", "unmarked"] {
@@ -75,11 +101,12 @@ test "ROS CLI reports unsupported options and malformed remaps at their argv pos
     assert missing.err() is .Some(.MissingRemapRule { index: 1 })
     for rule in ["plain", "topic:=", "topic:=x:=y", ":__node:=new", "2node:__ns:=/robot",
         "__node:=2new", "__name:=/new", "__ns:=relative", "__ns:=/ends/", "other:__ns:=/bad//path",
-        "rostopic://__ns:=/robot", "source:=/foo//bar"] {
+        "rostopic://__ns:=/robot", "source:=/foo//bar", "rosservice://:=target",
+        "rosservice://__node:=target", "node:rosservice://source:=rosservice://target"] {
         let result = try parse_ros_arguments(["--ros-args", "-r", rule.clone()])
         assert result.err() is .Some(.InvalidRemapRule { index: 2 })
     }
-    for rule in ["rosservice://in:=out", "other:rosservice://in:=out",
+    for rule in ["rosservice://*:=out", "other:rosservice://in:=\\1",
         "*:=/out", "**:=/out", "other:rostopic://**/*:=/\\2", "in:=/\\1", "\\1:=out", "in:={node}"] {
         let result = try parse_ros_arguments(["--ros-args", "-r", rule.clone()])
         assert result.err() is .Some(.UnsupportedRemapRule { index: 2 })

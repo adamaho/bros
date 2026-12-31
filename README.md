@@ -80,8 +80,15 @@ the declaration API does not accept description text, constraints, or ranges.
 `Node.get_name()`, `Node.get_namespace()`, and `Node.get_fully_qualified_name()`
 report the node identity after remapping. `Node.resolve_topic_name(topic)`
 returns the expanded, validated ROS topic name used by publishers and
-subscriptions. Pass `true` as the second argument (`only_expand`) to skip
-topic remapping. Graph counts always expand names without remapping.
+subscriptions. `Node.resolve_service_name(name)` does the same for services.
+Pass `true` as the second argument (`only_expand`) to skip remapping. Graph
+counts always expand names without remapping.
+
+With `--ros-args -r`, exact rules without a scheme apply to both topics and
+services. A `rostopic://` or `rosservice://` prefix limits the rule to that
+kind of endpoint, for example `rosservice://~/add:=~/sum`. The first eligible
+rule wins, and a node prefix matches the node's name after renaming.
+`Node.with_topic_remaps` and `Node.with_pattern_remaps` only remap topics.
 
 `Node.with_pattern_remaps` is an opt-in Blood extension based on the
 [ROS 2 static remapping design](https://design.ros2.org/articles/static_remapping.html).
