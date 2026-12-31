@@ -21,6 +21,7 @@ priv struct ListenerScript {
     datagrams: Vec<ListenerDatagram>
     reject_join: bool
     calls: ListenerCalls = ListenerCalls {}
+    next_datagram: u64 = 0
 }
 
 priv layer ScriptedSpdpSocket(state: std.sync.Shared<std.sync.Mutex<ListenerScript>>): SpdpSocket {
@@ -49,9 +50,10 @@ priv layer ScriptedSpdpNet(state: std.sync.Shared<std.sync.Mutex<ListenerScript>
         assert into.is_empty()
         let datagram = std.sync.Shared.with_mutex(state) { mut script =>
             assert script.calls.joins == 1 && script.calls.closes == 0
-            let index = script.calls.receives
             script.calls.receives += 1
-            script.datagrams.get_cloned(index)
+            let packet = script.datagrams.get_cloned(script.next_datagram)
+            if packet.is_some() { script.next_datagram += 1 }
+            move packet
         }
         let .Some(packet) = datagram else { fail std.sys.io(.WouldBlock, "") }
         assert packet.payload.len() <= max
@@ -151,4 +153,43 @@ test "loopback SPDP listener propagates join failures and closes without receivi
     assert result is .Err(std.sys.IoError { kind: .NotPermitted, path: "scripted SPDP join" })
     assert calls == ListenerCalls { opens: 1, joins: 1, closes: 1 }
     assert elapsed == 0
+}
+
+test "continuous loopback SPDP polling resumes after an empty pass and delivers the original packet" {
+    let source = std.sys.SocketAddr.localhost(54321)
+    let first = listener_announcement(4, source)?
+    let later = listener_announcement(5, source)?
+    let state = std.sync.Shared.new_mutex(ListenerScript {
+        datagrams: [ListenerDatagram { source, payload: [0] }, first.clone()],
+        reject_join: false,
+    })
+    defer std.sync.Shared.release_mutex(move state)
+    provide { ListenerTestEnv } {
+        provide { ScriptedSpdpSocket(state), ScriptedSpdpNet(state) } {
+            let listener = LoopbackSpdpListener.open(LISTENER_TEST_DOMAIN, LISTENER_TEST_LOCAL_SLOT)?
+            defer LoopbackSpdpListener.close(move listener)
+            assert listener.poll(0) { _, _, _ => assert false }? == 0
+            assert listener.poll(1) { _, _, _ => assert false }? == 1
+            let slots: Vec<u64> = []
+            assert listener.poll(3) { slot, prefix, raw =>
+                assert prefix == [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 4]
+                assert std.bytes.eq(raw, first.payload)
+                slots.push(slot)
+            }? == 1
+            std.sync.Shared.with_mutex(state) { mut script =>
+                script.datagrams.push(later.clone())
+                script.datagrams.push(first.clone())
+            }
+            assert listener.poll(1) { slot, prefix, raw =>
+                assert prefix == [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 5]
+                assert std.bytes.eq(raw, later.payload)
+                slots.push(slot)
+            }? == 1
+            assert listener.poll(1) { slot, _, _ => slots.push(slot) }? == 1
+            assert slots == [4, 5, 4]
+            assert std.sys.Clock.Test.reading() == 0
+        }
+    }
+    let calls = std.sync.Shared.with_mutex(state) { mut script => script.calls }
+    assert calls == ListenerCalls { opens: 1, joins: 1, receives: 5, closes: 1 }
 }

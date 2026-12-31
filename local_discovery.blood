@@ -4,7 +4,7 @@ priv const MAX_DISCOVERY_PEERS: u64 = 8
 priv const MAX_DISCOVERY_DATAGRAMS: u64 = 256
 priv const SPDP_READER: u32 = 0x000100c7
 
-/// Open the domain multicast listener. The caller closes it through Net.
+/// Open a nonblocking domain multicast socket. The caller joins and closes it through Net.
 pub service SpdpSocket {
     fn open(domain: u32) -> std.os.Fd fails { std.sys.IoError, std.Overflow }
 }
@@ -35,47 +35,86 @@ pub layer SpdpSocket.Live: SpdpSocket needs { std.os.Libc, std.sys.Net } {
     }
 }
 
+/// A passive SPDP multicast listener on the IPv4 loopback interface.
+pub linear struct LoopbackSpdpListener {
+    priv fd: std.os.Fd
+    priv domain_id: u32
+    priv local_slot: u64
+    priv bytes: std.bytes.Bytes
+}
+
+pub fn LoopbackSpdpListener.open(domain_id: u32, local_slot: u64) -> LoopbackSpdpListener
+    from {} needs { SpdpSocket, std.sys.Net } fails { std.sys.IoError, std.Overflow } {
+    let group = bros.addressing.multicast_destinations(domain_id.to_u64())?.discovery
+    let _ = bros.addressing.unicast_ports(domain_id.to_u64(), local_slot)?
+    let .V4 { ip, .. } = group else {
+        fail std.sys.IoError { kind: .Invalid, path: "SPDP multicast group" }
+    }
+    let fd = SpdpSocket.open(domain_id)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.join_multicast_v4(fd, ip, std.sys.Ipv4Addr.LOCALHOST)?
+    LoopbackSpdpListener { fd: move fd, domain_id, local_slot, bytes: std.bytes.Bytes.with_capacity(MAX_UDPV4_PAYLOAD) }
+}
+
+/// Receive up to `max_datagrams` without waiting, stopping when no packet is available.
+/// Return the number received, including packets rejected by validation. Call `on_peer`
+/// once per matching datagram with its slot, GUID prefix and raw bytes. The bytes are
+/// borrowed for the callback; copy them if they are needed after it returns.
+pub fn LoopbackSpdpListener.poll(mut listener: LoopbackSpdpListener, max_datagrams: u64,
+    on_peer: (u64, [u8; 12], [u8]) -> () fails E,
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError, std.Overflow, E } {
+    let received: u64 = 0
+    while received < max_datagrams {
+        listener.bytes.clear()
+        let .Some(datagram) = bros.udp.receive(listener.fd, mut listener.bytes, MAX_UDPV4_PAYLOAD)? else { break }
+        received += 1
+        let raw = listener.bytes.view_of()
+        let peer = loopback_spdp_peer(listener.domain_id, listener.local_slot, datagram.addr, raw) catch {
+            std.Malformed { .. } => continue,
+            err => fail err,
+        }
+        if peer is .Some((slot, prefix)) { on_peer(slot, prefix, raw)? }
+    }
+    received
+}
+
+pub fn LoopbackSpdpListener.close(move listener: LoopbackSpdpListener) needs { std.sys.Net } {
+    let LoopbackSpdpListener { fd, .. } = move listener
+    std.sys.Net.close_quiet(move fd)
+}
+
 /// Listen passively on the DDS SPDP multicast address for domain_id, joining
 /// only on 127.0.0.1. Return distinct loopback slots in observation order for
 /// use with MultiLoopback. Stop after wait_ms, 256 datagrams, or eight slots.
 /// A zero wait returns immediately. No packets are sent.
 pub fn discover_loopback_peer_slots(domain_id: u32, local_slot: u64, wait_ms: u64)
     -> Vec<u64> needs { SpdpSocket, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Overflow } {
-    let group = bros.addressing.multicast_destinations(domain_id.to_u64())?.discovery
-    let _ = bros.addressing.unicast_ports(domain_id.to_u64(), local_slot)?
     let slots: Vec<u64> = []
-    if wait_ms == 0 { return move slots }
-
-    let .V4 { ip, .. } = group else {
-        fail std.sys.IoError { kind: .Invalid, path: "SPDP multicast group" }
+    if wait_ms == 0 {
+        let _ = bros.addressing.unicast_ports(domain_id.to_u64(), local_slot)?
+        return move slots
     }
-    let fd = SpdpSocket.open(domain_id)?
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.join_multicast_v4(fd, ip, std.sys.Ipv4Addr.LOCALHOST)?
+    let listener = LoopbackSpdpListener.open(domain_id, local_slot)?
+    defer LoopbackSpdpListener.close(move listener)
 
-    let bytes = std.bytes.Bytes.with_capacity(MAX_UDPV4_PAYLOAD)
     let timer = std.time.Timer.start()
     let received: u64 = 0
     while received < MAX_DISCOVERY_DATAGRAMS && slots.len() < MAX_DISCOVERY_PEERS {
         let elapsed = timer.elapsed_ms()
         if elapsed >= wait_ms { break }
-        bytes.clear()
-        let .Some(datagram) = bros.udp.receive(fd, mut bytes, MAX_UDPV4_PAYLOAD)? else {
+        let count = listener.poll(1) { slot, _prefix, _raw =>
+            if !slots.contains(slot) { slots.push(slot) }
+        }?
+        if count == 0 {
             std.sys.Clock.sleep(std.time.millis(std.num.min(10, wait_ms - elapsed).to_i64()))
-            continue
         }
-        received += 1
-        let slot = loopback_spdp_slot(domain_id, local_slot, datagram.addr, bytes) catch {
-            std.Malformed { .. } => continue,
-            err => fail err,
-        }
-        if slot is .Some(peer) && !slots.contains(peer) { slots.push(peer) }
+        received += count
     }
     move slots
 }
 
-priv fn loopback_spdp_slot(domain_id: u32, local_slot: u64, source: std.sys.SocketAddr, raw: [u8])
-    -> Option<u64> fails { std.Malformed, std.Overflow } {
+priv fn loopback_spdp_peer(domain_id: u32, local_slot: u64, source: std.sys.SocketAddr, raw: [u8])
+    -> Option<(u64, [u8; 12])> fails { std.Malformed, std.Overflow } {
     if source.ip() != std.sys.SocketAddr.localhost(0).ip() { return .None }
     let message = parse_message(raw)?
     let prefix = message.header.guid_prefix
@@ -112,5 +151,6 @@ priv fn loopback_spdp_slot(domain_id: u32, local_slot: u64, source: std.sys.Sock
             selected = .Some(slot)
         }
     }
-    if selected == .Some(local_slot) { .None } else { selected }
+    let .Some(slot) = selected else { return .None }
+    if slot == local_slot { .None } else { .Some((slot, prefix)) }
 }

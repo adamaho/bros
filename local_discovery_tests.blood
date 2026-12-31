@@ -1,31 +1,32 @@
 namespace bros.rtps
 
 priv const DISCOVERY_TEST_GUID: [u8; 16] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0, 1, 0xc1]
+priv const DISCOVERY_TEST_PREFIX: [u8; 12] = [1, 15, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 priv const DISCOVERY_TEST_DOMAIN: u32 = 7
 
 test "loopback SPDP uses the domain and advertised discovery port, not the UDP source port" {
     let announcement = SpdpAnnouncement.udp_v4(DISCOVERY_TEST_GUID, 0x27, DISCOVERY_TEST_DOMAIN, 4, [127, 0, 0, 1], 1000)?
     let packet = encode_spdp_packet(announcement, 1)?
     let source = std.sys.SocketAddr.localhost(54321)
-    assert loopback_spdp_slot(7, 1, source, packet)? == .Some(4)
+    assert loopback_spdp_peer(7, 1, source, packet)? == .Some((4, DISCOVERY_TEST_PREFIX))
     let passive = announcement.clone()
     passive.participant.builtin_endpoint_set = 3
-    assert loopback_spdp_slot(7, 1, source, encode_spdp_packet(passive, 1)?)?.is_none()
-    assert loopback_spdp_slot(8, 1, source, packet)?.is_none()
-    assert loopback_spdp_slot(7, 4, source, packet)?.is_none()
-    assert loopback_spdp_slot(7, 1, std.sys.SocketAddr.localhost_v6(54321), packet)?.is_none()
-    assert loopback_spdp_slot(7, 1, std.sys.SocketAddr.parse("192.0.2.1:54321")?, packet)?.is_none()
+    assert loopback_spdp_peer(7, 1, source, encode_spdp_packet(passive, 1)?)?.is_none()
+    assert loopback_spdp_peer(8, 1, source, packet)?.is_none()
+    assert loopback_spdp_peer(7, 4, source, packet)?.is_none()
+    assert loopback_spdp_peer(7, 1, std.sys.SocketAddr.localhost_v6(54321), packet)?.is_none()
+    assert loopback_spdp_peer(7, 1, std.sys.SocketAddr.parse("192.0.2.1:54321")?, packet)?.is_none()
 
     // Keep the locator valid for domain 7 while advertising another domain.
     announcement.domain_id = 8
-    assert loopback_spdp_slot(7, 1, source, encode_spdp_packet(announcement, 1)?)?.is_none()
+    assert loopback_spdp_peer(7, 1, source, encode_spdp_packet(announcement, 1)?)?.is_none()
 
     // Older stock announcements may omit PID_DOMAIN_ID. Replacing its ID
     // with an unknown optional parameter isolates that case.
     packet[64] = 0x20
     packet[65] = 0x00
-    assert loopback_spdp_slot(7, 1, source, packet)? == .Some(4)
-    assert loopback_spdp_slot(8, 1, source, packet)?.is_none()
+    assert loopback_spdp_peer(7, 1, source, packet)? == .Some((4, DISCOVERY_TEST_PREFIX))
+    assert loopback_spdp_peer(8, 1, source, packet)?.is_none()
 }
 
 test "loopback SPDP requires a nonzero header prefix matching the participant GUID" {
@@ -33,11 +34,11 @@ test "loopback SPDP requires a nonzero header prefix matching the participant GU
     let packet = encode_spdp_packet(announcement, 1)?
     let source = std.sys.SocketAddr.localhost(54321)
     packet[8] = 0x99
-    assert loopback_spdp_slot(7, 1, source, packet)?.is_none()
+    assert loopback_spdp_peer(7, 1, source, packet)?.is_none()
     for i in 8..20 { packet[i] = 0 }
-    assert loopback_spdp_slot(7, 1, source, packet)?.is_none()
+    assert loopback_spdp_peer(7, 1, source, packet)?.is_none()
     let malformed = try {
-        let _ = loopback_spdp_slot(7, 1, source, packet[0..19])?
+        let _ = loopback_spdp_peer(7, 1, source, packet[0..19])?
         false
     } catch {
         std.Malformed { .. } => true,
@@ -52,16 +53,43 @@ test "loopback SPDP ignores unsafe ports and addresses and refuses ambiguous dis
     let ports = bros.addressing.unicast_ports(7, 4)?
     let next_domain = bros.addressing.unicast_ports(8, 0)?
     let group = bros.addressing.multicast_destinations(7)?
-    assert loopback_spdp_slot(7, 1, source, encode_spdp_packet(announcement, 1)?)?.is_none()
+    assert loopback_spdp_peer(7, 1, source, encode_spdp_packet(announcement, 1)?)?.is_none()
     for port in [ports.user, next_domain.discovery, group.discovery.port(), group.user.port()] {
         announcement.participant.metatraffic_unicast = [Udpv4Locator { address: [127, 0, 0, 1], port }]
-        assert loopback_spdp_slot(7, 1, source, encode_spdp_packet(announcement, 1)?)?.is_none()
+        assert loopback_spdp_peer(7, 1, source, encode_spdp_packet(announcement, 1)?)?.is_none()
     }
     let first = Udpv4Locator { address: [127, 0, 0, 1], port: ports.discovery }
     announcement.participant.metatraffic_unicast = [first, first]
-    assert loopback_spdp_slot(7, 1, source, encode_spdp_packet(announcement, 1)?)? == .Some(4)
+    assert loopback_spdp_peer(7, 1, source, encode_spdp_packet(announcement, 1)?)? == .Some((4, DISCOVERY_TEST_PREFIX))
     announcement.participant.metatraffic_unicast.push(Udpv4Locator {
         address: [127, 0, 0, 1], port: bros.addressing.unicast_ports(7, 5)?.discovery,
     })
-    assert loopback_spdp_slot(7, 1, source, encode_spdp_packet(announcement, 1)?)?.is_none()
+    assert loopback_spdp_peer(7, 1, source, encode_spdp_packet(announcement, 1)?)?.is_none()
+}
+
+test "loopback SPDP checks ambiguity across DATA and skips foreign or directed announcements" {
+    let first = SpdpAnnouncement.udp_v4(DISCOVERY_TEST_GUID, 0x27, DISCOVERY_TEST_DOMAIN, 4, [127, 0, 0, 1], 1000)?
+    let second = SpdpAnnouncement.udp_v4(DISCOVERY_TEST_GUID, 0x27, DISCOVERY_TEST_DOMAIN, 5, [127, 0, 0, 1], 1000)?
+    let packet = encode_spdp_packet(first, 1)?
+    let second_packet = encode_spdp_packet(second, 2)?
+    let second_data = second_packet[20..]
+    let source = std.sys.SocketAddr.localhost(54321)
+    let compound = std.bytes.Bytes.new()
+    compound.push_bytes(packet)
+    compound.push_bytes(second_data)
+    assert loopback_spdp_peer(7, 1, source, compound)?.is_none()
+
+    compound.clear()
+    compound.push_bytes(packet)
+    compound.push_bytes([0x0c, 1, 20, 0, 0, 0, 0, 0, 2, 3, 1, 15]) // INFO_SRC
+    compound.push_bytes([0xff; 12])
+    compound.push_bytes(second_data)
+    assert loopback_spdp_peer(7, 1, source, compound)? == .Some((4, DISCOVERY_TEST_PREFIX))
+
+    compound.clear()
+    compound.push_bytes(packet)
+    compound.push_bytes([0x0e, 1, 12, 0]) // INFO_DST
+    compound.push_bytes(DISCOVERY_TEST_PREFIX)
+    compound.push_bytes(second_data)
+    assert loopback_spdp_peer(7, 1, source, compound)? == .Some((4, DISCOVERY_TEST_PREFIX))
 }
