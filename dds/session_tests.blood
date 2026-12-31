@@ -274,7 +274,7 @@ test "DDS reliable session isolates repairs and retains only eligible history ac
     }
 }
 
-test "DDS reliable session rotates between selective fragment and whole-sequence repairs" {
+test "DDS reliable session rotates between readers and alternates repair types for a reader" {
     provide { std.sys.Net.Live } {
         let pub_user = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move pub_user)
@@ -289,29 +289,35 @@ test "DDS reliable session rotates between selective fragment and whole-sequence
         let history = Writer.new(local, 2)?
         assert history.match_reader(first) && history.match_reader(second)
         let payload: Vec<u8> = Vec.filled(MAX_SAMPLE_BYTES + 1, 0)
-        assert history.record(payload)? == 1
-        assert history.record([0, 1, 0, 0, 7])? == 2
+        assert history.record([0, 1, 0, 0, 7])? == 1
+        assert history.record(payload)? == 2
         let writer = SessionWriter {
             history: move history,
             readers: [
-                SessionReaderRoute { guid: first, port: sub_port, next_heartbeat: USER_HEARTBEAT_NS },
-                SessionReaderRoute { guid: second, port: sub_port, next_heartbeat: USER_HEARTBEAT_NS },
+                SessionReaderRoute {
+                    guid: first, port: sub_port, next_heartbeat: USER_HEARTBEAT_NS, prefer_whole_repair: false,
+                },
+                SessionReaderRoute {
+                    guid: second, port: sub_port, next_heartbeat: USER_HEARTBEAT_NS, prefer_whole_repair: false,
+                },
             ],
             next_repair: 0,
         }
         let nack = bros.rtps.NackFrag {
-            reader_id: SAMPLE_READER_ID, writer_id: SAMPLE_WRITER_ID, writer_sn: 1,
+            reader_id: SAMPLE_READER_ID, writer_id: SAMPLE_WRITER_ID, writer_sn: 2,
             fragment_number_state: bros.rtps.FragmentNumberSet.new(2, [2])?, count: 1,
         }
         writer.history.receive(writer_test_nack_frag(remote, local, nack)?)?
-        let ack = writer_test_ack(second_id, 2, [2], 1, true)?
-        writer.history.receive(ack_packet(remote, local, ack))?
+        for reader_id in [SAMPLE_READER_ID, second_id] {
+            let ack = writer_test_ack(reader_id, 1, [1], 1, true)?
+            writer.history.receive(ack_packet(remote, local, ack))?
+        }
         let scratch = std.bytes.Bytes.new()
 
         progress_session_writer(mut writer, pub_user, 0)?
         let packet = session_test_datagram(sub_user)?
         let first_repair = bros.rtps.parse_data_frag(writer_test_sub(packet, first)?)?
-        assert first_repair.fragment_starting_num == 2 && first_repair.writer_sn == 1
+        assert first_repair.fragment_starting_num == 2 && first_repair.writer_sn == 2
         assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
 
         // Renew the first reader's request before the next poll. The second
@@ -321,13 +327,24 @@ test "DDS reliable session rotates between selective fragment and whole-sequence
         progress_session_writer(mut writer, pub_user, 0)?
         let packet = session_test_datagram(sub_user)?
         let second_repair = bros.rtps.parse_data(writer_test_sub(packet, second)?)?
-        assert second_repair.reader_id == second_id && second_repair.writer_sn == 2
+        assert second_repair.reader_id == second_id && second_repair.writer_sn == 1
         assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
 
+        // The renewed request for fragment 2 must not delay the first reader's
+        // whole-sequence repair again.
+        progress_session_writer(mut writer, pub_user, 0)?
+        let packet = session_test_datagram(sub_user)?
+        let whole = bros.rtps.parse_data(writer_test_sub(packet, first)?)?
+        assert whole.reader_id == SAMPLE_READER_ID && whole.writer_sn == 1
+        assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
+
+        // Keep both repair types pending to verify the next turn switches back.
+        let ack = writer_test_ack(SAMPLE_READER_ID, 1, [1], 2, true)?
+        writer.history.receive(ack_packet(remote, local, ack))?
         progress_session_writer(mut writer, pub_user, 0)?
         let packet = session_test_datagram(sub_user)?
         let renewed = bros.rtps.parse_data_frag(writer_test_sub(packet, first)?)?
-        assert renewed.fragment_starting_num == 2 && renewed.writer_sn == 1
+        assert renewed.fragment_starting_num == 2 && renewed.writer_sn == 2
         assert bros.udp.receive(sub_user, mut scratch, SESSION_MAX_DATAGRAM)?.is_none()
     }
 }

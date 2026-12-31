@@ -19,6 +19,7 @@ priv struct SessionReaderRoute {
     guid: [u8; 16]
     port: u16
     next_heartbeat: u64
+    prefer_whole_repair: bool
 }
 
 priv struct SessionWriter {
@@ -414,7 +415,7 @@ priv fn reconcile_session_matches(mut session: Session, previous: Option<[u8; 12
             writer.history.match_reader(guid)
         }
         if matched {
-            writer.readers.push(SessionReaderRoute { guid, port, next_heartbeat: 0 })
+            writer.readers.push(SessionReaderRoute { guid, port, next_heartbeat: 0, prefer_whole_repair: false })
         }
     }
 }
@@ -601,15 +602,23 @@ priv fn progress_session_writer(mut writer: SessionWriter, user: std.os.Fd, now:
         let index = (writer.next_repair + offset) % count
         let reader = writer.readers[index]
         let fragments = writer.history.has_fragment_repair(reader.guid)
-        let repair: Option<WriterRepair> = if fragments { .None } else { writer.history.repair(reader.guid)? }
+        // Give the other repair type first claim on this reader's next turn.
+        let repair: Option<WriterRepair> = if fragments && !reader.prefer_whole_repair {
+            .None
+        } else {
+            writer.history.repair(reader.guid)?
+        }
         if !fragments && repair.is_none() { continue }
         writer.next_repair = (index + 1) % count
         let addr = std.sys.SocketAddr.localhost(reader.port)
-        if fragments {
+        writer.readers[index].prefer_whole_repair = repair.is_none()
+        if repair is .Some(repair) {
+            if send_reliable_repair(mut writer.history, user, addr, repair)? {
+                writer.history.complete_repair(repair)
+                if repair.heartbeat { writer.readers[index].next_heartbeat = now.saturating_add(USER_HEARTBEAT_NS) }
+            }
+        } else {
             let _ = send_reliable_fragment_repair(mut writer.history, user, addr, reader.guid)?
-        } else if repair is .Some(repair) && send_reliable_repair(mut writer.history, user, addr, repair)? {
-            writer.history.complete_repair(repair)
-            if repair.heartbeat { writer.readers[index].next_heartbeat = now.saturating_add(USER_HEARTBEAT_NS) }
         }
         break
     }
