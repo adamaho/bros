@@ -7,6 +7,8 @@ Usage:
   bros topic type TOPIC [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros topic echo TOPIC std_msgs/msg/String --once [TOPIC OPTIONS]
   bros topic echo TOPIC nav_msgs/msg/Odometry --once [--field PATH] [TOPIC OPTIONS]
+  bros topic echo TOPIC geometry_msgs/msg/Twist --once [--field PATH] [TOPIC OPTIONS]
+  bros topic echo TOPIC geometry_msgs/msg/TwistStamped --once [--field PATH] [TOPIC OPTIONS]
   bros topic pub TOPIC std_msgs/msg/String '{data: hello}' --times N [--rate HZ] [TOPIC OPTIONS]
   bros service list [-t | --show-types] [--include-hidden-services] [--spin-time SECONDS] [--peer-slot SLOT]... [--local-slot SLOT]
   bros bag info FILE.mcap
@@ -43,7 +45,13 @@ priv struct Publication {
     times: u64,
 }
 
-priv enum Action { Echo, EchoOdometry(Option<str>), Publish(Publication) }
+priv enum Action {
+    Echo,
+    EchoOdometry(Option<OdometryField>),
+    EchoTwist(Option<TwistField>),
+    EchoTwistStamped(Option<TwistField>),
+    Publish(Publication),
+}
 
 priv struct TopicCommand {
     topic: str,
@@ -133,17 +141,22 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
     let topic = args[2]
     validate_topic_argument(topic)?
     let publishing = args[1] == "pub"
-    let odometry = !publishing && args[3] == "nav_msgs/msg/Odometry"
-    if args[3] != "std_msgs/msg/String" && !odometry {
-        let expected = if publishing { "std_msgs/msg/String" } else { "std_msgs/msg/String or nav_msgs/msg/Odometry" }
-        fail UsageError { message: "unsupported message type; expected $expected" }
+    let action = match args[3] {
+        "std_msgs/msg/String" => Action.Echo,
+        "nav_msgs/msg/Odometry" if !publishing => Action.EchoOdometry(.None),
+        "geometry_msgs/msg/Twist" if !publishing => Action.EchoTwist(.None),
+        "geometry_msgs/msg/TwistStamped" if !publishing => Action.EchoTwistStamped(.None),
+        _ => {
+            let expected = if publishing { "std_msgs/msg/String" }
+                else { "std_msgs/msg/String, nav_msgs/msg/Odometry, geometry_msgs/msg/Twist, or geometry_msgs/msg/TwistStamped" }
+            fail UsageError { message: "unsupported message type; expected $expected" }
+        },
     }
     if publishing && args.len() < 5 {
         fail UsageError { message: "topic pub requires a '{data: ...}' message" }
     }
     let at: u64 = if publishing { 5 } else { 4 }
     let once = false
-    let field: Option<str> = .None
     let reliability: Option<bros.Reliability> = .None
     let durability: Option<bros.Durability> = .None
     let depth: Option<u64> = .None
@@ -156,12 +169,16 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
         at += 1
         match flag {
             "--once" if !publishing && !once => once = true,
-            "--field" if odometry && field.is_none() => {
+            "--field" if action is .EchoOdometry(.None) || action is .EchoTwist(.None) || action is .EchoTwistStamped(.None) => {
                 if at == args.len() || args[at].starts_with("--") {
-                    fail UsageError { message: "--field requires an Odometry field path" }
+                    fail UsageError { message: "--field requires a field path" }
                 }
-                let _ = parse_odometry_field(args[at])?
-                field = .Some(args[at].clone())
+                action = match action {
+                    .EchoOdometry(_) => .EchoOdometry(.Some(parse_odometry_field(args[at])?)),
+                    .EchoTwist(_) => .EchoTwist(.Some(parse_twist_field(args[at], "")?)),
+                    .EchoTwistStamped(_) => .EchoTwistStamped(.Some(parse_twist_field(args[at], "twist.")?)),
+                    _ => fail UsageError { message: "unexpected option: --field" },
+                }
                 at += 1
             },
             "--qos-reliability" if reliability.is_none() => {
@@ -221,10 +238,7 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
     if local_slot == peer_slot {
         fail UsageError { message: "--local-slot and --peer-slot must be different" }
     }
-    let action = if !publishing {
-        if !once { fail UsageError { message: "topic echo requires --once" } }
-        if odometry { Action.EchoOdometry(field) } else { Action.Echo }
-    } else {
+    if publishing {
         let rate = rate ?? 1
         if rate > 1000 { fail UsageError { message: "--rate must be at most 1000 Hz" } }
         let .Some(times) = times else { fail UsageError { message: "topic pub requires --times" } }
@@ -232,7 +246,9 @@ priv fn parse_topic_command(args: [str]) -> TopicCommand fails { UsageError } {
             fail UsageError { message: "publish schedule must span at most 60 seconds" }
         }
         let message = parse_message(args[4])?
-        Action.Publish(Publication { message, rate, times })
+        action = .Publish(Publication { message, rate, times })
+    } else if !once {
+        fail UsageError { message: "topic echo requires --once" }
     }
     TopicCommand { topic: topic.clone(), action, qos, local_slot, peer_slot }
 }

@@ -10,11 +10,13 @@ blood build bros_cli.main -o .blood/bros
 ```sh
 .blood/bros topic echo /chatter std_msgs/msg/String --once
 .blood/bros topic echo /odom nav_msgs/msg/Odometry --once --field pose.pose.position.x
+.blood/bros topic echo /cmd_vel geometry_msgs/msg/TwistStamped --once --field twist.angular.z
 .blood/bros topic pub /chatter std_msgs/msg/String '{data: hello}' --rate 10 --times 50
 ```
 
 Both commands accept fully qualified topic names and `std_msgs/msg/String`.
-`echo` also accepts `nav_msgs/msg/Odometry`. Both commands use volatile,
+`echo` also accepts `nav_msgs/msg/Odometry`, `geometry_msgs/msg/Twist`, and
+`geometry_msgs/msg/TwistStamped`. Both commands use volatile,
 best-effort KeepLast QoS with depth 5 by default:
 
 - `--qos-reliability reliable|best_effort`
@@ -33,7 +35,10 @@ output is a `data:` mapping with a double-quoted string. Odometry output
 includes the full message and both covariance arrays. To print just one
 Odometry value, supply one `--field PATH`: `pose.pose.position.x`,
 `pose.pose.position.y`, `pose.pose.position.z`, `twist.twist.linear.x`,
-or `twist.twist.angular.z`. Echo exits 1 after 10 seconds without a sample.
+or `twist.twist.angular.z`. Twist output includes both vectors; TwistStamped
+output also includes the header. Use `--field` with `linear.x`, `linear.y`,
+`linear.z`, `angular.x`, `angular.y`, or `angular.z` for Twist, adding the
+`twist.` prefix for TwistStamped. Echo exits 1 after 10 seconds without a sample.
 
 `pub` requires a positive `--times` and accepts an integer
 `--rate` from 1 to 1000 Hz (default 1). The publication schedule may span
