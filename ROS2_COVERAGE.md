@@ -37,6 +37,18 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   without a missing-index warning. A subscriber on a separate DDS domain
   decoded the scan ranges. The counts describe the file, not delivery to
   every subscriber.
+- **Seven-topic replay:** A second Blood capture contained 800 messages.
+  Stock Lyrical subscribers decoded samples from `/clock`, `/odom`, `/scan`,
+  `/imu`, `/joint_states`, `/tf` and `/points` during playback. The probe
+  checked one sample per topic. It did not measure message loss.
+- **Live mapping:** After the simulator stopped, a stock subscriber received
+  the [mapper's](examples/burger_mapper/README.md) retained 83 × 83 grid.
+  The obstacle was occupied and a cell behind it remained unknown.
+- **Localization:** The [stationary observer](examples/burger_localize/README.md)
+  reduced position error from 310.6 to 5.6 mm. In the separate
+  [moving simulation](examples/burger_tracking/README.md), correcting biased
+  wheel odometry reduced RMS position error from 293.4 to 6.7 mm across
+  50 scans. Both experiments used a known map and an approximate initial pose.
 
 ### Early headless and loopback milestones
 
