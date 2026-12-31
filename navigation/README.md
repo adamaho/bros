@@ -19,18 +19,19 @@ wall clearance. A radius of zero uses point occupancy.
   unit squared norm and on roll/pitch quaternion components). Endpoints
   must be finite planar poses at the origin's elevation within `1e-6` m.
   After the inverse transform, a grid coordinate within the floating-point
-  tolerance of an integer is treated as exactly that integer for bounds,
-  occupancy, and clearance. The tolerance in cells is `8 × f64 epsilon ×
-  max(1, largest absolute XY coordinate of the endpoint or grid origin /
-  resolution)`, capped at `1/8` cell. This accounts for error from translation
-  and rotation, including cancellation. The map bounds are half-open:
+  tolerance of an integer is treated as that integer for bounds and cell
+  lookup. Each world axis gets a tolerance of `8 × f64 epsilon` times the
+  larger absolute coordinate of the endpoint or origin on that axis. These
+  tolerances are projected onto each grid axis using the absolute rotation
+  coefficients, divided by resolution, and clamped to `[8 × f64 epsilon,
+  1e-8]` cells. The map bounds are half-open:
   lower edges are included, upper edges are excluded, and a point on an
   internal boundary belongs to the higher-index cell. Coordinates beyond
   the tolerance are used as computed. The Path includes both cell centers
   (one pose if both endpoints occupy the same cell). Output poses have
   identity orientation; input headings are not planning constraints.
 - A positive-radius disk may not touch blocked cell squares or the grid
-  exterior. This is checked at the input positions and the grid centers.
+  exterior. This is checked at the unsnapped input positions and the grid centers.
   The planner finds the fewest steps through those centers, resolving ties
   by checking neighbors in grid order `+X`, `+Y`, `-X`, `-Y`.
 - The map limit is 65,536 cells; each cell is processed at most once by the

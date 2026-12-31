@@ -4,7 +4,7 @@ priv const MAX_CELLS: u64 = 65_536
 priv const MAX_CLEARANCE_PROBES: u64 = 8_000_000
 priv const PLANAR_TOLERANCE: f64 = 1e-6
 priv const BOUNDARY_ROUNDING_FACTOR: f64 = 8.0 * std.f64.EPSILON
-priv const MAX_BOUNDARY_TOLERANCE: f64 = 0.125
+priv const MAX_BOUNDARY_TOLERANCE: f64 = 1e-8
 priv const UNSEEN: u64 = std.u64.MAX
 priv const BLOCKED: u64 = std.u64.MAX - 1
 
@@ -51,22 +51,22 @@ pub fn plan(
     if !planar_pose(start.pose, geometry.origin.z) { fail .InvalidStart }
     if !planar_pose(goal.pose, geometry.origin.z) { fail .InvalidGoal }
 
-    let (start_x, start_y) = geometry.local(start.pose.position)
-    let (goal_x, goal_y) = geometry.local(goal.pose.position)
-    if !geometry.contains(start_x, start_y) { fail .StartOutOfBounds }
-    if !geometry.contains(goal_x, goal_y) { fail .GoalOutOfBounds }
-    let source = start_y.floor().to_u64() * geometry.width + start_x.floor().to_u64()
-    let target = goal_y.floor().to_u64() * geometry.width + goal_x.floor().to_u64()
+    let .Some((start_x, start_y, source)) = geometry.local_endpoint(start.pose.position) else {
+        fail .StartOutOfBounds
+    }
+    let .Some((goal_x, goal_y, target)) = geometry.local_endpoint(goal.pose.position) else {
+        fail .GoalOutOfBounds
+    }
     let (source_x, source_y) = geometry.center(source)
     let (target_x, target_y) = geometry.center(target)
     let data = grid.data.view_of()
     let radius = footprint_radius / geometry.resolution
     let probes = MAX_CLEARANCE_PROBES
-    if !geometry.clear_at(data, start_x, start_y, radius, mut probes)? ||
+    if (radius > 0.0 && !geometry.clear_at(data, start_x, start_y, radius, mut probes)?) ||
         !geometry.clear_at(data, source_x, source_y, radius, mut probes)? {
         fail .StartBlocked
     }
-    if !geometry.clear_at(data, goal_x, goal_y, radius, mut probes)? ||
+    if (radius > 0.0 && !geometry.clear_at(data, goal_x, goal_y, radius, mut probes)?) ||
         !geometry.clear_at(data, target_x, target_y, radius, mut probes)? {
         fail .GoalBlocked
     }
@@ -123,27 +123,32 @@ priv fn planar_pose(pose: bros.geometry_msgs.msg.Pose, elevation: f64) -> bool {
         (norm - 1.0).abs() <= PLANAR_TOLERANCE
 }
 
-priv fn GridGeometry.local(geometry: GridGeometry, point: bros.geometry_msgs.msg.Point) -> (f64, f64) {
+// Keep the raw local position for disk clearance and round only for cell lookup.
+priv fn GridGeometry.local_endpoint(geometry: GridGeometry, point: bros.geometry_msgs.msg.Point)
+    -> Option<(f64, f64, u64)> {
     let dx = point.x - geometry.origin.x
     let dy = point.y - geometry.origin.y
     let x = (geometry.cos_yaw * dx + geometry.sin_yaw * dy) / geometry.resolution
     let y = (geometry.cos_yaw * dy - geometry.sin_yaw * dx) / geometry.resolution
-    // Scale by the input magnitudes, not the projected coordinates: rotation
-    // can cancel large terms when the true result is near zero.
-    let point_scale = std.f64.max(point.x.abs(), point.y.abs())
-    let origin_scale = std.f64.max(geometry.origin.x.abs(), geometry.origin.y.abs())
-    let scale = std.f64.max(geometry.resolution, std.f64.max(point_scale, origin_scale))
-    let tolerance = std.f64.min(MAX_BOUNDARY_TOLERANCE, BOUNDARY_ROUNDING_FACTOR * scale / geometry.resolution)
-    (snap_boundary(x, tolerance), snap_boundary(y, tolerance))
+    // Project each world axis's tolerance into the local axes. At zero yaw,
+    // a large X translation must not affect Y's cell assignment.
+    let x_error = BOUNDARY_ROUNDING_FACTOR * std.f64.max(point.x.abs(), geometry.origin.x.abs())
+    let y_error = BOUNDARY_ROUNDING_FACTOR * std.f64.max(point.y.abs(), geometry.origin.y.abs())
+    let cosine = geometry.cos_yaw.abs()
+    let sine = geometry.sin_yaw.abs()
+    let column = snap_boundary(x, (cosine * x_error + sine * y_error) / geometry.resolution)
+    let row = snap_boundary(y, (sine * x_error + cosine * y_error) / geometry.resolution)
+    if !(column >= 0.0 && column < geometry.width.to_f64() &&
+        row >= 0.0 && row < geometry.height.to_f64()) {
+        return .None
+    }
+    .Some((x, y, row.floor().to_u64() * geometry.width + column.floor().to_u64()))
 }
 
-priv fn snap_boundary(coordinate: f64, tolerance: f64) -> f64 {
+priv fn snap_boundary(coordinate: f64, projected_error: f64) -> f64 {
+    let tolerance = std.f64.clamp(projected_error, BOUNDARY_ROUNDING_FACTOR, MAX_BOUNDARY_TOLERANCE)
     let boundary = coordinate.round()
     if (coordinate - boundary).abs() <= tolerance { boundary } else { coordinate }
-}
-
-priv fn GridGeometry.contains(geometry: GridGeometry, x: f64, y: f64) -> bool {
-    x >= 0.0 && x < geometry.width.to_f64() && y >= 0.0 && y < geometry.height.to_f64()
 }
 
 priv fn GridGeometry.center(geometry: GridGeometry, cell: u64) -> (f64, f64) {
@@ -161,12 +166,14 @@ priv fn GridGeometry.world_center(geometry: GridGeometry, cell: u64) -> bros.geo
 
 priv fn GridGeometry.clear_at(geometry: GridGeometry, data: [i8], x: f64, y: f64, radius: f64, mut probes: u64)
     -> bool fails { PlanError } {
-    if data[y.floor().to_u64() * geometry.width + x.floor().to_u64()] != 0 { return false }
-    if radius == 0.0 { return true }
-    if x - radius <= 0.0 || x + radius >= geometry.width.to_f64() ||
-        y - radius <= 0.0 || y + radius >= geometry.height.to_f64() {
+    // Raw endpoints can fall just outside the map even when their cell lookup
+    // succeeded. Check positive-radius bounds before converting to cell indices.
+    if radius > 0.0 && (x - radius <= 0.0 || x + radius >= geometry.width.to_f64() ||
+        y - radius <= 0.0 || y + radius >= geometry.height.to_f64()) {
         return false
     }
+    if data[y.floor().to_u64() * geometry.width + x.floor().to_u64()] != 0 { return false }
+    if radius == 0.0 { return true }
 
     // Include cells touching the disk's bounding box, then test against each
     // blocked cell's square. Bounds above keep all indices within the grid.
