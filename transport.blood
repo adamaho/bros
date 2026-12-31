@@ -30,7 +30,7 @@ pub service Transport {
     fn subscribe(config: EndpointConfig) -> SubscriptionId fails { TransportError }
     fn unsubscribe(id: SubscriptionId) fails { TransportError }
     fn publish(id: PublisherId, payload: [u8]) fails { TransportError }
-    /// Poll for the oldest retained payload; None means the live queue is empty.
+    /// Poll for the oldest retained payload; None means the reader queue is empty.
     fn take(id: SubscriptionId) -> Option<Vec<u8>> fails { TransportError }
 }
 
@@ -39,27 +39,78 @@ priv struct MemorySubscription {
     queue: std.VecDeque<Vec<u8>>
 }
 
+priv struct MemorySample {
+    sequence: u64
+    payload: Vec<u8>
+}
+
 priv struct MemoryTransport {
     publishers: Map<u64, EndpointConfig>
     subscriptions: Map<u64, MemorySubscription>
+    histories: Map<u64, std.VecDeque<MemorySample>>
+    sequence: u64
 }
 
-priv fn validate_memory_endpoint(qos: QoS) fails { TransportError } {
-    if qos.durability is .TransientLocal { fail .UnsupportedDurability }
+@derive(Copy, std.Eq, std.Ord)
+priv struct MemoryHistoryCursor {
+    sequence: u64
+    writer: u64
+    index: u64
+}
+
+@inline(always)
+priv fn memory_matches(offered: EndpointConfig, requested: EndpointConfig) -> bool {
+    offered.topic == requested.topic && offered.type_name == requested.type_name &&
+        qos_check_compatible(offered.qos, requested.qos)
+}
+
+priv fn memory_replay(state: MemoryTransport, mut sub: MemorySubscription) {
+    let writers = state.histories.keys_view()
+    let histories = state.histories.values_view()
+    let pending: std.BinaryHeap<MemoryHistoryCursor> = std.BinaryHeap.new()
+    for writer in 0..histories.len() {
+        let .Some(offered) = state.publishers.get_view(writers[writer]) else { continue }
+        if !memory_matches(offered, sub.config) { continue }
+        let history = histories[writer]
+        let .Some(sample) = history.back() else { continue }
+        pending.push(MemoryHistoryCursor { sequence: sample.sequence, writer, index: history.len() - 1 })
+    }
+
+    // Merge newest first so only samples that fit the reader's queue are copied.
+    // Prepending preserves publication order when the reader takes them.
+    while sub.queue.len() < sub.config.qos.depth {
+        let .Some(cursor) = pending.pop() else { break }
+        let history = histories[cursor.writer]
+        let .Some(sample) = history.get(cursor.index) else { continue }
+        sub.queue.push_front(sample.payload.clone())
+        if cursor.index > 0 {
+            let index = cursor.index - 1
+            if history.get(index) is .Some(previous) {
+                pending.push(MemoryHistoryCursor { sequence: previous.sequence, writer: cursor.writer, index })
+            }
+        }
+    }
 }
 
 priv fn memory_publish(mut state: MemoryTransport, id: PublisherId, payload: [u8]) -> bool {
     let .Some(offered) = state.publishers.get_view(id.value) else { return false }
     let offered_qos = offered.qos
+    if offered_qos.durability is .TransientLocal {
+        if state.histories.index_of_opt(id.value) is .Some(index) {
+            let histories = state.histories.values_view_mut()
+            if histories[index].len() == offered_qos.depth {
+                let _ = histories[index].pop_front()
+            }
+            state.sequence += 1
+            histories[index].push_back(MemorySample { sequence: state.sequence, payload: payload.to_vec() })
+        }
+    }
     let subscriptions = state.subscriptions.values_view_mut()
     for sub in mut subscriptions {
-        let requested = sub.config
-        let requested_qos = requested.qos
-        if offered.topic == requested.topic && offered.type_name == requested.type_name &&
-            qos_check_compatible(offered_qos, requested_qos) {
+        if memory_matches(offered, sub.config) {
             let copy: Vec<u8> = Vec.with_capacity(payload.len())
             copy.push_bytes(payload)
-            if sub.queue.len() == requested_qos.depth {
+            if sub.queue.len() == sub.config.qos.depth {
                 let _ = sub.queue.pop_front()
             }
             sub.queue.push_back(move copy)
@@ -68,44 +119,60 @@ priv fn memory_publish(mut state: MemoryTransport, id: PublisherId, payload: [u8
     true
 }
 
-/// Fresh in-process state for each provide scope. Volatile endpoints only:
-/// publishing feeds current matching subscriptions and keeps no writer history.
-/// A KeepLast depth of zero uses the default depth for the reader queue.
+/// Fresh in-process state for each provide scope. Transient-local publishers
+/// retain KeepLast history while alive and replay it to matching late
+/// transient-local readers. Volatile readers only receive live samples.
+/// A KeepLast depth of zero uses the default depth for both writer and reader.
 /// Reliability affects matching only; publishing never waits for a reader.
 pub layer Transport.Memory(): Transport {
     let state: std.sync.Shared<std.sync.Mutex<MemoryTransport>> = std.sync.Shared.new_mutex(MemoryTransport {
         publishers: Map.new(),
         subscriptions: Map.new(),
+        histories: Map.new(),
+        sequence: 0,
     })
 
     fn advertise(config: EndpointConfig) -> PublisherId fails { TransportError } {
-        validate_memory_endpoint(config.qos)?
         let id = std.sync.next_unique_id()
         std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
-            memory.publishers.insert(id, config.clone())
+            let writer_config = config.clone()
+            if writer_config.qos.durability is .TransientLocal {
+                if writer_config.qos.depth == 0 {
+                    writer_config.qos.depth = QoS.default().depth
+                }
+                memory.histories.insert(id, std.VecDeque.new())
+            }
+            memory.publishers.insert(id, move writer_config)
         })
         PublisherId { value: id }
     }
 
     fn unadvertise(id: PublisherId) fails { TransportError } {
         let removed = std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
-            memory.publishers.remove(id.value).is_some()
+            let .Some(config) = memory.publishers.remove(id.value) else { return false }
+            if config.qos.durability is .TransientLocal {
+                let _ = memory.histories.remove(id.value)
+            }
+            true
         })
         if !removed { fail .UnknownPublisher }
     }
 
     fn subscribe(config: EndpointConfig) -> SubscriptionId fails { TransportError } {
-        validate_memory_endpoint(config.qos)?
         let id = std.sync.next_unique_id()
         std.sync.Shared.with_mutex(state, |mut memory: MemoryTransport| {
             let reader_config = config.clone()
             if reader_config.qos.depth == 0 {
                 reader_config.qos.depth = QoS.default().depth
             }
-            memory.subscriptions.insert(id, MemorySubscription {
+            let sub = MemorySubscription {
                 config: reader_config,
                 queue: std.VecDeque.new(),
-            })
+            }
+            if sub.config.qos.durability is .TransientLocal {
+                memory_replay(memory, mut sub)
+            }
+            memory.subscriptions.insert(id, move sub)
         })
         SubscriptionId { value: id }
     }
@@ -207,13 +274,18 @@ test "transport drops unread data on unsubscribe and never revives removed endpo
 }
 
 test "transport provider scopes have independent endpoint state" {
-    let config = test_endpoint("/chatter", QoS.keep_last(1))
-    let old = provide { Transport.Memory } {
-        Transport.subscribe(config)?
+    let config = test_endpoint("/chatter", QoS { durability: .TransientLocal, ..QoS.keep_last(1) })
+    let payload: Vec<u8> = [3]
+    let (old_publisher, old_sub) = provide { Transport.Memory } {
+        let publisher = Transport.advertise(config)?
+        let sub = Transport.subscribe(config)?
+        Transport.publish(publisher, payload)?
+        (publisher, sub)
     }
     provide { Transport.Memory } {
         let sub = Transport.subscribe(config)?
-        assert (try Transport.take(old)) is .Err(TransportError.UnknownSubscription)
+        assert (try Transport.take(old_sub)) is .Err(TransportError.UnknownSubscription)
+        assert (try Transport.publish(old_publisher, payload)) is .Err(TransportError.UnknownPublisher)
         assert Transport.take(sub)?.is_none()
     }
 }
@@ -235,11 +307,104 @@ test "memory transport uses the default depth of ten for zero KeepLast depth" {
     }
 }
 
-test "memory transport rejects transient local durability" {
+test "memory transient-local replay preserves publication order and bounds both writers and readers" {
+    provide { Transport.Memory } {
+        let first_qos = QoS { durability: .TransientLocal, ..QoS.keep_last(2) }
+        let second_qos = QoS { depth: 1, ..first_qos }
+        let first = Transport.advertise(test_endpoint("/chatter", first_qos))?
+        let second = Transport.advertise(test_endpoint("/chatter", second_qos))?
+        Transport.publish(first, [0])?
+        Transport.publish(second, [1])?
+        Transport.publish(first, [2])?
+        Transport.publish(second, [3])?
+        Transport.publish(first, [4])?
+
+        let wide = Transport.subscribe(test_endpoint("/chatter", QoS { depth: 8, ..first_qos }))?
+        let narrow = Transport.subscribe(test_endpoint("/chatter", first_qos))?
+        let volatile = Transport.subscribe(test_endpoint("/chatter", QoS.keep_last(1)))?
+        assert Transport.take(wide)? == .Some([2])
+        assert Transport.take(wide)? == .Some([3])
+        assert Transport.take(wide)? == .Some([4])
+        assert Transport.take(wide)?.is_none()
+        assert Transport.take(volatile)?.is_none()
+
+        Transport.publish(second, [5])?
+        assert Transport.take(wide)? == .Some([5])
+        assert Transport.take(wide)?.is_none()
+        assert Transport.take(narrow)? == .Some([4])
+        assert Transport.take(narrow)? == .Some([5])
+        assert Transport.take(narrow)?.is_none()
+        assert Transport.take(volatile)? == .Some([5])
+        assert Transport.take(volatile)?.is_none()
+    }
+}
+
+test "memory transient-local replay and live delivery require compatible endpoints" {
     provide { Transport.Memory } {
         let qos = QoS { durability: .TransientLocal, ..QoS.keep_last(1) }
         let config = test_endpoint("/chatter", qos)
-        assert (try Transport.advertise(config)) is .Err(TransportError.UnsupportedDurability)
-        assert (try Transport.subscribe(config)) is .Err(TransportError.UnsupportedDurability)
+        let other_type = test_endpoint("/chatter", qos)
+        other_type.type_name = "std_msgs/msg/UInt8"
+        let topic_writer = Transport.advertise(test_endpoint("/other", qos))?
+        let type_writer = Transport.advertise(other_type)?
+        let best_effort_writer = Transport.advertise(test_endpoint("/chatter", QoS { reliability: .BestEffort, ..qos }))?
+        let volatile_writer = Transport.advertise(test_endpoint("/chatter", QoS.keep_last(1)))?
+        Transport.publish(topic_writer, [1])?
+        Transport.publish(type_writer, [2])?
+        Transport.publish(best_effort_writer, [3])?
+        Transport.publish(volatile_writer, [4])?
+
+        let sub = Transport.subscribe(config)?
+        assert Transport.take(sub)?.is_none()
+        Transport.publish(topic_writer, [1])?
+        Transport.publish(type_writer, [2])?
+        Transport.publish(best_effort_writer, [3])?
+        Transport.publish(volatile_writer, [4])?
+        assert Transport.take(sub)?.is_none()
+    }
+}
+
+test "memory drops transient-local history when its writer is removed" {
+    provide { Transport.Memory } {
+        let qos = QoS { durability: .TransientLocal, ..QoS.keep_last(2) }
+        let config = test_endpoint("/chatter", qos)
+        let removed = Transport.advertise(config)?
+        let active = Transport.advertise(config)?
+        Transport.publish(removed, [1])?
+        Transport.publish(active, [2])?
+        let before = Transport.subscribe(config)?
+        Transport.unadvertise(removed)?
+        let replacement = Transport.advertise(config)?
+        let after = Transport.subscribe(config)?
+
+        assert Transport.take(before)? == .Some([1])
+        assert Transport.take(before)? == .Some([2])
+        assert Transport.take(before)?.is_none()
+        assert Transport.take(after)? == .Some([2])
+        assert Transport.take(after)?.is_none()
+        assert (try Transport.publish(removed, [3])) is .Err(TransportError.UnknownPublisher)
+        Transport.publish(replacement, [4])?
+        assert Transport.take(after)? == .Some([4])
+        Transport.unsubscribe(after)?
+        assert (try Transport.take(after)) is .Err(TransportError.UnknownSubscription)
+    }
+}
+
+test "memory transient-local writer uses the default depth of ten for zero KeepLast depth" {
+    provide { Transport.Memory } {
+        let qos = QoS { durability: .TransientLocal, ..QoS.keep_last(0) }
+        let publisher = Transport.advertise(test_endpoint("/chatter", qos))?
+        let early = Transport.subscribe(test_endpoint("/chatter", qos))?
+        for i in 0..11 {
+            Transport.publish(publisher, [i.to_u8()])?
+        }
+        let late = Transport.subscribe(test_endpoint("/chatter", QoS { depth: 11, ..qos }))?
+        for i in 1..11 {
+            let sample: Vec<u8> = [i.to_u8()]
+            assert Transport.take(early)? == .Some(sample.clone())
+            assert Transport.take(late)? == .Some(sample)
+        }
+        assert Transport.take(early)?.is_none()
+        assert Transport.take(late)?.is_none()
     }
 }
