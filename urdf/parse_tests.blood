@@ -101,17 +101,66 @@ test "URDF normalizes literal attribute whitespace without changing character re
     assert tree.joints[0].xyz == [1.0, 2.0, 3.0]
 }
 
-test "URDF rejects mimic joints explicitly" {
-    let result = try parse("""
+test "URDF parses mimic forward references, defaults, and finite coefficients" {
+    let tree = parse("""
 <robot name="r">
-  <link name="base"/><link name="middle"/><link name="tip"/>
-  <joint name="driver" type="continuous"><parent link="base"/><child link="middle"/></joint>
+  <link name="base"/><link name="middle"/><link name="tip"/><link name="other"/>
   <joint name="follower" type="continuous">
-    <parent link="middle"/><child link="tip"/><mimic joint="driver" multiplier="-1"/>
+    <parent link="middle"/><child link="tip"/><mimic joint="driv&#101;r"/>
+  </joint>
+  <joint name="driver" type="continuous"><parent link="base"/><child link="middle"/></joint>
+  <joint name="other" type="prismatic">
+    <parent link="base"/><child link="other"/><mimic joint="driver" multiplier=" -2.5 " offset="+1e-1"/>
   </joint>
 </robot>
-""")
-    assert result is .Err(Error.UnsupportedMimic { joint }) && joint == "follower"
+""")?
+    assert tree.joints[0].mimic is .Some(defaults)
+        && defaults.joint == "driver" && defaults.multiplier == 1.0 && defaults.offset == 0.0
+    assert tree.joints[1].mimic.is_none()
+    assert tree.joints[2].mimic is .Some(coefficients)
+        && coefficients.joint == "driver" && coefficients.multiplier == -2.5 && coefficients.offset == 0.1
+}
+
+test "URDF rejects malformed mimic fields, missing sources and dependency cycles" {
+    let robot = "<robot name='r'><link name='a'/><link name='b'/><link name='c'/>"
+    let first = "<joint name='j' type='continuous'><parent link='a'/><child link='b'/>"
+    let second = "<joint name='k' type='continuous'><parent link='b'/><child link='c'/>"
+    for invalid in [
+        "<mimic/>",
+        "<mimic joint=' '/>",
+        "<mimic joint='k' multiplier=''/>",
+        "<mimic joint='k' multiplier='1 2'/>",
+        "<mimic joint='k' offset='0.5rad'/>",
+        "<mimic joint='k' multiplier='nan'/>",
+        "<mimic joint='k' offset='inf'/>",
+        "<mimic joint='k' offset='1e309'/>",
+        "<mimic joint='k'/><mimic joint='k'/>",
+    ] {
+        let result = try parse("$robot$first$invalid</joint>$second</joint></robot>")
+        assert result.is_err()
+    }
+    let missing = try parse("$robot$first<mimic joint='missing'/></joint>$second</joint></robot>")
+    assert missing is .Err(Error.UnknownMimicJoint { joint, source }) && joint == "j" && source == "missing"
+    let self_cycle = try parse("$robot$first<mimic joint='j'/></joint>$second</joint></robot>")
+    assert self_cycle is .Err(Error.MimicCycle { joint }) && joint == "j"
+    let cycle = try parse("$robot$first<mimic joint='k'/></joint>$second<mimic joint='j'/></joint></robot>")
+    assert cycle is .Err(Error.MimicCycle { .. })
+}
+
+test "URDF checks a mimic dependency chain up to its joint tree size limit" {
+    let source = "<robot name='r'><link name='base'/>"
+    for index in 0..1023 {
+        source.push("<link name='l$index'/><joint name='j$index' type='continuous'>")
+        source.push("<parent link='base'/><child link='l$index'/>")
+        if index < 1022 { source.push("<mimic joint='j${index + 1}'/>") }
+        source.push("</joint>")
+    }
+    source.push("</robot>")
+    let tree = parse(source)?
+    assert tree.joints.len() == 1023
+    let cyclic = source.replace("<child link='l1022'/>", "<child link='l1022'/><mimic joint='j0'/>")
+    let cycle = try parse(cyclic)
+    assert cycle is .Err(Error.MimicCycle { .. })
 }
 
 test "URDF rejects malformed joints, missing fields, and unsupported joint types" {

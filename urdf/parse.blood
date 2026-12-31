@@ -31,6 +31,7 @@ priv struct PendingJoint {
     child: Option<str> = .None
     origin: Option<([f64; 3], [f64; 3])> = .None
     axis: Option<[f64; 3]> = .None
+    mimic: Option<Mimic> = .None
 }
 
 priv struct Document {
@@ -43,8 +44,8 @@ priv struct Document {
 
 /// Load the kinematic subset of a UTF-8 URDF document. Visuals, dynamics,
 /// limits and other non-kinematic elements are skipped. Origins default to
-/// zero and moving axes default to +X. Mimic joints, DTDs and custom entities
-/// are rejected.
+/// zero and moving axes default to +X. Mimic dependencies must name existing
+/// joints and be acyclic. DTDs and custom entities are rejected.
 /// Limits: 1 MiB per document, 64 KiB per XML token, 16 attributes per tag,
 /// 64 nested elements, 1024 links and joints each, and 256 bytes per name.
 pub fn parse(source: str) -> Tree fails { Error } {
@@ -71,6 +72,7 @@ pub fn parse(source: str) -> Tree fails { Error } {
     let .Some(name) = document.name else { fail .Xml { at: source.len() } }
     if !document.stack.is_empty() { fail .Xml { at: source.len() } }
     let root = root_link(document.links, document.joints)?
+    let _ = mimic_order(document.joints)?
     Tree { name, root, links: document.links, joints: document.joints }
 }
 
@@ -160,7 +162,7 @@ priv fn Document.close(mut doc: Document, element: Element) fails { Error } {
     let .Some(child) = joint.child else { fail .MissingEndpoint { joint: joint.name, endpoint: "child" } }
     let (xyz, rpy) = joint.origin ?? (ZERO, ZERO)
     let axis: Option<[f64; 3]> = if joint.kind is .Fixed { .None } else { .Some(joint.axis ?? DEFAULT_AXIS) }
-    doc.joints.push(Joint { name: joint.name, kind: joint.kind, parent, child, xyz, rpy, axis })
+    doc.joints.push(Joint { name: joint.name, kind: joint.kind, parent, child, xyz, rpy, axis, mimic: joint.mimic })
 }
 
 priv fn PendingJoint.read(mut joint: PendingJoint, token: xml.Token, buf: [u8]) -> Element fails { Error } {
@@ -181,7 +183,12 @@ priv fn PendingJoint.read(mut joint: PendingJoint, token: xml.Token, buf: [u8]) 
         if !(joint.kind is .Fixed) && axis == ZERO { fail .InvalidAttribute { at, attribute: "xyz" } }
         joint.axis = .Some(axis)
     } else if std.bytes.eq(tag, "mimic") {
-        fail .UnsupportedMimic { joint: joint.name.clone() }
+        if joint.mimic.is_some() { fail .DuplicateElement { at, element: "mimic" } }
+        joint.mimic = .Some(Mimic {
+            joint: required_name(token, buf, "joint")?,
+            multiplier: scalar_attribute(token, buf, "multiplier")? ?? 1.0,
+            offset: scalar_attribute(token, buf, "offset")? ?? 0.0,
+        })
     } else {
         return .Other
     }
@@ -205,6 +212,16 @@ priv fn vector_attribute(token: xml.Token, buf: [u8], attribute: str) -> Option<
         std.Malformed { .. } => fail .InvalidAttribute { at: attr.value_start, attribute: attribute.clone() },
     }
     .Some(vector)
+}
+
+priv fn scalar_attribute(token: xml.Token, buf: [u8], attribute: str) -> Option<f64> fails { Error } {
+    let .Some(attr) = token.attr_qualified(buf, attribute) else { return .None }
+    let value = attribute_value(attr.raw_value(buf)).trim()
+    let number = std.num.parse_f64(value) catch {
+        std.Malformed { .. } => fail .InvalidAttribute { at: attr.value_start, attribute: attribute.clone() },
+    }
+    if !number.is_finite() { fail .InvalidAttribute { at: attr.value_start, attribute: attribute.clone() } }
+    .Some(number)
 }
 
 priv fn xml_space(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' }

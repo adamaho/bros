@@ -350,9 +350,9 @@ To inspect the robot's frames, pass the URDF string to
 [`bros.urdf.parse`](urdf/parse.blood). The returned tree provides
 [`fixed_transforms(stamp)` and `moving_transforms(joint_state)`](urdf/kinematics.blood).
 The latter uses the `JointState` timestamp and returns parent-to-child
-transforms for the named moving joints. These methods calculate transforms
-without publishing them. The loader supports fixed, continuous, revolute
-and prismatic joints. It rejects mimic joints and skips visuals, dynamics
+transforms for the named moving joints and their [mimic followers](robot_state_publisher.md#mimic-joints).
+These methods calculate transforms without publishing them. The loader supports
+fixed, continuous, revolute and prismatic joints and skips visuals, dynamics
 and limits.
 
 `burger_sim --urdf` writes the simulator's robot description to stdout.

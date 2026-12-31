@@ -8,6 +8,13 @@ pub enum JointKind {
     Prismatic
 }
 
+/// Position is the named joint's position times `multiplier`, plus `offset`.
+pub struct Mimic {
+    pub joint: str
+    pub multiplier: f64 = 1.0
+    pub offset: f64 = 0.0
+}
+
 pub struct Joint {
     pub name: str
     pub kind: JointKind
@@ -20,6 +27,7 @@ pub struct Joint {
     /// Axis in the joint frame. Fixed joints have none. Moving axes retain
     /// their supplied components without normalization.
     pub axis: Option<[f64; 3]>
+    pub mimic: Option<Mimic> = .None
 }
 
 pub struct Tree {
@@ -40,7 +48,8 @@ pub enum Error {
     MissingEndpoint { joint: str, endpoint: str }
     DuplicateElement { at: u64, element: str }
     UnsupportedJoint { joint: str, kind: str }
-    UnsupportedMimic { joint: str }
+    UnknownMimicJoint { joint: str, source: str }
+    MimicCycle { joint: str }
     DuplicateLink { name: str }
     DuplicateJoint { name: str }
     UnknownLink { joint: str, link: str }
@@ -92,4 +101,48 @@ priv fn root_link(links: Vec<str>, joints: Vec<Joint>) -> str fails { Error } {
     }
     if root == missing { fail .Disconnected }
     links[root].clone()
+}
+
+priv fn mimic_order(joints: Vec<Joint>) -> Vec<u64> fails { Error } {
+    let followers: Vec<u64> = []
+    for index in 0..joints.len() {
+        if joints[index].mimic.is_some() { followers.push(index) }
+    }
+    if followers.is_empty() { return [] }
+
+    let indices = Map.with_capacity<str, u64>(joints.len())
+    for index in 0..joints.len() {
+        indices.insert(joints[index].name.clone(), index)
+    }
+    let missing = joints.len()
+    let sources = Vec.filled(missing, missing)
+    for index in followers {
+        let joint = joints[index]
+        let .Some(mimic) = joint.mimic else { continue }
+        let .Some(source) = indices.lookup(mimic.joint) else {
+            fail .UnknownMimicJoint { joint: joint.name.clone(), source: mimic.joint.clone() }
+        }
+        sources[index] = source
+    }
+
+    // The mimic graph is separate from the link tree; each follower has one
+    // source. Walk each edge at most once and emit sources before followers.
+    let visited = Vec.filled(missing, missing)
+    let path: Vec<u64> = []
+    let ordered = Vec.with_capacity<u64>(followers.len())
+    for start in followers {
+        if visited[start] != missing { continue }
+        let at = start
+        while sources[at] != missing && visited[at] == missing {
+            visited[at] = start
+            path.push(at)
+            at = sources[at]
+        }
+        if visited[at] == start { fail .MimicCycle { joint: joints[at].name.clone() } }
+        loop {
+            let index = path.pop() catch { NotFound => break }
+            ordered.push(index)
+        }
+    }
+    ordered
 }

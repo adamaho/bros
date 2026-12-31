@@ -204,3 +204,55 @@ test "robot state publisher ignores changing unknown names and observes jumps on
         assert rsp.last_publish_ns.len() == joint_count
     }
 }
+
+test "robot state publisher emits mimic poses on TF and gates only explicitly sampled names" {
+    provide { bros.Transport.Memory } {
+        let tree = bros.urdf.parse("""
+<robot name="mimic">
+  <link name="base"/><link name="motor"/><link name="finger"/>
+  <joint name="motor" type="continuous"><parent link="base"/><child link="motor"/></joint>
+  <joint name="finger" type="prismatic">
+    <parent link="base"/><child link="finger"/><mimic joint="motor" multiplier="-2" offset="0.5"/>
+  </joint>
+</robot>
+""")?
+        let node = bros.Node.new("robot_state_publisher", "/")?
+        let zero = bros.builtin_interfaces.msg.Time { sec: 0, nanosec: 0 }
+        let rsp = RobotStatePublisher.new(node, move tree, Options { frame_prefix: "robot/" }, zero)?
+        defer rsp.destroy()?
+        let joints = node.create_publisher<bros.sensor_msgs.msg.JointState>("joint_states", bros.QoS.sensor_data())?
+        defer joints.destroy()?
+        let moving = node.create_subscription<bros.tf2_msgs.msg.TFMessage>("/tf", bros.QoS.keep_last(10))?
+        defer moving.destroy()?
+        let sample = bros.sensor_msgs.msg.JointState {
+            header: bros.std_msgs.msg.Header {
+                stamp: bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 },
+                frame_id: "",
+            },
+            name: ["motor"],
+            position: [0.75],
+            velocity: [],
+            effort: [],
+        }
+        joints.publish(sample)?
+        assert rsp.poll(1_000_000_000)?
+        let .Some(derived) = moving.take()? else { assert false; return }
+        assert derived.transforms.len() == 2
+        let finger = derived.transforms[0]
+        assert finger.header.frame_id == "robot/base" && finger.child_frame_id == "robot/finger"
+        assert finger.header.stamp.sec == 1 && finger.header.stamp.nanosec == 0
+        assert finger.transform.translation.x == -1.0
+
+        sample.header.stamp.nanosec = 1
+        joints.publish(sample)?
+        assert !rsp.poll(1_000_000_001)?
+        assert moving.take()?.is_none()
+        joints.publish(bros.sensor_msgs.msg.JointState {
+            name: ["finger"], position: [0.25], ..sample.clone()
+        })?
+        assert rsp.poll(1_000_000_001)?
+        let .Some(explicit) = moving.take()? else { assert false; return }
+        assert explicit.transforms.len() == 1 && explicit.transforms[0].child_frame_id == "robot/finger"
+        assert explicit.transforms[0].transform.translation.x == 0.25
+    }
+}

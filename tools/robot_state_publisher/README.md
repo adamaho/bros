@@ -16,10 +16,10 @@ drive `/tf`; moving transforms keep the input stamp and use the library's
 default 20 Hz gate. Use current stamps for live joint states. Press Ctrl+C
 to stop.
 
-Use a URDF with fixed, continuous, revolute, or prismatic joints. Expand
-xacro before starting the command. The kinematics parser does not support
-mimic joints. The file is loaded once, and the command uses wall-clock time
-with no ROS parameter services or simulated time.
+Use a URDF with fixed, continuous, revolute, or prismatic joints, including
+[mimic joints](../../robot_state_publisher.md#mimic-joints). Expand xacro before
+starting the command. The file is loaded once, and the command uses wall-clock
+time with no ROS parameter services or simulated time.
 
 The executable uses DDS over UDPv4 loopback in `ROS_DOMAIN_ID` (default `0`).
 It binds participant slot `2` and talks to peers in slots `0` and `1`. Run

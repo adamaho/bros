@@ -115,3 +115,62 @@ test "URDF forward kinematics normalize joint axes at both floating point extrem
         assert_kinematic_point(pose.translation(), [1.0, -1.0, 0.0])
     }
 }
+
+test "URDF mimic kinematics resolve chains independently of names and honor explicit sample positions" {
+    let tree = parse("""
+<robot name="mimic">
+  <link name="base"/><link name="driver"/><link name="middle"/><link name="slide"/><link name="mount"/>
+  <joint name="a_slide" type="prismatic">
+    <parent link="base"/><child link="slide"/>
+    <origin xyz="1 2 3"/><axis xyz="0 1 0"/><mimic joint="z_middle" multiplier="-3" offset="0.25"/>
+  </joint>
+  <joint name="z_middle" type="continuous">
+    <parent link="base"/><child link="middle"/><axis xyz="0 0 1"/>
+    <mimic joint="driver" multiplier="-2" offset="0.5"/>
+  </joint>
+  <joint name="driver" type="continuous"><parent link="base"/><child link="driver"/></joint>
+  <joint name="mount" type="fixed">
+    <parent link="base"/><child link="mount"/><mimic joint="driver"/>
+  </joint>
+</robot>
+""")?
+    let stamp = bros.builtin_interfaces.msg.Time { sec: 7, nanosec: 32 }
+    let state = bros.sensor_msgs.msg.JointState {
+        header: bros.std_msgs.msg.Header { stamp, frame_id: "" },
+        name: ["driver"],
+        position: [0.75],
+        velocity: [],
+        effort: [],
+    }
+    let derived = tree.moving_transforms(state)?
+    assert derived.len() == 3
+    assert derived[0].child_frame_id == "slide" && derived[1].child_frame_id == "driver"
+    assert derived[2].child_frame_id == "middle"
+    let slide = derived[0].transform.translation
+    assert_kinematic_point([slide.x, slide.y, slide.z], [1.0, 5.25, 3.0])
+    assert (derived[2].transform.rotation.z - std.f64.sin(-0.5)).abs() < 1e-12
+    assert derived[0].header.stamp.sec == 7 && derived[0].header.stamp.nanosec == 32
+    let fixed = tree.fixed_transforms(stamp)?
+    assert fixed.len() == 1 && fixed[0].child_frame_id == "mount"
+
+    let explicit = tree.moving_transforms(bros.sensor_msgs.msg.JointState {
+        name: ["z_middle", "z_middle"], position: [0.5, 0.75], ..state.clone()
+    })?
+    assert explicit.len() == 2
+    assert explicit[0].child_frame_id == "slide" && explicit[1].child_frame_id == "middle"
+    assert (explicit[0].transform.translation.y - 0.75).abs() < 1e-12
+    assert (explicit[1].transform.rotation.z - std.f64.sin(0.25)).abs() < 1e-12
+    assert tree.moving_transforms(bros.sensor_msgs.msg.JointState {
+        name: ["unknown"], position: [0.0], ..state.clone()
+    })?.is_empty()
+    let rejected = try {
+        let _ = tree.moving_transforms(bros.sensor_msgs.msg.JointState {
+            position: [1e308], ..state.clone()
+        })?
+        false
+    } catch {
+        KinematicsError.InvalidPosition => true,
+        _ => ?,
+    }
+    assert rejected
+}
