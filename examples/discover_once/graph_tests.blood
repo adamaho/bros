@@ -40,30 +40,38 @@ test "graph writer advertises the stock DDS name and QoS and carries an endpoint
     assert beat.first_sn == 1 && beat.last_sn == 1 && beat.count == 7
 }
 
-test "graph publication and snapshot require cumulative ACKs from their respective readers" {
+test "graph publication and snapshot each require a send before accepting a cumulative ACK" {
     let local: [u8; 12] = [1; 12]
     let remote: [u8; 12] = [2; 12]
     let reader = GraphReader { entity: [0, 0, 2, 4], port: 7411 }
     let state = GraphPeer {
         subscriptions: bros.rtps.ReaderState.new(), reader: .Some(reader),
-        publication_acked: false, snapshot_acked: false,
+        publication: .Pending, snapshot: .Pending,
     }
     let ack = bros.rtps.AckNack {
         reader_id: PUBLICATIONS_READER, writer_id: PUBLICATIONS_WRITER,
         reader_sn_state: bros.rtps.SequenceNumberSet.new(2, [])?, count: 1, final_flag: true,
     }
     let publication_reply = publication_ack(remote, local, ack)
-    assert (read_graph_packet(mut state, publication_reply, local, [3; 12])?).is_none()
-    assert !state.publication_acked
     assert (read_graph_packet(mut state, publication_reply, local, remote)?).is_none()
-    assert state.publication_acked && !state.snapshot_acked
+    assert state.publication is .Pending
+
+    state.publication = .Sent
+    assert (read_graph_packet(mut state, publication_reply, local, [3; 12])?).is_none()
+    assert state.publication is .Sent
+    assert (read_graph_packet(mut state, publication_reply, local, remote)?).is_none()
+    assert state.publication is .Acked
 
     ack.reader_id = reader.entity
     ack.writer_id = GRAPH_WRITER
+    let snapshot_reply = publication_ack(remote, local, ack)
+    assert (read_graph_packet(mut state, snapshot_reply, local, remote)?).is_none()
+    assert state.snapshot is .Pending
+
+    state.snapshot = .Sent
     ack.reader_sn_state = bros.rtps.SequenceNumberSet.new(1, [1])?
     assert (read_graph_packet(mut state, publication_ack(remote, local, ack), local, remote)?).is_none()
-    assert !state.snapshot_acked
-    ack.reader_sn_state = bros.rtps.SequenceNumberSet.new(2, [])?
-    assert (read_graph_packet(mut state, publication_ack(remote, local, ack), local, remote)?).is_none()
-    assert state.snapshot_acked
+    assert state.snapshot is .Sent
+    assert (read_graph_packet(mut state, snapshot_reply, local, remote)?).is_none()
+    assert state.snapshot is .Acked
 }

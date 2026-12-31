@@ -15,11 +15,14 @@ priv struct GraphReader {
     port: u16
 }
 
+@derive(Copy)
+priv enum GraphDelivery { Pending, Sent, Acked }
+
 priv struct GraphPeer {
     subscriptions: bros.rtps.ReaderState
     reader: Option<GraphReader>
-    publication_acked: bool
-    snapshot_acked: bool
+    publication: GraphDelivery
+    snapshot: GraphDelivery
 }
 
 priv fn graph_snapshot(guid: [u8; 16]) -> Vec<u8> fails { std.Malformed, std.Overflow } {
@@ -71,8 +74,8 @@ priv fn read_graph_packet(mut state: GraphPeer, raw: [u8], local: [u8; 12], remo
     let updated = GraphPeer {
         subscriptions: state.subscriptions,
         reader: state.reader,
-        publication_acked: state.publication_acked,
-        snapshot_acked: state.snapshot_acked,
+        publication: state.publication,
+        snapshot: state.snapshot,
     }
     let addressed_to_us = true
     let from_peer = true
@@ -93,11 +96,12 @@ priv fn read_graph_packet(mut state: GraphPeer, raw: [u8], local: [u8; 12], remo
         if sub.id == bros.rtps.ACKNACK {
             let ack = bros.rtps.parse_acknack(sub)?
             if !graph_acknowledges_sample(ack) { continue }
-            if ack.reader_id == PUBLICATIONS_READER && ack.writer_id == PUBLICATIONS_WRITER {
-                updated.publication_acked = true
+            if updated.publication is .Sent && ack.reader_id == PUBLICATIONS_READER && ack.writer_id == PUBLICATIONS_WRITER {
+                updated.publication = .Acked
             }
-            if updated.reader is .Some(reader) && ack.reader_id == reader.entity && ack.writer_id == GRAPH_WRITER {
-                updated.snapshot_acked = true
+            if updated.snapshot is .Sent && updated.reader is .Some(reader)
+                && ack.reader_id == reader.entity && ack.writer_id == GRAPH_WRITER {
+                updated.snapshot = .Acked
             }
             continue
         }
@@ -164,7 +168,7 @@ priv fn publish_graph() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.s
     let remote: Option<[u8; 12]> = .None
     let state = GraphPeer {
         subscriptions: bros.rtps.ReaderState.new(), reader: .None,
-        publication_acked: false, snapshot_acked: false,
+        publication: .Pending, snapshot: .Pending,
     }
     let timer = std.time.Timer.start()
     let next_announcement: u64 = 0
@@ -174,11 +178,13 @@ priv fn publish_graph() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.s
         if elapsed >= next_announcement {
             bros.udp.send(discovery_fd, peer, bros.rtps.encode_spdp_packet(own, sequence)?)?
             if remote is .Some(prefix) {
-                if !state.publication_acked {
+                if !(state.publication is .Acked) {
                     bros.udp.send(discovery_fd, peer, send_publication_packet(local, prefix, publication, sequence.to_i32())?)?
-                } else if !state.snapshot_acked && state.reader is .Some(reader) {
+                    state.publication = .Sent
+                } else if !(state.snapshot is .Acked) && state.reader is .Some(reader) {
                     let address = std.sys.SocketAddr.localhost(reader.port)
                     bros.udp.send(user_fd, address, graph_snapshot_packet(local, prefix, reader, snapshot, sequence.to_i32())?)?
+                    state.snapshot = .Sent
                 }
             }
             sequence += 1
@@ -201,9 +207,9 @@ priv fn publish_graph() needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.s
             std.sys.Clock.sleep(std.time.millis(10))
         }
     }
-    if !state.snapshot_acked {
+    if !(state.snapshot is .Acked) {
         let waiting = if state.reader.is_none() { "matching ROS graph reader" }
-            else if !state.publication_acked { "SEDP publication ACK" } else { "ROS graph snapshot ACK" }
+            else if !(state.publication is .Acked) { "SEDP publication ACK" } else { "ROS graph snapshot ACK" }
         fail std.sys.IoError { kind: .TimedOut, path: "waiting for $waiting from ${peer.text()}" }
     }
     std.sys.Stdio.write_out("ROS graph: published /$GRAPH_NODE_NAME\n")?
