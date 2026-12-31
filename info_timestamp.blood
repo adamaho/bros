@@ -1,0 +1,52 @@
+namespace bros.rtps
+
+// OMG DDSI-RTPS 2.5 InfoTimestamp submessage.
+pub const INFO_TS: u8 = 0x09
+priv const INFO_TS_INVALIDATE: u8 = 0x02
+priv const INFO_TS_BODY_SIZE: u64 = 8
+priv const NS_PER_SECOND: i64 = 1_000_000_000
+
+/// Encodes INFO_TS, or clears the receiver's timestamp when given None.
+/// Fails if the floor seconds do not fit in a signed 32-bit wire field.
+pub fn encode_info_timestamp(timestamp_ns: Option<i64>, little: bool) -> Vec<u8> fails { std.Overflow } {
+    let .Some(ns) = timestamp_ns else {
+        let out = std.bytes.Bytes.with_capacity(4)
+        push_control_header(mut out, INFO_TS, INFO_TS_INVALIDATE, 0, little)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let seconds = ns / NS_PER_SECOND
+    let nanos = ns % NS_PER_SECOND
+    if nanos < 0 {
+        seconds -= 1
+        nanos += NS_PER_SECOND
+    }
+    if seconds < std.i32.MIN.to_i64() || seconds > std.i32.MAX.to_i64() {
+        fail std.Overflow {}
+    }
+
+    let fraction = (nanos.to_u64() << 32) / NS_PER_SECOND.to_u64()
+    let out = std.bytes.Bytes.with_capacity(4 + INFO_TS_BODY_SIZE)
+    push_control_header(mut out, INFO_TS, 0, INFO_TS_BODY_SIZE, little)
+    push_word(mut out, seconds.to_u32(), little)
+    push_word(mut out, fraction.to_u32(), little)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes INFO_TS to the nearest nanosecond, or returns None for invalidation.
+/// Error offsets are relative to the body.
+pub fn decode_info_timestamp(sub: Submessage) -> Option<i64> fails { std.Malformed } {
+    if sub.id != INFO_TS { fail std.Malformed { at: 0 } }
+    let body = sub.body
+    if (sub.flags & INFO_TS_INVALIDATE) != 0 {
+        if !body.is_empty() { fail std.Malformed { at: 0 } }
+        return .None
+    }
+    if body.len() != INFO_TS_BODY_SIZE {
+        fail std.Malformed { at: std.num.min(body.len(), INFO_TS_BODY_SIZE) }
+    }
+    let little = (sub.flags & 1) != 0
+    let seconds = read_u32(body, 0, little).to_i32().to_i64()
+    let fraction = read_u32(body, 4, little).to_i64()
+    let nanos = (fraction * NS_PER_SECOND + (1 << 31)) >> 32
+    .Some(seconds * NS_PER_SECOND + nanos)
+}
