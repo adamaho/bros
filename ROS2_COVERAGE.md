@@ -43,8 +43,10 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   1% wheel scale errors prevented completion in both directions. Integrating
   ideal IMU angular velocity while retaining wheel translation restored
   agreement with maps rebuilt from those same scans at simulator poses,
-  but both runs reached the 1,200-tick limit. This measures pose error
-  and map consistency in one room; unobserved cells remain untested.
+  but both runs reached the 1,200-tick limit. With the optional pivot
+  check, both biased cases reached a frontier in 316 ticks. This check
+  assumes separate turns and straight segments; it can mistake a very tight
+  moving arc for a pivot. These results cover one room and ideal gyro data.
 
 - **Stock wire:** Blood exchanged `NavSatFix` and `BatteryState` in both
   directions with Lyrical, including NaN measurements. The
