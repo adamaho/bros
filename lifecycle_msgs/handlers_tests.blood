@@ -9,6 +9,42 @@ priv layer TransitionCallbacks.ConfigureOutcome(configure: CallbackOutcome, reco
     }
 }
 
+priv service CapturedTransitions {
+    fn events() -> Vec<bros.lifecycle_msgs.msg.TransitionEvent>
+}
+
+priv layer CaptureTransitions(configure: CallbackOutcome, recovery: CallbackOutcome):
+    TransitionObserver, TransitionCallbacks, CapturedTransitions {
+    let records: std.sync.Shared<std.sync.Mutex<Vec<bros.lifecycle_msgs.msg.TransitionEvent>>> =
+        std.sync.Shared.new_mutex([])
+
+    fn observe(edge: Transition) {
+        let stamp = bros.builtin_interfaces.msg.Time { sec: 1, nanosec: 0 }
+        let event = bros.lifecycle_msgs.msg.TransitionEvent.from_transition(edge, stamp)
+        std.sync.Shared.with_mutex(records, |mut events: Vec<bros.lifecycle_msgs.msg.TransitionEvent>| {
+            events.push(move event)
+        })
+    }
+
+    fn run(state: State, previous: State) -> CallbackOutcome {
+        assert previous == .Unconfigured
+        std.sync.Shared.with_mutex(records, |mut events: Vec<bros.lifecycle_msgs.msg.TransitionEvent>| {
+            let expected_count: u64 = if state == .ErrorProcessing { 2 } else { 1 }
+            assert events.len() == expected_count
+            assert events[expected_count - 1].goal_state.id == state.to_u8()
+        })
+        if state == .ErrorProcessing { return recovery }
+        assert state == .Configuring
+        configure
+    }
+
+    fn events() -> Vec<bros.lifecycle_msgs.msg.TransitionEvent> {
+        std.sync.Shared.with_mutex(records, |mut events: Vec<bros.lifecycle_msgs.msg.TransitionEvent>| {
+            events.clone()
+        })
+    }
+}
+
 test "ChangeState prioritizes a label and resolves shutdown for the current state" {
     provide { TransitionCallbacks.Noop } {
         let machine = StateMachine.new()
@@ -30,32 +66,75 @@ test "ChangeState prioritizes a label and resolves shutdown for the current stat
 }
 
 test "ChangeState rejects invalid requests without starting or finishing a transition" {
-    provide { TransitionCallbacks.Noop } {
+    provide { CaptureTransitions(.Success, .Success) } {
         let machine = StateMachine.new()
         let invalid_ids: [u8; 5] = [0, 3, 8, 10, 255]
         for id in invalid_ids {
             let invalid = bros.lifecycle_msgs.srv.ChangeStateRequest {
                 transition: bros.lifecycle_msgs.msg.Transition { id },
             }
-            assert !machine.handle_change_state(invalid).success
+            assert !machine.handle_change_state_observed(invalid).success
             assert machine.state() == .Unconfigured
             assert machine.callback_previous_state().is_none()
         }
         let unknown_label = bros.lifecycle_msgs.srv.ChangeStateRequest {
             transition: bros.lifecycle_msgs.msg.Transition { id: 1, label: "invalid" },
         }
-        assert !machine.handle_change_state(unknown_label).success
+        assert !machine.handle_change_state_observed(unknown_label).success
         assert machine.state() == .Unconfigured
 
         machine.start(1)?
         let private_edge = bros.lifecycle_msgs.srv.ChangeStateRequest {
             transition: bros.lifecycle_msgs.msg.Transition { id: 10, label: "transition_success" },
         }
-        assert !machine.handle_change_state(private_edge).success
+        assert !machine.handle_change_state_observed(private_edge).success
         let response = machine.handle_get_state(bros.lifecycle_msgs.srv.GetStateRequest {})
         assert response.current_state.id == bros.lifecycle_msgs.msg.TRANSITION_STATE_CONFIGURING
         assert response.current_state.label == "configuring"
         assert machine.callback_previous_state() == .Some(.Unconfigured)
+        assert CapturedTransitions.events().is_empty()
+    }
+}
+
+test "observed ChangeState reports the label-selected edge and the callback success edge" {
+    provide { CaptureTransitions(.Success, .Success) } {
+        let machine = StateMachine.new()
+        let request = bros.lifecycle_msgs.srv.ChangeStateRequest {
+            transition: bros.lifecycle_msgs.msg.Transition { id: 5, label: "configure" },
+        }
+        assert machine.handle_change_state_observed(request).success
+        let events = CapturedTransitions.events()
+        assert events.len() == 2
+        assert events[0].transition.id == 1 && events[0].transition.label == "configure"
+        assert events[0].start_state.id == State.Unconfigured.to_u8()
+        assert events[0].goal_state.id == State.Configuring.to_u8()
+        assert events[1].transition.id == 10 && events[1].transition.label == "transition_success"
+        assert events[1].start_state.id == State.Configuring.to_u8()
+        assert events[1].goal_state.id == State.Inactive.to_u8()
+    }
+}
+
+test "observed ChangeState reports failure and error recovery in callback order" {
+    let machine = StateMachine.new()
+    let request = bros.lifecycle_msgs.srv.ChangeStateRequest {
+        transition: bros.lifecycle_msgs.msg.Transition { id: 1 },
+    }
+    provide { CaptureTransitions(.Failure, .Success) } {
+        assert !machine.handle_change_state_observed(request).success
+        let events = CapturedTransitions.events()
+        assert events.len() == 2
+        assert events[0].transition.id == 1 && events[1].transition.id == 11
+        assert events[1].goal_state.id == State.Unconfigured.to_u8()
+    }
+    provide { CaptureTransitions(.Error, .Failure) } {
+        assert !machine.handle_change_state_observed(request).success
+        let events = CapturedTransitions.events()
+        assert events.len() == 3
+        assert events[0].transition.id == 1 && events[1].transition.id == 12 && events[2].transition.id == 61
+        assert events[1].goal_state.id == State.ErrorProcessing.to_u8()
+        assert events[2].start_state.id == State.ErrorProcessing.to_u8()
+        assert events[2].goal_state.id == State.Finalized.to_u8()
+        assert machine.state() == .Finalized
     }
 }
 

@@ -50,11 +50,32 @@ pub layer TransitionCallbacks.Noop: TransitionCallbacks {
     fn run(_state: State, _previous: State) -> CallbackOutcome { .Success }
 }
 
+/// Observe each applied edge synchronously, after the state changes and before
+/// dispatching any callback in the new state. The edge can be converted to a
+/// `bros.lifecycle_msgs.msg.TransitionEvent` using the publisher's clock.
+pub service TransitionObserver {
+    fn observe(edge: Transition)
+}
+
+pub layer TransitionObserver.Noop: TransitionObserver {
+    fn observe(_edge: Transition) {}
+}
+
 /// A nonempty label takes precedence over the ID. An invalid request leaves the
 /// machine unchanged. The response reports the original callback's success,
 /// even when the error callback successfully recovers the machine.
 pub fn StateMachine.handle_change_state(mut machine: StateMachine, request: bros.lifecycle_msgs.srv.ChangeStateRequest)
     -> bros.lifecycle_msgs.srv.ChangeStateResponse needs { TransitionCallbacks } {
+    provide { TransitionObserver.Noop } {
+        machine.handle_change_state_observed(request)
+    }
+}
+
+/// Handle a change-state request and report every applied edge in order,
+/// including callback outcomes and error recovery. Invalid requests report no edges.
+pub fn StateMachine.handle_change_state_observed(mut machine: StateMachine,
+    request: bros.lifecycle_msgs.srv.ChangeStateRequest)
+    -> bros.lifecycle_msgs.srv.ChangeStateResponse needs { TransitionCallbacks, TransitionObserver } {
     let failed = bros.lifecycle_msgs.srv.ChangeStateResponse { success: false }
     let previous = machine.state()
     let started = try {
@@ -64,15 +85,16 @@ pub fn StateMachine.handle_change_state(mut machine: StateMachine, request: bros
             machine.start_by_label(request.transition.label)?
         }
     }
-    if started.is_err() { return failed }
+    let .Ok(start_edge) = started else { return failed }
+    TransitionObserver.observe(start_edge)
 
     let outcome = TransitionCallbacks.run(machine.state(), previous)
-    let finished = try machine.finish(outcome)
-    if finished.is_err() { return failed }
+    let .Ok(finish_edge) = try machine.finish(outcome) else { return failed }
+    TransitionObserver.observe(finish_edge)
     if machine.state() == .ErrorProcessing {
         let recovery = TransitionCallbacks.run(machine.state(), previous)
-        let recovered = try machine.finish(recovery)
-        if recovered.is_err() { return failed }
+        let .Ok(recovery_edge) = try machine.finish(recovery) else { return failed }
+        TransitionObserver.observe(recovery_edge)
     }
     bros.lifecycle_msgs.srv.ChangeStateResponse { success: outcome is .Success }
 }
