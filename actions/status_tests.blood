@@ -1,0 +1,55 @@
+namespace bros.actions
+
+test "late action status subscribers receive only the latest typed registry snapshot" {
+    provide { bros.Transport.Memory } {
+        let server = bros.Node.new("server", "/robot")?
+        let client = bros.Node.new("client", "/")?
+        let publisher = create_status_publisher(server, "move")?
+        defer publisher.destroy()?
+
+        let registry = GoalRegistry.new()
+        let empty = registry.status_snapshot()
+        assert empty.status_list.is_empty()
+        publisher.publish(empty)?
+        let first = GoalInfo {
+            goal_id: [7; 16],
+            stamp: bros.builtin_interfaces.msg.Time { sec: 5, nanosec: 10 },
+        }
+        let second = GoalInfo {
+            goal_id: [2; 16],
+            stamp: bros.builtin_interfaces.msg.Time { sec: -1, nanosec: 900_000_000 },
+        }
+        registry.accept(first)?
+        registry.accept(second)?
+        registry.transition(second.goal_id, .Execute)?
+        registry.transition(second.goal_id, .Succeed)?
+        publisher.publish(registry.status_snapshot())?
+
+        let topic = "/robot/move/_action/status"
+        // Request more than one sample so the reader cannot hide extra writer history.
+        let qos = bros.QoS { durability: .TransientLocal, ..bros.QoS.default() }
+        let late = client.create_subscription<bros.action_msgs.msg.GoalStatusArray>(topic, qos)?
+        defer late.destroy()?
+        let volatile = client.create_subscription<bros.action_msgs.msg.GoalStatusArray>(topic, bros.QoS.default())?
+        defer volatile.destroy()?
+        let .Some(snapshot) = late.take()? else { fail std.NotFound {} }
+        assert snapshot.status_list.len() == 2
+        let accepted = snapshot.status_list[0]
+        assert accepted.status == 1
+        assert accepted.goal_info.goal_id.uuid == first.goal_id
+        assert accepted.goal_info.stamp.sec == first.stamp.sec
+        assert accepted.goal_info.stamp.nanosec == first.stamp.nanosec
+        let succeeded = snapshot.status_list[1]
+        assert succeeded.status == 4
+        assert succeeded.goal_info.goal_id.uuid == second.goal_id
+        assert succeeded.goal_info.stamp.sec == second.stamp.sec
+        assert succeeded.goal_info.stamp.nanosec == second.stamp.nanosec
+        assert late.take()?.is_none()
+        assert volatile.take()?.is_none()
+
+        registry.transition(first.goal_id, .Execute)?
+        publisher.publish(registry.status_snapshot())?
+        assert late.take()? is .Some(live) && live.status_list[0].status == 2
+        assert volatile.take()? is .Some(live) && live.status_list[0].status == 2
+    }
+}
