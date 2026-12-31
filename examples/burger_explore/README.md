@@ -252,3 +252,45 @@ scores include three scans the stalled runs never reached; each score uses
 the true-pose replay of that run's own scans. Raw and bias-subtraction-only
 controls hit `TickLimit` in every case. All runs stopped at zero twist. The
 original stress command exited 1; the feedback command exited 0.
+
+### Held-out translation feedback
+
+```sh
+blood run burger_explore.main -- --drift-benchmark --imu-calibration-held-out
+```
+
+Both controllers use wheel-assisted yaw. The benchmark crosses four new
+left/right encoder scale pairs with two obstacle placements and independent
+stationary calibration seeds 101, 2027, and 8191. The motion noise seed is
+fixed at 541 to isolate startup-noise effects. The original obstacle spans
+x = [0.19, 0.22] and y = [−0.02, 0.02] m; the moved obstacle spans
+x = [−0.36, −0.33] and y = [0.24, 0.28] m. Both are outside the 0.17 m
+surveyed spawn pad. The experiment uses the controller and safety thresholds
+from the original stress comparison without tuning on these cases.
+
+| Left/right error | Original placement: original / feedback completed | Moved obstacle: original / feedback completed |
+| --- | ---: | ---: |
+| +0.5% / +1.5% | 0/3 / 3/3 | 0/3 / 0/3 |
+| −0.5% / −1.5% | 2/3 / 2/3 | 0/3 / 0/3 |
+| +3.0% / −1.0% | 0/3 / 3/3 | 0/3 / 0/3 |
+| −1.0% / +3.0% | 0/3 / 3/3 | 0/3 / 0/3 |
+
+With the original placement, feedback recovered all nine positive-mean
+cases: the original controller reached the 1,200-tick limit with only the
+startup scan, while feedback reached one frontier in 375–657 ticks with 11
+scans. For −0.5% / −1.5%, both controllers reached the tick limit with 10
+scans at stationary seed 8191; the other two seeds completed in 657 and
+959 ticks. With the moved obstacle, all 12 feedback trials stopped at
+`UnsafeMotion` after 265–338 ticks and 16 scans with no frontiers reached.
+`UnsafeMotion` is the estimated map's motion-clearance check rejecting a step
+before the drive executes it. The original controller had nine `TickLimit`
+and three `UnsafeMotion` outcomes on this placement. No trial reported
+`CollisionVeto`. All 48 trials ended with zero simulated forward speed and
+yaw rate. The benchmark exits 1 because some feedback runs did not complete.
+
+Completion does not imply accurate mapping: even the completed feedback runs
+had occupied-cell IoU of 0.346–0.933 against their own true-pose scan replays.
+These are deterministic trials in one simulated room with a single obstacle,
+constant wheel scale errors, one motion noise stream, and three startup noise
+streams. They measure neither general exploration reliability nor physical
+stopping or collision clearance on hardware.

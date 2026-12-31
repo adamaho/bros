@@ -20,6 +20,18 @@ priv const STRESS_CALIBRATIONS: [WheelCalibration; 2] = [
 ]
 priv const STRESS_MOTION_SEEDS: [u64; 3] = [137, GYRO_SEED, 1729]
 
+priv const HELD_OUT_CALIBRATIONS: [WheelCalibration; 4] = [
+    WheelCalibration { left: 1.005, right: 1.015 },
+    WheelCalibration { left: 0.995, right: 0.985 },
+    WheelCalibration { left: 1.03, right: 0.99 },
+    WheelCalibration { left: 0.99, right: 1.03 },
+]
+priv const HELD_OUT_OBSTACLES: [bros.sim.RoomObstacle; 2] = [
+    OBSTACLE,
+    bros.sim.RoomObstacle { left: -0.36, right: -0.33, bottom: 0.24, top: 0.28 },
+]
+priv const HELD_OUT_STATIONARY_SEEDS: [u64; 3] = [101, 2027, 8191]
+
 @derive(Copy)
 priv enum BenchmarkImu {
     Off
@@ -199,12 +211,38 @@ priv fn imu_calibration_stress_feedback_benchmark() -> u8 needs { std.sys.Stdio 
     if passed { 0 } else { 1 }
 }
 
+priv fn imu_calibration_held_out_benchmark() -> u8 needs { std.sys.Stdio } {
+    try {
+        let passed = true
+        for obstacle in HELD_OUT_OBSTACLES {
+            for seed in HELD_OUT_STATIONARY_SEEDS {
+                let fixture = ExploreFixture { obstacle, stationary_seed: seed }
+                std.sys.Stdio.write_out("Held out: obstacle x=[${obstacle.left}, ${obstacle.right}], y=[${obstacle.bottom}, ${obstacle.top}]; stationary seed $seed\n")?
+                for calibration in HELD_OUT_CALIBRATIONS {
+                    let nominal_ok = report_calibration(calibration, .Noisy, .WheelAssisted,
+                        "wheel-assisted + original controller", GYRO_SEED, .Nominal, fixture, false)
+                    let feedback_ok = report_calibration(calibration, .Noisy, .WheelAssisted,
+                        "wheel-assisted + translation feedback", GYRO_SEED, .MeasuredTranslation, fixture)
+                    passed = passed && nominal_ok && feedback_ok
+                }
+            }
+        }
+        if passed { 0 } else { 1 }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Burger held-out benchmark: output error")
+            1
+        },
+    }
+}
+
 priv fn report_calibration(calibration: WheelCalibration, imu: BenchmarkImu, correction: GyroCorrection,
-    mode: str, motion_seed: u64 = GYRO_SEED, control: WaypointControl = .Nominal) -> bool
+    mode: str, motion_seed: u64 = GYRO_SEED, control: WaypointControl = .Nominal,
+    fixture: ExploreFixture = DEFAULT_FIXTURE, require_completion: bool = true) -> bool
     needs { std.sys.Stdio } {
     let label = drift_label(calibration, imu, motion_seed)
     try {
-        let report = run(MAX_TICKS, .Benchmark(calibration, imu), correction, motion_seed, control)?
+        let report = run(MAX_TICKS, .Benchmark(calibration, imu), correction, motion_seed, control, fixture)?
         let stopped = report.stopped.linear.x == 0.0 && report.stopped.angular.z == 0.0
         let outcome = if report.outcome is .Err(error) { "$error" } else { "completed" }
         std.sys.Stdio.write_out("Burger IMU calibration ($label, $mode): $outcome; ${report.frontiers_reached} frontiers, ${report.scans} scans, ${report.ticks} motion ticks; zero twist: $stopped\n")?
@@ -213,7 +251,7 @@ priv fn report_calibration(calibration: WheelCalibration, imu: BenchmarkImu, cor
         }
         std.sys.Stdio.write_out("  Coverage: free ${report.before.free} -> ${report.after.free} cells, occupied ${report.before.occupied} -> ${report.after.occupied} cells\n")?
         if report.drift is .Some(score) { write_drift_score(score)? }
-        stopped && (!(correction is .WheelAssisted) || report.outcome.is_ok())
+        stopped && (!require_completion || !(correction is .WheelAssisted) || report.outcome.is_ok())
     } catch {
         _ => {
             std.sys.Stdio.eprintln("Burger IMU calibration ($label, $mode): setup, stop, scoring, or output error")
