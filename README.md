@@ -59,6 +59,12 @@ timeout to `wait`. Ready indices identify the triggered guards and due
 timers. Waiting consumes guard triggers and leaves timers scheduled.
 Call `close` to release the wait set's shared guard handles.
 
+`wait_with_subscriptions` also accepts IDs from `Subscription.wait_id()`.
+Use the transport that created those subscriptions. The wait set polls
+that transport and reports ready indices without taking the samples.
+The [Burger observer](examples/burger_observer/main.blood) waits on six
+subscriptions together.
+
 Local `AddTwoInts` clients and servers can use an injected memory layer or
 [reliable UDP](services/loopback.blood). TF lookups
 compose static and timestamped edges at a common time. `bros.rosidl` can

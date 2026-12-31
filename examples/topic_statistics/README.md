@@ -10,6 +10,9 @@ The typed subscription does not expose the middleware source timestamp.
 The example passes `0` to the collector, so the `message_age` reports have
 sample count `0` and NaN for the other statistics. The `message_period`
 reports measure time between deliveries in milliseconds.
+The example takes one sample per poll and sleeps 10 ms between polls.
+That limits throughput to roughly 100 samples per second. Scheduling
+and processing time can extend the one-second windows.
 
 From the repository root, build and run with simultaneous stock ROS 2
 Lyrical publisher and subscriber:

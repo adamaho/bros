@@ -1,11 +1,13 @@
 namespace burger_observer
 
 priv const TIMEOUT_NS: u64 = 12_000_000_000
-priv const POLL_NS: u64 = 5_000_000
 
-priv fn observe() -> bool needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
-    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, TelemetryError } {
-    let node = bros.Node.new("burger_observer", "/")?
+priv fn observe() -> bool needs { bros.Transport, bros.SubscriptionReadiness, std.sys.Clock, std.sys.Stdio }
+    fails { bros.NameError, bros.TransportError, std.Malformed, std.sys.IoError, TelemetryError,
+        bros.RosArgumentError, bros.ContextError, bros.WaitSetError, std.Overflow } {
+    let context = bros.Context.init([])?
+    defer context.close()
+    let node = context.create_node("burger_observer", "/")?
     let reliable = bros.QoS.default()
     let best_effort = bros.QoS.sensor_data()
     let clock = node.create_subscription<bros.rosgraph_msgs.msg.Clock>("/clock", best_effort)?
@@ -21,16 +23,23 @@ priv fn observe() -> bool needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
     let joints = node.create_subscription<bros.sensor_msgs.msg.JointState>("/joint_states", reliable)?
     defer joints.destroy()?
 
+    let set = context.create_wait_set()?
+    defer set.close()
+    let ids = [clock.wait_id(), odom.wait_id(), scan.wait_id(), tf.wait_id(), imu.wait_id(), joints.wait_id()]
+    let steady = bros.time.Clock.new(.Steady)
     let state = new_telemetry()
     let timer = std.time.Timer.start()
     while timer.elapsed_ns() < TIMEOUT_NS {
-        if clock.take()? is .Some(message) { let _ = record_stamp(mut state, CLOCK, message.clock)? }
-        if odom.take()? is .Some(message) { record_odom(mut state, message)? }
-        if scan.take()? is .Some(message) {
+        let remaining = TIMEOUT_NS.saturating_sub(timer.elapsed_ns())
+        let .Ready(ready) = set.wait_with_subscriptions(ids, [], steady, std.time.nanos(remaining))? else { break }
+        let active = ready.subscriptions
+        if active.contains(CLOCK) && clock.take()? is .Some(message) { let _ = record_stamp(mut state, CLOCK, message.clock)? }
+        if active.contains(ODOM) && odom.take()? is .Some(message) { record_odom(mut state, message)? }
+        if active.contains(SCAN) && scan.take()? is .Some(message) {
             if !valid_scan(message) { fail .Invalid { topic: "/scan", detail: "unexpected Burger scan geometry" } }
             let _ = record_stamp(mut state, SCAN, message.header.stamp)?
         }
-        if tf.take()? is .Some(message) {
+        if active.contains(TF) && tf.take()? is .Some(message) {
             if message.transforms.len() != 1 {
                 fail .Invalid { topic: "/tf", detail: "expected one Burger transform" }
             }
@@ -40,13 +49,12 @@ priv fn observe() -> bool needs { bros.Transport, std.sys.Clock, std.sys.Stdio }
             }
             let _ = record_stamp(mut state, TF, transform.header.stamp)?
         }
-        if imu.take()? is .Some(message) { let _ = record_stamp(mut state, IMU, message.header.stamp)? }
-        if joints.take()? is .Some(message) { let _ = record_stamp(mut state, JOINTS, message.header.stamp)? }
+        if active.contains(IMU) && imu.take()? is .Some(message) { let _ = record_stamp(mut state, IMU, message.header.stamp)? }
+        if active.contains(JOINTS) && joints.take()? is .Some(message) { let _ = record_stamp(mut state, JOINTS, message.header.stamp)? }
         if complete(state) {
             std.sys.Stdio.write_out("Burger observer: six advancing streams shared stamp ${state.shared_stamp} ns; valid 360-beam scan and 200 ms of clock ticks during zero odometry twist after motion\n")?
             return true
         }
-        std.sys.Clock.sleep(std.time.nanos(POLL_NS))
     }
     std.sys.Stdio.eprintln("burger_observer: timed out waiting for consistent telemetry and a stop after motion")
     for topic in 0..TOPICS.len() {
