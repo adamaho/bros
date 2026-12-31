@@ -30,23 +30,24 @@ pub fn parse_prototype(package: str, name: str, source: str, separators: u64)
             if sections > separators { fail .InvalidField { line, detail: "unexpected section separator" } }
         }
         if sections != 0 { continue }
-        let declaration = raw[..raw.find("#") ?? raw.len()].trim()
+        let declaration = raw[..prototype_comment_at(raw)].trim()
         let text = if declaration.starts_with("@optional") { declaration[9..].trim() } else { declaration.clone() }
         if text.is_empty() { continue }
         let type_end = token_end(text)
         let type_text = text[..type_end]
         let tail = text[type_end..].trim()
-        if (try tail.find("=")) is .Ok(at) {
+        let name_end = std.num.min(token_end(tail), tail.find("=") ?? tail.len())
+        let value = tail[name_end..].trim()
+        if value.starts_with("=") {
             let .Some(kind) = primitive_type(type_text) else {
                 fail .InvalidField { line, detail: "invalid constant type '$type_text'" }
             }
-            if !is_constant_name(tail[..at].trim()) {
+            if !is_constant_name(tail[..name_end]) {
                 fail .InvalidField { line, detail: "invalid constant name" }
             }
-            let _ = prototype_scalar(kind, tail[at + 1..].trim(), std.u64.MAX, line, false)?
+            let _ = prototype_scalar(kind, value[1..].trim(), std.u64.MAX, line, false)?
             continue
         }
-        let name_end = token_end(tail)
         let member = tail[..name_end].clone()
         if !seen.insert(member.clone()) { fail .InvalidField { line, detail: "duplicate field '$member'" } }
         let wide = type_text.starts_with("wstring<=")
@@ -57,7 +58,6 @@ pub fn parse_prototype(package: str, name: str, source: str, separators: u64)
             .BoundedString { maximum } => (.Some(if wide { Primitive.WString } else { Primitive.String }), maximum.to_u64()),
             .Nested { .. } => (.None, 0u64),
         }
-        let value = tail[name_end..].trim()
         let defaults: Option<Vec<str>> = if value.is_empty() { .None } else {
             let .Some(kind) = primitive else {
                 fail .InvalidField { line, detail: "nested messages cannot have explicit defaults" }
@@ -81,6 +81,31 @@ pub fn parse_prototype(package: str, name: str, source: str, separators: u64)
     fields
 }
 
+priv fn prototype_quote_end(text: str, start: u64, limit: u64) -> u64 {
+    let quote = text.byte(start)
+    let at = start + 1
+    while at < limit && (text.byte(at) != quote || text.byte(at - 1) == '\\') {
+        at += 1
+    }
+    at
+}
+
+priv fn prototype_comment_at(text: str) -> u64 {
+    let at: u64 = 0
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == '#' { return at }
+        if byte == '"' || byte == '\'' {
+            let previous = if at == 0 { ' ' } else { text.byte(at - 1) }
+            if std.text.is_ascii_space(previous) || previous == '=' || previous == '[' || previous == ',' {
+                at = prototype_quote_end(text, at, text.len())
+            }
+        }
+        at += 1
+    }
+    text.len()
+}
+
 priv fn prototype_defaults(kind: Primitive, size: Cardinality, text: str, bound: u64, line: u64)
     -> Vec<str> fails { MsgError } {
     if size is .Scalar { return [prototype_scalar(kind, text, bound, line, false)?] }
@@ -95,21 +120,16 @@ priv fn prototype_defaults(kind: Primitive, size: Cardinality, text: str, bound:
         if at == end || text.byte(at) == ',' { fail invalid }
         let quote = text.byte(at)
         let quoted = strings && (quote == '"' || quote == '\'')
-        let next = at
-        let item = if quoted {
-            next += 1
-            while next < end && (text.byte(next) != quote || text.byte(next - 1) == '\\') {
-                next += 1
-            }
-            if next == end { fail invalid }
-            let inner = text[at + 1..next].clone()
-            next += 1
-            if quote == '"' { inner.replace("\\\"", "\"") } else { inner.replace("\\'", "'") }
+        let next = if quoted {
+            let closing = prototype_quote_end(text, at, end)
+            if closing == end { fail invalid }
+            closing + 1
         } else {
-            next = std.bytes.find_byte(text, at, end, ',')
-            text[at..next].clone()
+            std.bytes.find_byte(text, at, end, ',')
         }
-        values.push(prototype_scalar(kind, item.trim(), bound, line, true)?)
+        // Keep the quotes until scalar parsing removes them. Only whitespace
+        // outside the quotes is insignificant, including for string bounds.
+        values.push(prototype_scalar(kind, text[at..next].trim(), bound, line, true)?)
         at = next
         while at < end && std.text.is_ascii_space(text.byte(at)) { at += 1 }
         if at < end {

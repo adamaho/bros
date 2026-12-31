@@ -43,9 +43,7 @@ priv fn push_prototype_line(mut state: InterfaceExpansion, line: str) fails { In
     state.output.push("\n")
 }
 
-priv fn render_prototype(id: InterfaceType, indent: str, first: str, label: str, mut state: InterfaceExpansion)
-    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
-    fails { InterfaceError, std.sys.IoError } {
+priv fn enter_prototype(id: InterfaceType, mut state: InterfaceExpansion) fails { InterfaceError } {
     let key = "${id.package}/${id.kind}/${id.name}"
     if state.stack.contains(key) {
         let chain = std.text.join(state.stack, " -> ")
@@ -56,6 +54,29 @@ priv fn render_prototype(id: InterfaceType, indent: str, first: str, label: str,
     }
     state.expanded += 1
     state.stack.push(key.clone())
+}
+
+priv fn prototype_nested_type(element: bros.rosidl.ElementType) -> Option<InterfaceType> {
+    let .Nested { name } = element else { return .None }
+    .Some(InterfaceType { package: name.package_name.clone(), kind: "msg", name: name.name.clone() })
+}
+
+priv fn validate_prototype_references(id: InterfaceType, mut state: InterfaceExpansion)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError } {
+    enter_prototype(id, mut state)?
+    for item in prototype_fields(id)? {
+        if prototype_nested_type(item.element) is .Some(child) {
+            validate_prototype_references(child, mut state)?
+        }
+    }
+    let _ = state.stack.pop() ?? ""
+}
+
+priv fn render_prototype(id: InterfaceType, indent: str, first: str, label: str, mut state: InterfaceExpansion)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc }
+    fails { InterfaceError, std.sys.IoError } {
+    enter_prototype(id, mut state)?
     let fields = prototype_fields(id)?
     if fields.is_empty() {
         push_prototype_line(mut state, "$first$label{}")?
@@ -85,7 +106,9 @@ priv fn render_prototype_field(item: bros.rosidl.PrototypeField, prefix: str, in
         .Array { length } => length.to_u64(),
         _ => values.len(),
     }
+    let nested = prototype_nested_type(item.element)
     if count == 0 {
+        if nested is .Some(child) { validate_prototype_references(child, mut state)? }
         push_prototype_line(mut state, "$head []")?
         return
     }
@@ -94,8 +117,7 @@ priv fn render_prototype_field(item: bros.rosidl.PrototypeField, prefix: str, in
     let element_prefix = if sequence { "$indent- " } else { "$head " }
     let element_indent = if sequence { "$indent  " } else { indent.clone() }
     for index in 0..count {
-        if item.element is .Nested { name } {
-            let child = InterfaceType { package: name.package_name.clone(), kind: "msg", name: name.name.clone() }
+        if nested is .Some(child) {
             if sequence {
                 render_prototype(child, element_indent, element_prefix, "", mut state)?
             } else {
