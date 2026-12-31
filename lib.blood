@@ -1,8 +1,10 @@
 namespace bros
 
-// Compatibility probe: std_msgs/msg/String, unpadded little-endian CDR1.
-pub fn encode_string(data: str) -> Vec<u8> fails { std.Overflow } {
+// std_msgs/msg/String, little-endian CDR1. Emit unpadded serialized messages.
+pub fn encode_string(data: str) -> Vec<u8> fails { std.Overflow, std.Malformed } {
     if data.len() >= std.u32.MAX.to_u64() { fail std.Overflow {} }
+    let nul = std.bytes.find_byte(data, 0, data.len(), 0)
+    if nul != data.len() { fail std.Malformed { at: nul } }
     let out = std.bytes.Bytes.new()
     out.push_u32_le(256) // Encapsulation: 00 01 00 00
     out.push_u32_le((data.len() + 1).to_u32())
@@ -13,11 +15,20 @@ pub fn encode_string(data: str) -> Vec<u8> fails { std.Overflow } {
 
 pub fn decode_string(raw: [u8]) -> str fails { std.Malformed } {
     if raw.len() < 9 { fail std.Malformed { at: raw.len() } }
-    if std.bytes.load_u32_le(raw, 0) != 256 { fail std.Malformed { at: 0 } }
+    if std.bytes.load_u16_be(raw, 0) != 1 { fail std.Malformed { at: 0 } }
+    // DDS-XTypes 7.6.3.1.2: the low two option bits count trailing padding.
+    let padding = std.bytes.load_u16_be(raw, 2).to_u64()
+    if padding > 3 { fail std.Malformed { at: 2 } }
+    if padding != 0 && raw.len() % 4 != 0 { fail std.Malformed { at: 3 } }
     let size = std.bytes.load_u32_le(raw, 4).to_u64()
-    if size != raw.len() - 8 { fail std.Malformed { at: 4 } }
-    let end = raw.len() - 1
+    if size == 0 || size + padding != raw.len() - 8 { fail std.Malformed { at: 4 } }
+    let end = 8 + size - 1
     if raw[end] != 0 { fail std.Malformed { at: end } }
+    for i in (end + 1)..raw.len() {
+        if raw[i] != 0 { fail std.Malformed { at: i } }
+    }
+    let nul = std.bytes.find_byte(raw, 8, end, 0)
+    if nul != end { fail std.Malformed { at: nul } }
     std.text.from_utf8_slice(raw[8..end]) catch {
         std.Malformed { at } => fail std.Malformed { at: 8 + at }
     }
@@ -42,4 +53,30 @@ test "reject truncated, inconsistent or unterminated payloads" {
     assert (try decode_string(short)).is_err()
     assert (try decode_string(bad_size)).is_err()
     assert (try decode_string(bad_end)).is_err()
+}
+
+test "decode four-byte-aligned CDR1 with zero through three bytes of padding" {
+    assert decode_string([0, 1, 0, 0, 4, 0, 0, 0, 97, 98, 99, 0])? == "abc"
+    assert decode_string([0, 1, 0, 1, 3, 0, 0, 0, 195, 169, 0, 0])? == "é"
+    assert decode_string([0, 1, 0, 2, 2, 0, 0, 0, 97, 0, 0, 0])? == "a"
+    assert decode_string([0, 1, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0])? == ""
+}
+
+test "reject unsupported CDR1 headers and malformed trailing padding" {
+    assert (try decode_string([0, 0, 0, 0, 1, 0, 0, 0, 0])).is_err()
+    assert (try decode_string([0, 1, 1, 0, 1, 0, 0, 0, 0])).is_err()
+    assert (try decode_string([0, 1, 0, 4, 4, 0, 0, 0, 97, 98, 99, 0, 0, 0, 0, 0])).is_err()
+    assert (try decode_string([0, 1, 0, 2, 1, 0, 0, 0, 0, 0, 0])).is_err()
+    assert (try decode_string([0, 1, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0])).is_err()
+    assert (try decode_string([0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])).is_err()
+    assert (try decode_string([0, 1, 0, 3, 1, 0, 0, 0, 0, 0, 1, 0])).is_err()
+    assert (try decode_string([0, 1, 0, 3, 1, 0, 0, 0, 1, 0, 0, 0])).is_err()
+}
+
+test "reject invalid UTF-8 and embedded NUL in String data" {
+    assert (try decode_string([0, 1, 0, 2, 2, 0, 0, 0, 255, 0, 0, 0])).is_err()
+    assert (try decode_string([0, 1, 0, 0, 4, 0, 0, 0, 97, 0, 98, 0])).is_err()
+    let with_nul = std.text.from_utf8_slice([97, 0, 98])?
+    let encoded: Option<Vec<u8>> = try encode_string(with_nul)
+    assert encoded.is_none()
 }
