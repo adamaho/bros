@@ -20,6 +20,9 @@ Baseline: bros [`0983d8dbae9e72b1a9d0a29f1cc979df89214735`](https://github.com/a
   sensor types. Of the 14 [standard scalar bindings](std_msgs/scalar_tests.blood),
   `Bool`, `Empty`, `Float32`, `Int16`, `Int64` and `UInt64` were exercised
   in both directions. All 14 discovery hashes matched the installed JSON.
+  Stock Lyrical also echoed all 14 scalar types published by `bros topic pub`
+  and the existing `String` type. The CLI rejected out-of-range integer and
+  floating-point inputs with exit status 2.
 - **Local behavior:** Blood has CDR1 bindings and discovery hashes for all 27
   `sensor_msgs` messages installed in the Lyrical image, plus request and
   response bindings and discovery metadata for `SetCameraInfo`. Tests cover
