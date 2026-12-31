@@ -177,8 +177,8 @@ priv fn await_lifecycle_reply(mut server: LifecycleServer, mut client: bros.serv
     fail .Unavailable
 }
 
-test "lifecycle server retries encoded replies and releases correlation if retries fail" {
-    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, TransitionCallbacks.LifecycleTest } {
+test "lifecycle server retries encoded replies without repeating events and keeps ordinary poll silent" {
+    provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, CaptureTransitions(.Success, .Success) } {
         let domain = LIFECYCLE_TEST_DOMAIN
         let slot = LIFECYCLE_TEST_SLOT + 20
         let peer = slot + 10
@@ -193,27 +193,31 @@ test "lifecycle server retries encoded replies and releases correlation if retri
 
         let configured = change.send_request(lifecycle_test_change(1, "")?)?
         provide { Net.RejectLifecycleReply(ports.user) } {
-            assert server.poll()? == 0
+            assert server.poll_observed()? == 0
             assert server.state() == .Inactive
             assert change.take_response(configured)?.is_none()
         }
-        assert server.poll()? == 1
+        assert server.poll_observed()? == 1
         let success = await_lifecycle_reply(mut server, mut change, configured)?
         assert bros.lifecycle_msgs.srv.ChangeStateResponse.decode(success)?.success
+        let events = CapturedTransitions.events()
+        assert events.len() == 2
+        assert events[0].transition.id == 1 && events[1].transition.id == 10
 
         let activated = change.send_request(lifecycle_test_change(3, "")?)?
-        provide { Net.RejectLifecycleReply(ports.user) } {
+        provide { Net.RejectLifecycleReply(ports.user), TransitionCallbacks.LifecycleTest } {
             assert server.poll()? == 0
             assert server.state() == .Active
-            assert server.poll()? == 0
-            assert (try server.poll()) is .Err(bros.services.Error.Unavailable)
+            assert server.poll_observed()? == 0
+            assert (try server.poll_observed()) is .Err(bros.services.Error.Unavailable)
         }
         assert change.remove_pending_request(activated)
         assert server.state() == .Active
         let next = change.send_request(lifecycle_test_change(1, "")?)?
-        assert server.poll()? == 1
+        assert server.poll_observed()? == 1
         let rejected = await_lifecycle_reply(mut server, mut change, next)?
         assert !bros.lifecycle_msgs.srv.ChangeStateResponse.decode(rejected)?.success
+        assert CapturedTransitions.events().len() == 2
     }
 }
 
