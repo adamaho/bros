@@ -29,8 +29,8 @@ typed `Node` API to a single local RTPS peer over UDP.
 `spin_once_with_timer` dispatches a single subscription or timer. Local
 `AddTwoInts` clients and servers use an injected memory layer. TF lookups
 compose static and timestamped edges at a common time. `bros.rosidl` can
-generate Blood structs and CDR1 codecs for a subset of `.msg` definitions
-and `.srv` request and response halves.
+generate Blood structs and CDR1 codecs for a subset of `.msg` definitions,
+`.srv` requests and responses, and `.action` goal, result and feedback payloads.
 The generator limits fixed primitive arrays to 64 KiB total per schema.
 Typed codecs include `Time`, `Header`, `Image`, `LaserScan`, `Imu`,
 `JointState`, `TwistStamped`, `Odometry`, and `TFMessage`. `TimeSource` can
@@ -65,9 +65,29 @@ test "two nodes exchange String on /chatter" {
 }
 ```
 
+### Command-line tools
+
+Build both binaries from the workspace root:
+
+```sh
+mkdir -p .blood
+blood build bros_cli.main -o .blood/bros
+blood build rosidl_gen.main -o .blood/rosidl_gen
+```
+
+The [topic CLI](cli/README.md) supports `std_msgs/msg/String` on loopback.
+With a best-effort publisher in participant slot 0, run
+`.blood/bros topic echo /chatter std_msgs/msg/String --once`. The command
+uses `ROS_DOMAIN_ID` and waits up to ten seconds.
+
+To generate bindings, pass a package name and the interface files. For
+example, `.blood/rosidl_gen my_interfaces Reading.msg Sample.srv` writes
+Blood source to stdout and reports input errors on stderr.
+
 ### Typed nodes over UDP loopback
 
-The [typed example](examples/typed_loopback/main.blood) runs for ten seconds.
+The [typed example](examples/typed_loopback/main.blood) sends or receives
+for ten seconds. Reliable senders then poll for another half second.
 It provides `bros.dds.Loopback(0, 1, 0)` for domain 0, local slot 1 and peer
 slot 0. Each endpoint owns a participant and a loopback socket pair. The
 layer uses the requested slot and scans up to 15 more slots, skipping busy
