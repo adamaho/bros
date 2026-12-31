@@ -618,13 +618,67 @@ test "combined executor tolerates subscription readiness that expires before tak
             )?
             assert due is .Dispatched
 
-            timer.cancel()
+            timer = bros.time.Timer.new(clock.now_ns()?, 250_000, true)?
+            let due_after_retry = spin_once_with_guard_and_timer(
+                subscription, guard, mut timer, clock, mut order, std.time.nanos(2_000_000),
+                { _ => assert false }, { => assert false },
+                { call => assert call.expected_call_ns == 250_000 && call.actual_call_ns == 250_000 },
+            )?
+            assert due_after_retry is .Dispatched
+            assert std.sys.Clock.Test.reading() == 250_000
+
             let expired = spin_once_with_guard_and_timer(
-                subscription, guard, mut timer, clock, mut order, std.time.nanos(1_250_000),
+                subscription, guard, mut timer, clock, mut order, std.time.nanos(100_000),
                 { _ => assert false }, { => assert false }, { _ => assert false },
             )?
             assert expired is .TimedOut
-            assert std.sys.Clock.Test.reading() == 1_250_000
+            assert std.sys.Clock.Test.reading() == 350_000
+            assert timer.next_call_ns() is .Some(next) && next == 500_000
         }
+    }
+}
+
+// Deschedule once between creating the deadline and completing the first scan.
+priv layer DelayBeforeWaitScan: std.sys.Clock needs { std.sys.Clock.TestControl } {
+    let read_start: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn now() -> u64 {
+        let reading = std.sys.Clock.Test.reading()
+        if read_start.swap(true, .Relaxed) && reading == 0 {
+            std.sys.Clock.Test.advance(std.time.nanos(250_000))
+        }
+        reading
+    }
+    fn wall() -> std.time.Timestamp {
+        if std.sys.Clock.Test.reading() == 0 {
+            std.sys.Clock.Test.advance(std.time.nanos(250_000))
+        }
+        std.time.Timestamp { ns: 0 }
+    }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) { std.sys.Clock.Test.advance(duration) }
+}
+
+test "combined executor counts the time before the first wait scan against its original deadline" {
+    provide { Transport.Memory, std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        let node = context.create_node("node", "/")?
+        let subscription = node.create_subscription<bros.std_msgs.msg.String>("input", QoS.default())?
+        defer subscription.destroy()?
+        let clock = bros.time.Clock.new(.System)
+        let timer = bros.time.Timer.new(0, 1_000_000, true)?
+        let order = SpinOrder.new()
+
+        let expired = provide { DelayBeforeWaitScan } {
+            spin_once_with_guard_and_timer(
+                subscription, guard, mut timer, clock, mut order, std.time.nanos(500_000),
+                { _ => assert false }, { => assert false }, { _ => assert false },
+            )?
+        }
+        assert expired is .TimedOut
+        assert std.sys.Clock.Test.reading() == 500_000
     }
 }

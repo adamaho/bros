@@ -18,6 +18,12 @@ pub enum WaitResult {
     Cancelled
 }
 
+@derive(Copy)
+priv enum WaitTimeout {
+    Relative(std.time.Duration)
+    Deadline(Option<u64>)
+}
+
 /// A reusable wait set scoped to one context. It keeps shared handles to
 /// registered guards and borrows timer schedules and subscription IDs per wait.
 pub struct WaitSet {
@@ -78,7 +84,7 @@ pub fn WaitSet.wait(
     clock: bros.time.Clock,
     timeout: std.time.Duration,
 ) -> WaitResult needs { std.sys.Clock } fails { WaitSetError, std.Overflow } {
-    wait_loop(set, timers, clock, timeout, false, || [])?
+    wait_loop(set, timers, clock, .Relative(timeout), false, || [])?
 }
 
 /// Return this subscription's ID for waiting with the transport that created
@@ -101,7 +107,18 @@ pub fn WaitSet.wait_with_subscriptions(
     timeout: std.time.Duration,
 ) -> WaitResult needs { std.sys.Clock, Transport, SubscriptionReadiness }
     fails { WaitSetError, std.Overflow, TransportError } {
-    if subscriptions.is_empty() { return set.wait(timers, clock, timeout)? }
+    wait_for_subscriptions(set, subscriptions, timers, clock, .Relative(timeout))?
+}
+
+priv fn wait_for_subscriptions(
+    set: WaitSet,
+    subscriptions: [SubscriptionId],
+    timers: [bros.time.Timer],
+    clock: bros.time.Clock,
+    timeout: WaitTimeout,
+) -> WaitResult needs { std.sys.Clock, Transport, SubscriptionReadiness }
+    fails { WaitSetError, std.Overflow, TransportError } {
+    if subscriptions.is_empty() { return wait_loop(set, timers, clock, timeout, false, || [])? }
     wait_loop(set, timers, clock, timeout, true, || {
         Transport.poll()?
         let ready: Vec<u64> = []
@@ -116,7 +133,7 @@ priv fn wait_loop(
     set: WaitSet,
     timers: [bros.time.Timer],
     clock: bros.time.Clock,
-    timeout: std.time.Duration,
+    timeout: WaitTimeout,
     has_subscriptions: bool,
     scan_subscriptions: || -> Vec<u64> fails E,
 ) -> WaitResult needs { std.sys.Clock } fails { WaitSetError, std.Overflow, E } {
@@ -124,7 +141,7 @@ priv fn wait_loop(
     let guards = set.guards.view_linear()
     if guards.is_empty() && timers.is_empty() && !has_subscriptions { fail WaitSetError.Empty }
 
-    let started_ns = if timeout.ns > 0 { std.sys.Clock.now() } else { 0u64 }
+    let started_ns = if timeout is .Relative(duration) && duration.ns > 0 { std.sys.Clock.now() } else { 0u64 }
     let final_scan = false
     loop {
         if set.cancellation.is_cancelled() { return .Cancelled }
@@ -145,9 +162,7 @@ priv fn wait_loop(
             if timer.ready(now_ns) {
                 ready_timers.push(index)
             } else if !clock.ros_time_override_enabled() {
-                // The positive distance can exceed i64 across the epoch.
-                let until_ns = std.num.max(next_ns, 0).wrapping_sub(now_ns).cast_unsigned()
-                pause_ns = std.num.min(pause_ns, until_ns)
+                pause_ns = std.num.min(pause_ns, until_timer_ns(next_ns, now_ns))
             }
         }
 
@@ -163,10 +178,21 @@ priv fn wait_loop(
                 timers: move ready_timers,
             })
         }
-        if timeout.ns == 0 || final_scan { return .TimedOut }
-        if timeout.ns > 0 {
-            let elapsed_ns = std.sys.Clock.now().saturating_sub(started_ns)
-            let remaining_ns = timeout.ns.to_u64().saturating_sub(elapsed_ns)
+        if final_scan { return .TimedOut }
+        let remaining: Option<u64> = match timeout {
+            .Relative(duration) => {
+                if duration.ns == 0 { return .TimedOut }
+                if duration.ns < 0 {
+                    .None
+                } else {
+                    let elapsed_ns = std.sys.Clock.now().saturating_sub(started_ns)
+                    .Some(duration.ns.to_u64().saturating_sub(elapsed_ns))
+                }
+            },
+            .Deadline(.Some(deadline)) => .Some(deadline.saturating_sub(std.sys.Clock.now())),
+            .Deadline(.None) => return .TimedOut,
+        }
+        if remaining is .Some(remaining_ns) {
             if remaining_ns == 0 {
                 // The timer sample may predate the clock read that observed expiry.
                 final_scan = true
@@ -176,4 +202,11 @@ priv fn wait_loop(
         }
         std.sys.Clock.sleep(std.time.Duration { ns: pause_ns.to_i64() })
     }
+}
+
+priv fn until_timer_ns(next_ns: i64, now_ns: i64) -> u64 {
+    let ready_ns = std.num.max(next_ns, 0)
+    if ready_ns <= now_ns { return 0 }
+    // The positive distance can exceed i64 across the epoch.
+    ready_ns.wrapping_sub(now_ns).cast_unsigned()
 }

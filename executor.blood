@@ -190,9 +190,9 @@ pub fn spin_once_with_guard_and_timer<M: Message>(
 
     let deadline = spin_deadline(timeout)
     loop {
-        let remaining_ns = if deadline is .Some(limit) { limit.saturating_sub(std.sys.Clock.now()) } else { 0u64 }
-        let wait_timeout = std.time.Duration { ns: remaining_ns.to_i64() }
-        let waited = set.wait_with_subscriptions([subscription.wait_id()], [timer], clock, wait_timeout) catch {
+        let waited = wait_for_subscriptions(
+            set, [subscription.wait_id()], [timer], clock, .Deadline(deadline),
+        ) catch {
             TransportError.UnknownSubscription => return .Destroyed,
             _ => ?,
         }
@@ -226,7 +226,11 @@ pub fn spin_once_with_guard_and_timer<M: Message>(
         }
         // A readiness report can be stale by dispatch time.
         if guard.cancellation.is_cancelled() { return .Cancelled }
-        if pause_before_poll(deadline, SPIN_POLL_NS, guard.cancellation) is .Some(result) {
+        let pause_ns = SPIN_POLL_NS
+        if deadline.is_some() && !clock.ros_time_override_enabled() && timer.next_call_ns() is .Some(next_ns) {
+            pause_ns = std.num.min(pause_ns, until_timer_ns(next_ns, clock.now_ns()?))
+        }
+        if pause_before_poll(deadline, pause_ns, guard.cancellation) is .Some(result) {
             return result
         }
     }
@@ -246,7 +250,7 @@ priv fn pause_before_poll(
     let remaining = limit.saturating_sub(std.sys.Clock.now())
     if remaining == 0 { return .Some(.TimedOut) }
     let pause = std.num.min(remaining, pause_ns)
-    std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() })
+    if pause > 0 { std.sys.Clock.sleep(std.time.Duration { ns: pause.to_i64() }) }
     if cancellation.is_cancelled() { return .Some(.Cancelled) }
     .None
 }
