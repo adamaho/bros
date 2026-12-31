@@ -64,6 +64,12 @@ priv enum WaypointControl {
     MeasuredTranslation
 }
 
+@derive(Copy)
+priv enum RoutePolicy {
+    Follow
+    Replan
+}
+
 priv struct Explorer {
     mapper: bros.mapping.Mapper,
     wheels: bros.sim.WheelOdometry,
@@ -120,7 +126,11 @@ priv fn motion_clear(grid: bros.nav_msgs.msg.OccupancyGrid, position: bros.geome
     travel: f64) -> bool {
     // Every point swept in this tick is inside the start disk enlarged by the
     // tick's travel distance. This also covers the exact-to-snapped segment.
-    let radius = MOTION_RADIUS + travel
+    footprint_clear(grid, position, MOTION_RADIUS + travel)
+}
+
+priv fn footprint_clear(grid: bros.nav_msgs.msg.OccupancyGrid, position: bros.geometry_msgs.msg.Point,
+    radius: f64) -> bool {
     let size = grid.info.resolution.to_f64()
     let width = grid.info.width.to_u64()
     let height = grid.info.height.to_u64()
@@ -276,11 +286,12 @@ priv fn follow_waypoint(mut explorer: Explorer, mut drive: bros.sim.Drive, obsta
 }
 
 priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [bros.sim.RoomObstacle],
-    before: Coverage, limit: u64, control: WaypointControl) fails { ExploreError } {
-    for _route in 0..MAX_ROUTES {
+    before: Coverage, limit: u64, control: WaypointControl, route_policy: RoutePolicy) fails { ExploreError } {
+    for route in 0..MAX_ROUTES {
         let grid = planning_grid(explorer.mapper)
         let result = bros.navigation.plan_frontier(grid, explorer.odom, PLAN_RADIUS) catch { error => fail .Plan(error) }
         let .Route(path) = move result else { fail .NoFrontier }
+        let route_blocked = false
         for index in 0..path.poses.len() {
             let previous_tick = explorer.ticks
             let final_waypoint = index + 1 == path.poses.len()
@@ -288,7 +299,22 @@ priv fn explore(mut explorer: Explorer, mut drive: bros.sim.Drive, obstacles: [b
             if explorer.ticks != previous_tick {
                 scan_room(mut explorer, drive, obstacles)?
                 grid = planning_grid(explorer.mapper)
+                if route_policy is .Replan && !final_waypoint {
+                    // The planner uses cardinal center-to-center legs: the
+                    // closest approach to a grid square is at either endpoint.
+                    route_blocked = !footprint_clear(grid, explorer.odom.pose.position, PLAN_RADIUS)
+                    for remaining in index + 1..path.poses.len() {
+                        if route_blocked { break }
+                        route_blocked = !footprint_clear(grid, path.poses[remaining].pose.position, PLAN_RADIUS)
+                    }
+                    if route_blocked { break }
+                }
             }
+        }
+        if route_blocked {
+            // Replacing an invalidated route spends an existing route slot.
+            if route + 1 == MAX_ROUTES { fail .UnsafeMotion }
+            continue
         }
         explorer.frontiers_reached += 1
         let after = coverage(explorer.mapper.snapshot())
@@ -370,7 +396,7 @@ priv fn new_explorer(mut drive: bros.sim.Drive, pose_source: PoseSource,
 }
 
 priv fn run(limit: u64, pose_source: PoseSource, correction: GyroCorrection = .Raw, motion_seed: u64 = GYRO_SEED,
-    control: WaypointControl = .Nominal, fixture: ExploreFixture = DEFAULT_FIXTURE) -> Run fails {
+    control: WaypointControl = .Nominal, fixture: ExploreFixture = DEFAULT_FIXTURE, route_policy: RoutePolicy = .Follow) -> Run fails {
     bros.mapping.MappingError, bros.sim.WheelOdometryError, ExploreError, bros.sim.DriveError
 } {
     let drive = bros.sim.Drive.new()
@@ -378,7 +404,7 @@ priv fn run(limit: u64, pose_source: PoseSource, correction: GyroCorrection = .R
     let obstacles: [bros.sim.RoomObstacle; 1] = [fixture.obstacle]
     scan_room(mut explorer, drive, obstacles[..])?
     let before = coverage(explorer.mapper.snapshot())
-    let outcome = try explore(mut explorer, mut drive, obstacles[..], before, std.num.min(limit, MAX_TICKS), control)
+    let outcome = try explore(mut explorer, mut drive, obstacles[..], before, std.num.min(limit, MAX_TICKS), control, route_policy)
 
     // Send one stationary tick on completion or failure, even if the
     // physical room guard rejected the preceding motion.
@@ -416,15 +442,16 @@ pub fn main() -> u8 {
         if args.len() == 2 && args[0] == "--drift-benchmark" && args[1] == "--imu-calibration-stress-feedback" {
             return imu_calibration_stress_feedback_benchmark()
         }
-        if args.len() == 2 && args[0] == "--drift-benchmark" && args[1] == "--imu-calibration-held-out" {
-            return imu_calibration_held_out_benchmark()
+        if args.len() >= 2 && args[0] == "--drift-benchmark" && args[1] == "--imu-calibration-held-out" {
+            if args.len() == 2 { return imu_calibration_held_out_benchmark(false) }
+            if args.len() == 3 && args[2] == "--replan" { return imu_calibration_held_out_benchmark(true) }
         }
         let pose_source: PoseSource = if args.is_empty() {
             .Truth
         } else if args.len() == 1 && args[0] == "--wheel-pose" {
             .Wheels
         } else {
-            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu | --imu-sensitivity | --imu-calibration | --imu-calibration-stress | --imu-calibration-stress-feedback | --imu-calibration-held-out]]")
+            std.sys.Stdio.eprintln("Usage: burger_explore [--wheel-pose | --drift-benchmark [--compare-imu | --imu-sensitivity | --imu-calibration | --imu-calibration-stress | --imu-calibration-stress-feedback | --imu-calibration-held-out [--replan]]]")
             return 1
         }
         try {
