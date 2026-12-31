@@ -576,6 +576,89 @@ span gave a 17.3× speedup for this encoder in the paired runs. The original
 timing also varied substantially between sessions on the shared host. Use
 the paired baseline for this comparison. The decoder was unchanged.
 
+### Little-endian decoding across the CDR reader change
+
+The benchmark sources are byte-for-byte identical at `dcf4aab` and
+`5b09c78`. In [`message_bench_tests.blood`](message_bench_tests.blood),
+`bench_decode_twist` decodes six `f64` scalars (52 wire bytes), and
+`bench_decode_laser_scan_1080` decodes a header, seven `f32` scalars,
+1,080 `f32` ranges and an empty intensity sequence (4,384 wire bytes).
+Both call `Message.decode` with little-endian CDR1 fixtures, validate
+their decoded values before timing, then sample the result into a
+checksum per iteration. The timed loop includes the lifetime of the
+fresh result. Both decoders still use the little-endian-only `Reader.new`
+at `5b09c78`; the cursor now supports opt-in byte order and LaserScan
+uses its shared bulk `f32` reader.
+
+[`codec_bench_tests.blood`](codec_bench_tests.blood) provides two reference
+cases: 16 and 4,096 bytes of ASCII text (25 and 4,105 wire bytes).
+They time the unchanged specialized `decode_string`, which does not
+use the CDR reader, and consume the decoded length and first byte.
+
+On 2026-12-31 both revisions ran with Blood 0.0.28 (`de7e0ab5`, store
+`b6a0044a`, native `-O3`) on a shared Intel Core i7-7700K, Linux
+7.0.0-48-generic (x86-64). All invocations were pinned to logical CPU 3
+(SMT sibling CPU 7). After one short priming run per checkout, four
+sequential pairs alternated which revision went first. Each measured
+invocation collected 15 samples per case with a 200 ms warmup target
+and a 600 ms total measurement target.
+
+Timing cells show the before / after run medians in ns/op. The last two
+columns report Blood's allocation counters per operation, identical in all
+eight measured runs for each case.
+
+| Decode | Pair 1 | Pair 2 | Pair 3 | Pair 4 | Median of run medians | Allocs/op | Heap bytes/op |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| LaserScan, 1,080 ranges | 147.43 / 167.92 | 246.96 / 168.91 | 153.49 / 163.46 | 142.59 / 161.56 | 150.46 / 165.69 | 1 | 4,328 |
+| Twist | 27.64 / 30.24 | 40.98 / 55.54 | 27.54 / 54.51 | 27.45 / 30.27 | 27.59 / 42.39 | 0 | 0 |
+| String, 16 text bytes | 13.02 / 12.80 | 21.55 / 12.50 | 14.46 / 19.58 | 12.24 / 12.40 | 13.74 / 12.65 | 0 | 0 |
+| String, 4,096 text bytes | 189.19 / 157.17 | 181.88 / 117.54 | 114.56 / 187.11 | 108.49 / 122.38 | 148.22 / 139.77 | 1 | 4,104 |
+
+LaserScan was 6.5–13.9% slower at `5b09c78` in three pairs and 31.6%
+faster in pair 2, which had the slowest baseline. Twist was slower in
+all four pairs, by 9.4–97.9%. Both unchanged String cases varied
+substantially across runs.
+
+Affinity did not reserve the core. One-minute host load at the eight
+invocation starts ranged from 4.18 to 5.93. Other Blood processes
+were visible at all eight starts, including runnable processes on CPU 3
+or CPU 7. Start/end `/proc/stat` counters showed CPU 7 was 23–51% busy
+over the full invocations, including compilation; these measurements
+do not identify when contention occurred within the timed samples.
+
+These in-process timings compare complete revisions. The CDR cursor
+and LaserScan's sequence reader changed together, the revisions contain
+other changes, and the shared host introduces noise. The data do not
+isolate the cost of endian handling. They cover little-endian decode
+only, with no encoding or transport.
+
+To reproduce from the repository root with the two detached worktrees
+at the revisions above:
+
+```sh
+(
+set -e
+before="$PWD/../worktrees/bros-bench394"
+after="$PWD/../worktrees/bros-bench395"
+export BLOOD_JOBS=1 TMPDIR="$PWD/.blood/tmp"
+mkdir -p "$TMPDIR"
+
+run_bench() (
+  cd "$1"
+  shift
+  taskset -c 3 blood --frozen --json bench \
+    message_bench_tests.blood codec_bench_tests.blood -k decode "$@"
+)
+for checkout in "$before" "$after"; do
+  run_bench "$checkout" --samples 3 --warmup-ms 50 --min-ms 100
+done
+for checkout in "$before" "$after" "$after" "$before" \
+                "$before" "$after" "$after" "$before"; do
+  run_bench "$checkout" --samples 15 --warmup-ms 200 --min-ms 600
+done
+)
+```
+
 ## String codec at `6b00813`
 
 Median nanoseconds per operation, lower is better. Sizes are ASCII input
