@@ -1,0 +1,96 @@
+namespace bros.dds
+
+test "DDS shared user sessions route directed and wildcard packets by endpoint" {
+    provide { std.sys.Net.Live } {
+        let tx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx)
+        let rx = bros.udp.bind(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rx)
+        let tx_port = std.sys.Net.local_port(tx)?
+        let rx_port = std.sys.Net.local_port(rx)?
+        let source: [u8; 12] = [1; 12]
+        let target: [u8; 12] = [2; 12]
+        let first_writer = packet_guid(source, [0, 0, 10, 3])
+        let second_writer = packet_guid(source, [0, 0, 11, 3])
+        let first_reader = packet_guid(target, [0, 0, 12, 4])
+        let second_reader = packet_guid(target, [0, 0, 13, 4])
+        let first_sample: [u8; 8] = [0, 1, 0, 0, 10, 0, 0, 0]
+        let second_sample: [u8; 8] = [0, 1, 0, 0, 11, 0, 0, 0]
+
+        let reliabilities: [bros.Reliability; 2] = [.BestEffort, .Reliable]
+        for reliability in reliabilities {
+            let config = session_config()
+            config.qos.reliability = reliability
+            let other_config = config.clone()
+            other_config.topic = "/other"
+            let first_tx = new_shared_session(source, 100, 0, 1, config, writer_entity(first_writer))?
+            let second_tx = new_shared_session(source, 100, 0, 1, other_config, writer_entity(second_writer))?
+            let first_rx = new_shared_session(target, 100, 1, 0, config, writer_entity(first_reader))?
+            let second_rx = new_shared_session(target, 100, 1, 0, other_config, writer_entity(second_reader))?
+            assert first_tx.endpoint_guid() == first_writer && second_tx.endpoint_guid() == second_writer
+            assert first_rx.endpoint_guid() == first_reader && second_rx.endpoint_guid() == second_reader
+            assert first_tx.graph.is_none() && second_tx.graph.is_none()
+            assert first_rx.inbox.reader_id == writer_entity(first_reader)
+            assert first_rx.reliable_inbox.reader_id == writer_entity(first_reader)
+
+            let first_publication = session_test_endpoint(first_writer, tx_port, reliability)
+            let second_publication = session_test_endpoint(second_writer, tx_port, reliability)
+            second_publication.topic_name = "rt/other"
+            let first_subscription = session_test_endpoint(first_reader, rx_port, reliability)
+            let second_subscription = session_test_endpoint(second_reader, rx_port, reliability)
+            second_subscription.topic_name = "rt/other"
+            let publications = [first_publication, second_publication]
+            let subscriptions = [first_subscription, second_subscription]
+            session_test_match(mut first_tx, target, subscriptions)?
+            session_test_match(mut second_tx, target, subscriptions)?
+            session_test_match(mut first_rx, source, publications)?
+            session_test_match(mut second_rx, source, publications)?
+
+            publish_session_user(mut first_tx, tx, first_sample)?
+            let first = session_test_datagram(rx)?
+            let data = bros.rtps.parse_data(writer_test_sub(first, first_reader)?)?
+            assert data.writer_id == writer_entity(first_writer) && data.reader_id == writer_entity(first_reader)
+            observe_session_user(mut first_rx, rx, first)?
+            observe_session_user(mut second_rx, rx, first)?
+            publish_session_user(mut second_tx, tx, second_sample)?
+            let second = session_test_datagram(rx)?
+            let data = bros.rtps.parse_data(writer_test_sub(second, second_reader)?)?
+            assert data.writer_id == writer_entity(second_writer) && data.reader_id == writer_entity(second_reader)
+            observe_session_user(mut first_rx, rx, second)?
+            observe_session_user(mut second_rx, rx, second)?
+
+            // Even a matched writer cannot address a different local reader.
+            let wrong_reader = writer_data_packet(source, second_reader, writer_entity(first_writer), 2, second_sample)?
+            observe_session_user(mut first_rx, rx, wrong_reader)?
+            observe_session_user(mut second_rx, rx, wrong_reader)?
+            // An unknown reader ID fans out only to readers matched to this writer GUID.
+            let wildcard = packet_guid(target, [0; 4])
+            let packet = writer_data_packet(source, wildcard, writer_entity(first_writer), 2, first_sample)?
+            observe_session_user(mut first_rx, rx, packet)?
+            observe_session_user(mut second_rx, rx, packet)?
+            if reliability is .Reliable {
+                assert first_rx.reliable_inbox.take() == .Some(first_sample.to_vec())
+                assert first_rx.reliable_inbox.take() == .Some(first_sample.to_vec())
+                assert first_rx.reliable_inbox.take().is_none()
+                assert second_rx.reliable_inbox.take() == .Some(second_sample.to_vec())
+                assert second_rx.reliable_inbox.take().is_none()
+                progress_session_user(mut first_tx, tx, 0)?
+                let heartbeat = session_test_datagram(rx)?
+                let beat = bros.rtps.parse_heartbeat(writer_test_sub(heartbeat, first_reader)?)?
+                assert beat.writer_id == writer_entity(first_writer) && beat.reader_id == writer_entity(first_reader)
+                observe_session_user(mut first_rx, rx, heartbeat)?
+                let packet = session_test_datagram(tx)?
+                let ack = session_test_ack(packet, target, source)?
+                assert ack.reader_id == writer_entity(first_reader) && ack.writer_id == writer_entity(first_writer)
+                observe_session_user(mut first_tx, tx, packet)?
+                observe_session_user(mut second_tx, tx, packet)?
+            } else {
+                assert first_rx.inbox.take() == .Some(first_sample.to_vec())
+                assert first_rx.inbox.take() == .Some(first_sample.to_vec())
+                assert first_rx.inbox.take().is_none()
+                assert second_rx.inbox.take() == .Some(second_sample.to_vec())
+                assert second_rx.inbox.take().is_none()
+            }
+        }
+    }
+}
