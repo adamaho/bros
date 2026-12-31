@@ -187,6 +187,77 @@ and scheduling. The third round shows substantial variation in the tail.
 A stock C++ client under the same workload is still needed to compare
 client implementations.
 
+## Default DDS source timestamps on typed UDP loopback
+
+The unchanged `udp_latency.main` benchmark compared
+`5b4eff4b46cfb812a02332faae445da5ae48e109` (before) with
+`1e36ac5858ba3c9a157791d01ff56d9e2ab6ec92` (after, including the
+out-of-range wall-clock fallback). The latter adds RTPS `INFO_TS` to
+ordinary topic publications with default infinite lifespan. The benchmark
+measures elapsed time on a monotonic clock independently of RTPS timestamps.
+
+Both revisions were built once, sequentially, with `blood build` (release
+by default), Blood 0.0.28 (`de7e0ab5`, store `b6a0044a`) and `BLOOD_JOBS=1`.
+The executable SHA-256 hashes were
+`3483bdd7ad640584e8c920f78502c55840cf8c4b006f471b04265361ce0af9e8`
+(before) and
+`97a2d0019a726b3328a63bcbed43d497b52f538b1eadf0b7c5410a798b394b05`
+(after).
+
+Each invocation ran both serialized sizes in a fresh `ubuntu:26.04`
+container (`ubuntu@sha256:f144425ff09be612d6d9ad965196e9cdc23dae1f42110a8a11a3e9a8198759f7`),
+with `--network none --cpuset-cpus=3` on a shared Intel Core i7-7700K
+(x86-64, Linux 7.0.0-48-generic) on 2026-12-31. Four paired rounds ran
+best effort then reliable; each QoS ran before/after in rounds 1 and 3 and
+after/before in rounds 2 and 4. The
+[typed UDP procedure](#blood-typed-udp-loopback) uses depth 5, eight received
+warmups, and 1,000 measured sends per size.
+
+Each latency cell shows the run's nearest-rank p50 / p95 / p99 in µs.
+
+| Round | QoS | Serialized bytes | Before received | After received | Before latency (µs) | After latency (µs) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Best effort | 16 | 1,000/1,000 | 1,000/1,000 | 103.926 / 177.869 / 189.481 | 103.587 / 180.064 / 848.319 |
+| 1 | Best effort | 4,096 | 1,000/1,000 | 1,000/1,000 | 112.318 / 179.565 / 555.663 | 106.192 / 179.628 / 239.964 |
+| 1 | Reliable | 16 | 1,000/1,000 | 1,000/1,000 | 102.658 / 172.839 / 178.368 | 100.351 / 177.902 / 194.162 |
+| 1 | Reliable | 4,096 | 1,000/1,000 | 1,000/1,000 | 108.737 / 177.504 / 190.020 | 99.467 / 176.584 / 186.730 |
+| 2 | Best effort | 16 | 1,000/1,000 | 1,000/1,000 | 90.641 / 168.617 / 180.330 | 129.428 / 190.357 / 962.886 |
+| 2 | Best effort | 4,096 | 1,000/1,000 | 1,000/1,000 | 113.303 / 218.397 / 239.766 | 117.621 / 180.670 / 188.470 |
+| 2 | Reliable | 16 | 1,000/1,000 | 1,000/1,000 | 90.581 / 170.877 / 177.875 | 90.092 / 172.368 / 177.119 |
+| 2 | Reliable | 4,096 | 1,000/1,000 | 1,000/1,000 | 91.986 / 173.519 / 185.709 | 93.476 / 171.335 / 184.161 |
+| 3 | Best effort | 16 | 1,000/1,000 | 1,000/1,000 | 91.236 / 170.542 / 178.080 | 91.507 / 170.723 / 176.865 |
+| 3 | Best effort | 4,096 | 1,000/1,000 | 1,000/1,000 | 94.070 / 171.388 / 182.139 | 95.568 / 171.570 / 176.441 |
+| 3 | Reliable | 16 | 1,000/1,000 | 1,000/1,000 | 95.498 / 171.417 / 187.207 | 109.243 / 178.773 / 189.749 |
+| 3 | Reliable | 4,096 | 1,000/1,000 | 1,000/1,000 | 98.656 / 175.246 / 184.931 | 102.513 / 176.029 / 200.749 |
+| 4 | Best effort | 16 | 1,000/1,000 | 1,000/1,000 | 103.874 / 176.126 / 186.170 | 95.847 / 174.054 / 181.541 |
+| 4 | Best effort | 4,096 | 1,000/1,000 | 1,000/1,000 | 105.309 / 177.070 / 257.413 | 103.942 / 174.066 / 183.568 |
+| 4 | Reliable | 16 | 1,000/1,000 | 1,000/1,000 | 110.341 / 177.672 / 194.804 | 106.871 / 206.942 / 351.909 |
+| 4 | Reliable | 4,096 | 1,000/1,000 | 1,000/1,000 | 107.902 / 180.769 / 189.299 | 107.426 / 176.211 / 186.684 |
+
+Both revisions received all 16,000 measured samples. The p50 ordering
+changed between rounds for each configuration. At 16 bytes, best-effort
+p99 was higher after the change in rounds 1 and 2 and lower in rounds 3
+and 4. At 4,096 bytes, best-effort p99 was lower after the change in all
+four rounds.
+
+Other Blood validation jobs were present at trial starts, and other Blood
+builds were observed at the start of both executions in the last reliable
+pair. CPU affinity limited the benchmark to one logical CPU without
+reserving it. Median inter-poll gaps ranged from 162.305 to 175.317 µs
+across the measurements. These end-to-end loopback timings include polling
+and scheduling; they do not isolate the cost of generating or carrying
+`INFO_TS`.
+
+To repeat, build `udp_latency.main` in each detached checkout using
+`blood build udp_latency.main -o "$binary"` with a distinct absolute
+output path per revision. Run this command in the order above, adding
+`--reliable` after `/udp-latency` for the reliable pairs:
+
+```sh
+docker run --init --rm --pull=never --network none --cpuset-cpus=3 \
+  -v "$binary:/udp-latency:ro" ubuntu:26.04 /udp-latency
+```
+
 ## Matched loopback QoS measurements
 
 Three paired rounds used the same [typed UDP procedure](#blood-typed-udp-loopback)
