@@ -1,0 +1,124 @@
+namespace bros
+
+@derive(Copy)
+pub enum WaitSetError {
+    Empty
+    ForeignGuard
+}
+
+pub struct WaitReady {
+    pub guards: Vec<u64>
+    pub timers: Vec<u64>
+}
+
+pub enum WaitResult {
+    Ready(WaitReady)
+    TimedOut
+    Cancelled
+}
+
+/// A reusable local wait set scoped to one context. It keeps shared handles
+/// to registered guards and borrows the current timer schedules on each wait.
+pub struct WaitSet {
+    priv cancellation: std.tasks.CancelSource
+    priv guards: Vec<GuardCondition>
+}
+
+pub fn Context.create_wait_set(context: Context) -> WaitSet fails { ContextError } {
+    if !context.ok() { fail ContextError.Shutdown }
+    WaitSet { cancellation: context.cancellation(), guards: Vec.new_linear<GuardCondition>() }
+}
+
+/// Register an existing guard and return its zero-based slot. This takes a
+/// shared handle, so the caller still owns its handle and can trigger it.
+pub fn WaitSet.add_guard(mut set: WaitSet, guard: GuardCondition) -> u64
+    fails { ContextError, WaitSetError } {
+    if set.cancellation.is_cancelled() { fail ContextError.Shutdown }
+    if guard.cancellation.token() != set.cancellation.token() { fail WaitSetError.ForeignGuard }
+    let index = set.guards.len_linear()
+    set.guards.push_linear(guard.share())
+    index
+}
+
+/// Release all registered handles and reset slot numbering. Pending triggers
+/// remain on any guards whose callers still own handles.
+pub fn WaitSet.clear_guards(mut set: WaitSet) {
+    let guards = std.mem.replace(mut set.guards, Vec.new_linear<GuardCondition>())
+    guards.drain_with { move guard => guard.close() }
+}
+
+/// Release the wait set without shutting down its context.
+pub fn WaitSet.close(move set: WaitSet) {
+    let WaitSet { cancellation, guards } = move set
+    guards.drain_with { move guard => guard.close() }
+    cancellation.close()
+}
+
+/// Report all readiness found in one scan as ascending, zero-based indices
+/// into the guard slots and timer slice. Reporting a guard consumes its
+/// coalesced trigger; reporting a timer does not call it or change its schedule.
+/// Use a single consumer per guard, with each guard registered only once.
+///
+/// Zero timeout polls once, a negative timeout waits indefinitely, and a
+/// positive timeout permits a final scan at the monotonic deadline. Context
+/// cancellation observed before scanning guards takes precedence over
+/// readiness. With no members an active set fails with `Empty`. No guard is
+/// consumed on clock failure.
+///
+/// This is a local guard/timer wait, with sleeps capped at 1 ms; the injected
+/// monotonic clock must advance while sleeping. All timers use the supplied
+/// scheduling clock. An enabled ROS override is fixed during the wait, and
+/// the caller applies ROS time jumps to timers before waiting.
+pub fn WaitSet.wait(
+    mut set: WaitSet,
+    timers: [bros.time.Timer],
+    clock: bros.time.Clock,
+    timeout: std.time.Duration,
+) -> WaitResult needs { std.sys.Clock } fails { WaitSetError, std.Overflow } {
+    if set.cancellation.is_cancelled() { return .Cancelled }
+    let guards = set.guards.view_linear()
+    if guards.is_empty() && timers.is_empty() { fail WaitSetError.Empty }
+
+    let started_ns = if timeout.ns > 0 { std.sys.Clock.now() } else { 0u64 }
+    loop {
+        if set.cancellation.is_cancelled() { return .Cancelled }
+        let ready_guards: Vec<u64> = []
+        let ready_timers: Vec<u64> = []
+        let pause_ns = SPIN_POLL_NS
+        let sampled_ns: Option<i64> = .None
+        for index in 0..timers.len() {
+            let timer = timers[index]
+            let .Some(next_ns) = timer.next_call_ns() else { continue }
+            let now_ns = if sampled_ns is .Some(sample) {
+                sample
+            } else {
+                let sample = clock.now_ns()?
+                sampled_ns = .Some(sample)
+                sample
+            }
+            if timer.ready(now_ns) {
+                ready_timers.push(index)
+            } else if !clock.ros_time_override_enabled() {
+                // The positive distance can exceed i64 across the epoch.
+                let until_ns = std.num.max(next_ns, 0).wrapping_sub(now_ns).cast_unsigned()
+                pause_ns = std.num.min(pause_ns, until_ns)
+            }
+        }
+
+        if set.cancellation.is_cancelled() { return .Cancelled }
+        for index in 0..guards.len() {
+            if guards[index].reset() { ready_guards.push(index) }
+        }
+        if !ready_guards.is_empty() || !ready_timers.is_empty() {
+            return .Ready(WaitReady { guards: move ready_guards, timers: move ready_timers })
+        }
+        if timeout.ns == 0 { return .TimedOut }
+        if timeout.ns > 0 {
+            let elapsed_ns = std.sys.Clock.now().saturating_sub(started_ns)
+            let remaining_ns = timeout.ns.to_u64().saturating_sub(elapsed_ns)
+            if remaining_ns == 0 { return .TimedOut }
+            pause_ns = std.num.min(pause_ns, remaining_ns)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: pause_ns.to_i64() })
+    }
+}

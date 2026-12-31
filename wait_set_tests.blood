@@ -1,0 +1,213 @@
+namespace bros
+
+test "wait set reports all ready slots and consumes only guards" {
+    provide { std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let first = context.create_guard_condition()?
+        defer first.close()
+        let last = context.create_guard_condition()?
+        defer last.close()
+        {
+            let middle = context.create_guard_condition()?
+            defer middle.close()
+            assert set.add_guard(middle)? == 0
+        }
+        assert set.add_guard(first)? == 1
+        assert set.add_guard(last)? == 2
+        first.trigger()?
+        last.trigger()?
+        last.trigger()?
+
+        let timers = [
+            bros.time.Timer.new(0, 1, false)?,
+            bros.time.Timer.new(0, 10, true)?,
+            bros.time.Timer.new(0, 5, true)?,
+            bros.time.Timer.new(0, 20, true)?,
+        ]
+        let clock = bros.time.Clock.new(.Steady)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        let zero = std.time.Duration { ns: 0 }
+
+        let .Ready(ready) = set.wait(timers, clock, zero)? else { assert false }
+        assert ready.guards == [1u64, 2]
+        assert ready.timers == [1u64, 2]
+        assert !first.reset()
+        assert !last.reset()
+        assert timers[1].next_call_ns() == .Some(10i64)
+        assert timers[2].next_call_ns() == .Some(5i64)
+
+        let .Ready(again) = set.wait(timers, clock, zero)? else { assert false }
+        assert again.guards.is_empty()
+        assert again.timers == [1u64, 2]
+        let _ = timers[1].call(10)?
+        let _ = timers[2].call(10)?
+        assert set.wait(timers, clock, zero)? is .TimedOut
+
+        last.trigger()?
+        set.clear_guards()
+        assert set.add_guard(last)? == 0
+        let .Ready(retriggered) = set.wait(timers, clock, zero)? else { assert false }
+        assert retriggered.guards == [0u64]
+        assert retriggered.timers.is_empty()
+        assert std.sys.Clock.Test.reading() == 10
+    }
+}
+
+test "wait set sleeps only until the next timer or the timeout" {
+    provide { std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let timers = [
+            bros.time.Timer.new(0, 900_000, true)?,
+            bros.time.Timer.new(0, 250_000, true)?,
+            bros.time.Timer.new(0, 30, false)?,
+        ]
+        let clock = bros.time.Clock.new(.Steady)
+        let .Ready(first) = set.wait(timers, clock, std.time.millis(10))? else { assert false }
+        assert first.guards.is_empty()
+        assert first.timers == [1u64]
+        assert std.sys.Clock.Test.reading() == 250_000
+        timers[1].cancel()
+
+        assert set.wait(timers, clock, std.time.Duration { ns: 400_000 })? is .TimedOut
+        assert std.sys.Clock.Test.reading() == 650_000
+        let .Ready(last) = set.wait(
+            timers, clock, std.time.Duration { ns: 250_000 },
+        )? else { assert false }
+        assert last.timers == [0u64]
+        assert std.sys.Clock.Test.reading() == 900_000
+    }
+}
+
+test "wait set rejects empty input and foreign guards before consumption" {
+    provide { std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let foreign = Context.init([])?
+        defer foreign.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let first = context.create_guard_condition()?
+        defer first.close()
+        let other = foreign.create_guard_condition()?
+        defer other.close()
+        assert set.add_guard(first)? == 0
+        first.trigger()?
+        other.trigger()?
+        let clock = bros.time.Clock.new(.Steady)
+        let timeout = std.time.millis(1)
+        assert try {
+            let _ = set.add_guard(other)?
+            false
+        } catch {
+            WaitSetError.ForeignGuard => true,
+            _ => ?,
+        }
+        assert first.reset()
+        assert other.reset()
+        set.clear_guards()
+        assert try {
+            let _ = set.wait([], clock, timeout)?
+            false
+        } catch {
+            WaitSetError.Empty => true,
+            _ => ?,
+        }
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+priv layer WakeWaitSet(guard: GuardCondition, context: Context, shutdown: bool): std.sys.Clock
+    needs { std.sys.Clock.TestControl } {
+    fn now() -> u64 { std.sys.Clock.Test.reading() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_timestamp: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(duration: std.time.Duration) {
+        std.sys.Clock.Test.advance(duration)
+        guard.trigger() catch { ContextError.Shutdown => assert false }
+        if shutdown { context.shutdown() }
+    }
+}
+
+test "wait set observes a guard during an indefinite wait and cancellation wins on wake" {
+    provide { std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        assert set.add_guard(guard)? == 0
+        let clock = bros.time.Clock.new(.Steady)
+        let forever = std.time.Duration { ns: -1 }
+        let result = provide { WakeWaitSet(guard, context, false) } {
+            set.wait([], clock, forever)?
+        }
+        let .Ready(ready) = result else { assert false }
+        assert ready.guards == [0u64]
+        assert std.sys.Clock.Test.reading() == 1_000_000
+
+        let timers = [bros.time.Timer.new(1_000_000, 500_000, true)?]
+        let cancelled = provide { WakeWaitSet(guard, context, true) } {
+            set.wait(timers, clock, forever)?
+        }
+        assert cancelled is .Cancelled
+        assert std.sys.Clock.Test.reading() == 1_500_000
+        assert set.wait(timers, clock, forever)? is .Cancelled
+        assert guard.reset()
+    }
+}
+
+test "wait set separates ROS schedule time from the monotonic timeout" {
+    provide { std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let clock = bros.time.Clock.new(.Ros)
+        clock.enable_ros_time_override(true)?
+        clock.set_ros_time_override(-5)?
+        let timers = [bros.time.Timer.new(-10, 2, true)?]
+        assert set.wait(timers, clock, std.time.millis(2))? is .TimedOut
+        assert std.sys.Clock.Test.reading() == 2_000_000
+        clock.set_ros_time_override(0)?
+        let .Ready(ready) = set.wait(timers, clock, std.time.millis(0))? else { assert false }
+        assert ready.timers == [0u64]
+        assert timers[0].next_call_ns() == .Some(-8i64)
+    }
+}
+
+test "wait set preserves a trigger if the timer clock overflows" {
+    provide { std.sys.Clock.Test } {
+        let context = Context.init([])?
+        defer context.close()
+        let set = context.create_wait_set()?
+        defer set.close()
+        let guard = context.create_guard_condition()?
+        defer guard.close()
+        assert set.add_guard(guard)? == 0
+        guard.trigger()?
+        let clock = bros.time.Clock.new(.Steady)
+        let timers = [bros.time.Timer.new(0, 1, true)?]
+        let zero = std.time.millis(0)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: std.i64.MAX })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        assert try {
+            let _ = set.wait(timers, clock, zero)?
+            false
+        } catch {
+            std.Overflow { .. } => true,
+            _ => ?,
+        }
+
+        timers[0].cancel()
+        let .Ready(ready) = set.wait(timers, clock, zero)? else { assert false }
+        assert ready.guards == [0u64]
+        assert ready.timers.is_empty()
+    }
+}
