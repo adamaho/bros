@@ -1,0 +1,145 @@
+namespace bros.launch
+
+priv fn install_package(prefix: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let markers = "$prefix/share/ament_index/resource_index/packages"
+    std.sys.Fs.make_dir_all(markers)?
+    std.sys.write_text("$markers/demo_nodes", "")?
+    std.sys.Fs.make_dir_all("$prefix/lib/demo_nodes")?
+}
+
+priv layer CheckProcess(argv: Vec<str>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert command.program == argv[0]
+        assert command.args == argv.slice(1, argv.len())
+        assert command.raw_win_args.is_none()
+        assert command.stdout == .Capture
+        assert command.stderr == .Capture
+        std.sys.Output { status: .Code { code: 7 }, stdout: "output", stderr: "error" }
+    }
+
+    ..
+}
+
+test "launch Node plans overlay executable and passes literal argv to Process" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay workspace:/underlay")
+        install_package("/overlay workspace")?
+        install_package("/underlay")?
+        let program = "/overlay workspace/lib/demo_nodes/talker"
+        std.sys.write_text("/target", "")?
+        std.sys.Fs.symlink("/target", program)?
+        std.sys.write_text("/underlay/lib/demo_nodes/talker", "")?
+        let defaults = "/base params.yaml"
+        let overrides = "/override;params.yaml"
+        std.sys.write_text(defaults, "")?
+        std.sys.write_text(overrides, "")?
+        let literal = r#"two words "quoted" ; $(literal) \ 'text'"#
+        let expected: Vec<str> = [
+            program, "--user-option", literal.clone(), "",
+            "--ros-args", "--log-level", "debug",
+            "--ros-args", "-r", "__node:=speaker", "-r", "__ns:=/fleet/robot",
+            "--params-file", defaults.clone(), "--params-file", overrides.clone(),
+            "-r", "chatter:=voice", "-r", "chatter:=backup",
+        ]
+        let action = Node {
+            package: .Some("demo_nodes"),
+            executable: "talker",
+            name: .Some("speaker"),
+            node_namespace: .Some("robot/"),
+            arguments: ["--user-option", literal, ""],
+            ros_arguments: ["--log-level", "debug"],
+            remappings: [("chatter", "voice"), ("chatter", "backup")],
+            parameter_files: [defaults, overrides],
+        }
+        let plan = action.plan(.Some("/fleet"))?
+        assert plan.argv == expected
+        provide { CheckProcess(expected.clone()) } {
+            let output = plan.run()?
+            assert output.status == .Code { code: 7 }
+            assert output.stdout == "output"
+            assert output.stderr == "error"
+        }
+    }
+}
+
+test "launch Node rejects package escapes and never falls back to another prefix or PATH" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("AMENT_PREFIX_PATH", "/overlay:/underlay")
+        std.sys.Env.Test.set("PATH", "/underlay/lib/demo_nodes")
+        install_package("/overlay")?
+        install_package("/underlay")?
+        std.sys.write_text("/underlay/lib/demo_nodes/talker", "")?
+        std.sys.Fs.make_dir_all("/overlay/lib/demo_nodes/talker")?
+        let action = Node { package: .Some("demo_nodes"), executable: "talker" }
+        let missing_executable = try {
+            let _ = action.plan()?
+            false
+        } catch {
+            Error.ExecutableNotFound { path } => path == "/overlay/lib/demo_nodes/talker",
+            _ => ?,
+        }
+        assert missing_executable
+        action.package = .Some("missing_pkg")
+        let missing_package = try {
+            let _ = action.plan()?
+            false
+        } catch {
+            bros.ament_index.Error.PackageNotFound { name } => name == "missing_pkg",
+            _ => ?,
+        }
+        assert missing_package
+        action.package = .Some("demo_nodes")
+        for invalid in ["", "..", "../talker", "/target", r"sub\talker"] {
+            action.executable = invalid.clone()
+            let rejected = try {
+                let _ = action.plan()?
+                false
+            } catch {
+                Error.InvalidExecutable { .. } => true,
+                _ => ?,
+            }
+            assert rejected
+        }
+    }
+}
+
+test "launch Node handles default and overridden namespaces and rejects invalid inputs" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("/talker", "")?
+        let action = Node { executable: "/talker" }
+        assert action.plan()?.argv == ["/talker", "--ros-args"]
+        assert action.plan(.Some("/fleet"))?.argv == ["/talker", "--ros-args", "-r", "__ns:=/fleet"]
+        action.node_namespace = .Some("/")
+        assert action.plan(.Some("/fleet"))?.argv == ["/talker", "--ros-args", "-r", "__ns:=/"]
+        action.node_namespace = .Some("/bad//name")
+        let invalid_namespace = try {
+            let _ = action.plan()?
+            false
+        } catch {
+            bros.NameError.InvalidNamespace { .. } => true,
+            _ => ?,
+        }
+        assert invalid_namespace
+        action.node_namespace = .None
+        action.parameter_files = ["/missing.yaml"]
+        let missing_file = try {
+            let _ = action.plan()?
+            false
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => true,
+            _ => ?,
+        }
+        assert missing_file
+        let nul = std.text.from_utf8_slice([97, 0, 98])?
+        action.parameter_files = []
+        action.arguments = [nul]
+        let invalid_argument = try {
+            let _ = action.plan()?
+            false
+        } catch {
+            Error.InvalidArgument { index } => index == 1,
+            _ => ?,
+        }
+        assert invalid_argument
+    }
+}

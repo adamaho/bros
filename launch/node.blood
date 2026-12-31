@@ -1,0 +1,122 @@
+namespace bros.launch
+
+@derive(Eq)
+pub enum Error {
+    InvalidExecutable { executable: str },
+    ExecutableNotFound { path: str },
+    InvalidArgument { index: u64 },
+}
+
+/// The resolved inputs to a launch_ros Node action.
+pub struct Node {
+    /// A libexec basename when package is set; otherwise an executable path or name.
+    pub executable: str,
+    pub package: Option<str> = .None,
+    pub name: Option<str> = .None,
+    pub node_namespace: Option<str> = .None,
+    pub arguments: Vec<str> = [],
+    pub ros_arguments: Vec<str> = [],
+    /// Ordered (source, target) remapping rules. The node interprets their ROS syntax.
+    pub remappings: Vec<(str, str)> = [],
+    /// Existing parameter files, in override order. Their contents are passed through.
+    pub parameter_files: Vec<str> = [],
+}
+
+pub struct Plan {
+    /// The program is argv[0]; each remaining item is one literal argument.
+    pub argv: Vec<str>,
+}
+
+/// Resolve an action without starting a process. A relative node namespace extends the
+/// launch namespace; an absolute one overrides it. An omitted namespace inherits it.
+pub fn Node.plan(action: Node, base_namespace: Option<str> = .None) -> Plan
+    needs { std.sys.Env, std.sys.Fs }
+    fails { Error, bros.ament_index.Error, bros.NameError, std.sys.IoError, std.Malformed }
+{
+    let program = resolve_executable(action)?
+    let argv: Vec<str> = [move program]
+    for argument in action.arguments { argv.push(argument.clone()) }
+    if !action.ros_arguments.is_empty() {
+        argv.push("--ros-args")
+        for argument in action.ros_arguments { argv.push(argument.clone()) }
+    }
+
+    // As in launch_ros, action-generated rules start a ROS argument block of their own.
+    argv.push("--ros-args")
+    if action.name is .Some(name) {
+        bros.validate_node_name(name)?
+        argv.push("-r")
+        argv.push("__node:=$name")
+    }
+    if action.node_namespace.is_some() || base_namespace.is_some() {
+        let ns = expand_namespace(action.node_namespace ?? "", base_namespace ?? "")?
+        argv.push("-r")
+        argv.push("__ns:=$ns")
+    }
+    for path in action.parameter_files {
+        argv.push("--params-file")
+        argv.push(path.clone())
+    }
+    for (source, target) in action.remappings {
+        argv.push("-r")
+        argv.push("$source:=$target")
+    }
+    for index in 1..argv.len() {
+        let argument = argv[index]
+        if std.bytes.find_byte(argument, 0, argument.len(), 0) < argument.len() {
+            fail .InvalidArgument { index }
+        }
+    }
+    // Fail before launch rather than silently dropping a configured parameter file.
+    for path in action.parameter_files {
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if stat.kind != .File { fail std.sys.io(.Invalid, path) }
+    }
+    Plan { argv: move argv }
+}
+
+/// Explicitly run the plan and wait for the child. Capture stdout and stderr and
+/// return its exit status. No shell or command-line string is involved.
+pub fn Plan.run(plan: Plan) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.argv_command(plan.argv)
+    command.stdout = .Capture
+    std.sys.Process.run_status(command)?
+}
+
+priv fn resolve_executable(action: Node) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { Error, bros.ament_index.Error, std.sys.IoError, std.Malformed }
+{
+    let executable = action.executable
+    if executable.is_empty() || std.bytes.find_byte(executable, 0, executable.len(), 0) < executable.len() {
+        fail .InvalidExecutable { executable: executable.clone() }
+    }
+    let candidate = executable.clone()
+    if action.package is .Some(package) {
+        let flavor = std.path.host_flavor()
+        if executable == "." || executable == ".." || executable.contains("/") || executable.contains("\\") ||
+            (flavor == .Windows && executable.contains(":")) {
+            fail .InvalidExecutable { executable: executable.clone() }
+        }
+        let prefix = bros.ament_index.get_package_prefix(package)?
+        candidate = std.path.join_in(flavor, prefix, "lib/$package/$executable")
+    }
+    let .Some(path) = std.sys.which(candidate, .BinaryOnly) else {
+        fail .ExecutableNotFound { path: move candidate }
+    }
+    path
+}
+
+priv fn expand_namespace(requested: str, base: str) -> str fails { bros.NameError } {
+    let combined = if requested.starts_with("/") || base.is_empty() || base == "/" {
+        requested.clone()
+    } else {
+        "$base/$requested"
+    }
+    let absolute = if combined.starts_with("/") { combined } else { "/$combined" }
+    let end = absolute.len()
+    while end > 1 && absolute.byte(end - 1) == '/' { end -= 1 }
+    let ns = absolute[..end]
+    bros.validate_namespace(ns)?
+    ns.clone()
+}
