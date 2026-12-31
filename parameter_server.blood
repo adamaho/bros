@@ -193,6 +193,14 @@ priv struct ParameterChanges {
     atomic: Vec<rcl_interfaces.msg.Parameter> = []
 }
 
+// Rebuild accepted changes from their active values, like the parameter store.
+priv fn record_parameter_change(mut changes: Vec<rcl_interfaces.msg.Parameter>, parameter: rcl_interfaces.msg.Parameter) {
+    let accepted = parameter.to_parameter() catch {
+        rcl_interfaces.msg.ParameterValueError.UnknownType { .. } => return,
+    }
+    changes.push(rcl_interfaces.msg.Parameter.from_parameter(accepted))
+}
+
 priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node, mut changes: ParameterChanges)
     -> Vec<u8> fails { std.Malformed, std.Overflow } {
     match request {
@@ -208,7 +216,7 @@ priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node, mut 
             if changes.enabled {
                 for index in 0..response.results.len() {
                     if response.results[index].successful {
-                        changes.individual.push(decoded.parameters[index].clone())
+                        record_parameter_change(mut changes.individual, decoded.parameters[index])
                     }
                 }
             }
@@ -218,7 +226,7 @@ priv fn ParameterRequest.respond(request: ParameterRequest, mut node: Node, mut 
         .Atomic(decoded) => {
             let response = node.handle_set_parameters_atomically(decoded)
             if changes.enabled && response.result.successful {
-                changes.atomic = decoded.parameters.clone()
+                for parameter in decoded.parameters { record_parameter_change(mut changes.atomic, parameter) }
             }
             response.encode()?
         },
@@ -339,13 +347,20 @@ pub fn ParameterServer.poll_with_events(mut server: ParameterServer,
 priv fn ParameterChanges.publish(move changes: ParameterChanges, publisher: Publisher<rcl_interfaces.msg.ParameterEvent>,
     node: str, event_time: ParameterEventTime,
 ) needs { std.sys.Clock, Transport } fails { ParameterEventError } {
-    if changes.individual.is_empty() && changes.atomic.is_empty() { return }
     let stamp = match event_time {
-        .Stamp(supplied) => supplied,
-        .Clock(clock) => try {
-            builtin_interfaces.msg.Time.from_ns(clock.now_ns()?)?
-        } catch {
-            std.Overflow { .. } => fail .TimestampOutOfRange,
+        .Stamp(supplied) => {
+            let _ = supplied.to_ns() catch {
+                builtin_interfaces.msg.NanosecondsError.InvalidNanosec => fail .TimestampOutOfRange,
+            }
+            supplied
+        },
+        .Clock(clock) => {
+            if changes.individual.is_empty() && changes.atomic.is_empty() { return }
+            try {
+                builtin_interfaces.msg.Time.from_ns(clock.now_ns()?)?
+            } catch {
+                std.Overflow { .. } => fail .TimestampOutOfRange,
+            }
         },
     }
     let first_failure: Option<ParameterEventError> = .None

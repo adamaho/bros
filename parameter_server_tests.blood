@@ -233,8 +233,11 @@ test "parameter server publishes only successful updates in request order throug
             let clock = time.Clock.new(.Ros)
             clock.enable_ros_time_override(true)?
             clock.set_ros_time_override(-1)?
+            let first = parameter_test_value(5)
+            first.value.string_value = "ignored"
+            first.value.bool_value = true
             let request = rcl_interfaces.srv.SetParametersRequest {
-                parameters: [parameter_test_value(5), rejected.clone(), parameter_test_value(6)],
+                parameters: [move first, rejected.clone(), parameter_test_value(6)],
             }.encode()?
             let id = client.send_request(request)?
             assert server.poll_with_events(publisher, .Clock(clock))? == 1
@@ -250,6 +253,8 @@ test "parameter server publishes only successful updates in request order throug
                 assert event.changed_parameters.len() == 1
                 assert event.changed_parameters[0].name == "tuning.rate"
                 assert event.changed_parameters[0].value.integer_value == expected
+                assert event.changed_parameters[0].value.string_value.is_empty()
+                assert !event.changed_parameters[0].value.bool_value
             }
             assert reader.take()?.is_none()
         }
@@ -271,6 +276,7 @@ test "parameter server publishes only successful updates in request order throug
             let limit = rcl_interfaces.msg.Parameter {
                 name: "limit", value: rcl_interfaces.msg.ParameterValue.from_value(.Integer(9)),
             }
+            limit.value.integer_array_value = [99]
             let request = rcl_interfaces.srv.SetParametersAtomicallyRequest {
                 parameters: [move limit, parameter_test_value(8)],
             }.encode()?
@@ -284,13 +290,14 @@ test "parameter server publishes only successful updates in request order throug
             assert event.new_parameters.is_empty() && event.deleted_parameters.is_empty()
             assert event.changed_parameters.len() == 2
             assert event.changed_parameters[0].name == "limit" && event.changed_parameters[0].value.integer_value == 9
+            assert event.changed_parameters[0].value.integer_array_value.is_empty()
             assert event.changed_parameters[1].name == "tuning.rate" && event.changed_parameters[1].value.integer_value == 8
             assert reader.take()?.is_none()
         }
     }
 }
 
-test "parameter server reports Memory publication failure without replaying the mutation or reply" {
+test "parameter server reports invalid timestamps and Memory publication failures without replaying mutations or replies" {
     provide { std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live, Transport.Memory } {
         let slot: u64 = 120
         let peer = slot + 12
@@ -327,6 +334,22 @@ test "parameter server reports Memory publication failure without replaying the 
         assert server.poll_with_events(publisher, .Stamp(stamp))? == 0
         assert reader.take()?.is_none()
         assert server.node.get_parameter("tuning.rate")? is .Integer(3)
+
+        let id = client.send_request(request)?
+        let invalid_stamp = builtin_interfaces.msg.Time { sec: 1, nanosec: 1_000_000_000 }
+        let out_of_range = try {
+            let _ = server.poll_with_events(publisher, .Stamp(invalid_stamp))?
+            false
+        } catch {
+            ParameterEventError.TimestampOutOfRange => true,
+            error => fail error,
+        }
+        assert out_of_range
+        let .Some(payload) = client.take_response(id)? else { fail services.Error.UnknownRequest }
+        assert rcl_interfaces.srv.SetParametersResponse.decode(payload)?.results[0].successful
+        assert server.node.get_parameter("tuning.rate")? is .Integer(2)
+        assert reader.take()?.is_none()
+        assert server.poll_with_events(publisher, .Stamp(stamp))? == 0
 
         let _ = client.send_request(request)?
         assert server.poll_with_events(publisher, .Stamp(stamp))? == 1
